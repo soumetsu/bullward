@@ -7,7 +7,7 @@ const props = defineProps({
   automationActive: Boolean,
   automationBusy: Boolean,
 })
-const emit = defineEmits(['frame', 'context', 'ready'])
+const emit = defineEmits(['frame', 'context', 'ready', 'busy'])
 const catalog = ref(null)
 const symbol = ref('')
 const start = ref('')
@@ -22,7 +22,7 @@ const error = ref('')
 const book = ref('')
 const hasOrders = ref(false)
 const ordering = ref(false)
-let cursor, selection, request, timer
+let cursor, previousId, selection, request, timer
 
 const playbackTime = computed(() => observation.value
   ? new Date(observation.value.source_time_ms).toISOString()
@@ -48,6 +48,7 @@ function reset() {
   request?.abort()
   request = undefined
   cursor = undefined
+  previousId = undefined
   selection = undefined
   observation.value = null
   finished.value = false
@@ -95,30 +96,33 @@ async function loadCatalog() {
   }
 }
 
-async function advance() {
-  if (!selection || loading.value || finished.value || ordering.value) return
+async function advance(reframe = false) {
+  if (!selection || loading.value || (finished.value && !reframe) || ordering.value) return
   if (props.automationBusy) {
     if (playing.value) timer = setTimeout(advance, 350)
     return
   }
   const query = new URLSearchParams(selection)
   if (cursor) {
-    query.set('after_id', cursor.id)
+    const afterId = reframe ? previousId : cursor.id
+    if (afterId !== undefined) query.set('after_id', afterId)
     query.set('through_id', cursor.throughId)
   }
-  if (hasOrders.value) query.set('book', book.value)
+  const advanceAccount = hasOrders.value && !reframe
+  if (advanceAccount) query.set('book', book.value)
   const pending = new AbortController()
   request = pending
   loading.value = true
   error.value = ''
   try {
-    const frame = await readJson(`/api/replay?${query}`, pending.signal, hasOrders.value ? 'POST' : 'GET')
+    const frame = await readJson(`/api/replay?${query}`, pending.signal, advanceAccount ? 'POST' : 'GET')
     if (request !== pending) return
     observation.value = frame.observation
     hasCandles.value = frame.candles.length > 0
     emit('frame', frame.candles)
     finished.value = frame.done
     if (frame.observation) {
+      if (!reframe) previousId = cursor?.id
       cursor = { id: frame.observation.id, throughId: frame.through_id }
       publishContext()
       status.value = frame.done ? 'Replay complete' : 'Replay ready'
@@ -152,7 +156,16 @@ function togglePlay() {
   }
 }
 
-watch(() => props.interval, reset)
+watch(() => props.interval, (interval) => {
+  if (!selection) return
+  pause()
+  selection.interval = interval
+  if (cursor) {
+    emit('frame', [])
+    advance(true)
+  }
+})
+watch([loading, ordering], ([loading, ordering]) => emit('busy', loading || ordering), { flush: 'sync' })
 watch(ready, (available) => emit('ready', available), { immediate: true, flush: 'sync' })
 onMounted(loadCatalog)
 onBeforeUnmount(() => {
@@ -186,7 +199,7 @@ defineExpose({ enablePaperAccount: orderSubmitted })
     </template>
     <div v-if="observation" class="replay-progress">
       <button @click="togglePlay" :disabled="ordering || finished || (!playing && (loading || automationBusy))">{{ playing ? 'Pause' : 'Play' }}</button>
-      <button @click="advance" :disabled="ordering || loading || playing || finished || automationBusy">Next observation</button>
+      <button @click="advance()" :disabled="ordering || loading || playing || finished || automationBusy">Next observation</button>
       <dl>
         <div><dt>Source time (UTC)</dt><dd>{{ playbackTime }}</dd></div>
         <div><dt>Recorded receipt (UTC)</dt><dd>{{ observation.received_at }}</dd></div>

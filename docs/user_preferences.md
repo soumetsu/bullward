@@ -16,6 +16,7 @@ Source: the project owner's messages typed directly in this chat. These are stat
 - Collapse crossover lists and candle data by default, with Show more/Show less controls; do not render their entries until expanded. Make the chart SMA marker visibility toggle prominent.
 
 - Put the chart and candle inspector at the top of the workstation, above paper automation, indicators, and feed summary cards.
+- Place timeframe controls above and below the chart, with a close-up using one-minute candles over a day or less.
 
 - The manual Decision API control is an image-only chart-reading exercise with long, short, or wait, a returned choice probability when available, and the signal minute. It must not place trades. Include an educational flowchart.
 - Clicking **Ask about chart** should bring the Decision API panel into view.
@@ -25,6 +26,7 @@ Source: the project owner's messages typed directly in this chat. These are stat
 - Make trading volume visible alongside charts.
 - Make implied volatility (IV), changes in IV, and historical IV context visible and easy to compare. Avoid requiring a search or showing only an isolated current number.
 - Provide a clear place to view charts, indicators, and option chains.
+- Include EMA, MACD, RSI and VWAP with researched guidance on candle intervals and history. Show lightweight chart-aware suggestions and leave interval selection under user control.
 - Support automatically suggested notifications or alerts for price changes and movements.
 - Suggest stop-loss and take-profit levels where applicable, in the order screen or another appropriate place.
 
@@ -33,6 +35,14 @@ Source: the project owner's messages typed directly in this chat. These are stat
 The owner has not yet specified the bot's strategy, brokerage/execution scope, alert thresholds or channels, stop-loss/take-profit calculation rules, options data provider, IV display format, or visual theme. Do not present implementation assumptions as user preferences.
 
 ## Chat decision record
+
+- 2026-12-01: Show the date and time of every Decision API call. Use only the arrow on the chart pop-out button.
+
+- 2026-12-01: Remove the redundant chart heading. Put a collapsible horizontal indicator menu beside Range and move the SMA marker toggle into it. Use a sparkle where the workstation uses AI.
+
+- 2026-12-01: Requested timeframe controls above and below the chart that adjust the view automatically for readability.
+
+- 2026-12-01: Requested frontend and backend support for EMA, MACD, RSI and VWAP, a researched timeframe and candle guide, and lightweight automatic suggestions based on the chart.
 
 - 2026-11-19: Test **Ask about chart** and take the viewer directly to the decision area when it is clicked.
 

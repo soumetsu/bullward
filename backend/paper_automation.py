@@ -309,9 +309,14 @@ def automation_state(db_path, run_id):
             if has_decisions and job["decision_id"]:
                 data, = connection.execute("SELECT decision_json FROM decisions WHERE id = ?", (job["decision_id"],)).fetchone()
                 decision = json.loads(data)
+                decision_calls = {
+                    role: decision_role["called_at"]
+                    for role in ("analyst", "reviewer")
+                    if (decision_role := decision.get(role, {})).get("called_at")
+                }
                 job.update(proposal=decision["proposal"], verdict=decision["reviewer"]["answers"].get("verdict"),
                            crossover=(decision["facts"] or {}).get("sma", {}).get("crossover"),
                            analysis_status=decision["status"], explanation=decision["explanation"],
-                           capture=decision["capture"], provider=decision["provider"])
+                           capture=decision["capture"], provider=decision["provider"], decision_calls=decision_calls)
             jobs.append(job)
     return {"run": dict(run), "account": {"cash": account["cash"], "shares": account["shares"]}, "jobs": jobs}

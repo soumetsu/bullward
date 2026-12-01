@@ -481,3 +481,47 @@ The button moves focus and the viewport to the Decision API heading at request s
 - `python -m scripts.exercise_smoke` first passed scrolling and focus on the main workstation but timed out in the inspector pop-out. Edge reported a chart error during mount on the hidden chart. The pop-out now mounts only its visible chart or inspector, and the pop-out display rule allows the active decision panel and capture renderer. The rerun passed. The browser verified the heading began below the viewport, then checked focus, heading visibility and result visibility after each click. The missing-minute case passed through an actual inspector pop-out. The controlled green/red/mixed responses were long/short/wait. The fixture also checked flat, missing and provider-error outcomes, saved PNGs and zero orders or fills. Both runs cleaned up the browser and temporary services.
 - `npm --prefix frontend run build` passed with 33 modules. `git diff --check` passed with only line-ending notices. Existing dependencies were reused.
 - A boolean launch-environment check still found no `OPENAI_API_KEY`. Browser verification used controlled replies, so live model verification remains pending.
+
+## Service restart — 2026-11-24
+
+Restarted FastAPI on 8001 and Vite on 5175. Invoke-WebRequest returned HTTP 200 for the dashboard and both direct and proxied /api/health. Both health responses reported ok.
+
+## Service restart — 2026-12-01
+
+Restarted FastAPI on 8001 and Vite on 5175. Vite logged connection refusals while FastAPI started. Invoke-WebRequest subsequently returned HTTP 200 for the dashboard and both direct and proxied health endpoints. Both health responses reported ok. The backend also accepted dashboard WebSocket connections.
+
+## Workstation assessment checks (2026-12-01)
+
+At 2db3f51 on paper-and-agent, python -m scripts.check_prompt9, python -m scripts.check_replay, and python -m scripts.smoke_test --workstation passed. The browser and SQLite matched three fills, $1,025 ending cash and $25 realized P&L. GitHub Actions push run 44803588071 succeeded for the same commit. The gh CLI was unavailable and browser fetch failed, so the hosted result was verified using the GitHub Actions API.
+
+## Prompt 18 · Indicator calculations and settings · 2026-12-01
+
+- `python -m scripts.check_indicators` passed all six checks. They cover EMA seeding, MACD values before and after a price shock, RSI reference values and flat prices, replay prefixes, unfinished candles, persistence and fixed settings. VWAP checks cover typical price, cumulative volume, zero and unknown volume, partial sessions, the summer open, an early close, the next session reset and daily bars.
+- `python -m scripts.check_prompt9` passed the existing SMA, rolling range, crossover, paper-account and replay checks. `node --test frontend/src/chartData.test.js` passed both chart adapter tests. `npm.cmd --prefix frontend run build` passed on Windows using the installed dependencies.
+
+### Workstation browser SmokeTest
+
+`python -m scripts.smoke_test --workstation` started FastAPI, Vite and Edge with a disposable database. Saving indicators and selecting the final sample candle showed EMA 2 at 103.17, RSI 2 at 75.00 and session VWAP at 102.26. MACD showed its three unavailable values during warm-up. RSI and MACD had dedicated panes. The daily VWAP explanation updated on selection and after reloading saved settings. Selecting 5m restored intraday guidance and kept that interval selected. SQLite contained the expected five named configurations. Existing automation, image exercise and accounting checks passed. The push workflow now also runs the six numeric checks.
+
+### Frozen charts and image capture
+
+`python -m scripts.check_decisions` initially timed out waiting for its local health endpoint in the sandbox. A rerun with local networking passed the frozen snapshot, provider failure, review and ledger checks. `python -m scripts.exercise_smoke` passed the controlled image-only exercises, exact candle selection, panel navigation and zero-order checks in Edge. Both suites used offline test providers.
+
+### Running workstation and diff
+
+Before deployment the dashboard served only SMA and rolling range and the database had one enabled paper run. The owner approved restarting FastAPI. Afterwards, the dashboard on 5175 and both health endpoints returned HTTP 200. The proxied catalog listed `sma, range, ema, macd, rsi, vwap`, and a read-only SQLite query found zero enabled paper runs. The scoped whitespace check passed. A full `git diff --check` also reported pre-existing trailing whitespace in the owner's separate `report.md` edits.
+
+## Prompt 19 · Chart time controls · 2026-12-01
+
+- `node --test frontend/src/chartData.test.js` passed all three tests. The new test covers the latest 60 one-minute candles, a session gap with multiple or only one candle in the selected hour, and a replay starting with one candle. GitHub Actions includes this test on pushes.
+- `python -m scripts.smoke_test --workstation` started disposable FastAPI and Vite services and exercised the controls in Edge. The first run found that the button's click event was interpreted as a request to redisplay the current replay frame. The handler now calls the normal advance operation explicitly. The rerun passed. The lower All control redrew the chart and updated the upper selection. The lower 1D control loaded three 5-minute candles at the final replay receipt, and changing the upper selector back to 1 minute preserved the receipt, the 1D range and the completed replay status. Existing indicator, image exercise and SQLite paper-account checks passed.
+- `python -m scripts.exercise_smoke` passed the offline image capture and chart exercise cases, including navigation from the inspector pop-out. `python -m scripts.check_indicators` passed all six checks. The frontend production build passed.
+- The running dashboard and its proxied health route on port 5175 each returned HTTP 200. The scoped whitespace check passed with the pre-existing `report.md` edits excluded.
+
+## Prompt 20 · Chart visibility and AI symbols · 2026-12-01
+
+`npm.cmd --prefix frontend run build` passed. `python -m scripts.smoke_test --workstation` passed in Edge with disposable data. The menu opened beside Range, the SMA line toggle removed and restored the legend, and the independent marker toggle changed the chart pixels. The browser found the AI symbols on Ask about chart and Start paper automation. Replay, accounting and indicator checks passed.
+
+## Prompt 21 · Decision API timestamps and chart pop-out · 2026-12-01
+
+`python -m scripts.smoke_test --workstation` passed. The browser verified the chart exercise call time was within one minute of the current wall clock, a timestamp appeared for a controlled HTTP 503, paper automation showed separate analyst and reviewer call times, and the chart pop-out showed only the arrow. The frontend production build and scoped whitespace check passed.

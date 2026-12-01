@@ -113,13 +113,15 @@ def analyze(database, request, provider=None):
         if tag != snapshot['id']:
             raise ValueError('Image and snapshot do not match. Recapture the chart.')
         result = dict(id=snapshot['id'], signal_minute=snapshot['signal_minute'], choice=None,
-            probability=None, status='pending', model=MODEL, explanation='', eligible_for_paper_order=False)
+            probability=None, status='pending', model=MODEL, explanation='', eligible_for_paper_order=False,
+            called_at=None)
         # A delayed live capture must not silently become a signal for another minute.
         expired = snapshot['mode'] == 'live' and datetime.now(UTC).replace(second=0, microsecond=0) != datetime.fromisoformat(snapshot['signal_minute'])
         if snapshot['stale'] or expired:
             result.update(status='stale_chart', choice='wait', explanation='A required minute is missing or the live capture is stale. Recapture.')
         else:
             try:
+                result['called_at'] = datetime.now(UTC).isoformat()
                 reply = (provider or ask_image)(snapshot, request.image_url)
                 if not isinstance(reply, dict) or not isinstance(reply.get('answers'), list) or not all(isinstance(a, dict) for a in reply['answers']):
                     raise ProviderFailure('malformed_answer', 'The model did not return named answers.')
@@ -135,6 +137,8 @@ def analyze(database, request, provider=None):
                     raise ProviderFailure('malformed_answer', 'The model returned an invalid probability.')
                 result.update(status='completed', choice=answer['choice'], probability=probability, explanation='Model image-reading result. No trade placed.')
             except ProviderFailure as error:
+                if error.status == 'provider_unconfigured':
+                    result['called_at'] = None
                 result.update(status=error.status, explanation=str(error))
         connection.execute('UPDATE chart_exercises SET image=?,result=? WHERE id=?', (request.image_url, json.dumps(result), snapshot['id']))
         connection.commit()

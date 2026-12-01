@@ -2,6 +2,8 @@
 * { box-sizing: border-box; }
 body { margin: 0; }
 button, select { font: inherit; }
+.ai-star { color: #6551a3; display: inline-block; font-size: 1.12em; }
+.ai-star::before { content: '✦'; }
 button { cursor: pointer; border: 1px solid #ccd7d0; border-radius: 7px; background: white; padding: 9px 13px; color: #284c3f; font-weight: 600; }
 button:hover { background: #edf4ef; border-color: #94b5a4; }
 :focus-visible { outline: 3px solid #4f9d83; outline-offset: 3px; }

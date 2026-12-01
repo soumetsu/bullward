@@ -1,26 +1,29 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import CandleChart from './components/CandleChart.vue'
+import ChartTimeControls from './components/ChartTimeControls.vue'
 import ChartDecision from './components/ExerciseDecision.vue'
 import DecisionVoice from './components/DecisionVoice.vue'
 import IndicatorControls from './components/IndicatorControls.vue'
 import PaperAccount from './components/PaperAccount.vue'
 import PaperAutomation from './components/PaperAutomation.vue'
 import ReplayControls from './components/ReplayControls.vue'
-import { toChartData, utcDate, utcTime } from './chartData'
+import { indicatorColor, toChartData, utcDate, utcTime } from './chartData'
 import './style.css'
 
 const popout = new URLSearchParams(location.search).get('panel')
 function openPanel(panel) {
   const url = new URL(location.href)
   url.searchParams.set('panel', panel)
-  sessionStorage.setItem('invest-popout', JSON.stringify({ rows: rows.value, context: replayContext.value, indicators: indicators.value, selected: selectedTime.value, interval: interval.value }))
+  sessionStorage.setItem('invest-popout', JSON.stringify({ rows: rows.value, context: replayContext.value, indicators: indicators.value, selected: selectedTime.value, interval: interval.value, range: range.value }))
   window.open(url.href, '_blank', 'popup=yes,width=1100,height=760,resizable=yes,scrollbars=yes')
 }
 const rows = ref([])
 const crossoversExpanded = ref(false)
 const candlesExpanded = ref(false)
 const showSmaMarkers = ref(false)
+const indicatorTypes = { sma: 'SMA', ema: 'EMA', rsi: 'RSI', macd: 'MACD', vwap: 'VWAP' }
+const hiddenIndicators = ref({})
 const selectedTime = ref('')
 const selectionPinned = ref(false)
 const loading = ref(true)
@@ -31,6 +34,7 @@ const decisionBusy = ref(false)
 const replayContext = ref(null)
 const replayControls = ref(null)
 const replayReady = ref(false)
+const replayBusy = ref(false)
 const automationActive = ref(false)
 const automationBusy = ref(false)
 const smaWindows = ref({ short: 2, long: 3 })
@@ -42,12 +46,26 @@ const voice = mode === 'voice'
 const symbol = 'AAPL'
 const intervals = { '1m': '1 minute', '5m': '5 minutes', '15m': '15 minutes', '1h': '1 hour', '1d': 'Daily' }
 const interval = ref('1m')
+const ranges = {
+  '1H': { label: 'Last hour', seconds: 3600, interval: '1m' },
+  '1D': { label: 'Last day', seconds: 86400, interval: '5m' },
+  '5D': { label: 'Last five days', seconds: 5 * 86400, interval: '15m' },
+  '1M': { label: 'Last 30 days', seconds: 30 * 86400, interval: '1h' },
+  All: { label: 'All loaded candles', seconds: null },
+}
+const range = ref('1H')
+const intervalLocked = computed(() => sample || (replay && Boolean(popout)) ||
+  replayBusy.value || automationActive.value || automationBusy.value)
 const source = ref('Yahoo Finance')
 const sourceTime = ref(null)
 const now = ref(Date.now())
 const feedStatus = ref('connecting')
 const socketStatus = ref('Connecting')
 const indicators = ref({ series: [], crossovers: [] })
+const availableIndicators = computed(() => new Set(indicators.value.series.map(item => item.type)))
+const chartIndicators = computed(() => ({
+  ...indicators.value, series: indicators.value.series.filter(item => !hiddenIndicators.value[item.type]),
+}))
 const feedLabels = {
   connecting: 'Connecting to Yahoo Finance',
   waiting: 'Waiting for a price',
@@ -59,9 +77,13 @@ let controller
 let socket, retry, clock
 const selected = computed(() => rows.value.find((row) => row.timestamp === selectedTime.value))
 const latest = computed(() => rows.value.at(-1))
-const selectedIndicators = computed(() => indicators.value.series.map((item) => ({
-  ...item, value: item.points.find((point) => point.timestamp === selectedTime.value)?.value ?? null,
-})))
+const selectedIndicators = computed(() => {
+  const index = rows.value.indexOf(selected.value)
+  return indicators.value.series.map(item => {
+    const point = item.points[index]
+    return { id: item.id, name: item.name, point: point?.timestamp === selectedTime.value ? point : null }
+  })
+})
 const sourceAge = computed(() => {
   if (sourceTime.value === null) return 'No observations'
   const seconds = Math.max(0, Math.floor((now.value - sourceTime.value) / 1000))
@@ -148,6 +170,20 @@ function loadHistory() {
   else connect()
 }
 
+function changeInterval(next) {
+  if (intervalLocked.value || interval.value === next) return
+  interval.value = next
+  if (!replay) connect(true)
+}
+
+function changeRange(next) {
+  const sameRange = range.value === next
+  range.value = next
+  const suggested = ranges[next].interval
+  if (suggested) changeInterval(suggested)
+  if (sameRange) chart.value?.resetView()
+}
+
 function rangeStart(timestamp) {
   const visibleFrom = chart.value?.visibleRange()?.from
   const visibleStart = Number.isFinite(visibleFrom) ? new Date(visibleFrom * 1000).toISOString() : null
@@ -166,15 +202,18 @@ function askAboutChart() {
 const chartClock = computed(() => replay ? replayContext.value?.clock : new Date(now.value).toISOString())
 
 onMounted(() => {
-  if (popout && replay) {
+  if (popout) {
     const saved = JSON.parse(sessionStorage.getItem('invest-popout') || '{}')
-    rows.value = saved.rows || []
-    replayContext.value = saved.context || null
-    indicators.value = saved.indicators || { series: [], crossovers: [] }
-    selectedTime.value = saved.selected || ''
-    interval.value = saved.interval || '1m'
-    loading.value = false
-    return
+    if (saved.range in ranges) range.value = saved.range
+    if (!sample && saved.interval in intervals) interval.value = saved.interval
+    if (replay) {
+      rows.value = saved.rows || []
+      replayContext.value = saved.context || null
+      indicators.value = saved.indicators || { series: [], crossovers: [] }
+      selectedTime.value = saved.selected || ''
+      loading.value = false
+      return
+    }
   }
   if (replay || paper || voice) {
     loading.value = false
@@ -204,37 +243,52 @@ onBeforeUnmount(() => {
     <div class="page-heading">
       <div><p class="eyebrow">MARKET RESEARCH</p><h1>{{ replay ? 'Replay' : 'Price & volume' }}</h1></div>
       <span v-if="sample" class="sample-badge"><span></span> Synthetic one-minute sample</span>
-      <div v-else class="chart-actions">
-        <label for="timeframe">Timeframe</label>
-        <select id="timeframe" v-model="interval" :disabled="automationActive || automationBusy" @change="!replay && connect(true)">
-          <option v-for="(label, value) in intervals" :key="value" :value="value">{{ label }}</option>
-        </select>
-      </div>
     </div>
+    <ChartTimeControls v-if="!popout && !rows.length" class="panel chart-time-standalone"
+                       position="above" :presets="ranges" :range="range" :intervals="intervals"
+                       :interval="interval" :interval-locked="intervalLocked"
+                       @range="changeRange" @interval="changeInterval" />
     <ReplayControls v-if="replay && !popout" ref="replayControls" :interval="interval"
                     :automation-active="automationActive" :automation-busy="automationBusy"
                     @frame="setRows($event.map(({ candle, ...status }) => ({ ...candle, ...status })))"
-                    @context="replayContext = $event" @ready="replayReady = $event" />
+                    @context="replayContext = $event" @ready="replayReady = $event" @busy="replayBusy = $event" />
     <section v-if="loading" class="notice" role="status">Loading candles…</section>
     <section v-else-if="error" class="notice error" role="alert"><h2>Unable to load history</h2><p>{{ error }}</p><button @click="loadHistory">Retry</button></section>
     <section v-else-if="!rows.length && !replay" class="notice" role="status"><h2>No candles available</h2><p>{{ sample ? 'The sample is empty.' : 'No regular-session candles have been recorded for this instrument.' }}</p><button @click="loadHistory">Reload history</button></section>
     <template v-else-if="rows.length">
       <div class="analysis-grid">
-        <section v-if="!popout || popout === 'chart'" class="panel chart-panel" aria-labelledby="chart-title">
-          <div class="panel-heading"><div><h2 id="chart-title">{{ replay ? 'Replay candlestick chart' : 'Candlestick chart' }}</h2><p>{{ !sample && !latest.ended ? 'Latest candle forming' : 'Price above · volume below' }}</p></div><div class="chart-actions"><span class="interval">{{ intervals[interval] }} · UTC</span><button class="quiet" @click="openPanel('chart')">Pop out chart ↗</button><button class="quiet" @click="chart?.resetView()">Reset view</button></div></div>
-          <CandleChart ref="chart" :rows="rows" :selected="selectedTime" :indicators="indicators"
-                       :show-sma-markers="showSmaMarkers"
+        <section v-if="!popout || popout === 'chart'" class="panel chart-panel" aria-label="Price chart">
+          <div class="panel-heading"><p v-if="!sample && !latest.ended">Latest candle forming</p><div class="chart-actions"><span class="interval">{{ intervals[interval] }} · UTC</span><button class="quiet" aria-label="Pop out chart" title="Pop out chart" @click="openPanel('chart')">↗</button><button class="quiet" @click="chart?.resetView()">Reset view</button></div></div>
+          <ChartTimeControls position="above" :presets="ranges" :range="range" :intervals="intervals"
+                             :interval="interval" :interval-locked="intervalLocked"
+                             @range="changeRange" @interval="changeInterval">
+            <details class="chart-indicators">
+              <summary>Indicators</summary>
+              <div class="chart-indicator-options" role="group" aria-label="Indicator visibility">
+                <button v-for="(label, type) in indicatorTypes" :key="type" type="button"
+                        :disabled="!availableIndicators.has(type)"
+                        :title="availableIndicators.has(type) ? label : 'Add ' + label + ' in the Indicators panel'"
+                        :aria-pressed="availableIndicators.has(type) && !hiddenIndicators[type]"
+                        @click="hiddenIndicators[type] = !hiddenIndicators[type]">{{ label }}</button>
+                <button type="button" class="marker-toggle" :aria-pressed="showSmaMarkers"
+                        @click="showSmaMarkers = !showSmaMarkers">{{ showSmaMarkers ? 'Hide SMA markers' : 'Show SMA markers' }}</button>
+              </div>
+              <p>Add indicators in the Indicators panel to enable their chart toggles.</p>
+            </details>
+          </ChartTimeControls>
+          <CandleChart ref="chart" :rows="rows" :selected="selectedTime" :indicators="chartIndicators"
+                       :show-sma-markers="showSmaMarkers" :lookback="ranges[range].seconds"
                        @select="selectCandle" @hover="!selectionPinned && (selectedTime = $event)" />
-          <div class="chart-display-controls">
-            <button class="marker-toggle" :aria-pressed="showSmaMarkers" @click="showSmaMarkers = !showSmaMarkers">
-              {{ showSmaMarkers ? 'Hide SMA markers' : 'Show SMA markers' }}
-            </button>
-            <span class="muted">{{ showSmaMarkers ? 'Crossover arrows and labels on' : 'Crossover arrows and labels off' }} · SMA lines remain visible</span>
-          </div>
+          <ChartTimeControls position="below" :presets="ranges" :range="range" :intervals="intervals"
+                             :interval="interval" :interval-locked="intervalLocked"
+                             @range="changeRange" @interval="changeInterval" />
           <div class="chart-footer"><span>Hover or select a candle to inspect its values.</span><span class="legend"><i class="up"></i> Up <i class="down"></i> Down</span></div>
           <div v-if="indicators.series.length" class="indicator-legend">
-            <span class="sma-short">{{ indicators.series[0].name }}</span>
-            <span class="sma-long">{{ indicators.series[1].name }}</span>
+            <template v-for="item in chartIndicators.series" :key="item.id">
+              <span v-if="item.type !== 'range'" :style="{ color: indicatorColor(item) }">
+                {{ item.name }}{{ item.type === 'rsi' ? ' (0–100)' : item.type === 'vwap' ? ' (observed volume)' : '' }}
+              </span>
+            </template>
             <button :aria-expanded="crossoversExpanded" aria-controls="crossover-list" @click="crossoversExpanded = !crossoversExpanded">
               {{ crossoversExpanded ? 'Show fewer crossovers' : 'Show more crossovers' }} ({{ indicators.crossovers.length }})
             </button>
@@ -254,10 +308,10 @@ onBeforeUnmount(() => {
           <dl class="price-grid"><div v-for="field in ['open', 'high', 'low', 'close']" :key="field"><dt>{{ field }}</dt><dd :data-testid="`selected-${field}`">{{ price(selected[field]) }}</dd></div></dl>
           <div class="volume-detail"><span class="label">Candle volume</span><strong data-testid="selected-volume">{{ count(selected.volume) }} <small v-if="selected.volume !== null">shares</small></strong></div>
           <p v-if="!sample" class="inspector-note">{{ selected.ended ? 'Interval ended' : 'Forming' }} · {{ selected.observed_minutes }} of {{ selected.expected_minutes }} minutes observed</p>
-          <button v-if="!sample" :disabled="decisionBusy || interval !== '1m' || (replay && !replayContext)" aria-controls="chart-decision" @click="askAboutChart">Ask about chart</button><p v-if="!sample" class="muted">Chart clock: {{ chartClock ?? 'Start replay' }} · Signal uses this minute. Choose 1 minute to use Decision API.</p>
+          <button v-if="!sample" :disabled="decisionBusy || interval !== '1m' || (replay && !replayContext)" aria-controls="chart-decision" @click="askAboutChart"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Ask about chart</button><p v-if="!sample" class="muted">Chart clock: {{ chartClock ?? 'Start replay' }} · Signal uses this minute. Choose 1 minute to use Decision API.</p>
           <dl v-if="selectedIndicators.length" class="indicator-values">
             <div v-for="item in selectedIndicators" :key="item.id">
-              <dt>{{ item.name }}</dt><dd>{{ item.value === null ? 'Unavailable' : price(item.value) }}</dd>
+              <dt>{{ item.name }}</dt><dd>{{ item.point?.value == null ? 'Unavailable' : price(item.point.value) }}<small v-if="item.point?.partial"> · partial session</small></dd>
             </div>
           </dl>
         </aside>
@@ -272,7 +326,7 @@ onBeforeUnmount(() => {
                      :replay-ready="replayReady" :range-start="rangeStart"
                      @active="automationActive = $event" @busy="automationBusy = $event"
                      @account-ready="replayControls?.enablePaperAccount()" />
-    <IndicatorControls :rows="rows" :sample="sample" :lock-windows="automationActive || automationBusy"
+    <IndicatorControls :rows="rows" :interval="interval" :sample="sample" :lock-windows="automationActive || automationBusy"
                        @result="indicators = $event" @windows="smaWindows = $event" />
     <section v-if="!sample && !replay" class="summary-grid" aria-label="Market feed">
       <div class="summary-card"><button class="quiet" @click="openPanel('quote')">Pop out quote ↗</button><span class="label">Instrument</span><strong>{{ symbol }}</strong><span class="muted">{{ intervals[interval] }} · {{ source }}</span></div>
@@ -285,9 +339,17 @@ onBeforeUnmount(() => {
 </template>
 
 <style>
-.chart-display-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 12px 16px; border-top: 1px solid #dce5df; background: #f4f8f6; }
-.chart-display-controls .marker-toggle { background: #174c40; color: white; font-weight: 700; border: 2px solid #174c40; padding: 10px 16px; }
-.chart-display-controls .marker-toggle:focus-visible { outline: 3px solid #385bbc; outline-offset: 3px; }
+.chart-panel .panel-heading { justify-content: flex-end; padding-block: 10px; }
+.chart-panel .panel-heading p { margin: 0 auto 0 0; }
+.chart-indicators { position: relative; }
+.chart-indicators[open] { flex: 1 1 auto; }
+.chart-indicators summary { cursor: pointer; font-weight: 600; padding: 6px; }
+.chart-indicator-options { display: flex; flex-wrap: wrap; gap: 5px; }
+.chart-indicator-options button { padding: 5px 8px; }
+.chart-indicator-options button[aria-pressed="true"] { background: #d7eadd; border-color: #84ad98; }
+.chart-indicator-options button:disabled { opacity: .5; cursor: default; }
+.chart-indicators p { margin: 6px 0 0; font-size: .75rem; }
+.chart-time-standalone { margin-bottom: 16px; }
 .crossover-list { width: 100%; max-height: 240px; overflow: auto; display: flex; flex-wrap: wrap; gap: 8px; }
 #candle-data { max-height: 360px; overflow: auto; }
 body:has(.popout) .app-header { display: none; }
@@ -296,5 +358,5 @@ body:has(.popout) .app-header { display: none; }
 .popout-chart .summary-grid, .popout-chart .inspector { display: none !important; }
 .popout-inspector .summary-grid, .popout-inspector .chart-panel { display: none !important; }
 .popout-quote .analysis-grid { display: none !important; }
-.popout-chart .chart-canvas { height: calc(100vh - 170px); min-height: 360px; }
+.popout-chart .chart-canvas { height: calc(100vh - 250px); min-height: 360px; }
 </style>

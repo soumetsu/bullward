@@ -65,10 +65,11 @@ defineExpose({ ask })
       :labels="snapshot.candle_times.map((timestamp, index) => ({ timestamp, text: String(index + 1) }))" />
   </div>
   <section id="chart-decision" class="panel tool-panel chart-decision" :class="{ 'chart-decision-active': busy || result || error }" aria-labelledby="exercise-title">
-    <h2 id="exercise-title" ref="heading" tabindex="-1">Decision API · chart-reading exercise</h2>
+    <h2 id="exercise-title" ref="heading" tabindex="-1"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Decision API · chart-reading exercise</h2>
     <p v-if="busy" role="status">{{ capture ? 'Reading the chart image…' : 'Capturing the one-minute chart…' }}</p>
     <p v-if="error" role="alert">{{ error }}</p>
     <div v-if="result" class="exercise-result" aria-live="polite">
+      <p v-if="result.called_at">Decision API call · <time :datetime="result.called_at">{{ new Date(result.called_at).toISOString().slice(0, 19).replace('T', ' ') }} UTC</time></p>
       <p><strong>{{ result.status === 'stale_chart' ? 'Freshness guard' : 'Model choice' }}: {{ result.choice ?? 'Unavailable' }}</strong> · Signal minute: {{ result.signal_minute }}</p>
       <p>Choice probability: {{ result.probability == null ? 'Not available' : (result.probability * 100).toFixed(1) + '%' }}</p>
       <p>{{ result.status }} · {{ result.explanation }}</p>

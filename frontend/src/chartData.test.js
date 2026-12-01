@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { toChartData } from './chartData.js'
+import { recentLogicalRange, toChartData } from './chartData.js'
 
 const rows = [
   { timestamp: '2026-11-09T14:30:00Z', open: 100, high: 103, low: 99, close: 102, volume: 1200 },
@@ -18,4 +18,13 @@ test('reject duplicate minutes, ambiguous timezone, and malformed values', () =>
   assert.throws(() => toChartData([rows[0], rows[0]]), /duplicate/)
   assert.throws(() => toChartData([{ ...rows[0], timestamp: '2026-11-09T14:30:00' }]), /UTC/)
   assert.throws(() => toChartData([{ ...rows[0], volume: '1200' }]), /numeric/)
+})
+
+test('recent ranges use the newest candle and respect session gaps', () => {
+  const minutes = Array.from({ length: 120 }, (_, index) => index * 60)
+  assert.deepEqual(recentLogicalRange(minutes, 3600), { from: 59.5, to: 120.5 })
+  const nextSession = [86400, 86460, 86520, 86580, 86640, 86700]
+  assert.deepEqual(recentLogicalRange([...minutes, ...nextSession], 3600), { from: 119.5, to: 126.5 })
+  assert.deepEqual(recentLogicalRange([...minutes, 86400], 3600), { from: 119.5, to: 125.5 })
+  assert.deepEqual(recentLogicalRange([86400], 3600), { from: -4.5, to: 1.5 })
 })

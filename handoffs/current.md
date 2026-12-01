@@ -1,8 +1,32 @@
 # Current project state
 
-Updated: 2026-11-16
+Updated: 2026-12-01
 
 ## Current handoff
+
+Prompt 21 records UTC Decision API call times in the existing result JSON and displays them in the chart exercise, chart analysis and paper automation history. The chart pop-out displays an arrow with an accessible name. The production build and `python -m scripts.smoke_test --workstation` passed. Changes are in the working tree for student review.
+
+## Prompt 20 implementation handoff
+
+Prompt 20 replaces the visible chart title with a compact header and adds a collapsible indicator menu beside Range. SMA lines and crossover markers have separate controls. EMA, RSI, MACD and VWAP are available in the menu after adding them in the settings panel. AI-assisted chart reading, paper automation and decision voice use an accessible sparkle. The changes are in the Vue components, shared stylesheet and workstation browser test. The production build and workstation SmokeTest passed. Rerun `python -m scripts.smoke_test --workstation` on resume. The working tree is ready for student review.
+
+## Prompt 19 implementation handoff
+
+Prompt 19 adds synchronized range presets and candle-interval selectors above and below the chart. The initial one-hour view uses 1-minute candles. Live changes use the existing interval subscription. Replay can redraw the current frame at a different interval without moving the paper-account cursor. Existing backend services continue to serve the dashboard on 5175 and FastAPI on 8001.
+
+The changes are in `frontend/src/App.vue`, `frontend/src/components/ChartTimeControls.vue`, `CandleChart.vue`, `ReplayControls.vue` and `frontend/src/chartData.js`. The prompt, verification log, preference record, README and design documentation cover the scope and defaults. The branch remains `paper-and-agent` at `2db3f51` with Prompts 18 and 19 in the working tree for student review.
+
+On resume run `node --test frontend/src/chartData.test.js` and `python -m scripts.smoke_test --workstation`. The initial browser test caught an event-handler regression in Next observation. The fix was verified in the passing rerun. The browser confirmed synchronized controls, a chart redraw and replay receipt preservation on interval changes. The production build and offline chart exercise passed. The new viewport test also runs on GitHub pushes. See `docs/verification.md` for details. Next step is student review before committing.
+
+## Prompt 18 implementation handoff
+
+Prompt 18 is implemented in the working tree on `paper-and-agent` at base commit `2db3f51`. The frontend on 5175 serves EMA, MACD, RSI and session VWAP through FastAPI on 8001. The approved backend restart disabled one paper run. Zero runs were enabled after startup.
+
+The calculations, catalog and snapshot integration are in `backend/indicators.py` and `backend/decisions.py`. The Vue controls, panes and inspector are in `frontend/src/components/IndicatorControls.vue`, `CandleChart.vue`, `frontend/src/App.vue` and `frontend/src/chartData.js`. The research and user instructions are in `docs/indicator-guide.md` and the README. The prompt, design notes, preferences and verification log were updated. Pre-existing edits to `report.md` belong to the owner.
+
+On resume, run `python -m scripts.check_indicators` and `python -m scripts.smoke_test --workstation`. Both passed locally, including known numeric values and persisted settings in Edge. The extended browser and SQLite checks are in `scripts/workstation_browser.mjs` and `scripts/workstation_fixture.py`; the push workflow includes the new numeric suite. The build, chart adapter tests, prior SMA/account checks, decision regression and offline capture SmokeTest passed. The decision regression required local networking after an initial sandbox timeout. Full results are in `docs/verification.md`. Recheck the proxied catalog at `http://127.0.0.1:5175/api/indicators` when resuming. Next step is student review before committing.
+
+## Historical handoffs
 
 At the start of the API audit, `main` matched the local `origin/main` ref at `004bc23` (Prompt 14) and the working tree was clean. The numbered sections below preserve each session's record.
 
@@ -199,3 +223,11 @@ Pending live model verification. `python -m scripts.exercise_smoke --live` prefl
 In the Project 4 Invest workstation, **Ask about chart** now scrolls and focuses the Decision API heading immediately. Progress, errors and results appear under the heading. The inspector pop-out reveals the same panel on request. Updated `frontend/src/App.vue`, `frontend/src/components/ExerciseDecision.vue`, `scripts/exercise_browser.mjs`, the saved Prompt 15, preferences, and exercise/verification documentation. No dependencies changed.
 
 `python -m scripts.exercise_smoke` passed on rerun in Edge, including the new viewport and focus checks on the workstation and inspector pop-out. The first run exposed a hidden chart mounting error in the inspector pop-out. See `docs/verification.md` for the correction and results. The Vite build and `git diff --check` passed. Refresh the running dashboard to observe the frontend update. Live model verification still needs `OPENAI_API_KEY`. Next is student review. On resume rerun the exercise SmokeTest and check service availability. No commit was made.
+
+## Service restart — 2026-11-24
+
+FastAPI and Vite are running on ports 8001 and 5175. Dashboard, direct health, and proxied health checks passed. Recheck service availability on resume.
+
+## Service restart — 2026-12-01
+
+FastAPI and Vite are running on ports 8001 and 5175. Dashboard, direct and proxied health checks passed. The backend accepted dashboard WebSocket connections. Recheck service availability on resume.

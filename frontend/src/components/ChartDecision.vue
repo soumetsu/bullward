@@ -39,7 +39,7 @@ defineExpose({ ask })
 <template>
   <FrozenChartCapture ref="exporter" />
   <section v-if="busy || error || snapshot" class="panel tool-panel chart-decision" aria-labelledby="decision-title">
-    <h2 id="decision-title">Chart analysis</h2>
+    <h2 id="decision-title"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Chart analysis</h2>
     <p v-if="busy" role="status">{{ capture ? 'Waiting for analysis and review…' : 'Freezing chart at the selected candle…' }}</p>
     <p v-if="error" role="alert">{{ error }}</p>
     <figure v-if="capture">
@@ -57,6 +57,7 @@ defineExpose({ ask })
         <section v-for="(role, label) in { Analyst: decision.analyst, Reviewer: decision.reviewer }" :key="label">
           <h3>{{ label }}</h3>
           <p class="muted">{{ role.provider }} · {{ role.model }} · {{ role.status }}</p>
+          <p v-if="role.called_at">Decision API call · <time :datetime="role.called_at">{{ new Date(role.called_at).toISOString().slice(0, 19).replace('T', ' ') }} UTC</time></p>
           <dl v-for="question in role.questions" :key="question.name">
             <dt>{{ question.name }} · {{ question.instructions }}</dt>
             <dd>{{ role.answers[question.name] ?? 'No answer' }}</dd>

@@ -186,9 +186,17 @@ Replay reads the saved session without changing it. The chart uses only observat
 
 Run `python -m scripts.check_replay` for the backend check and `python scripts/smoke_test.py --replay` for the browser and SQLite check against a separate constructed recording.
 
+## Chart range and candle interval
+
+Use the time controls above or below the chart. **1H** shows the latest hour of 1-minute candles. **1D** shows 24 hours with 5-minute candles, **5D** shows five days with 15-minute candles, and **1M** shows 30 days with hourly candles. **All** fits the loaded candles at the current interval. Each range ends at the newest available candle. Set **Candle interval** independently to inspect a range at a different granularity.
+
+**Reset view** reapplies the selected range. Drag or zoom to inspect another part of the chart. In replay, changing the candle interval pauses playback and redraws the current observation. You can also zoom the fixed-interval sample and saved replay pop-outs.
+
+Open **Indicators** beside the upper Range controls to show or hide chart overlays and oscillator panes. **Show SMA markers** controls crossover arrows and labels independently. A sparkle identifies AI-powered actions such as **Ask about chart**, **Start paper automation**, and **Start voice**.
+
 ## Indicators and paper account
 
-Use **Apply SMA windows** to set the short and long windows. The chart draws both averages and marks confirmed crossovers. Select a candle to inspect the values. **Add indicator** saves a named SMA or rolling price range and its window in SQLite. All indicators use completed candles.
+Use **Apply SMA windows** to set the short and long windows. The chart draws both averages and marks confirmed crossovers. Under **Indicators**, choose EMA, MACD, RSI, session VWAP, SMA or rolling price range. The panel suggests candle intervals and shows warm-up requirements. Enter a name and choose **Add indicator** to save the configuration in SQLite. Select a completed candle to inspect its values. See the [indicator guide](docs/indicator-guide.md) for recommended intervals, examples and calculation details.
 
 Open **Paper account** to see the live AAPL paper account. In a recorded session, pause **Replay** to submit orders against that run's separate paper account. Each account starts with $1,000. A buy, sell, or close stays pending until the next eligible stored price for the symbol. The simulator fills at that price with zero fees and rechecks available cash and shares. Hold and wait leave the account as it is. Use the account selector to reopen the order and P&L history of any replay that has orders.
 

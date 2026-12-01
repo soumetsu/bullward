@@ -96,12 +96,82 @@ async function selectCandle(time) {
   }, time)
 }
 
-async function indicator(value) {
-  await wait('Smoke SMA value ' + value, (expected) => {
+async function indicator(value, name = 'Smoke SMA') {
+  await wait(name + ' value ' + value, (expected, name) => {
     const label = [...document.querySelectorAll('.indicator-values dt')]
-      .find((item) => item.innerText === 'Smoke SMA')
+      .find((item) => item.innerText === name)
     return label?.nextElementSibling.innerText === expected
-  }, value)
+  }, value, name)
+}
+
+async function checkIndicatorGuidance() {
+  await send('Page.navigate', { url: base + '/?source=sample' })
+  await wait('sample chart', () => !!document.querySelector('.chart-panel canvas'))
+  await field('#candle-time', '2026-11-09T14:32:00Z')
+  const form = '[aria-labelledby="indicator-heading"] form:nth-of-type(2)'
+  for (const [kind, value, length] of [
+    ['ema', '103.17', 2], ['rsi', '75.00', 2], ['vwap', '102.26', null], ['macd', 'Unavailable', null],
+  ]) {
+    await field(form + ' select', kind)
+    if (length) await field(form + ' input[type=number]', String(length))
+    else assert.equal(await evaluate(selector => !!document.querySelector(selector), form + ' input[type=number]'), false)
+    const name = 'Smoke ' + kind.toUpperCase()
+    await field(form + ' input[maxlength]', name)
+    await button('Add indicator')
+    await indicator(value, kind === 'macd' ? name + ' · MACD' : name)
+    await text('.indicator-legend', name)
+  }
+  await indicator('Unavailable', 'Smoke MACD · Signal')
+  await indicator('Unavailable', 'Smoke MACD · Histogram')
+  await text('.indicator-guidance', '3 of 34 closed')
+  assert.equal(await evaluate(() => document.querySelector('.chart-canvas').style.getPropertyValue('--oscillator-height')), '200px')
+  await evaluate(() => document.querySelector('.chart-indicators summary').click())
+  await button('RSI')
+  await wait('RSI pane hidden', () =>
+    document.querySelector('.chart-canvas').style.getPropertyValue('--oscillator-height') === '100px')
+  await button('RSI')
+  await wait('RSI pane restored', () =>
+    document.querySelector('.chart-canvas').style.getPropertyValue('--oscillator-height') === '200px')
+  await send('Page.navigate', { url: base + '/?source=replay' })
+  await text('.saved-indicators', 'Smoke VWAP')
+  await field(form + ' select', 'vwap')
+  await field('#timeframe', '1d')
+  await text('.indicator-guidance', 'Session VWAP is unavailable on daily candles.')
+  await text('.saved-indicators', 'Session VWAP is unavailable on daily candles.')
+  await field('#timeframe', '5m')
+  await text('.indicator-guidance', 'Your 5m chart fits')
+  assert.equal(await evaluate(() => document.querySelector('#timeframe').value), '5m')
+  console.log('Browser PASS: EMA, RSI and VWAP match sample values; MACD warm-up and panes, saved configurations and interval guidance verified.')
+}
+
+async function checkTimeControls() {
+  const above = '[aria-label="Chart time controls (above)"]'
+  const below = '[aria-label="Chart time controls (below)"]'
+  const replayProgress = '.replay-progress dd'
+  await selectCandle('14:42')
+  const pixels = () => [...document.querySelectorAll('.chart-panel canvas')].map(canvas => canvas.toDataURL()).join('')
+  const initial = await evaluate(pixels)
+  await evaluate((query) => document.querySelector(query + ' [aria-label="All loaded candles"]').click(), below)
+  await wait('matching All preset above and below', (top, bottom) =>
+    [top, bottom].every(query => document.querySelector(query + ' [aria-label="All loaded candles"]').ariaPressed === 'true'),
+  above, below)
+  await wait('All preset redraws the viewport', (initial) =>
+    [...document.querySelectorAll('.chart-panel canvas')].map(canvas => canvas.toDataURL()).join('') !== initial,
+  initial)
+  await evaluate((query) => document.querySelector(query + ' [aria-label="Last day"]').click(), below)
+  await wait('replayed 5m frame at the current receipt', () =>
+    document.querySelector('#timeframe-below')?.value === '5m' &&
+    document.querySelector('.chart-panel .interval')?.innerText.includes('5 minutes') &&
+    [...document.querySelectorAll('#candle-time option')].length === 3)
+  await text(replayProgress, 'T14:43:05')
+  await text('.replay-controls', 'Replay complete')
+  await field('#timeframe', '1m')
+  await wait('matching 1m selectors with the day range retained', (query) =>
+    document.querySelector('#timeframe-below')?.value === '1m' &&
+    document.querySelector(query + ' [aria-label="Last day"]').ariaPressed === 'true' &&
+    [...document.querySelectorAll('#candle-time option')].length > 3, below)
+  await text(replayProgress, 'T14:43:05')
+  console.log('Browser PASS: synchronized range controls redraw the chart; switching between 5m and 1m preserves the replay receipt.')
 }
 
 async function fixture(path, method = 'GET') {
@@ -140,12 +210,21 @@ async function checkDisclosureControls() {
   assert.equal(await evaluate(() => document.querySelector('#candle-data')), null)
   const pixels = () => [...document.querySelectorAll('.chart-panel canvas')].map(canvas => canvas.toDataURL()).join('')
   const before = await evaluate(pixels)
+  await evaluate(() => document.querySelector('.chart-indicators summary').click())
+  await button('SMA')
+  await wait('SMA legend hidden', () => !document.querySelector('.indicator-legend').innerText.includes('Short SMA'))
+  await button('SMA')
+  await text('.indicator-legend', 'Short SMA')
   await button('Show SMA markers')
   await wait('visible marker toggle active', () => document.querySelector('.marker-toggle')?.getAttribute('aria-pressed') === 'true')
   await delay(300)
   assert.notEqual(await evaluate(pixels), before, 'Showing SMA markers must change rendered chart pixels')
   await button('Hide SMA markers')
   await wait('marker toggle inactive', () => document.querySelector('.marker-toggle')?.getAttribute('aria-pressed') === 'false')
+  await wait('AI stars on decision and automation actions', () =>
+    !!document.querySelector('button[aria-controls="chart-decision"] .ai-star') &&
+    !!document.querySelector('#automation-heading + form .ai-star, [aria-labelledby="automation-heading"] button .ai-star'))
+  await evaluate(() => document.querySelector('.chart-indicators summary').click())
   console.log('Browser PASS: crossover and candle lists absent until expanded and removed when collapsed; prominent marker toggle changes chart pixels.')
 }
 
@@ -166,10 +245,16 @@ async function checkChart() {
   await text('.chart-decision figcaption', 'signal for 2026-11-09T14:35:00Z')
   await text('.exercise-result', 'Model choice: wait')
   await text('.exercise-result', 'completed')
+  await wait('Decision API call date and time', () => {
+    const call = document.querySelector('.exercise-result time')
+    return call?.textContent.endsWith(' UTC') && Math.abs(Date.now() - Date.parse(call.dateTime)) < 60000
+  })
+  await text('button[aria-label="Pop out chart"]', '↗', true)
   await counts(0, 0)
   await button('Ask about chart')
   await text('.exercise-result', 'provider_error')
   await text('.exercise-result', 'OpenAI returned HTTP 503.')
+  await text('.exercise-result time', 'UTC')
   await counts(0, 0)
   console.log('Browser PASS: image-only exercise wait on flat bodies, visible HTTP 503, zero fills.')
 
@@ -256,6 +341,10 @@ try {
   await checkDisclosureControls()
   await checkChart()
   await checkAutomation()
+  await text('[aria-label="Paper automation history"]', 'Analyst call')
+  await text('[aria-label="Paper automation history"]', 'Reviewer call')
+  await checkTimeControls()
+  await checkIndicatorGuidance()
 } catch (error) {
   console.error(error)
   if (sessionId) {

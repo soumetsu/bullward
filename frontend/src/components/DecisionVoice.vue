@@ -181,7 +181,7 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="panel tool-panel" aria-labelledby="voice-heading">
-    <h1 id="voice-heading">Decision voice</h1>
+    <h1 id="voice-heading"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Decision voice</h1>
     <form class="tool-form" @submit.prevent="loadDecision">
       <label>Saved decision ID <input v-model="id" class="decision-id-input" :disabled="phase !== 'idle'" required></label>
       <button :disabled="phase !== 'idle' || loading">Load decision</button>
@@ -205,7 +205,7 @@ onBeforeUnmount(() => {
       </p>
       <p class="muted">Start voice shares the selected read-only summary and microphone audio with OpenAI for this conversation.</p>
       <div class="automation-controls">
-        <button :disabled="phase !== 'idle'" @click="start">Start voice</button>
+        <button :disabled="phase !== 'idle'" @click="start"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Start voice</button>
         <button :disabled="phase === 'idle' || phase === 'ending'" @click="end">End voice</button>
         <span role="status">{{ status }}</span>
         <span>{{ micActive ? 'Microphone active' : 'Microphone off' }}</span>

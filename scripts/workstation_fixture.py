@@ -121,8 +121,9 @@ def serve(port, database):
 
 def check(database, calls):
     with closing(read_database(database)) as connection:
-        assert connection.execute("SELECT name, type, window FROM chart_indicators").fetchall() == [
-            ("Smoke SMA", "sma", 3),
+        assert connection.execute("SELECT name, type, window FROM chart_indicators ORDER BY id").fetchall() == [
+            ("Smoke SMA", "sma", 3), ("Smoke EMA", "ema", 2), ("Smoke RSI", "rsi", 2),
+            ("Smoke VWAP", "vwap", 1), ("Smoke MACD", "macd", 1),
         ]
         assert connection.execute("SELECT COUNT(*) FROM observations").fetchone() == (len(EVENTS),)
         book, enabled, test_mode = connection.execute("SELECT book, enabled, test_mode FROM paper_automation_runs").fetchone()

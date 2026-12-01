@@ -176,12 +176,12 @@ def create_snapshot(db_path, request, source):
         raise ValueError("The chart range must include the selected candle. Reset the view and recapture.")
     symbol = request.symbol.upper()
     minutes, account, test_data = _read_evidence(db_path, request, cutoff, symbol)
-    candles = [
-        row["candle"] for row in aggregate_candles(minutes, request.interval, cutoff)
-        if row["ended"]
-    ]
+    ended = [row for row in aggregate_candles(minutes, request.interval, cutoff) if row["ended"]]
+    candles = [row["candle"] for row in ended]
     indicator_result = calculate_indicators(IndicatorRequest(
-        short=request.short, long=request.long, candles=[{**candle, "ended": True} for candle in candles],
+        short=request.short, long=request.long, interval=request.interval,
+        candles=[{**row["candle"], "ended": True, "observed_minutes": row["observed_minutes"],
+                  "expected_minutes": row["expected_minutes"]} for row in ended],
     ), configurations(db_path))
     timestamp = start.strftime("%Y-%m-%dT%H:%M:%SZ")
     selected = next((candle for candle in candles if candle["timestamp"] == timestamp), None)
@@ -299,6 +299,7 @@ def ask_openai(snapshot, questions, image=None, context=None):
 
 def _call_role(role, ask, snapshot, image, context=None):
     role["call"] = "attempted"
+    role["called_at"] = stamp(datetime.now(UTC))
     try:
         response = ask(snapshot, role["questions"], image, context)
         role["call"] = "returned"
@@ -328,6 +329,7 @@ def _call_role(role, ask, snapshot, image, context=None):
     except ProviderFailure as error:
         if error.status == "provider_unconfigured":
             role["call"] = "not_sent"
+            role["called_at"] = None
         role.update(status=error.status, explanation=str(error))
 
 
@@ -350,7 +352,7 @@ def _validate(action, facts):
 
 
 def _role(provider, model, questions):
-    return {"provider": provider, "model": model, "call": "not_sent", "status": "not_run",
+    return {"provider": provider, "model": model, "call": "not_sent", "status": "not_run", "called_at": None,
             "questions": questions, "answers": {}, "provider_decision_id": None, "explanation": None}
 
 

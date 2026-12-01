@@ -155,7 +155,7 @@ onBeforeUnmount(() => {
     <h2 id="automation-heading">Paper automation</h2>
     <p class="muted">{{ symbol }} · {{ interval }} · SMA {{ windows.short }}/{{ windows.long }} · Simulated orders</p>
     <div class="automation-controls">
-      <button :disabled="active || busy || stopping || (replay && !replayReady)" @click="start">Start paper automation</button>
+      <button :disabled="active || busy || stopping || (replay && !replayReady)" @click="start"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Start paper automation</button>
       <button :disabled="!active || stopping" @click="stop">Stop paper automation</button>
       <span role="status">{{ stopping ? 'Stopping…' : active ? (busy ? 'Analyzing completed candle…' : 'Paper automation on') : 'Paper automation off' }}</span>
     </div>
@@ -178,6 +178,9 @@ onBeforeUnmount(() => {
               </td>
               <td>
                 <a v-if="job.decision_id" :href="`/api/decisions/${job.decision_id}`">{{ job.decision_id }}</a>
+                <div v-for="(calledAt, role) in job.decision_calls" :key="role">
+                  {{ role === 'analyst' ? 'Analyst call' : 'Reviewer call' }} · <time :datetime="calledAt">{{ new Date(calledAt).toISOString().slice(0, 19).replace('T', ' ') }} UTC</time>
+                </div>
                 <template v-if="job.capture"><br><a :href="job.capture.url">Saved chart</a></template>
                 <template v-if="job.decision_id"><br><a :href="voiceLink(job.decision_id)" target="_blank" rel="noopener">Discuss by voice</a></template>
               </td>
