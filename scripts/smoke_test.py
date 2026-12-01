@@ -168,7 +168,9 @@ def main():
     if not node:
         raise RuntimeError('Node.js must be available on PATH.')
     processes = []
-    with tempfile.TemporaryDirectory(prefix='invest-smoke-', dir=ROOT / 'backend/data') as temp:
+    data_dir = ROOT / 'backend/data'
+    data_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='invest-smoke-', dir=data_dir) as temp:
         with open(Path(temp) / 'services.log', 'w+', encoding='utf-8') as log:
             try:
                 backend_port, frontend_port = free_port(), free_port()

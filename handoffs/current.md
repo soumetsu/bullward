@@ -4,6 +4,10 @@ Updated: 2026-12-01
 
 ## Current handoff
 
+Production `main` is at `85d9fc9`. The classroom version is archived at `e49d1d2` on `class-exercises-included`. GitHub Actions found a clean-checkout setup error after removal of the sample CSV. The local SmokeTest fix creates `backend/data` before making its temporary workspace. A clean-export browser test passed. The fix is ready for student review before committing. See `docs/verification.md` for the failure and rerun details.
+
+## Prompt 22 implementation handoff
+
 Prompt 22 removes the synthetic chart and class-exercise UI and API. `/api/history` defaults to recorded AAPL candles. The manual chart button now uses the existing completed-candle analyst and reviewer. See `docs/feature-inventory.md` for the feature audit. The local backend on 8001 was restarted with paper automation off. The Vite proxy on 5175 returned 2,344 recorded candles and HTTP 404 for the former exercise endpoint. Recheck with `python -m scripts.smoke_test --workstation` and `python -m scripts.check_decisions`. Changes are in the working tree for student review.
 
 ## Prompt 21 implementation handoff
