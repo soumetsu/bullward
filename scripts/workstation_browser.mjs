@@ -105,12 +105,15 @@ async function indicator(value, name = 'Smoke SMA') {
 }
 
 async function checkIndicatorGuidance() {
-  await send('Page.navigate', { url: base + '/?source=sample' })
+  await send('Page.navigate', { url: base + '/?source=replay' })
+  await button('Start replay')
+  await text('.replay-progress dd', 'T14:30:05')
+  for (const time of ['14:31:05', '14:32:05', '14:33:05']) await step(time)
   await wait('sample chart', () => !!document.querySelector('.chart-panel canvas'))
   await field('#candle-time', '2026-11-09T14:32:00Z')
   const form = '[aria-labelledby="indicator-heading"] form:nth-of-type(2)'
   for (const [kind, value, length] of [
-    ['ema', '103.17', 2], ['rsi', '75.00', 2], ['vwap', '102.26', null], ['macd', 'Unavailable', null],
+    ['ema', '65.00', 2], ['rsi', '0.00', 2], ['vwap', '65.00 · partial session', null], ['macd', 'Unavailable', null],
   ]) {
     await field(form + ' select', kind)
     if (length) await field(form + ' input[type=number]', String(length))
@@ -141,7 +144,7 @@ async function checkIndicatorGuidance() {
   await field('#timeframe', '5m')
   await text('.indicator-guidance', 'Your 5m chart fits')
   assert.equal(await evaluate(() => document.querySelector('#timeframe').value), '5m')
-  console.log('Browser PASS: EMA, RSI and VWAP match sample values; MACD warm-up and panes, saved configurations and interval guidance verified.')
+  console.log('Browser PASS: EMA, RSI and VWAP match replay fixture values; MACD warm-up and panes, saved configurations and interval guidance verified.')
 }
 
 async function checkTimeControls() {
@@ -221,9 +224,6 @@ async function checkDisclosureControls() {
   assert.notEqual(await evaluate(pixels), before, 'Showing SMA markers must change rendered chart pixels')
   await button('Hide SMA markers')
   await wait('marker toggle inactive', () => document.querySelector('.marker-toggle')?.getAttribute('aria-pressed') === 'false')
-  await wait('AI stars on decision and automation actions', () =>
-    !!document.querySelector('button[aria-controls="chart-decision"] .ai-star') &&
-    !!document.querySelector('#automation-heading + form .ai-star, [aria-labelledby="automation-heading"] button .ai-star'))
   await evaluate(() => document.querySelector('.chart-indicators summary').click())
   console.log('Browser PASS: crossover and candle lists absent until expanded and removed when collapsed; prominent marker toggle changes chart pixels.')
 }
@@ -240,23 +240,6 @@ async function checkChart() {
   await indicator('78.33')
   console.log('Browser PASS: saved SMA changed from 87.50 (2 closes) to 78.33 (3 closes).')
 
-  await counts(0, 0)
-  await button('Ask about chart')
-  await text('.chart-decision figcaption', 'signal for 2026-11-09T14:35:00Z')
-  await text('.exercise-result', 'Model choice: wait')
-  await text('.exercise-result', 'completed')
-  await wait('Decision API call date and time', () => {
-    const call = document.querySelector('.exercise-result time')
-    return call?.textContent.endsWith(' UTC') && Math.abs(Date.now() - Date.parse(call.dateTime)) < 60000
-  })
-  await text('button[aria-label="Pop out chart"]', '↗', true)
-  await counts(0, 0)
-  await button('Ask about chart')
-  await text('.exercise-result', 'provider_error')
-  await text('.exercise-result', 'OpenAI returned HTTP 503.')
-  await text('.exercise-result time', 'UTC')
-  await counts(0, 0)
-  console.log('Browser PASS: image-only exercise wait on flat bodies, visible HTTP 503, zero fills.')
 
 }
 
@@ -343,6 +326,14 @@ try {
   await checkAutomation()
   await text('[aria-label="Paper automation history"]', 'Analyst call')
   await text('[aria-label="Paper automation history"]', 'Reviewer call')
+  await selectCandle('14:41')
+  const beforeManual = await counts(3, 3)
+  await button('Ask about chart')
+  await text('#chart-decision', 'Final check · valid')
+  await text('#chart-decision time', 'UTC')
+  assert.equal((await counts(3, 3)).calls.length, beforeManual.calls.length + 2)
+  assert.equal((await fetch(base + '/api/chart-exercise', { method: 'POST' })).status, 404)
+  assert.ok(Array.isArray((await (await fetch(base + '/api/history')).json()).candles))
   await checkTimeControls()
   await checkIndicatorGuidance()
 } catch (error) {

@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { postJson, requestJson } from '../api'
 
 const props = defineProps({
-  rows: { type: Array, required: true }, interval: { type: String, required: true }, sample: Boolean, lockWindows: Boolean,
+  rows: { type: Array, required: true }, interval: { type: String, required: true }, lockWindows: Boolean,
 })
 const emit = defineEmits(['result', 'windows'])
 const catalog = ref(null)
@@ -121,7 +121,7 @@ async function calculate() {
     const result = await postJson('/api/indicators/calculate', {
       ...pair.value, interval: props.interval,
       candles: props.rows.map(({ timestamp, close, high, low, volume, ended, observed_minutes, expected_minutes }) =>
-        ({ timestamp, close, high, low, volume, ended: props.sample || ended, observed_minutes, expected_minutes })),
+        ({ timestamp, close, high, low, volume, ended, observed_minutes, expected_minutes })),
     }, request.signal)
     if (!request.signal.aborted) {
       completed.value = result.completed

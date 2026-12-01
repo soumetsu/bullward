@@ -1,16 +1,10 @@
 # Design pipeline and data flow
 
-## Manual image-reading exercise (Prompt 15)
-
-The snapshot filters the workstation’s regular-session one-minute candles to the two required timestamps. The live path uses the observation query’s default row bounds. Replay applies its saved receipt cutoff and row bounds. The exercise uses gray for flat bodies and omits the horizontal price guide to make the candle body colors easier to read. The outbound evidence consists of the three timestamps and the tagged PNG.
-
-The manual chart control uses the independent image-only flow in [chart-exercise.md](chart-exercise.md). Vue renders one-minute data through the two exact preceding minutes, labels 1 and 2, and tags the PNG. FastAPI sends the PNG and timestamp/freshness context only to OpenAI Decisions, then stores the result in `chart_exercises`. The chart clock is the replay receipt cutoff or the live server capture preparation time. Missing minutes or a live-minute rollover produce a local wait guard. This exercise never calls the simulator; the existing automation service retains its analyst/reviewer strategy. The visible chart/inspector now precedes the other workstation panels.
-
 ## Current chart flow (Prompt 4)
 
 ```text
-backend/data/sample-candles.csv (synthetic UTC minutes)
-  -> Python csv reader -> GET /api/history (six fields)
+Yahoo Finance observations in SQLite
+  -> regular-session candles -> WebSocket and GET /api/history
   -> Vite /api proxy -> Vue App.vue (loading/error/empty states)
   -> chartData.js (validate, sort, UTC ISO -> Unix seconds)
        +-> candlestick series (price pane)
@@ -29,7 +23,7 @@ Yahoo Finance stream -> yfinance AsyncWebSocket (one ticker)
   -> terminal output with receipt and storage status
 ```
 
-The command runs separately from FastAPI. It uses the pinned yfinance client's socket and decoder after subscribing so it can end on a clean remote close and enforce a read deadline. The AAPL subscription returned a price update in the live check. Yahoo's reported cumulative daily volume stays separate from its last trade size and from the synthetic candle volumes.
+The command runs separately from FastAPI. It uses the pinned yfinance client's socket and decoder after subscribing so it can end on a clean remote close and enforce a read deadline. The AAPL subscription returned a price update in the live check. Yahoo's reported cumulative daily volume stays separate from its last trade size .
 
 The recorder stores the decoded payload as JSON with its original field names and values. The unique key combines source, optional provider event ID, and the canonical JSON. Receipt time is excluded from the unique key so resending the same payload preserves the first receipt. When an event ID establishes a revision, the new row links to the previous row via `revision_of_id`. Yahoo's receiver does not infer a correction from matching timestamps, so distinct same-time messages keep separate IDs. Source time and receipt time are stored independently for late arrivals, with the row ID available to break ties.
 
@@ -60,7 +54,7 @@ FastAPI owns the subscription for the local dashboard. It stores valid observati
 
 The history and WebSocket routes both call the same aggregation. One-, five-, fifteen-, and sixty-minute buckets align to the 9:30 a.m. Eastern session open. Daily spans the session and uses the open as its timestamp. The last hourly bucket may be short. The current calendar is limited to Nasdaq regular sessions in 2026 and includes published holidays and early closes. The IANA Eastern timezone handles daylight saving time. [Nasdaq equity rules](https://listingcenter.nasdaq.com/assets/RuleBook/Nasdaq/rules/Nasdaq%20Equity%201.html) · [Nasdaq 2026 calendar](https://nasdaqtrader.com/Trader.aspx?id=Calendar)
 
-Each bucket uses the first open, maximum high, minimum low, and last close. The volume sums available minutes when each contributing minute has known volume. Coverage counts and the interval end flag travel beside the six candle fields. An ended interval can still change as late observations and corrections arrive. The source timestamp reports the latest effective observation, which can be outside the regular-session chart. The synthetic CSV remains available through the unparameterized history route and its labeled browser view.
+Each bucket uses the first open, maximum high, minimum low, and last close. The volume sums available minutes when each contributing minute has known volume. Coverage counts and the interval end flag travel beside the six candle fields. An ended interval can still change as late observations and corrections arrive. The source timestamp reports the latest effective observation, which can be outside the regular-session chart.
 
 ## Recorded session replay (Prompt 9)
 
@@ -76,7 +70,7 @@ Prompt 18 adds one-pass EMA, MACD, Wilder RSI and session VWAP calculations afte
 
 Both chart toolbars share a viewport preset and the data interval. The initial preset is one hour with one-minute candles. Wider presets suggest coarser intervals, while All fits the data already loaded at the current interval. The chart finds the first timestamp inside the window and zooms to that bar range. It keeps all loaded bars available for indicators and the inspector. Dragging or zooming suspends automatic range following until the user selects a preset or resets the view.
 
-Live interval changes request the existing WebSocket interval. Replay interval changes pause playback and request the current frame with the existing replay read endpoint, using the preceding observation ID and current observation fence. The paper replay cursor and book stay at the current observation. The candle interval control is locked while replay or automation is busy, during active automation, and for the sample and frozen replay pop-outs. Range controls can still zoom those fixed-interval views.
+Live interval changes request the existing WebSocket interval. Replay interval changes pause playback and request the current frame with the existing replay read endpoint, using the preceding observation ID and current observation fence. The paper replay cursor and book stay at the current observation. The candle interval control is locked while replay or automation is busy, during active automation, and for frozen replay pop-outs. Range controls can still zoom those fixed-interval views.
 
 The paper account runs in the observation database. Its live AAPL account and each replay run start at $1,000 with separate orders, fills, and valuations. One Python submission function handles buy, sell, close, hold, and wait. The request ID is unique within an account, and conflicting reuse is rejected. Live matching considers recorded observations after the order's receipt and row ID fence. Replay advances the account with the next server-selected observation, with the cursor, fills, balance, position, and fill P&L committed together. A retry at the same observation is idempotent. Plain replay remains read-only.
 
@@ -142,7 +136,7 @@ AI assistance, options workflows, and automation may be added to Python applicat
 ## File and component responsibilities
 
 - `frontend/`: Vue app, user inputs, and presentation of research or workflow results. The Vite development server proxies `/api` to FastAPI.
-- `backend/`: Python application logic, sample history, and FastAPI routes.
+- `backend/`: Python application logic, market history, and FastAPI routes.
 - FastAPI: HTTP/JSON boundary between the browser and backend logic.
 - `docs/`: setup, architecture, verification records, and decisions.
 - `prompts/`: major prompts used to guide project work.
@@ -150,7 +144,7 @@ AI assistance, options workflows, and automation may be added to Python applicat
 
 ## What exists today
 
-The Vue workspace has a Yahoo Finance dashboard, a labeled synthetic chart, recorded-session replay, configurable indicators, and simulated orders with P&L history. The Vite proxy carries HTTP and WebSocket traffic. Lightweight Charts 5.2.1 displays price with aligned volume, while the inspector and table show exact values. The Yahoo Finance receipt command and one-minute calculator remain available in the terminal. The workspace also supports saved chart analysis, paper automation, and GPT-Live discussion of one saved decision. Option chains, IV, and alerts remain future work. User-stated direction is in `docs/user_preferences.md`.
+The Vue workspace has a Yahoo Finance dashboard, recorded-session replay, configurable indicators, and simulated orders with P&L history. The Vite proxy carries HTTP and WebSocket traffic. Lightweight Charts 5.2.1 displays price with aligned volume, while the inspector and table show exact values. The Yahoo Finance receipt command and one-minute calculator remain available in the terminal. The workspace also supports saved chart analysis, paper automation, and GPT-Live discussion of one saved decision. Option chains, IV, and alerts remain future work. User-stated direction is in `docs/user_preferences.md`.
 
 ## Open design decisions
 

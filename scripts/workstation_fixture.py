@@ -30,7 +30,7 @@ EVENTS = [
     ("14:42:05", 130), ("14:43:05", 110),
 ]
 BUY_FILL = 6
-ACTIONS = {"14:34": "buy", "14:36": "sell", "14:38": "buy", "14:40": "close"}
+ACTIONS = {"14:34": "buy", "14:36": "sell", "14:38": "buy", "14:40": "close", "14:41": "wait"}
 CROSSES = {"14:34": "up", "14:36": "down", "14:38": "up", "14:40": "down"}
 VETO = "reject_unsupported_signal"
 
@@ -75,7 +75,7 @@ def serve(port, database):
         facts = evidence["data"]
         assert (facts["symbol"], facts["interval"], facts["market_data"]) == (SYMBOL, "1m", "constructed")
         candle = facts["candle_timestamp"][11:16]
-        assert candle in {"14:33", "14:34", "14:35", "14:36", "14:37", "14:38", "14:39", "14:40"}
+        assert candle in {"14:33", "14:34", "14:35", "14:36", "14:37", "14:38", "14:39", "14:40", "14:41"}
         cutoff = at(f"{candle}:00")
         assert cutoff.date().isoformat() == facts["candle_timestamp"][:10]
         assert (at(facts["decision_time"][11:19]) - cutoff).total_seconds() == 60
@@ -102,20 +102,7 @@ def serve(port, database):
             "answers": [{"name": name, "type": "choice", "choice": value} for name, value in choices.items()],
         }).encode())
 
-    exercise_calls = []
-    def exercise_transport(request, timeout):
-        payload = json.loads(request.data)
-        text, image = payload['input'][0]['content']
-        context = json.loads(text['text'])
-        assert set(context) == {'clock', 'signal_minute', 'candle_times'}
-        assert context['signal_minute'] == '2026-11-09T14:35:00Z'
-        decode_capture(image['image_url'])
-        exercise_calls.append(True)
-        if len(exercise_calls) == 2:
-            raise HTTPError(request.full_url, 503, 'Controlled outage', {}, None)
-        return BytesIO(json.dumps({'answers': [{'name': 'direction', 'type': 'choice', 'choice': 'wait'}]}).encode())
-
-    with patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-only"}), patch("backend.decisions.urlopen", transport), patch("backend.chart_exercise.urlopen", exercise_transport):
+    with patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-only"}), patch("backend.decisions.urlopen", transport):
         uvicorn.run(app, host="127.0.0.1", port=port)
 
 
@@ -158,10 +145,7 @@ def check(database, calls):
             FROM decision_captures c JOIN decisions d ON d.id = c.decision_id
         """).fetchall()
     roles = Counter((call["snapshot_id"], call["role"], call["sha256"]) for call in calls)
-    assert len(captures) == 7
-    with closing(read_database(database)) as connection:
-        exercises = [json.loads(row[0]) for row in connection.execute('SELECT result FROM chart_exercises ORDER BY rowid')]
-        assert [(e['status'], e['choice']) for e in exercises] == [('completed', 'wait'), ('provider_error', None)]
+    assert len(captures) == 8
     for snapshot, png, raw in captures:
         decision = json.loads(raw)
         digest = sha256(png).hexdigest()
@@ -172,7 +156,7 @@ def check(database, calls):
         else:
             assert roles.pop((snapshot, "reviewer", digest)) == 1
     assert not roles, roles
-    print("SQLite PASS: 3 fills, $1,025 cash, 0 shares, $25 realized, $0 unrealized; 7 automation captures and 2 image-only exercises.", flush=True)
+    print("SQLite PASS: 3 fills, $1,025 cash, 0 shares, $25 realized, $0 unrealized; 7 automation captures and 1 manual analysis.", flush=True)
 
 
 if __name__ == "__main__":

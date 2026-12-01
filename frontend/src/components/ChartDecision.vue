@@ -1,5 +1,5 @@
 <script setup>
-import { shallowRef, ref } from 'vue'
+import { shallowRef, ref, nextTick } from 'vue'
 import { postJson } from '../api'
 import { voiceLink } from '../voiceConnection'
 import FrozenChartCapture from './FrozenChartCapture.vue'
@@ -11,6 +11,7 @@ const capture = ref('')
 const exporter = ref(null)
 const error = ref('')
 const busy = ref(false)
+const heading = ref(null)
 const utc = (value) => value.replace('T', ' ').replace(/(?:\.0+)?(?:Z|\+00:00)$/, ' UTC')
 
 async function ask(selection) {
@@ -21,6 +22,8 @@ async function ask(selection) {
   snapshot.value = null
   capture.value = ''
   decision.value = null
+  await nextTick()
+  heading.value?.focus()
   try {
     snapshot.value = await postJson('/api/decision-snapshots', selection)
     capture.value = await exporter.value.take(snapshot.value)
@@ -38,8 +41,8 @@ defineExpose({ ask })
 
 <template>
   <FrozenChartCapture ref="exporter" />
-  <section v-if="busy || error || snapshot" class="panel tool-panel chart-decision" aria-labelledby="decision-title">
-    <h2 id="decision-title"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Chart analysis</h2>
+  <section v-if="busy || error || snapshot" id="chart-decision" class="panel tool-panel chart-decision chart-decision-active" aria-labelledby="decision-title">
+    <h2 id="decision-title" ref="heading" tabindex="-1"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Chart analysis</h2>
     <p v-if="busy" role="status">{{ capture ? 'Waiting for analysis and review…' : 'Freezing chart at the selected candle…' }}</p>
     <p v-if="error" role="alert">{{ error }}</p>
     <figure v-if="capture">

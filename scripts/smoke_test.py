@@ -223,12 +223,6 @@ def main():
                 frontend = subprocess.Popen(frontend_command, cwd=ROOT / 'frontend', env=env, **common)
                 processes.append(frontend)
                 wait_ready(frontend_url + '/api/health', frontend)
-                with urlopen(frontend_url + '/api/history', timeout=5) as response:
-                    rows = json.load(response)
-                expected = {'timestamp': '2026-11-09T14:31:00Z', 'open': 102, 'high': 104, 'low': 100, 'close': 101, 'volume': 850}
-                assert len(rows) == 3, f'Expected three fixture candles, got {len(rows)}'
-                assert rows[1] == expected, f'Unexpected middle candle: {rows[1]}'
-                print('HTTP PASS: three candles; 14:31 UTC matches all six source fields.', flush=True)
                 if options.workstation:
                     if not __package__:
                         sys.path.insert(0, str(ROOT))
@@ -244,8 +238,6 @@ def main():
                     browser_url += '/?source=voice&decision=' + decisions['filled']
                 elif options.replay or options.prompt9 or chart or options.automation:
                     browser_url += '/?source=replay'
-                elif not (options.live or options.fixture):
-                    browser_url += '/?source=sample'
                 print(f'BROWSER URL: {browser_url}', flush=True)
                 if not options.no_open:
                     webbrowser.open(browser_url)
@@ -295,7 +287,7 @@ def main():
                         print('Compare a live Yahoo observation in SQLite with the UTC timestamp and candle values '
                               'on screen. Verify a timeframe switch. If no regular-session price arrives, report pending.', flush=True)
                 else:
-                    print('Browser check: confirm three distinct candles with aligned volume bars. Select 14:31 UTC; expect Nov 9, 2026, O 102, H 104, L 100, C 101, volume 850 shares. Check Reset view and TradingView attribution.', flush=True)
+                    print('Browser check: confirm the workstation loads and handles an empty recording without synthetic candles.', flush=True)
                 if options.browser_result_file or options.prompt9:
                     result_file = options.browser_result_file or Path(temp) / 'browser-result.txt'
                     if options.prompt9:

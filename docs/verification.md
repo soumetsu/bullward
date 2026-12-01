@@ -525,3 +525,8 @@ Before deployment the dashboard served only SMA and rolling range and the databa
 ## Prompt 21 · Decision API timestamps and chart pop-out · 2026-12-01
 
 `python -m scripts.smoke_test --workstation` passed. The browser verified the chart exercise call time was within one minute of the current wall clock, a timestamp appeared for a controlled HTTP 503, paper automation showed separate analyst and reviewer call times, and the chart pop-out showed only the arrow. The frontend production build and scoped whitespace check passed.
+
+## Prompt 22 · Feature audit and removal of classroom demos · 2026-12-01
+
+- The production build and `python -m scripts.check_decisions` passed. `python -m scripts.smoke_test --workstation` passed with disposable replay data after updating the controlled fixture to accept the new manual analysis candle and propose wait for its flat account. The prior attempts failed on those two fixture assertions. The final run verified two manual provider calls, one saved manual analysis, seven automation captures and the same three simulated fills.
+- The running dashboard passed its health check after the local API restart. Its history endpoint returned 2,344 recorded AAPL candles and the removed exercise route returned HTTP 404. The local observation store contained AAPL from Yahoo Finance. Existing records were preserved. The browser and backend AI checks used controlled replies.

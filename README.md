@@ -19,7 +19,7 @@ FastAPI runs one Yahoo Finance subscription for AAPL and stores observations in 
 - **Backend:** Python 3.14 with FastAPI as the API and transport layer; Uvicorn serves it locally.
 - **Frontend:** Vue 3.5 with Vite 8, written in JavaScript.
 - **Communication:** JSON over local HTTP and WebSocket between the browser frontend and FastAPI.
-- **Market data:** Yahoo Finance through yfinance, with a separate synthetic CSV view.
+- **Market data:** Yahoo Finance through yfinance, with local SQLite recordings.
 - **Storage:** Python's built-in `sqlite3` module stores received market observations locally.
 - **Potential AI and automation:** Not selected or implemented.
 
@@ -61,7 +61,6 @@ Project 4 Invest/
 │   ├── yahoo_stream.py
 │   └── data/
 │       ├── market-observations.sqlite3 (local database)
-│       └── sample-candles.csv
 ├── frontend/
 │   ├── index.html
 │   ├── package.json
@@ -134,7 +133,6 @@ npm run dev -- --host 127.0.0.1 --port 5175
 
 Open the Vue app at `http://127.0.0.1:5175/`. The backend health route is at `http://127.0.0.1:8001/api/health`; the same route through Vite is `http://127.0.0.1:5175/api/health`. Stop each server with Ctrl+C in its terminal. Ports 8000, 5173, and 5174 were unavailable during setup, so the verified commands use 8001 and 5175.
 
-`GET http://127.0.0.1:8001/api/history` returns the synthetic one-minute sample candles copied from `prompts/prompts/data/sample-candles.csv` into `backend/data/sample-candles.csv`.
 
 Build the frontend from `frontend/` with `npm run build`. The exact checks and observed results are in `docs/verification.md`.
 
@@ -144,7 +142,7 @@ Crossover history and candle data start collapsed. Use **Show more crossovers** 
 
 Open the dashboard to view AAPL at one minute by default. The timeframe selector also offers 5 minutes, 15 minutes, 1 hour, and Daily. Each switch receives a history snapshot and then updates for that interval on a new WebSocket. Hover the chart, use the candle-time selector, or select a table row to inspect OHLC and volume. The inspector shows whether the interval is forming and how many minutes have observations. The dashboard reports Yahoo Finance feed status separately from its FastAPI socket and shows the UTC time and age of the newest source observation.
 
-The chart uses the 2026 Nasdaq regular-session calendar. It starts recording when FastAPI runs and builds history from the local store. An empty database starts with an empty chart. Unknown volume appears as **Unknown** with no bar. `GET /api/history?symbol=AAPL&interval=5m` returns the matching stored history. Open `/?source=sample` for the synthetic chart from `GET /api/history`. Set `INVEST_LIVE_FEED=0` before starting FastAPI to view previously stored data with the Yahoo connection disabled. `INVEST_OBSERVATIONS_DB` overrides the SQLite file.
+The chart uses the 2026 Nasdaq regular-session calendar. It starts recording when FastAPI runs and builds history from the local store. An empty database starts with an empty chart. Unknown volume appears as **Unknown** with no bar. `GET /api/history?symbol=AAPL&interval=5m` returns the matching stored history. Set `INVEST_LIVE_FEED=0` before starting FastAPI to view previously stored data with the Yahoo connection disabled. `INVEST_OBSERVATIONS_DB` overrides the SQLite file.
 
 From the project root, run `python scripts/smoke_test.py`. This starts both services on temporary free localhost ports, checks the known fixture through the frontend proxy, opens a browser, and asks you to perform the visible checks before entering PASS. It stops its own services on completion/failure. This is a **manual-assisted browser SmokeTest**, not the fully automated workstation test in Prompt 14. Agent mode is `python scripts/smoke_test.py --no-open --browser-result-file .smoke-browser-result.txt`: open the printed URL and write PASS to that fresh file only after actually observing the browser checks. The runner consumes the file and cleans up its services.
 
@@ -190,7 +188,7 @@ Run `python -m scripts.check_replay` for the backend check and `python scripts/s
 
 Use the time controls above or below the chart. **1H** shows the latest hour of 1-minute candles. **1D** shows 24 hours with 5-minute candles, **5D** shows five days with 15-minute candles, and **1M** shows 30 days with hourly candles. **All** fits the loaded candles at the current interval. Each range ends at the newest available candle. Set **Candle interval** independently to inspect a range at a different granularity.
 
-**Reset view** reapplies the selected range. Drag or zoom to inspect another part of the chart. In replay, changing the candle interval pauses playback and redraws the current observation. You can also zoom the fixed-interval sample and saved replay pop-outs.
+**Reset view** reapplies the selected range. Drag or zoom to inspect another part of the chart. In replay, changing the candle interval pauses playback and redraws the current observation. You can also zoom saved replay pop-outs.
 
 Open **Indicators** beside the upper Range controls to show or hide chart overlays and oscillator panes. **Show SMA markers** controls crossover arrows and labels independently. A sparkle identifies AI-powered actions such as **Ask about chart**, **Start paper automation**, and **Start voice**.
 
@@ -231,11 +229,9 @@ The OpenAI provider uses the backend's `OPENAI_API_KEY` environment variable. Th
 
 ## Ask about chart and review
 
-Select **1 minute** and click **Ask about chart** for the image-only long/short/wait exercise. It labels the exact two preceding minute candles, uses the chart clock's minute for the signal, and displays the returned choice probability when present. It places no trade. The chart appears above the other workstation controls. See [the educational flowchart and SmokeTest](docs/chart-exercise.md).
+Select a completed candle and click **Ask about chart**. The app freezes the chart at that candle and displays the AI analyst and reviewer results, the crossover check and call timestamps. The manual action does not submit orders. Live AI calls require `OPENAI_API_KEY`. Run `python -m scripts.check_decisions` to test the backend with controlled replies.
 
-Run `python -m scripts.exercise_smoke` to verify the manual control with deterministic charts and controlled model replies in a real browser. This replaces the earlier manual `--chart`/`--chart-live` walkthrough for this button. Live use requires `OPENAI_API_KEY` in the backend process environment.
-
-The separate `/api/decisions` service retains the frozen snapshot, analyst, reviewer, crossover comparison, PNG storage, and account-rule validation for paper automation. Run `python -m scripts.check_decisions` to check that service with fixed replies. Manual image-only exercises use `/api/chart-exercise`, store their own results, and have no order execution path.
+See the [workstation feature inventory](docs/feature-inventory.md) for current features and retired demos.
 
 ## Paper automation
 
@@ -274,5 +270,4 @@ The test sets `INVEST_PAPER_ORDER_SIZE=4` for buys and `INVEST_PAPER_SELL_SIZE=1
 Run these checks separately for live providers.
 
 - Yahoo prices and saved candles use `python scripts/smoke_test.py --live` during a regular market session.
-- `python -m scripts.exercise_smoke --live` checks the image-only exercise with three constructed chart pairs and `OPENAI_API_KEY` in the process environment.
 - The two-way GPT-Live conversation uses the microphone and speaker procedure in [Discuss a saved decision by voice](#discuss-a-saved-decision-by-voice).

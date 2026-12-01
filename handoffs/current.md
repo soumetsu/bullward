@@ -4,6 +4,10 @@ Updated: 2026-12-01
 
 ## Current handoff
 
+Prompt 22 removes the synthetic chart and class-exercise UI and API. `/api/history` defaults to recorded AAPL candles. The manual chart button now uses the existing completed-candle analyst and reviewer. See `docs/feature-inventory.md` for the feature audit. The local backend on 8001 was restarted with paper automation off. The Vite proxy on 5175 returned 2,344 recorded candles and HTTP 404 for the former exercise endpoint. Recheck with `python -m scripts.smoke_test --workstation` and `python -m scripts.check_decisions`. Changes are in the working tree for student review.
+
+## Prompt 21 implementation handoff
+
 Prompt 21 records UTC Decision API call times in the existing result JSON and displays them in the chart exercise, chart analysis and paper automation history. The chart pop-out displays an arrow with an accessible name. The production build and `python -m scripts.smoke_test --workstation` passed. Changes are in the working tree for student review.
 
 ## Prompt 20 implementation handoff

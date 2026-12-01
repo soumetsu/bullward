@@ -1,6 +1,5 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
-import csv
 from datetime import UTC, datetime
 import logging
 import os
@@ -13,7 +12,6 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket,
 from pydantic import BaseModel, Field
 
 from .candles import load_observed_minutes
-from .chart_exercise import ExerciseSelection, ExerciseImage, prepare as prepare_exercise, analyze as analyze_exercise
 from .decisions import (
     DecisionRequest, SnapshotRequest, create_snapshot, get_capture, get_decision, get_snapshot, request_decision,
 )
@@ -34,8 +32,6 @@ from .voice import VoiceConnectionError, VoiceRequest, decision_voice_summary, e
 
 Interval = Literal["1m", "5m", "15m", "1h", "1d"]
 Symbol = Literal["AAPL"]
-SAMPLE_CANDLES = Path(__file__).parent / "data" / "sample-candles.csv"
-CANDLE_FIELDS = ["timestamp", "open", "high", "low", "close", "volume"]
 
 
 class PaperOrderRequest(BaseModel):
@@ -89,27 +85,6 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-def history() -> list[dict[str, str | float | int]]:
-    with SAMPLE_CANDLES.open(newline="", encoding="utf-8") as candle_file:
-        reader = csv.DictReader(candle_file)
-        if reader.fieldnames != CANDLE_FIELDS:
-            raise ValueError(f"Expected CSV columns: {', '.join(CANDLE_FIELDS)}")
-
-        candles = [
-            {
-                "timestamp": row["timestamp"],
-                "open": float(row["open"]),
-                "high": float(row["high"]),
-                "low": float(row["low"]),
-                "close": float(row["close"]),
-                "volume": int(row["volume"]),
-            }
-            for row in reader
-        ]
-
-    return sorted(candles, key=lambda candle: candle["timestamp"])
-
-
 def market_history(db_path, symbol, interval):
     as_of = datetime.now(UTC)
     minutes, source_time = load_observed_minutes(db_path, symbol, as_of=as_of)
@@ -117,9 +92,7 @@ def market_history(db_path, symbol, interval):
 
 
 @app.get("/api/history")
-def chart_history(symbol: Symbol | None = None, interval: Interval = "1m"):
-    if symbol is None:
-        return history()
+def chart_history(symbol: Symbol = SYMBOL, interval: Interval = "1m"):
     rows, source_time = market_history(app.state.feed.db_path, symbol, interval)
     return {
         "symbol": symbol, "interval": interval, "source": app.state.source_label,
@@ -270,22 +243,6 @@ def read_decision_snapshot(snapshot_id: UUID):
 def decide(request: DecisionRequest | None = None):
     snapshot_id = str(request.snapshot_id) if request and request.snapshot_id else None
     return request_decision(app.state.feed.db_path, snapshot_id, image_url=request.image_url if request else None)
-
-
-@app.post('/api/chart-exercise/snapshots', status_code=201)
-def freeze_chart_exercise(selection: ExerciseSelection):
-    try:
-        return prepare_exercise(app.state.feed.db_path, selection)
-    except ValueError as error:
-        raise HTTPException(422, str(error)) from None
-
-
-@app.post('/api/chart-exercise', status_code=201)
-def read_chart_exercise(image: ExerciseImage):
-    try:
-        return analyze_exercise(app.state.feed.db_path, image)
-    except ValueError as error:
-        raise HTTPException(422, str(error)) from None
 
 
 @app.get("/api/decisions/{decision_id}")

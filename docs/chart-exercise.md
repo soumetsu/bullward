@@ -1,3 +1,7 @@
+# Archived class exercise
+
+This document records the retired chart-reading exercise. The current workstation uses completed-candle analysis. See [current features](feature-inventory.md).
+
 # Decision API chart-reading exercise
 
 Open the live chart or Replay, select **1 minute**, and click **Ask about chart** beside the candle inspector. The chart and inspector appear above the automation, indicator controls, and feed summary. The inspected historical candle does not set the signal minute: the displayed chart clock does.

@@ -17,8 +17,6 @@ main { max-width: 1436px; margin: 0 auto; padding: 36px 28px 22px; }
 .eyebrow { margin: 0 0 9px; }
 h1 { font-size: 33px; font-weight: 600; letter-spacing: -1px; margin: 0 0 9px; }
 .intro { color: #708076; font-size: 14px; margin: 0; }
-.sample-badge { display: inline-flex; align-items: center; gap: 8px; background: #edf1e5; color: #55633c; border: 1px solid #dde4cf; border-radius: 20px; padding: 9px 13px; font-size: 12px; white-space: nowrap; }
-.sample-badge span { width: 6px; height: 6px; border-radius: 50%; background: #86985e; }
 .summary-grid { display: grid; grid-template-columns: 1.15fr 1fr 1fr; gap: 16px; margin-bottom: 22px; }
 .summary-card { background: white; border: 1px solid #dfe6df; border-radius: 10px; padding: 18px 22px; display: flex; flex-direction: column; gap: 8px; }
 .label { font-size: 12px; color: #6a7b70; }

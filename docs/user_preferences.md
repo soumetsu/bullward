@@ -36,6 +36,8 @@ The owner has not yet specified the bot's strategy, brokerage/execution scope, a
 
 ## Chat decision record
 
+- 2026-12-01: Requested a complete workstation feature inventory and removal of the class exercise and mock app data.
+
 - 2026-12-01: Show the date and time of every Decision API call. Use only the arrow on the chart pop-out button.
 
 - 2026-12-01: Remove the redundant chart heading. Put a collapsible horizontal indicator menu beside Range and move the SMA marker toggle into it. Use a sparkle where the workstation uses AI.

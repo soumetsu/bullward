@@ -2,13 +2,13 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import CandleChart from './components/CandleChart.vue'
 import ChartTimeControls from './components/ChartTimeControls.vue'
-import ChartDecision from './components/ExerciseDecision.vue'
+import ChartDecision from './components/ChartDecision.vue'
 import DecisionVoice from './components/DecisionVoice.vue'
 import IndicatorControls from './components/IndicatorControls.vue'
 import PaperAccount from './components/PaperAccount.vue'
 import PaperAutomation from './components/PaperAutomation.vue'
 import ReplayControls from './components/ReplayControls.vue'
-import { indicatorColor, toChartData, utcDate, utcTime } from './chartData'
+import { indicatorColor, utcDate, utcTime } from './chartData'
 import './style.css'
 
 const popout = new URLSearchParams(location.search).get('panel')
@@ -39,7 +39,6 @@ const automationActive = ref(false)
 const automationBusy = ref(false)
 const smaWindows = ref({ short: 2, long: 3 })
 const mode = new URLSearchParams(location.search).get('source')
-const sample = mode === 'sample'
 const replay = mode === 'replay'
 const paper = mode === 'paper'
 const voice = mode === 'voice'
@@ -54,7 +53,7 @@ const ranges = {
   All: { label: 'All loaded candles', seconds: null },
 }
 const range = ref('1H')
-const intervalLocked = computed(() => sample || (replay && Boolean(popout)) ||
+const intervalLocked = computed(() => (replay && Boolean(popout)) ||
   replayBusy.value || automationActive.value || automationBusy.value)
 const source = ref('Yahoo Finance')
 const sourceTime = ref(null)
@@ -73,7 +72,6 @@ const feedLabels = {
   disconnected: 'Upstream disconnected · retrying',
   disabled: 'Feed disabled',
 }
-let controller
 let socket, retry, clock
 const selected = computed(() => rows.value.find((row) => row.timestamp === selectedTime.value))
 const latest = computed(() => rows.value.at(-1))
@@ -104,25 +102,6 @@ function setRows(nextRows) {
 function selectCandle(timestamp) {
   selectionPinned.value = true
   selectedTime.value = timestamp
-}
-
-async function loadSample() {
-  controller?.abort()
-  const request = new AbortController()
-  controller = request
-  loading.value = true
-  error.value = ''
-  rows.value = []
-  try {
-    const response = await fetch('/api/history', { signal: request.signal, cache: 'no-store' })
-    if (!response.ok) throw new Error(`History request failed (HTTP ${response.status}).`)
-    const data = await response.json()
-    if (controller === request) setRows(toChartData(data).candles)
-  } catch (cause) {
-    if (controller === request && cause.name !== 'AbortError') error.value = `${cause.message} Please try again.`
-  } finally {
-    if (controller === request) loading.value = false
-  }
 }
 
 function connect(clearHistory = false) {
@@ -166,8 +145,7 @@ function connect(clearHistory = false) {
 }
 
 function loadHistory() {
-  if (sample) loadSample()
-  else connect()
+  connect()
 }
 
 function changeInterval(next) {
@@ -193,19 +171,20 @@ function rangeStart(timestamp) {
 }
 
 function askAboutChart() {
-  if (interval.value !== '1m' || (replay && !replayContext.value)) return
+  if (!selected.value?.ended || (replay && !replayContext.value)) return
   const { symbol: replaySymbol, start, cursor, through_id, book } = replayContext.value ?? {}
   chartDecision.value.ask({
-    symbol: replaySymbol ?? symbol, replay: replay ? { start, cursor, through_id, book } : null,
+    symbol: replaySymbol ?? symbol, interval: interval.value, timestamp: selectedTime.value,
+    range_start: rangeStart(selectedTime.value), ...smaWindows.value,
+    replay: replay ? { start, cursor, through_id, book } : null,
   })
 }
-const chartClock = computed(() => replay ? replayContext.value?.clock : new Date(now.value).toISOString())
 
 onMounted(() => {
   if (popout) {
     const saved = JSON.parse(sessionStorage.getItem('invest-popout') || '{}')
     if (saved.range in ranges) range.value = saved.range
-    if (!sample && saved.interval in intervals) interval.value = saved.interval
+    if (saved.interval in intervals) interval.value = saved.interval
     if (replay) {
       rows.value = saved.rows || []
       replayContext.value = saved.context || null
@@ -220,10 +199,9 @@ onMounted(() => {
     return
   }
   loadHistory()
-  if (!sample) clock = setInterval(() => { now.value = Date.now() }, 1000)
+  clock = setInterval(() => { now.value = Date.now() }, 1000)
 })
 onBeforeUnmount(() => {
-  controller?.abort()
   clearTimeout(retry)
   clearInterval(clock)
   const connection = socket
@@ -242,7 +220,6 @@ onBeforeUnmount(() => {
   <main v-else :class="popout ? `popout popout-${popout}` : ''">
     <div class="page-heading">
       <div><p class="eyebrow">MARKET RESEARCH</p><h1>{{ replay ? 'Replay' : 'Price & volume' }}</h1></div>
-      <span v-if="sample" class="sample-badge"><span></span> Synthetic one-minute sample</span>
     </div>
     <ChartTimeControls v-if="!popout && !rows.length" class="panel chart-time-standalone"
                        position="above" :presets="ranges" :range="range" :intervals="intervals"
@@ -254,11 +231,11 @@ onBeforeUnmount(() => {
                     @context="replayContext = $event" @ready="replayReady = $event" @busy="replayBusy = $event" />
     <section v-if="loading" class="notice" role="status">Loading candles…</section>
     <section v-else-if="error" class="notice error" role="alert"><h2>Unable to load history</h2><p>{{ error }}</p><button @click="loadHistory">Retry</button></section>
-    <section v-else-if="!rows.length && !replay" class="notice" role="status"><h2>No candles available</h2><p>{{ sample ? 'The sample is empty.' : 'No regular-session candles have been recorded for this instrument.' }}</p><button @click="loadHistory">Reload history</button></section>
+    <section v-else-if="!rows.length && !replay" class="notice" role="status"><h2>No candles available</h2><p>No regular-session candles have been recorded for this instrument.</p><button @click="loadHistory">Reload history</button></section>
     <template v-else-if="rows.length">
       <div class="analysis-grid">
         <section v-if="!popout || popout === 'chart'" class="panel chart-panel" aria-label="Price chart">
-          <div class="panel-heading"><p v-if="!sample && !latest.ended">Latest candle forming</p><div class="chart-actions"><span class="interval">{{ intervals[interval] }} · UTC</span><button class="quiet" aria-label="Pop out chart" title="Pop out chart" @click="openPanel('chart')">↗</button><button class="quiet" @click="chart?.resetView()">Reset view</button></div></div>
+          <div class="panel-heading"><p v-if="!latest.ended">Latest candle forming</p><div class="chart-actions"><span class="interval">{{ intervals[interval] }} · UTC</span><button class="quiet" aria-label="Pop out chart" title="Pop out chart" @click="openPanel('chart')">↗</button><button class="quiet" @click="chart?.resetView()">Reset view</button></div></div>
           <ChartTimeControls position="above" :presets="ranges" :range="range" :intervals="intervals"
                              :interval="interval" :interval-locked="intervalLocked"
                              @range="changeRange" @interval="changeInterval">
@@ -304,11 +281,12 @@ onBeforeUnmount(() => {
         <aside v-if="selected && (!popout || popout === 'inspector')" class="panel inspector" aria-labelledby="inspector-title">
           <button class="quiet" @click="openPanel('inspector')">Pop out inspector ↗</button><p class="eyebrow">CANDLE INSPECTOR</p><h2 id="inspector-title">{{ utcDate(selected.timestamp) }}</h2>
           <label for="candle-time">Candle start · UTC</label>
-          <select id="candle-time" v-model="selectedTime" @change="selectionPinned = true"><option v-for="row in rows" :key="row.timestamp" :value="row.timestamp">{{ sample ? '' : utcDate(row.timestamp) + ' · ' }}{{ utcTime(row.timestamp) }} UTC</option></select>
+          <select id="candle-time" v-model="selectedTime" @change="selectionPinned = true"><option v-for="row in rows" :key="row.timestamp" :value="row.timestamp">{{ utcDate(row.timestamp) }} · {{ utcTime(row.timestamp) }} UTC</option></select>
           <dl class="price-grid"><div v-for="field in ['open', 'high', 'low', 'close']" :key="field"><dt>{{ field }}</dt><dd :data-testid="`selected-${field}`">{{ price(selected[field]) }}</dd></div></dl>
           <div class="volume-detail"><span class="label">Candle volume</span><strong data-testid="selected-volume">{{ count(selected.volume) }} <small v-if="selected.volume !== null">shares</small></strong></div>
-          <p v-if="!sample" class="inspector-note">{{ selected.ended ? 'Interval ended' : 'Forming' }} · {{ selected.observed_minutes }} of {{ selected.expected_minutes }} minutes observed</p>
-          <button v-if="!sample" :disabled="decisionBusy || interval !== '1m' || (replay && !replayContext)" aria-controls="chart-decision" @click="askAboutChart"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Ask about chart</button><p v-if="!sample" class="muted">Chart clock: {{ chartClock ?? 'Start replay' }} · Signal uses this minute. Choose 1 minute to use Decision API.</p>
+          <p class="inspector-note">{{ selected.ended ? 'Interval ended' : 'Forming' }} · {{ selected.observed_minutes }} of {{ selected.expected_minutes }} minutes observed</p>
+          <button :disabled="decisionBusy || !selected.ended || (replay && !replayContext)"
+                  aria-controls="chart-decision" @click="askAboutChart"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Ask about chart</button>
           <dl v-if="selectedIndicators.length" class="indicator-values">
             <div v-for="item in selectedIndicators" :key="item.id">
               <dt>{{ item.name }}</dt><dd>{{ item.point?.value == null ? 'Unavailable' : price(item.point.value) }}<small v-if="item.point?.partial"> · partial session</small></dd>
@@ -318,22 +296,22 @@ onBeforeUnmount(() => {
       </div>
       <section class="panel data-panel" aria-labelledby="data-title">
         <div class="panel-heading"><h2 id="data-title">Candle data · {{ rows.length }} candles</h2><div class="chart-actions"><button :aria-expanded="candlesExpanded" aria-controls="candle-data" @click="candlesExpanded = !candlesExpanded">{{ candlesExpanded ? 'Show fewer candles' : 'Show more candles' }}</button><button v-if="!replay" class="quiet" @click="loadHistory">Refresh data</button></div></div>
-        <div v-if="candlesExpanded" id="candle-data" class="table-scroll"><table><thead><tr><th scope="col">Start (UTC)</th><th scope="col">Open</th><th scope="col">High</th><th scope="col">Low</th><th scope="col">Close</th><th scope="col">Volume (shares)</th></tr></thead><tbody><tr v-for="row in rows" :key="row.timestamp" :class="{ selected: selectedTime === row.timestamp }"><th scope="row"><button class="time-button" :aria-pressed="selectedTime === row.timestamp" @click="selectCandle(row.timestamp)">{{ sample ? '' : utcDate(row.timestamp) + ' · ' }}{{ utcTime(row.timestamp) }}</button></th><td>{{ price(row.open) }}</td><td>{{ price(row.high) }}</td><td>{{ price(row.low) }}</td><td>{{ price(row.close) }}</td><td>{{ count(row.volume) }}</td></tr></tbody></table></div>
+        <div v-if="candlesExpanded" id="candle-data" class="table-scroll"><table><thead><tr><th scope="col">Start (UTC)</th><th scope="col">Open</th><th scope="col">High</th><th scope="col">Low</th><th scope="col">Close</th><th scope="col">Volume (shares)</th></tr></thead><tbody><tr v-for="row in rows" :key="row.timestamp" :class="{ selected: selectedTime === row.timestamp }"><th scope="row"><button class="time-button" :aria-pressed="selectedTime === row.timestamp" @click="selectCandle(row.timestamp)">{{ utcDate(row.timestamp) }} · {{ utcTime(row.timestamp) }}</button></th><td>{{ price(row.open) }}</td><td>{{ price(row.high) }}</td><td>{{ price(row.low) }}</td><td>{{ price(row.close) }}</td><td>{{ count(row.volume) }}</td></tr></tbody></table></div>
       </section>
     </template>
-    <PaperAutomation v-if="!sample" :rows="rows" :symbol="replayContext?.symbol ?? symbol" :interval="interval"
+    <PaperAutomation :rows="rows" :symbol="replayContext?.symbol ?? symbol" :interval="interval"
                      :windows="smaWindows" :replay="replay" :replay-context="replayContext"
                      :replay-ready="replayReady" :range-start="rangeStart"
                      @active="automationActive = $event" @busy="automationBusy = $event"
                      @account-ready="replayControls?.enablePaperAccount()" />
-    <IndicatorControls :rows="rows" :interval="interval" :sample="sample" :lock-windows="automationActive || automationBusy"
+    <IndicatorControls :rows="rows" :interval="interval" :lock-windows="automationActive || automationBusy"
                        @result="indicators = $event" @windows="smaWindows = $event" />
-    <section v-if="!sample && !replay" class="summary-grid" aria-label="Market feed">
+    <section v-if="!replay" class="summary-grid" aria-label="Market feed">
       <div class="summary-card"><button class="quiet" @click="openPanel('quote')">Pop out quote ↗</button><span class="label">Instrument</span><strong>{{ symbol }}</strong><span class="muted">{{ intervals[interval] }} · {{ source }}</span></div>
       <div class="summary-card"><span class="label">Latest source observation</span><strong class="numeric">{{ sourceAge }}</strong><span v-if="sourceTime !== null" class="muted">{{ new Date(sourceTime).toISOString() }}</span></div>
       <div class="summary-card"><span class="label">Upstream feed</span><strong role="status">{{ socketStatus === 'Connected' ? feedLabels[feedStatus] : 'Status unavailable' }}</strong><span class="muted">Dashboard socket · {{ socketStatus }}</span></div>
     </section>
-    <ChartDecision v-if="!sample" ref="chartDecision" @busy="decisionBusy = $event" />
+    <ChartDecision ref="chartDecision" @busy="decisionBusy = $event" />
     <footer class="attribution">TradingView Lightweight Charts™<br>Copyright (с) 2025 TradingView, Inc. <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView</a> · <a href="https://tradingview.github.io/lightweight-charts/docs" target="_blank" rel="noopener noreferrer">Chart documentation</a></footer>
   </main>
 </template>
