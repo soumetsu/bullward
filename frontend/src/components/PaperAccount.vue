@@ -6,18 +6,20 @@ const props = defineProps({
   book: { type: String, default: 'live' },
   symbol: { type: String, default: 'AAPL' },
   cursor: Number,
+  live: Boolean,
+  showReplayHistory: Boolean,
   locked: Boolean,
 })
 const emit = defineEmits(['ordered', 'busy'])
 const state = ref(null)
-const historyBook = ref('live')
+const historyBook = ref(props.book)
 const quantity = ref(1)
 const submitting = ref(false)
 const retry = ref(null)
 const notice = ref('')
 const error = ref('')
-const selectedBook = computed(() => props.book === 'live' ? historyBook.value : props.book)
-const archived = computed(() => props.book === 'live' && selectedBook.value !== 'live')
+const selectedBook = computed(() => props.showReplayHistory ? historyBook.value : props.book)
+const archived = computed(() => props.showReplayHistory && selectedBook.value !== props.book)
 const money = (value) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(Number(value))
 const utc = (value) => value ? value.replace('T', ' ').replace(/(?:\.0+)?(?:Z|\+00:00)$/, ' UTC') : '—'
 let polling, read
@@ -70,9 +72,16 @@ async function order(action) {
   }
 }
 
-watch([selectedBook, () => props.symbol, () => props.cursor], refresh, { immediate: true })
+watch([selectedBook, () => props.symbol, () => props.cursor], ([book, symbol], [previousBook, previousSymbol]) => {
+  if (book !== previousBook || symbol !== previousSymbol) {
+    state.value = null
+    notice.value = ''
+    error.value = ''
+  }
+  refresh()
+}, { immediate: true })
 onMounted(() => {
-  if (props.book === 'live') polling = setInterval(refresh, 1500)
+  if (props.live) polling = setInterval(refresh, 1500)
 })
 onBeforeUnmount(() => {
   clearInterval(polling)
@@ -82,10 +91,10 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="panel tool-panel" aria-labelledby="paper-heading">
-    <h2 id="paper-heading">{{ book === 'live' ? 'Paper account' : 'Replay paper account' }}</h2>
-    <label v-if="book === 'live' && state?.replays.length" class="book-picker">Account
-      <select v-model="historyBook">
-        <option value="live">Live paper account</option>
+    <h2 id="paper-heading">{{ archived ? 'Replay account history' : live ? 'Paper account' : 'Replay paper account' }}</h2>
+    <label v-if="showReplayHistory && state?.replays?.length" class="book-picker">Account history
+      <select v-model="historyBook" :disabled="submitting || !!retry">
+        <option :value="book">Current portfolio</option>
         <option v-for="run in state.replays" :key="run.id" :value="run.id">
           Replay · {{ run.symbol }} · {{ utc(run.first_order) }} · {{ run.id.slice(0, 8) }}
         </option>

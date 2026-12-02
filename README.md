@@ -194,6 +194,10 @@ Open **Indicators** beside the upper Range controls to show or hide chart overla
 
 ## Indicators and paper account
 
+Use **Profile** in the header to change your display name, avatar or optional bio, or to create another local profile. The first visit selects a Default profile. Open **Paper portfolios** to create or rename portfolios, select a decorative symbol, see positions and place simulated orders. Every profile starts with one Default portfolio. The original live ledger belongs to the first Default portfolio.
+
+The live chart selector shows the symbol, name, equity and daily percentage change for each portfolio in your active profile. Equity is cash plus shares at the latest recorded price. Daily change compares equity with the balance at the start of the latest recorded Eastern market date, using the last price recorded before that date when carrying a position overnight. A flat account displays 0%. The selected portfolio scopes live chart analysis and paper automation. Replay retains separate books.
+
 Use **Apply SMA windows** to set the short and long windows. The chart draws both averages and marks confirmed crossovers. Under **Indicators**, choose EMA, MACD, RSI, session VWAP, SMA or rolling price range. The panel suggests candle intervals and shows warm-up requirements. Enter a name and choose **Add indicator** to save the configuration in SQLite. Select a completed candle to inspect its values. See the [indicator guide](docs/indicator-guide.md) for recommended intervals, examples and calculation details.
 
 Open **Paper account** to see the live AAPL paper account. In a recorded session, pause **Replay** to submit orders against that run's separate paper account. Each account starts with $1,000. A buy, sell, or close stays pending until the next eligible stored price for the symbol. The simulator fills at that price with zero fees and rechecks available cash and shares. Hold and wait leave the account as it is. Use the account selector to reopen the order and P&L history of any replay that has orders.

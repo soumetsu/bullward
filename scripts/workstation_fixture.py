@@ -2,6 +2,7 @@
 
 from collections import Counter
 from contextlib import closing
+from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
 from io import BytesIO
@@ -11,14 +12,17 @@ from pathlib import Path
 import sqlite3
 from struct import unpack
 import sys
+from typing import Literal
 from unittest.mock import patch
 from urllib.error import HTTPError
 
 import uvicorn
 
 from backend.chart_capture import decode_capture
+from backend.live_feed import SYMBOL as LIVE_SYMBOL
 from backend.main import app
-from backend.observations import initialize_database
+from backend.observations import initialize_database, record_observation
+from backend.paper import LIVE_BOOK, process_live_account
 from scripts.check_prompt9 import at, save
 
 SYMBOL = "SMOKE"
@@ -66,6 +70,15 @@ def serve(port, database):
     def duplicate_buy_fill():
         return {"row_id": record(database, BUY_FILL)}
 
+    @app.post("/api/workstation-smoke/portfolio-price/{stage}")
+    def portfolio_price(stage: Literal["fill", "mark"]):
+        market_time, price = ("14:44:05", 125) if stage == "fill" else ("14:45:05", 150)
+        row_id = record_observation(database, {
+            "id": LIVE_SYMBOL, "price": price, "time": int(at(market_time).timestamp() * 1000), "day_volume": 1000,
+        }, datetime.now(UTC))
+        process_live_account(database)
+        return {"row_id": row_id}
+
     def transport(request, timeout):
         assert request.full_url == "https://api.openai.com/v1/decisions" and request.get_method() == "POST"
         assert 0 < timeout <= 20
@@ -112,23 +125,25 @@ def check(database, calls):
             ("Smoke SMA", "sma", 3), ("Smoke EMA", "ema", 2), ("Smoke RSI", "rsi", 2),
             ("Smoke VWAP", "vwap", 1), ("Smoke MACD", "macd", 1),
         ]
-        assert connection.execute("SELECT COUNT(*) FROM observations").fetchone() == (len(EVENTS),)
+        assert connection.execute("SELECT COUNT(*) FROM observations").fetchone() == (len(EVENTS) + 2,)
         book, enabled, test_mode = connection.execute("SELECT book, enabled, test_mode FROM paper_automation_runs").fetchone()
         assert (enabled, test_mode) == (0, 1)
         account, cash, shares, realized = connection.execute(
-            "SELECT id, cash, shares, realized FROM paper_accounts"
+            "SELECT id, cash, shares, realized FROM paper_accounts WHERE id = ?", (book,)
         ).fetchone()
         assert (account, Decimal(cash), shares, Decimal(realized)) == (book, 1025, 0, 25)
         orders = connection.execute("""
             SELECT o.action, o.quantity, f.price, f.observation_id
-            FROM paper_orders o LEFT JOIN paper_fills f ON f.order_id = o.id ORDER BY o.id
-        """).fetchall()
+            FROM paper_orders o LEFT JOIN paper_fills f ON f.order_id = o.id
+            WHERE o.account_id = ? ORDER BY o.id
+        """, (book,)).fetchall()
         assert [(action, quantity, Decimal(price), mark) for action, quantity, price, mark in orders] == [
             ("buy", 4, 100, 7), ("sell", 1, 110, 10), ("close", 3, 105, 16),
         ], orders
         pnl = connection.execute("""
-            SELECT cash, shares, realized, unrealized FROM paper_pnl WHERE event = 'Fill' ORDER BY id
-        """).fetchall()
+            SELECT cash, shares, realized, unrealized FROM paper_pnl
+            WHERE account_id = ? AND event = 'Fill' ORDER BY id
+        """, (book,)).fetchall()
         assert [tuple(map(Decimal, row)) for row in pnl] == [
             (600, 4, 0, 0), (710, 3, 10, 30), (1025, 0, 25, 0),
         ], pnl
@@ -144,6 +159,30 @@ def check(database, calls):
             SELECT c.snapshot_id, c.png, d.decision_json
             FROM decision_captures c JOIN decisions d ON d.id = c.decision_id
         """).fetchall()
+        first_profile, = connection.execute(
+            "SELECT profile_id FROM paper_portfolios WHERE id = ?", (LIVE_BOOK,)
+        ).fetchone()
+        other_profile, avatar, bio = connection.execute(
+            "SELECT id, avatar, bio FROM workstation_profiles WHERE name = 'Smoke profile edited'"
+        ).fetchone()
+        assert first_profile != other_profile and avatar and bio == "Edited in the workstation browser."
+        for profile, name, expected_cash, expected_shares in [
+            (first_profile, "Default", 1000, 0),
+            (first_profile, "Smoke portfolio edited", 750, 2),
+            (other_profile, "Default", 1000, 0),
+        ]:
+            paper_id, cash, shares = connection.execute("""
+                SELECT p.id, a.cash, a.shares FROM paper_portfolios p JOIN paper_accounts a ON a.id = p.id
+                WHERE p.profile_id = ? AND p.name = ?
+            """, (profile, name)).fetchone()
+            assert (Decimal(cash), shares) == (expected_cash, expected_shares)
+            orders = connection.execute("""
+                SELECT o.action, o.quantity, f.price FROM paper_orders o
+                JOIN paper_fills f ON f.order_id = o.id WHERE o.account_id = ?
+            """, (paper_id,)).fetchall()
+            assert [(action, quantity, Decimal(price)) for action, quantity, price in orders] == (
+                [("buy", 2, 125)] if expected_shares else []
+            )
     roles = Counter((call["snapshot_id"], call["role"], call["sha256"]) for call in calls)
     assert len(captures) == 8
     for snapshot, png, raw in captures:
@@ -157,6 +196,7 @@ def check(database, calls):
             assert roles.pop((snapshot, "reviewer", digest)) == 1
     assert not roles, roles
     print("SQLite PASS: 3 fills, $1,025 cash, 0 shares, $25 realized, $0 unrealized; 7 automation captures and 1 manual analysis.", flush=True)
+    print("SQLite PASS: profile edits and portfolio ownership persisted; one live portfolio owns its 2-share fill.", flush=True)
 
 
 if __name__ == "__main__":

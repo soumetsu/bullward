@@ -1,0 +1,98 @@
+<script setup>
+import { computed, ref, watch } from 'vue'
+import { patchJson, postJson } from '../api'
+import { money, portfolioLabel, dayChange } from '../portfolioFormatting'
+import PaperAccount from './PaperAccount.vue'
+
+const props = defineProps({
+  profile: { type: Object, required: true },
+  portfolios: { type: Array, required: true },
+  portfolio: { type: Object, required: true },
+})
+const emit = defineEmits(['changed', 'select', 'ordered'])
+const symbols = { '●': 'Circle', '◆': 'Diamond', '★': 'Star', '▲': 'Triangle', '◈': 'Gem', '⚡': 'Bolt', '🌱': 'Seedling' }
+const editingNew = ref(false)
+const name = ref('')
+const symbol = ref('')
+const saving = ref(false)
+const orderBusy = ref(false)
+const error = ref('')
+const locked = computed(() => saving.value || orderBusy.value)
+const choices = computed(() => symbol.value in symbols || !symbol.value ? symbols : { ...symbols, [symbol.value]: 'Current symbol' })
+
+function resetForm(create = false) {
+  editingNew.value = create
+  name.value = create ? '' : props.portfolio.name
+  symbol.value = create ? '●' : props.portfolio.symbol
+  error.value = ''
+}
+
+async function save() {
+  if (locked.value || !name.value.trim()) return
+  saving.value = true
+  error.value = ''
+  const collection = `/api/profiles/${props.profile.id}/portfolios`
+  const payload = { name: name.value.trim(), symbol: symbol.value }
+  try {
+    const portfolio = editingNew.value
+      ? await postJson(collection, payload)
+      : await patchJson(`${collection}/${props.portfolio.id}`, payload)
+    editingNew.value = false
+    emit('changed', portfolio.id)
+  } catch (cause) {
+    error.value = cause.message
+  } finally {
+    saving.value = false
+  }
+}
+
+watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
+</script>
+
+<template>
+  <div class="page-heading">
+    <h1>Paper portfolios</h1>
+    <label class="book-picker portfolio-picker">
+      Paper portfolio
+      <select :value="portfolio.id" :disabled="locked" @change="emit('select', $event.target.value)">
+        <option v-for="item in portfolios" :key="item.id" :value="item.id">{{ portfolioLabel(item) }}</option>
+      </select>
+    </label>
+  </div>
+  <div class="portfolio-layout">
+    <section class="panel tool-panel portfolio-summary" aria-labelledby="portfolio-details">
+      <div class="account-tools">
+        <h2 id="portfolio-details"><span aria-hidden="true">{{ portfolio.symbol }}</span> {{ portfolio.name }}</h2>
+        <button v-if="!editingNew" type="button" :disabled="locked" @click="resetForm(true)">New portfolio</button>
+      </div>
+      <dl class="paper-balances">
+        <div><dt>Account value</dt><dd>{{ money(portfolio.value) }}</dd></div>
+        <div><dt>Day change</dt><dd :class="{ 'positive-change': Number(portfolio.day_change_percent) > 0, 'negative-change': Number(portfolio.day_change_percent) < 0 }">{{ dayChange(portfolio.day_change_percent) }}</dd></div>
+      </dl>
+      <section aria-labelledby="portfolio-positions">
+        <h3 id="portfolio-positions">Positions</h3>
+        <p v-if="!portfolio.shares" class="muted">No open positions.</p>
+        <table v-else aria-labelledby="portfolio-positions" aria-label="Positions">
+          <thead><tr><th scope="col">Symbol</th><th scope="col">Shares</th></tr></thead>
+          <tbody><tr><th scope="row">{{ portfolio.ticker }}</th><td>{{ portfolio.shares }}</td></tr></tbody>
+        </table>
+      </section>
+      <form class="account-form" @submit.prevent="save">
+        <label>Portfolio name <input v-model="name" maxlength="48" required :disabled="locked"></label>
+        <label>Portfolio symbol
+          <select v-model="symbol" :disabled="locked">
+            <option v-for="(label, glyph) in choices" :key="glyph" :value="glyph">{{ glyph }} {{ label }}</option>
+          </select>
+        </label>
+        <div class="account-tools">
+          <button class="primary-action" :disabled="locked || !name.trim()">{{ editingNew ? 'Create portfolio' : 'Save portfolio' }}</button>
+          <button v-if="editingNew" type="button" :disabled="locked" @click="resetForm()">Cancel</button>
+        </div>
+      </form>
+      <p v-if="error" role="alert">{{ error }}</p>
+    </section>
+    <PaperAccount :key="portfolio.id" :book="portfolio.id" :symbol="portfolio.ticker" :live="true"
+                  :show-replay-history="portfolio.id === 'live'" :locked="saving"
+                  @busy="orderBusy = $event" @ordered="emit('ordered')" />
+  </div>
+</template>

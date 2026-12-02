@@ -307,6 +307,121 @@ async function checkAutomation() {
   console.log('Browser PASS: 4 at $100, 1 at $110, 3 at $105; $1,025 cash, 0 shares, $25 realized, $0 unrealized; duplicate, veto and Stop added no fill.')
 }
 
+async function link(name) {
+  await wait('link ' + name, (label) => {
+    const target = [...document.querySelectorAll('a[href]')].find((item) =>
+      item.getClientRects().length && (item.getAttribute('aria-label') ?? item.innerText.trim()) === label)
+    if (!target) return false
+    target.click()
+    return true
+  }, name)
+}
+
+async function labeledField(name, value = null, optionLabel = null) {
+  return wait(optionLabel ?? name, (name, value, optionLabel) => {
+    const label = [...document.querySelectorAll('label')].find(item => item.control && item.getClientRects().length &&
+      [...item.childNodes].filter(node => node !== item.control).map(node => node.textContent).join('').trim() === name)
+    const control = label?.control ?? document.querySelector(`[aria-label="${name}"]`)
+    if (!control || control.disabled || !control.getClientRects().length) return false
+    if (optionLabel !== null) {
+      return [...(control.options ?? [])].find(option => option.textContent.includes(optionLabel))?.value
+    }
+    if (value !== null) {
+      if (control.options && ![...control.options].some(option => option.value === value)) return false
+      control.value = value
+      control.dispatchEvent(new Event('input', { bubbles: true }))
+      control.dispatchEvent(new Event('change', { bubbles: true }))
+    }
+    return {
+      value: control.value,
+      options: [...(control.options ?? [])].map(option => ({ value: option.value, label: option.textContent.trim() })),
+    }
+  }, name, value, optionLabel)
+}
+
+async function workspace() {
+  const response = await fetch(base + '/api/workspace', { signal: AbortSignal.timeout(5000) })
+  assert.equal(response.status, 200)
+  return response.json()
+}
+
+async function checkProfilesAndPortfolios() {
+  await send('Page.navigate', { url: base + '/' })
+  const defaults = await labeledField('Paper portfolio')
+  assert.equal(defaults.value, 'live')
+  assert.equal(defaults.options.length, 1)
+  assert.match(defaults.options[0].label, /^\S+\s+Default.*\$1,000\.00.*0\.00%/)
+  const initial = await workspace()
+  const defaultProfile = initial.default_profile_id
+  assert.deepEqual(initial.profiles.map(profile => profile.id), [defaultProfile])
+
+  await link('Paper portfolios')
+  await button('New portfolio')
+  await labeledField('Portfolio name', 'Smoke portfolio')
+  const symbols = await labeledField('Portfolio symbol')
+  const symbol = symbols.options.find(option => option.value !== symbols.value).value
+  await labeledField('Portfolio symbol', symbol)
+  await button('Create portfolio')
+  const createdPortfolio = await labeledField('Paper portfolio', null, 'Smoke portfolio')
+  await labeledField('Paper portfolio', createdPortfolio)
+  await text('[data-testid="paper-cash"]', '$1,000.00', true)
+  await field('[aria-labelledby="paper-heading"] input[type="number"]', '2')
+  await button('Buy')
+  await text('[aria-labelledby="paper-heading"] [role="status"]', 'pending')
+  assert.ok(Number.isSafeInteger((await fixture('portfolio-price/fill', 'POST')).row_id))
+  await text('[data-testid="paper-shares"]', '2', true)
+  await text('[data-testid="paper-cash"]', '$750.00', true)
+  await text('[aria-label="Positions"]', 'AAPL')
+  assert.ok(Number.isSafeInteger((await fixture('portfolio-price/mark', 'POST')).row_id))
+  await labeledField('Paper portfolio', null, '$1,050.00 · +5.00%')
+
+  await labeledField('Portfolio name', 'Smoke portfolio edited')
+  await button('Save portfolio')
+  await labeledField('Paper portfolio', null, 'Smoke portfolio edited')
+  await labeledField('Paper portfolio', 'live')
+  await text('[data-testid="paper-cash"]', '$1,000.00', true)
+  await text('[data-testid="paper-shares"]', '0', true)
+
+  await link('Profile')
+  await button('New profile')
+  await labeledField('Profile name', 'Smoke profile')
+  const avatars = await labeledField('Profile picture')
+  const avatar = avatars.options.find(option => option.value !== avatars.value).value
+  await labeledField('Profile picture', avatar)
+  await labeledField('Bio', 'Created in the workstation browser.')
+  await button('Create profile')
+  const newProfile = await labeledField('Active profile', null, 'Smoke profile')
+  await labeledField('Active profile', newProfile)
+  await labeledField('Profile name', 'Smoke profile edited')
+  await labeledField('Bio', 'Edited in the workstation browser.')
+  await button('Save profile')
+  await wait('renamed active profile in header', () =>
+    document.querySelector('header [aria-label="Profile"]')?.innerText.includes('Smoke profile edited'))
+  await link('Live chart')
+  const other = await labeledField('Paper portfolio')
+  assert.notEqual(other.value, 'live')
+  assert.equal(other.options.length, 1)
+  assert.match(other.options[0].label, /^\S+\s+Default.*\$1,000\.00.*0\.00%/)
+  await send('Page.reload')
+  await wait('active profile restored after reload', () =>
+    document.querySelector('header [aria-label="Profile"]')?.innerText.includes('Smoke profile edited'))
+  assert.equal((await labeledField('Paper portfolio')).value, other.value)
+
+  await link('Profile')
+  await labeledField('Active profile', defaultProfile)
+  await link('Paper portfolios')
+  await labeledField('Paper portfolio', createdPortfolio)
+  await text('[data-testid="paper-shares"]', '2', true)
+  await link('Live chart')
+  assert.equal((await labeledField('Paper portfolio')).value, createdPortfolio)
+  await send('Page.reload')
+  assert.equal((await labeledField('Paper portfolio')).value, createdPortfolio)
+  const state = await workspace()
+  assert.equal(state.portfolios.find(item => item.id === createdPortfolio).symbol, symbol)
+  assert.equal(state.profiles.find(item => item.id === newProfile).avatar, avatar)
+  console.log('Browser PASS: automatic profile and Default portfolio, editable profile and portfolio, isolated positions and +5.00% daily value, and active profile after reload.')
+}
+
 try {
   await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('Browser could not open DevTools connection')), 8000)
@@ -336,6 +451,7 @@ try {
   assert.ok(Array.isArray((await (await fetch(base + '/api/history')).json()).candles))
   await checkTimeControls()
   await checkIndicatorGuidance()
+  await checkProfilesAndPortfolios()
 } catch (error) {
   console.error(error)
   if (sessionId) {

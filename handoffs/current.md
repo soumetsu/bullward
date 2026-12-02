@@ -4,6 +4,14 @@ Updated: 2026-12-01
 
 ## Current handoff
 
+The reviewed clean-checkout SmokeTest fix is committed locally on `main` at `059d4dc`. GitHub `main` remains at `85d9fc9`. The separate report edits are still local.
+
+Prompt 23 is implemented in the working tree. Local profiles and portfolio metadata are stored in SQLite. The first Default portfolio uses the existing live ledger. Other portfolios have independent ledgers, and live analysis and automation use the selected portfolio. Use Profile and Paper portfolios in the header and the portfolio selector above the live chart. The backend on 8001 was restarted, and the dashboard on 5175 returned the single default profile and portfolio.
+
+`python -m scripts.check_portfolios` and `python -m scripts.smoke_test --workstation` passed, including isolated fills, reload persistence, account value and daily change. The frontend build and earlier indicator, replay, decisions and automation checks passed. Details are in `docs/verification.md`. Review the feature changes before committing.
+
+## Clean-checkout SmokeTest handoff
+
 Production `main` is at `85d9fc9`. The classroom version is archived at `e49d1d2` on `class-exercises-included`. GitHub Actions found a clean-checkout setup error after removal of the sample CSV. The local SmokeTest fix creates `backend/data` before making its temporary workspace. A clean-export browser test passed. The fix is ready for student review before committing. See `docs/verification.md` for the failure and rerun details.
 
 ## Prompt 22 implementation handoff

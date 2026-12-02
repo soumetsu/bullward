@@ -29,6 +29,9 @@ from .paper_automation import (
 from .replay import recorded_symbols, replay_step
 from .timeframes import aggregate_candles
 from .voice import VoiceConnectionError, VoiceRequest, decision_voice_summary, exchange_voice_offer
+from .workspace import (
+    PortfolioSettings, ProfileSettings, create_portfolio, create_profile, update_portfolio, update_profile, workspace,
+)
 
 Interval = Literal["1m", "5m", "15m", "1h", "1d"]
 Symbol = Literal["AAPL"]
@@ -165,6 +168,40 @@ def edit_indicator_window(indicator_id: Annotated[int, Field(ge=1, le=2**63 - 1)
         raise HTTPException(status_code=404, detail=str(error)) from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.get("/api/workspace")
+def read_workspace():
+    return workspace(app.state.feed.db_path)
+
+
+@app.post("/api/profiles", status_code=201)
+def add_profile(settings: ProfileSettings):
+    return create_profile(app.state.feed.db_path, settings)
+
+
+@app.patch("/api/profiles/{profile_id}")
+def edit_profile(profile_id: UUID, settings: ProfileSettings):
+    try:
+        return update_profile(app.state.feed.db_path, str(profile_id), settings)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+@app.post("/api/profiles/{profile_id}/portfolios", status_code=201)
+def add_portfolio(profile_id: UUID, settings: PortfolioSettings):
+    try:
+        return create_portfolio(app.state.feed.db_path, str(profile_id), settings)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+@app.patch("/api/profiles/{profile_id}/portfolios/{book}")
+def edit_portfolio(profile_id: UUID, book: UUID | Literal["live"], settings: PortfolioSettings):
+    try:
+        return update_portfolio(app.state.feed.db_path, str(profile_id), str(book), settings)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
 
 
 @app.get("/api/paper")

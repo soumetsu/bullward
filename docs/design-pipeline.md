@@ -14,6 +14,12 @@ Yahoo Finance observations in SQLite
 
 The chart uses a shared time scale for both panes, preserves the API candle timestamps, and displays all dates/times in UTC. Candle selection is also available through keyboard-accessible controls. Chart instances are removed on unmount, pending requests are aborted on cleanup, and chart sizing follows its container. A light neutral surface and restrained green/red chart colors are implementation choices, not user-selected theme preferences.
 
+## Local profiles and paper portfolios (Prompt 23)
+
+SQLite stores profile settings and portfolio metadata. The first workspace read initializes the Default profile and attaches the existing `live` ledger, preserving any orders, fills and valuations. Creating a profile also creates a Default portfolio in the same transaction. Every new portfolio has its own ledger and $1,000 of starting cash. The browser remembers the active local profile and its portfolio selection.
+
+Live orders use each portfolio's existing order and fill path. Live automation pins the portfolio when a run starts and checks that each submitted candle uses the same portfolio. Replay accounts continue to advance with their own observation cursors. The dashboard polls portfolio summaries and displays equity and daily change using the latest recorded price and the start of its Eastern market date. A cash-only portfolio displays 0%.
+
 ## Yahoo Finance receiver and SQLite recorder (Prompts 5–6)
 
 ```text

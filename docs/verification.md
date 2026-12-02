@@ -534,3 +534,10 @@ Before deployment the dashboard served only SMA and rolling range and the databa
 ### Clean-checkout SmokeTest follow-up
 
 GitHub Actions run 46724547902 passed the indicator and chart unit tests. The workstation step failed before starting services because `TemporaryDirectory` expected `backend/data` to exist on a clean checkout. Removing the sample CSV left the directory with no tracked files. The runner now creates its workspace parent before opening the disposable database directory. A fresh export of commit `85d9fc9` with the runner fix and the installed frontend dependencies passed `python -m scripts.smoke_test --workstation` in Edge. The initial absence of `backend/data` was verified before the test. The runner created it, completed browser and SQLite checks, and stopped the disposable services.
+
+## Prompt 23 · Local profiles and paper portfolios · 2026-12-01
+
+- SmokeTest setup fix committed locally as `059d4dc`. The separate report edits were excluded.
+- `python -m scripts.check_portfolios` passed. It verified the original live ledger survived profile initialization. It also covered profile and portfolio edits, ownership, independent fills, replay separation, the selected account in frozen chart evidence, and portfolio return calculations. The new check runs in the push workflow.
+- `python -m scripts.smoke_test --workstation` passed with disposable FastAPI, Vite and Edge instances. The browser added and edited a profile and a portfolio, retained the active choices across reloads, and verified an isolated two-share fill. A mark at $150 produced $1,050 equity and +5.00% for the new portfolio. The Default ledger stayed flat. SQLite confirmed the ownership, edits and fill. The existing replay ended with three fills and $1,025.
+- The production frontend build, chart adapter tests, earlier SMA and account tests, replay checks, decision regression and paper-automation checks passed. The local backend restarted with paper automation off. The dashboard proxy returned one Default profile and one Default AAPL portfolio with $1,000 equity and 0% day change.

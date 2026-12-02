@@ -19,7 +19,7 @@ from .chart_capture import MAX_DATA_URL, decode_capture
 from .indicators import IndicatorRequest, calculate_indicators, configurations
 from .live_feed import SYMBOL
 from .observations import SOURCE
-from .paper import DEFAULT_ORDER_SIZE, LIVE_BOOK, STARTING_CASH, _has_accounts, stamp, transaction
+from .paper import DEFAULT_ORDER_SIZE, LIVE_BOOK, STARTING_CASH, _has_accounts, is_live_book, stamp, transaction
 from .timeframes import EASTERN, INTERVAL_MINUTES, aggregate_candles, session_bounds
 
 MAX_ROW = 2**63 - 1
@@ -71,6 +71,7 @@ class SnapshotRequest(BaseModel):
     range_start: AwareDatetime | None = None
     short: Window = 2
     long: Window = 3
+    book: UUID | Literal["live"] = LIVE_BOOK
     replay: ReplayContext | None = None
 
 
@@ -104,7 +105,8 @@ def _order_size(variable, fallback):
 
 
 def _historical_account(connection, symbol, book, cutoff, through_id, at_id):
-    if book == LIVE_BOOK and symbol != SYMBOL:
+    live = book is not None and is_live_book(connection, book)
+    if live and symbol != SYMBOL:
         return None
     if _has_accounts(connection) and book:
         account = connection.execute("SELECT symbol FROM paper_accounts WHERE id = ?", (book,)).fetchone()
@@ -116,10 +118,10 @@ def _historical_account(connection, symbol, book, cutoff, through_id, at_id):
                LEFT JOIN paper_pnl p ON p.account_id = o.account_id
                   AND p.event = 'Fill' AND p.event_key = CAST(o.id AS TEXT)
                WHERE o.account_id = ? AND o.symbol = ? AND f.executed_at <= ?
-                 AND (? = 'live' OR (f.observation_id <= ? AND
+                 AND (? OR (f.observation_id <= ? AND
                       (f.executed_at < ? OR f.observation_id <= ?)))
                ORDER BY f.executed_at DESC, f.order_id DESC LIMIT 1""",
-            (book, symbol, cutoff, book, through_id, cutoff, at_id),
+            (book, symbol, cutoff, live, through_id, cutoff, at_id),
         ).fetchone()
         if fill:
             return {"book": book, "cash": fill[0], "shares": fill[1]} if fill[0] is not None else None
@@ -149,6 +151,12 @@ def _read_evidence(db_path, request, cutoff, symbol):
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as connection, connection:
         connection.execute("BEGIN")
         received_from, through_id, at_id, book = _replay_cutoff(connection, request.replay, symbol, cutoff)
+        if request.replay is None:
+            book = str(request.book)
+            if not is_live_book(connection, book):
+                raise ValueError("Select a paper portfolio for the chart analysis.")
+        elif book and is_live_book(connection, book):
+            raise ValueError("Replay analysis requires a replay account.")
         minutes, _ = load_observed_minutes(
             db_path, symbol, as_of=cutoff, received_from=received_from,
             through_id=through_id, at_id=at_id, connection=connection,

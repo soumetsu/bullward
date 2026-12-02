@@ -13,6 +13,9 @@ Source: the project owner's messages typed directly in this chat. These are stat
 
 ## Interface and information priorities
 
+- Add a profile button in the workstation header and a paper portfolio selector on the right of the live chart heading. Show each portfolio's symbol first, then its name, value and daily percentage change. Show zero percent when flat or unchanged.
+- Create a default active profile and a default paper portfolio. Let users create profiles, select a generic profile picture and name the profile. Let each profile create and view multiple paper portfolios with editable names and decorative symbols and visible positions.
+
 - Collapse crossover lists and candle data by default, with Show more/Show less controls; do not render their entries until expanded. Make the chart SMA marker visibility toggle prominent.
 
 - Put the chart and candle inspector at the top of the workstation, above paper automation, indicators, and feed summary cards.
@@ -35,6 +38,8 @@ Source: the project owner's messages typed directly in this chat. These are stat
 The owner has not yet specified the bot's strategy, brokerage/execution scope, alert thresholds or channels, stop-loss/take-profit calculation rules, options data provider, IV display format, or visual theme. Do not present implementation assumptions as user preferences.
 
 ## Chat decision record
+
+- 2026-12-01: Approved committing the SmokeTest fix. Requested local profile creation and selection and multiple paper portfolios with a chart selector and a positions view.
 
 - 2026-12-01: Requested a complete workstation feature inventory and removal of the class exercise and mock app data.
 

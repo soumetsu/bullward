@@ -2,6 +2,8 @@
 
 | Area | Current features |
 | --- | --- |
+| Profiles | A Default profile is active on first load. Create and switch local profiles, select a generic avatar, edit the display name and save an optional bio. |
+| Paper portfolios | Each profile starts with one Default portfolio. Add and rename portfolios, set a decorative symbol, select a portfolio on the chart, and view its equity, day change, positions and ledger. The existing live account becomes the first Default portfolio with its history intact. |
 | Live chart and feed | AAPL observations from Yahoo Finance, local SQLite recording, WebSocket chart updates, reconnection, source age and connection status. Regular-session OHLCV aggregation at 1m, 5m, 15m, 1h and daily intervals. Candle completeness and unknown volume are shown explicitly. |
 | Chart controls | Price and volume panes, synchronized range and interval controls above and below, 1H/1D/5D/1M/All presets, drag, zoom and reset. Pop-out windows for chart, candle inspector and quote. |
 | Candle inspection | Hover, click or select a timestamp. View open, high, low, close, volume, completion and indicator values. Expand the candle table and SMA crossover history on demand. |

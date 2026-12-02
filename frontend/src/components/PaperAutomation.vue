@@ -12,6 +12,8 @@ const props = defineProps({
   replay: Boolean,
   replayContext: Object,
   replayReady: Boolean,
+  book: String,
+  portfolioName: String,
   rangeStart: { type: Function, required: true },
 })
 const emit = defineEmits(['active', 'busy', 'account-ready'])
@@ -21,7 +23,7 @@ const busy = ref(false)
 const stopping = ref(false)
 const error = ref('')
 const active = computed(() => Boolean(state.value?.run.enabled))
-const key = `invest-paper-automation-${props.replay ? 'replay' : 'live'}`
+const key = `invest-paper-automation-${props.replay ? 'replay' : props.book === 'live' ? 'live' : props.book}`
 const money = (value) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(Number(value))
 const utc = (value) => value.replace('T', ' ').replace(/(?:\.0+)?(?:Z|\+00:00)$/, ' UTC')
 const completed = () => props.rows.filter((row) => row.ended).map((row) => row.timestamp)
@@ -34,6 +36,8 @@ function selection() {
   if (props.replay) {
     const { start, cursor, through_id, runBook } = props.replayContext
     result.replay = { start, cursor, through_id, book: runBook }
+  } else {
+    result.book = props.book
   }
   return result
 }
@@ -153,7 +157,7 @@ onBeforeUnmount(() => {
   <FrozenChartCapture ref="exporter" />
   <section class="panel tool-panel" aria-labelledby="automation-heading">
     <h2 id="automation-heading">Paper automation</h2>
-    <p class="muted">{{ symbol }} · {{ interval }} · SMA {{ windows.short }}/{{ windows.long }} · Simulated orders</p>
+    <p class="muted">{{ symbol }} · {{ interval }} · SMA {{ windows.short }}/{{ windows.long }} · Simulated orders<span v-if="!replay"> · {{ portfolioName }}</span></p>
     <div class="automation-controls">
       <button :disabled="active || busy || stopping || (replay && !replayReady)" @click="start"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Start paper automation</button>
       <button :disabled="!active || stopping" @click="stop">Stop paper automation</button>

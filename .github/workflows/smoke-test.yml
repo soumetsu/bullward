@@ -23,5 +23,6 @@ jobs:
       - run: npm ci
         working-directory: frontend
       - run: python -m scripts.check_indicators
+      - run: python -m scripts.check_portfolios
       - run: node --test frontend/src/chartData.test.js
       - run: python -m scripts.smoke_test --workstation

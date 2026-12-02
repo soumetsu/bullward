@@ -74,6 +74,15 @@ def _account(connection, book):
     return connection.execute("SELECT * FROM paper_accounts WHERE id = ?", (book,)).fetchone()
 
 
+def is_live_book(connection, book):
+    if book == LIVE_BOOK:
+        return True
+    account = connection.execute(
+        "SELECT cursor_id FROM paper_accounts WHERE id = ?", (book,),
+    ).fetchone() if _has_accounts(connection) else None
+    return account is not None and account[0] is None
+
+
 def _observation(connection, row_id, symbol):
     return connection.execute(
         """SELECT id, source_time_ms, received_at_utc, source_message_json ->> '$.price' AS price
@@ -94,18 +103,23 @@ def execute_action(db_path, book, symbol, action, request_id, quantity=None, cur
 
 
 def ensure_account(connection, book, symbol, cursor):
+    if cursor is None and not is_live_book(connection, book):
+        raise ValueError("Choose a paper portfolio or start replay before placing an order.")
     connection.execute(
         "INSERT OR IGNORE INTO paper_accounts (id, symbol, cash, cursor_id) VALUES (?, ?, ?, ?)",
         (book, symbol, STARTING_CASH, cursor),
     )
     account = _account(connection, book)
-    if symbol != account["symbol"] or (book != LIVE_BOOK and cursor != account["cursor_id"]):
+    if symbol != account["symbol"] or cursor != account["cursor_id"]:
         raise ValueError("The order must use the current paper account and replay observation.")
     return account
 
 
 def submit_order(connection, book, symbol, action, request_id, quantity, cursor):
     """Record an order in the caller's SQLite transaction."""
+    live = is_live_book(connection, book)
+    if live and cursor is not None:
+        raise ValueError("A paper portfolio cannot use a replay cursor.")
     requested = repr(quantity)
     prior = connection.execute(
         "SELECT * FROM paper_orders WHERE account_id = ? AND request_id = ?", (book, request_id)
@@ -115,7 +129,7 @@ def submit_order(connection, book, symbol, action, request_id, quantity, cursor)
             raise ValueError("That request ID belongs to a different order.")
         return dict(prior)
 
-    if book == LIVE_BOOK:
+    if live:
         submitted = stamp(datetime.now(UTC))
         fence, = connection.execute("SELECT COALESCE(MAX(id), 0) FROM observations").fetchone()
     else:
@@ -206,7 +220,7 @@ def _fill(connection, account, order, observation, price):
             return
         cutoff = datetime.fromisoformat(job["cutoff"])
         market_time = datetime.fromtimestamp(observation["source_time_ms"] / 1000, UTC)
-        clock = (datetime.now(UTC) if account["id"] == LIVE_BOOK
+        clock = (datetime.now(UTC) if account["cursor_id"] is None
                  else datetime.fromisoformat(observation["received_at_utc"]))
         reason = None
         if not job["enabled"]:
@@ -245,7 +259,7 @@ def _fill(connection, account, order, observation, price):
     if reason:
         _reject_fill(connection, order_id, job, reason)
         return
-    executed_at = observation["received_at_utc"] if account["id"] != LIVE_BOOK else stamp(datetime.now(UTC))
+    executed_at = observation["received_at_utc"] if account["cursor_id"] is not None else stamp(datetime.now(UTC))
     connection.execute(
         "INSERT INTO paper_fills VALUES (?, ?, ?, ?)", (order_id, observation["id"], str(price), executed_at)
     )
@@ -274,7 +288,7 @@ def advance_replay_account(db_path, book, symbol, previous_id, observation_id, c
         if not _has_accounts(connection):
             raise ValueError("Place a paper order before advancing this account.")
         account = _account(connection, book)
-        if account is None or account["symbol"] != symbol:
+        if account is None or account["symbol"] != symbol or account["cursor_id"] is None:
             raise ValueError("No paper account for this replay.")
         if account["cursor_id"] == observation_id:
             return
@@ -294,9 +308,9 @@ def advance_replay_account(db_path, book, symbol, previous_id, observation_id, c
         connection.execute("UPDATE paper_accounts SET cursor_id = ? WHERE id = ?", (observation_id, book))
 
 
-def _live_fills(connection, account):
+def _live_fills(connection, book):
     orders = connection.execute(
-        "SELECT * FROM paper_orders WHERE account_id = ? AND status = 'pending' ORDER BY id", (LIVE_BOOK,)
+        "SELECT * FROM paper_orders WHERE account_id = ? AND status = 'pending' ORDER BY id", (book,)
     ).fetchall()
     matches = []
     for order in orders:
@@ -326,23 +340,28 @@ def process_live_account(db_path):
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
         if not _has_accounts(reader):
             return
-        working = reader.execute(
-            """SELECT 1 FROM paper_accounts AS a WHERE id = ? AND
-               (shares > 0 OR EXISTS (SELECT 1 FROM paper_orders WHERE account_id = a.id AND status = 'pending'))""",
-            (LIVE_BOOK,),
-        ).fetchone()
-        if not working:
+        books = reader.execute(
+            """SELECT id FROM paper_accounts AS a WHERE cursor_id IS NULL AND
+               (shares > 0 OR EXISTS (SELECT 1 FROM paper_orders WHERE account_id = a.id AND status = 'pending'))"""
+        ).fetchall()
+        if not books:
             return
     with transaction(db_path) as connection:
-        for receipt, row_id, _, order, observation, price in _live_fills(connection, _account(connection, LIVE_BOOK)):
-            account = _account(connection, LIVE_BOOK)
+        latest_candles = {}
+        cutoff = datetime.now(UTC)
+        for (book,) in books:
+            for receipt, row_id, _, order, observation, price in _live_fills(connection, book):
+                account = _account(connection, book)
+                if account["shares"]:
+                    candles = _live_candles(db_path, account["symbol"], datetime.fromisoformat(receipt), row_id)
+                    _mark_candles(connection, account, candles)
+                _fill(connection, account, order, observation, price)
+            account = _account(connection, book)
             if account["shares"]:
-                candles = _live_candles(db_path, account["symbol"], datetime.fromisoformat(receipt), row_id)
-                _mark_candles(connection, account, candles)
-            _fill(connection, account, order, observation, price)
-        account = _account(connection, LIVE_BOOK)
-        if account["shares"]:
-            _mark_candles(connection, account, _live_candles(db_path, account["symbol"], datetime.now(UTC)))
+                symbol = account["symbol"]
+                if symbol not in latest_candles:
+                    latest_candles[symbol] = _live_candles(db_path, symbol, cutoff)
+                _mark_candles(connection, account, latest_candles[symbol])
 
 
 def paper_state(db_path, book, symbol):
@@ -367,6 +386,6 @@ def paper_state(db_path, book, symbol):
             books = [dict(row) for row in connection.execute(
                 """SELECT a.id, a.symbol, MIN(o.submitted_at) AS first_order
                    FROM paper_accounts a JOIN paper_orders o ON a.id = o.account_id
-                   WHERE a.id != ? GROUP BY a.id ORDER BY MIN(o.id) DESC""", (LIVE_BOOK,),
+                   WHERE a.cursor_id IS NOT NULL GROUP BY a.id ORDER BY MIN(o.id) DESC"""
             )]
     return {"account": account, "orders": orders, "pnl": pnl, "replays": books}

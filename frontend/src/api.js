@@ -15,3 +15,11 @@ export function postJson(url, data, signal) {
     signal,
   })
 }
+
+export function patchJson(url, data) {
+  return requestJson(url, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  })
+}

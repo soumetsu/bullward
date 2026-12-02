@@ -62,9 +62,42 @@ tr.selected { background: #edf6f0; }
 .error { color: #9b3d32; }
 @media (max-width: 950px) { .analysis-grid { grid-template-columns: 1fr; } .price-grid { grid-template-columns: repeat(4, 1fr); } .summary-card { padding: 16px; } }
 @media (max-width: 650px) { .app-header { padding: 0 18px; height: 64px; } .workspace-label { display: none; } main { padding: 25px 14px; } .page-heading { align-items: flex-start; flex-direction: column; } h1 { font-size: 28px; } .summary-grid { grid-template-columns: 1fr; gap: 10px; } .summary-card { gap: 5px; } .summary-card strong { font-size: 21px; } .panel-heading { padding: 16px; align-items: flex-start; } .chart-actions { flex-direction: column; gap: 6px; } .chart-footer { padding: 12px; font-size: 10px; } th, td { padding: 12px 14px; } dd { font-size: 21px; } .inspector { padding: 20px; } }
-.app-header nav { display: flex; flex-wrap: wrap; gap: 14px; }
+.app-header nav { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
 .app-header nav a { color: inherit; }
 .app-header nav a[aria-current="page"] { font-weight: 700; }
+.profile-button { display: inline-flex; align-items: center; gap: 8px; border: 1px solid #d5e2d7; border-radius: 8px; background: #f7faf7; padding: 5px 10px 5px 6px; text-decoration: none; max-width: 200px; font-size: 13px; }
+.profile-button span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.profile-button:hover, .profile-button[aria-current="page"] { background: #e9f3eb; border-color: #9ebdac; }
+.profile-avatar { display: inline-grid; flex: none; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: #dcecdf; color: #245640; font-size: 15px; }
+.large-avatar { width: 52px; height: 52px; font-size: 26px; }
+.profile-preview, .account-tools { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.account-tools { justify-content: space-between; }
+.account-tools h2 { margin-bottom: 0; overflow-wrap: anywhere; }
+.profile-settings { max-width: 660px; }
+.account-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 16px 14px; margin-top: 18px; }
+.account-form label { display: grid; gap: 6px; font-size: 13px; min-width: 0; }
+.account-form input, .account-form textarea { width: 100%; padding: 10px; font: inherit; border: 1px solid #d3ded5; border-radius: 6px; background: #f8faf7; color: #284c3f; }
+.account-form textarea { min-height: 80px; resize: vertical; }
+.account-form .wide-field, .account-form .account-tools { grid-column: 1 / -1; }
+.account-form .account-tools { justify-content: flex-start; }
+.primary-action { color: white; background: #245640; border-color: #245640; }
+.primary-action:hover { background: #1b4634; }
+.portfolio-picker { min-width: min(100%, 265px); }
+.portfolio-picker select { font-variant-numeric: tabular-nums; }
+.portfolio-layout { display: grid; grid-template-columns: minmax(300px, 360px) minmax(0, 1fr); align-items: start; gap: 20px; }
+.portfolio-summary .paper-balances { gap: 14px 22px; margin-bottom: 22px; }
+.portfolio-summary .paper-balances dd { font-size: 21px; }
+.portfolio-summary tbody th { font-size: 12px; }
+.portfolio-summary .account-form { border-top: 1px solid #e5ebe5; padding-top: 18px; }
+.positive-change { color: #206a52; }
+.negative-change { color: #9b3d32; }
+@media (max-width: 850px) { .portfolio-layout { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 680px) {
+  .app-header { flex-wrap: wrap; height: auto; gap: 8px 16px; padding-block: 10px; }
+  .app-header nav { gap: 8px 12px; font-size: 12px; }
+  .profile-button { max-width: 155px; }
+}
+@media (max-width: 400px) { .account-form { grid-template-columns: minmax(0, 1fr); } }
 .replay-controls { margin-bottom: 22px; padding: 18px 22px; }
 .replay-controls p { margin: 0 0 10px; }
 .replay-controls form, .replay-progress { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; }

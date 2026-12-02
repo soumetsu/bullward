@@ -200,6 +200,12 @@ def main():
                         cwd=ROOT, check=True, timeout=30, **common,
                     )
                     backend_env['INVEST_SOURCE_LABEL'] = 'Constructed replay test data'
+                    if options.replay or options.voice:
+                        if not __package__:
+                            sys.path.insert(0, str(ROOT))
+                        from backend.workspace import initialize_workspace
+
+                        initialize_workspace(database)
                     snapshot = database.read_bytes()
                     if chart:
                         backend_env['INVEST_PAPER_ORDER_SIZE'] = '1'

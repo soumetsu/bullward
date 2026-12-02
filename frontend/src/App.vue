@@ -5,10 +5,13 @@ import ChartTimeControls from './components/ChartTimeControls.vue'
 import ChartDecision from './components/ChartDecision.vue'
 import DecisionVoice from './components/DecisionVoice.vue'
 import IndicatorControls from './components/IndicatorControls.vue'
-import PaperAccount from './components/PaperAccount.vue'
 import PaperAutomation from './components/PaperAutomation.vue'
+import PaperPortfolios from './components/PaperPortfolios.vue'
+import ProfileSettings from './components/ProfileSettings.vue'
 import ReplayControls from './components/ReplayControls.vue'
+import { requestJson } from './api'
 import { indicatorColor, utcDate, utcTime } from './chartData'
+import { portfolioLabel } from './portfolioFormatting'
 import './style.css'
 
 const popout = new URLSearchParams(location.search).get('panel')
@@ -41,8 +44,18 @@ const smaWindows = ref({ short: 2, long: 3 })
 const mode = new URLSearchParams(location.search).get('source')
 const replay = mode === 'replay'
 const paper = mode === 'paper'
+const profilePage = mode === 'profile'
 const voice = mode === 'voice'
 const symbol = 'AAPL'
+const workspace = ref(null)
+const workspaceError = ref('')
+const profileId = ref(localStorage.getItem('invest-workspace-profile'))
+const portfolioId = ref(null)
+const profile = computed(() => workspace.value?.profiles.find(item => item.id === profileId.value))
+const portfolios = computed(() => workspace.value?.portfolios.filter(item => item.profile_id === profileId.value) ?? [])
+const portfolio = computed(() => portfolios.value.find(item => item.id === portfolioId.value))
+const portfolioLocked = computed(() => automationActive.value || automationBusy.value || decisionBusy.value)
+let workspaceRead, workspacePolling
 const intervals = { '1m': '1 minute', '5m': '5 minutes', '15m': '15 minutes', '1h': '1 hour', '1d': 'Daily' }
 const interval = ref('1m')
 const ranges = {
@@ -170,17 +183,57 @@ function rangeStart(timestamp) {
     : rows.value.filter((row) => row.timestamp <= timestamp).slice(-60)[0]?.timestamp
 }
 
+function selectPortfolio(id) {
+  if (portfolioLocked.value || !portfolios.value.some(item => item.id === id)) return
+  portfolioId.value = id
+  localStorage.setItem(`invest-workspace-portfolio-${profileId.value}`, id)
+}
+
+function selectProfile(id) {
+  if (portfolioLocked.value || !workspace.value?.profiles.some(item => item.id === id)) return
+  profileId.value = id
+  localStorage.setItem('invest-workspace-profile', id)
+  const preferred = localStorage.getItem(`invest-workspace-portfolio-${id}`)
+  const next = portfolios.value.find(item => item.id === preferred) ?? portfolios.value[0]
+  if (next) selectPortfolio(next.id)
+}
+
+async function refreshWorkspace({ profile: nextProfile, portfolio: nextPortfolio } = {}) {
+  workspaceRead?.abort()
+  const pending = new AbortController()
+  workspaceRead = pending
+  try {
+    const next = await requestJson('/api/workspace', { signal: pending.signal })
+    if (pending.signal.aborted) return
+    workspace.value = next
+    workspaceError.value = ''
+    if (nextProfile || !profile.value) selectProfile(nextProfile ?? next.default_profile_id)
+    else if (!portfolio.value) selectProfile(profileId.value)
+    if (nextPortfolio) selectPortfolio(nextPortfolio)
+  } catch (cause) {
+    if (!pending.signal.aborted) workspaceError.value = cause.message
+  } finally {
+    if (workspaceRead === pending) workspaceRead = undefined
+  }
+}
+
 function askAboutChart() {
-  if (!selected.value?.ended || (replay && !replayContext.value)) return
-  const { symbol: replaySymbol, start, cursor, through_id, book } = replayContext.value ?? {}
+  if (!selected.value?.ended || (replay ? !replayContext.value : !portfolio.value)) return
+  const { symbol: replaySymbol, start, cursor, through_id, book: replayBook } = replayContext.value ?? {}
   chartDecision.value.ask({
     symbol: replaySymbol ?? symbol, interval: interval.value, timestamp: selectedTime.value,
     range_start: rangeStart(selectedTime.value), ...smaWindows.value,
-    replay: replay ? { start, cursor, through_id, book } : null,
+    ...(replay ? { replay: { start, cursor, through_id, book: replayBook } } : { book: portfolioId.value }),
   })
 }
 
 onMounted(() => {
+  refreshWorkspace()
+  if (!replay && !profilePage && !voice && !popout) {
+    workspacePolling = setInterval(() => {
+      if (!document.hidden && !workspaceRead) refreshWorkspace()
+    }, 5000)
+  }
   if (popout) {
     const saved = JSON.parse(sessionStorage.getItem('invest-popout') || '{}')
     if (saved.range in ranges) range.value = saved.range
@@ -194,7 +247,7 @@ onMounted(() => {
       return
     }
   }
-  if (replay || paper || voice) {
+  if (replay || paper || voice || profilePage) {
     loading.value = false
     return
   }
@@ -204,6 +257,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   clearTimeout(retry)
   clearInterval(clock)
+  clearInterval(workspacePolling)
+  workspaceRead?.abort()
   const connection = socket
   socket = undefined
   connection?.close()
@@ -213,13 +268,40 @@ onBeforeUnmount(() => {
 <template>
   <header class="app-header">
     <a class="brand" href="/" aria-label="Project 4 Invest home"><span class="brand-mark">I↗</span> Project 4 <strong>Invest</strong></a>
-    <nav aria-label="Workspace"><a href="/">Live chart</a><a href="/?source=replay" :aria-current="replay ? 'page' : undefined">Replay</a><a href="/?source=paper" :aria-current="paper ? 'page' : undefined">Paper account</a><a href="/?source=voice" :aria-current="voice ? 'page' : undefined">Decision voice</a></nav>
+    <nav aria-label="Workspace">
+      <a href="/">Live chart</a>
+      <a href="/?source=replay" :aria-current="replay ? 'page' : undefined">Replay</a>
+      <a href="/?source=paper" :aria-current="paper ? 'page' : undefined">Paper portfolios</a>
+      <a href="/?source=voice" :aria-current="voice ? 'page' : undefined">Decision voice</a>
+      <a class="profile-button" href="/?source=profile" aria-label="Profile"
+         :aria-current="profilePage ? 'page' : undefined">
+        <span class="profile-avatar" aria-hidden="true">{{ profile?.avatar || '👤' }}</span>
+        <span>{{ profile?.name ?? 'Profile' }}</span>
+      </a>
+    </nav>
   </header>
   <main v-if="voice"><DecisionVoice /></main>
-  <main v-else-if="paper"><PaperAccount /></main>
+  <main v-else-if="profilePage || paper">
+    <ProfileSettings v-if="profilePage && profile" :profile="profile" :profiles="workspace.profiles"
+                     @select="selectProfile" @changed="refreshWorkspace({ profile: $event })" />
+    <PaperPortfolios v-if="paper && profile && portfolio" :key="profile.id" :profile="profile"
+                     :portfolio="portfolio" :portfolios="portfolios" @select="selectPortfolio"
+                     @changed="refreshWorkspace({ portfolio: $event })" @ordered="refreshWorkspace()" />
+    <p v-if="workspaceError" role="alert">{{ workspaceError }} <button @click="refreshWorkspace()">Retry</button></p>
+    <p v-else-if="!profile || (paper && !portfolio)" role="status">Loading workspace…</p>
+  </main>
   <main v-else :class="popout ? `popout popout-${popout}` : ''">
     <div class="page-heading">
       <div><p class="eyebrow">MARKET RESEARCH</p><h1>{{ replay ? 'Replay' : 'Price & volume' }}</h1></div>
+      <label v-if="!replay && !popout && portfolio" class="book-picker portfolio-picker">
+        Paper portfolio
+        <select :value="portfolio.id" :disabled="portfolioLocked" @change="selectPortfolio($event.target.value)">
+          <option v-for="item in portfolios" :key="item.id" :value="item.id">{{ portfolioLabel(item) }}</option>
+        </select>
+      </label>
+      <p v-else-if="!replay && !popout && workspaceError" role="alert">
+        {{ workspaceError }} <button @click="refreshWorkspace()">Retry</button>
+      </p>
     </div>
     <ChartTimeControls v-if="!popout && !rows.length" class="panel chart-time-standalone"
                        position="above" :presets="ranges" :range="range" :intervals="intervals"
@@ -285,7 +367,7 @@ onBeforeUnmount(() => {
           <dl class="price-grid"><div v-for="field in ['open', 'high', 'low', 'close']" :key="field"><dt>{{ field }}</dt><dd :data-testid="`selected-${field}`">{{ price(selected[field]) }}</dd></div></dl>
           <div class="volume-detail"><span class="label">Candle volume</span><strong data-testid="selected-volume">{{ count(selected.volume) }} <small v-if="selected.volume !== null">shares</small></strong></div>
           <p class="inspector-note">{{ selected.ended ? 'Interval ended' : 'Forming' }} · {{ selected.observed_minutes }} of {{ selected.expected_minutes }} minutes observed</p>
-          <button :disabled="decisionBusy || !selected.ended || (replay && !replayContext)"
+          <button :disabled="decisionBusy || !selected.ended || (replay ? !replayContext : !portfolio)"
                   aria-controls="chart-decision" @click="askAboutChart"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Ask about chart</button>
           <dl v-if="selectedIndicators.length" class="indicator-values">
             <div v-for="item in selectedIndicators" :key="item.id">
@@ -299,7 +381,9 @@ onBeforeUnmount(() => {
         <div v-if="candlesExpanded" id="candle-data" class="table-scroll"><table><thead><tr><th scope="col">Start (UTC)</th><th scope="col">Open</th><th scope="col">High</th><th scope="col">Low</th><th scope="col">Close</th><th scope="col">Volume (shares)</th></tr></thead><tbody><tr v-for="row in rows" :key="row.timestamp" :class="{ selected: selectedTime === row.timestamp }"><th scope="row"><button class="time-button" :aria-pressed="selectedTime === row.timestamp" @click="selectCandle(row.timestamp)">{{ utcDate(row.timestamp) }} · {{ utcTime(row.timestamp) }}</button></th><td>{{ price(row.open) }}</td><td>{{ price(row.high) }}</td><td>{{ price(row.low) }}</td><td>{{ price(row.close) }}</td><td>{{ count(row.volume) }}</td></tr></tbody></table></div>
       </section>
     </template>
-    <PaperAutomation :rows="rows" :symbol="replayContext?.symbol ?? symbol" :interval="interval"
+    <PaperAutomation v-if="!popout && (replay || portfolio)" :key="replay ? 'replay' : portfolio.id"
+                     :rows="rows" :symbol="replayContext?.symbol ?? symbol" :interval="interval"
+                     :book="portfolio?.id" :portfolio-name="portfolio?.name"
                      :windows="smaWindows" :replay="replay" :replay-context="replayContext"
                      :replay-ready="replayReady" :range-start="rangeStart"
                      @active="automationActive = $event" @busy="automationBusy = $event"
@@ -311,7 +395,7 @@ onBeforeUnmount(() => {
       <div class="summary-card"><span class="label">Latest source observation</span><strong class="numeric">{{ sourceAge }}</strong><span v-if="sourceTime !== null" class="muted">{{ new Date(sourceTime).toISOString() }}</span></div>
       <div class="summary-card"><span class="label">Upstream feed</span><strong role="status">{{ socketStatus === 'Connected' ? feedLabels[feedStatus] : 'Status unavailable' }}</strong><span class="muted">Dashboard socket · {{ socketStatus }}</span></div>
     </section>
-    <ChartDecision ref="chartDecision" @busy="decisionBusy = $event" />
+    <ChartDecision :key="replay ? 'replay-decision' : portfolio?.id" ref="chartDecision" @busy="decisionBusy = $event" />
     <footer class="attribution">TradingView Lightweight Charts™<br>Copyright (с) 2025 TradingView, Inc. <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView</a> · <a href="https://tradingview.github.io/lightweight-charts/docs" target="_blank" rel="noopener noreferrer">Chart documentation</a></footer>
   </main>
 </template>

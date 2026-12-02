@@ -4,8 +4,8 @@ from contextlib import closing
 from datetime import UTC, datetime
 import json
 import os
-from typing import Annotated
-from uuid import uuid4
+from typing import Annotated, Literal
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
 import sqlite3
@@ -16,7 +16,7 @@ from .live_feed import SYMBOL
 from .observations import DEFAULT_DB_PATH
 from .paper import (
     LIVE_BOOK, MAX_DECISION_AGE, _account, _observation, ensure_account,
-    has_automation, initialize_paper, stamp, submit_order, transaction,
+    has_automation, initialize_paper, is_live_book, stamp, submit_order, transaction,
 )
 
 STRATEGY_ID = "sma-crossover-v1"
@@ -46,6 +46,7 @@ class AutomationStart(BaseModel):
     interval: Interval = "1m"
     short: Window = 2
     long: Window = 3
+    book: UUID | Literal["live"] = LIVE_BOOK
     replay: ReplayContext | None = None
 
 
@@ -121,7 +122,9 @@ def start_automation(db_path, settings):
         for statement in SCHEMA:
             connection.execute(statement)
         started = _replay_clock(connection, symbol, replay) if replay else stamp(datetime.now(UTC))
-        book = str(replay.book) if replay else LIVE_BOOK
+        book = str(replay.book) if replay else str(settings.book)
+        if bool(replay) == is_live_book(connection, book):
+            raise ValueError("Choose a paper portfolio for live automation or start a separate replay.")
         ensure_account(connection, book, symbol, replay.cursor if replay else None)
         active = connection.execute("SELECT id FROM paper_automation_runs WHERE book = ? AND enabled = 1", (book,)).fetchone()
         if active:
@@ -151,7 +154,9 @@ def _scope_clock(connection, run, request):
     ):
         raise ValueError("The candle must match the current automation symbol, interval, and SMA windows.")
     replay = request.replay
-    if run["book"] == LIVE_BOOK and not replay:
+    if run["replay_start"] is None:
+        if replay or str(request.book) != run["book"]:
+            raise ValueError("The candle belongs to a different paper portfolio.")
         return stamp(datetime.now(UTC))
     if (not replay or str(replay.book) != run["book"] or replay.through_id != run["replay_ceiling"]
             or stamp(replay.start.astimezone(UTC)) != run["replay_start"]):
@@ -253,7 +258,7 @@ def apply_saved_decision(db_path, run_id, job_id, decision_id):
         if not decision["eligible_for_paper_order"] and not test_allowed:
             _skip(connection, job_id, "This decision is ineligible for a paper order.")
             return
-        if job["book"] != LIVE_BOOK:
+        if run["replay_start"] is not None:
             if _account(connection, job["book"])["cursor_id"] != job["cursor"]:
                 _skip(connection, job_id, "Replay advanced before the decision was reviewed.")
                 return
