@@ -39,6 +39,8 @@ The owner has not yet specified the bot's strategy, brokerage/execution scope, a
 
 ## Chat decision record
 
+- 2026-12-06: Highlight the selected replay date range on the chart during Replay. Keep the live chart header as it is.
+
 - 2026-12-01: Approved committing the SmokeTest fix. Requested local profile creation and selection and multiple paper portfolios with a chart selector and a positions view.
 
 - 2026-12-01: Requested a complete workstation feature inventory and removal of the class exercise and mock app data.

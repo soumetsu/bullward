@@ -537,6 +537,20 @@ GitHub Actions run 46724547902 passed the indicator and chart unit tests. The wo
 
 ## Prompt 23 · Local profiles and paper portfolios · 2026-12-01
 
+### Saved recording audit
+
+The full workstation browser SmokeTest passed with controlled replies. A separate scratch-database audit used recorded AAPL observations from December 3, 2026, 14:30–16:30 UTC. It sampled the first receipt of each minute and the final receipt, using only observations available at each checkpoint. With SMA 2/3, a one-share buy on an up crossover while flat, and a close on a down crossover while holding, it found 42 crossover timestamps across 119 completed candles. The simulator filled 40 orders at subsequent recorded observations. Ending equity was $1,000.3116, realized P&L was $0.3116, unrealized P&L was $0, and return was 0.0312%. These results came from the audit harness with no AI calls or production account writes. The first audit attempt submitted two orders from the same frame after advancing its cursor. The second assumed a fixed observation-table column count. The passing run chose one action per checkpoint and copied named observation columns.
+
+The tested range had 8,133 receipts. Replay's 350 ms delay per receipt implies about 47 minutes before computation, rendering or model latency. The app lacks a fast backtest mode and results summary for this workflow.
+
+### Replay chart date highlight
+
+The frontend build passed. The first workstation SmokeTest displayed the replay highlight but stopped after a Vite proxy connection timeout during an automation step. The rerun of `python -m scripts.smoke_test --workstation` passed, including the visible replay date label.
+
+### Presentation and submission follow-up
+
+Restarted the local frontend and backend on ports 5175 and 8001. Dashboard, backend health and proxied workspace each returned HTTP 200. GitHub Actions reported success for current main `b43e09c` (run 46927855614) and the report-linked commit `004bc23` (run 43912310013). The Drive recording could not be opened by the web reader, so the submission assessment used the local report, linked commit and GitHub results. No strategy backtester or external SMA reference check was located. The archived two-candle branch documents passing controlled green, red and mixed replay checks. The restart environment had no OpenAI key, so no live provider call was made.
+
 - SmokeTest setup fix committed locally as `059d4dc`. The separate report edits were excluded.
 - `python -m scripts.check_portfolios` passed. It verified the original live ledger survived profile initialization. It also covered profile and portfolio edits, ownership, independent fills, replay separation, the selected account in frozen chart evidence, and portfolio return calculations. The new check runs in the push workflow.
 - `python -m scripts.smoke_test --workstation` passed with disposable FastAPI, Vite and Edge instances. The browser added and edited a profile and a portfolio, retained the active choices across reloads, and verified an isolated two-share fill. A mark at $150 produced $1,050 equity and +5.00% for the new portfolio. The Default ledger stayed flat. SQLite confirmed the ownership, edits and fill. The existing replay ended with three fills and $1,025.

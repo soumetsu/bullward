@@ -1,8 +1,41 @@
 # Current project state
 
-Updated: 2026-12-01
+Updated: 2026-12-06
 
 ## Current handoff
+
+Bullward is the local market workstation at `C:\Users\henry\Desktop\IST 402\Project 4 Invest`. The checkout is on `main` at `b43e09c`, matching the local `origin/main` ref. That commit published profiles and independent paper portfolios. It includes the earlier clean-checkout SmokeTest fix `059d4dc`. GitHub Actions run [46927855614](https://github.com/soumetsu/bullward/actions/runs/46927855614) passed on `b43e09c`.
+
+### Working tree and services
+
+- The uncommitted replay highlight displays the selected UTC date range on the chart and chart pop-out. Live mode keeps its existing header. The change spans `frontend/src/App.vue`, `frontend/src/components/ReplayControls.vue`, `scripts/workstation_browser.mjs`, and the project notes.
+- Vite was restarted on port 5175 and FastAPI on port 8001. The dashboard, direct backend health check and proxied `/api/workspace` each returned HTTP 200 after the restart. Recheck those endpoints when resuming.
+- Preserve the user's separate `report.md` edits and the untracked `report2.md` draft. The replay highlight remains ready for review before commit.
+
+### Verification and recorded AAPL audit
+
+- The frontend build and full `python -m scripts.smoke_test --workstation` run passed. The first highlight check encountered a Vite proxy timeout during replay automation. A rerun passed, and the latest complete run also passed. The smoke tests use disposable data and controlled AI replies.
+- The scratch audit used recorded AAPL data from December 3, 2026, 14:30–16:30 UTC (9:30–11:30 a.m. Eastern). It sampled the first receipt of each minute and the final receipt, which gave 121 checkpoints, 119 completed candles and 42 SMA 2/3 crossover timestamps. It bought one share on an up crossover while flat and closed on a down crossover while holding, using the next recorded observation for fills.
+- All 40 orders filled. Starting cash was $1,000. Ending equity was $1,000.3116, with zero shares, $0.3116 realized P&L, $0 unrealized P&L and +0.0312% return. This was a separate audit using the existing replay and ledger code. The app has no saved backtest results screen. The two initial audit attempts failed on a stale cursor in the harness and a fixed column-count assumption. The final audit passed using named columns and one action per checkpoint.
+- The two-hour period contains 8,133 observations. Replay advances one receipt at a time with a 350 ms delay, so normal playback takes about 47 minutes before computation, rendering or AI latency. For the short demo, show a brief replay segment and the completed audit results separately.
+
+### Assignment 4.2 and presentation
+
+- `report2.md` is a partial Part 4.2 draft in the style of `report.md`. It preserves unfinished goals and has placeholders for reproducible backtest evidence, the final submitted commit and a 30–60 second accessible video. Canvas expects the finished report under the name `report.md` only. The Canvas overview and linked Drive recording were inaccessible to the web reader. The audit used the pasted criteria and the local report's linked commit `004bc23`, whose [push check](https://github.com/soumetsu/bullward/actions/runs/43912310013) passed.
+- The remaining minimum work is a repeatable historical SMA crossover command or results view, with trades, account performance and limitations, and an independent SMA/crossover reference check. Keep the existing full-series versus replay-prefix and unfinished-candle checks. The scratch result above is evidence from one session under simulated assumptions.
+- The image-only two-candle exercise and educational flowchart are available at `e49d1d2` on `class-exercises-included`. Its green, red and mixed tests passed with controlled replies. Current `main` uses completed-candle analyst/reviewer analysis. A live OpenAI vision and microphone demo remains unverified.
+
+### Market data
+
+Yahoo Finance supplies the AAPL price and cumulative-volume observations. Bullward records them in SQLite, builds OHLCV and calculates indicators. Lightweight Charts renders the result. Webull OpenAPI could supply live data and historical bars through an adapter if the account has the required OpenAPI entitlement. Access remains unverified. Preserve existing Yahoo receipts for exact replay when changing providers.
+
+## Replay highlight implementation handoff
+
+## Presentation audit handoff
+
+Retested the local workstation on `main` at `b43e09c` and restarted FastAPI on 8001 and Vite on 5175. Direct health, dashboard, and proxied workspace all returned HTTP 200. GitHub's push SmokeTest passed at this commit. The classroom exercise remains on `class-exercises-included` at `e49d1d2`. The presentation audit found no dedicated backtesting result and no verified live OpenAI vision or voice demo. See `docs/verification.md` for the evidence.
+
+## Previous handoff
 
 The reviewed clean-checkout SmokeTest fix is committed locally on `main` at `059d4dc`. GitHub `main` remains at `85d9fc9`. The separate report edits are still local.
 

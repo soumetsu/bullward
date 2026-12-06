@@ -317,7 +317,15 @@ onBeforeUnmount(() => {
     <template v-else-if="rows.length">
       <div class="analysis-grid">
         <section v-if="!popout || popout === 'chart'" class="panel chart-panel" aria-label="Price chart">
-          <div class="panel-heading"><p v-if="!latest.ended">Latest candle forming</p><div class="chart-actions"><span class="interval">{{ intervals[interval] }} · UTC</span><button class="quiet" aria-label="Pop out chart" title="Pop out chart" @click="openPanel('chart')">↗</button><button class="quiet" @click="chart?.resetView()">Reset view</button></div></div>
+          <div class="panel-heading">
+            <p v-if="replay && replayContext?.end" class="replay-range">
+              Replay of <time :datetime="replayContext.start">{{ utcDate(replayContext.start) }}</time>
+              – <time :datetime="replayContext.end">{{ utcDate(replayContext.end) }}</time> UTC
+              <span v-if="!latest.ended"> · Latest candle forming</span>
+            </p>
+            <p v-else-if="!latest.ended">Latest candle forming</p>
+            <div class="chart-actions"><span class="interval">{{ intervals[interval] }} · UTC</span><button class="quiet" aria-label="Pop out chart" title="Pop out chart" @click="openPanel('chart')">↗</button><button class="quiet" @click="chart?.resetView()">Reset view</button></div>
+          </div>
           <ChartTimeControls position="above" :presets="ranges" :range="range" :intervals="intervals"
                              :interval="interval" :interval-locked="intervalLocked"
                              @range="changeRange" @interval="changeInterval">
@@ -403,6 +411,14 @@ onBeforeUnmount(() => {
 <style>
 .chart-panel .panel-heading { justify-content: flex-end; padding-block: 10px; }
 .chart-panel .panel-heading p { margin: 0 auto 0 0; }
+.chart-panel .panel-heading .replay-range {
+  padding: 6px 9px;
+  border: 1px solid #e1cb91;
+  border-radius: 6px;
+  background: #fff5d8;
+  color: #614519;
+  font-weight: 700;
+}
 .chart-indicators { position: relative; }
 .chart-indicators[open] { flex: 1 1 auto; }
 .chart-indicators summary { cursor: pointer; font-weight: 600; padding: 6px; }

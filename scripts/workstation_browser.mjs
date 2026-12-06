@@ -108,6 +108,10 @@ async function checkIndicatorGuidance() {
   await send('Page.navigate', { url: base + '/?source=replay' })
   await button('Start replay')
   await text('.replay-progress dd', 'T14:30:05')
+  await wait('highlighted replay dates at the chart', () => {
+    const label = document.querySelector('.chart-panel .replay-range')
+    return label?.getClientRects().length && /Replay of Nov 9, 2026\s+– Nov 9, 2026 UTC/.test(label.textContent)
+  })
   for (const time of ['14:31:05', '14:32:05', '14:33:05']) await step(time)
   await wait('sample chart', () => !!document.querySelector('.chart-panel canvas'))
   await field('#candle-time', '2026-11-09T14:32:00Z')
