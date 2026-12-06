@@ -149,7 +149,7 @@ def main():
     args.add_argument('--browser-result-file', type=Path, help='Agent mode: wait for a fresh PASS/FAIL file written after browser observation.')
     args.add_argument('--browser-timeout', type=int, default=600, help='Seconds to wait for an agent browser result.')
     mode = args.add_mutually_exclusive_group()
-    mode.add_argument('--live', action='store_true', help='Verify the Yahoo dashboard with a disposable database.')
+    mode.add_argument('--live', action='store_true', help='Verify the Webull dashboard with a disposable database.')
     mode.add_argument('--fixture', action='store_true', help='Exercise the live dashboard with labeled constructed input.')
     mode.add_argument('--replay', action='store_true', help='Verify two offline replays against a separate constructed store.')
     mode.add_argument('--prompt9', action='store_true', help='Verify indicators and paper execution with constructed replay data.')
@@ -157,8 +157,10 @@ def main():
     mode.add_argument('--chart-live', action='store_true', help='Submit a constructed chart to the configured live provider.')
     mode.add_argument('--automation', action='store_true', help='Check paper automation with disposable replay and fixed replies.')
     mode.add_argument('--voice', action='store_true', help='Check decision voice using a local WebRTC peer and synthetic audio.')
+    mode.add_argument('--voice-auto', action='store_true', help='Automate the controlled chat and WebRTC browser checks.')
     mode.add_argument('--workstation', action='store_true', help='Run the offline indicator, chart and automation browser checks.')
     options = args.parse_args()
+    options.voice = options.voice or options.voice_auto
     chart = options.chart or options.chart_live
     if options.browser_timeout <= 0:
         args.error('--browser-timeout must be positive.')
@@ -247,7 +249,10 @@ def main():
                 elif options.replay or options.prompt9 or chart or options.automation:
                     browser_url += '/?source=replay'
                 print(f'BROWSER URL: {browser_url}', flush=True)
-                if not options.no_open:
+                if options.voice_auto:
+                    from scripts.workstation_runner import run_browser
+                    run_browser(node, browser_url + '&vetoed=' + decisions['vetoed'], Path(temp), log)
+                elif not options.no_open:
                     webbrowser.open(browser_url)
                 if options.voice:
                     print('Expect buy, accept, one filled share at $7 and $993 cash. Start voice and verify '
@@ -292,11 +297,13 @@ def main():
                               'third candle at 14:32 with close 101 and volume 10. Switch to 5m and Daily; '
                               'both have one candle starting at 14:30 with O100 H104 L100 C101 and unknown volume.', flush=True)
                     else:
-                        print('Compare a live Yahoo observation in SQLite with the UTC timestamp and candle values '
+                        print('Compare a Webull snapshot in SQLite with the UTC timestamp and candle values '
                               'on screen. Verify a timeframe switch. If no regular-session price arrives, report pending.', flush=True)
                 else:
                     print('Browser check: confirm the workstation loads and handles an empty recording without synthetic candles.', flush=True)
-                if options.browser_result_file or options.prompt9:
+                if options.voice_auto:
+                    answer = 'PASS'
+                elif options.browser_result_file or options.prompt9:
                     result_file = options.browser_result_file or Path(temp) / 'browser-result.txt'
                     if options.prompt9:
                         print('Write PASS to the result file after checking the restored account, or FAIL on discrepancy.', flush=True)

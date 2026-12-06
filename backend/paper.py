@@ -86,8 +86,8 @@ def is_live_book(connection, book):
 def _observation(connection, row_id, symbol):
     return connection.execute(
         """SELECT id, source_time_ms, received_at_utc, source_message_json ->> '$.price' AS price
-           FROM observations WHERE id = ? AND ticker = ? AND source = ?""",
-        (row_id, symbol, SOURCE),
+           FROM observations WHERE id = ? AND ticker = ?""",
+        (row_id, symbol),
     ).fetchone()
 
 
@@ -213,6 +213,32 @@ def _linked_job(connection, order_id):
     return None
 
 
+def trade_balances(account, side, quantity, price, *, close=False):
+    """Apply the same exact, average-cost accounting to a ledger fill or isolated backtest."""
+    cash = Decimal(account["cash"])
+    basis = Decimal(account["cost_basis"])
+    realized = Decimal(account["realized"])
+    shares = account["shares"]
+    value = quantity * price
+    if side == "buy":
+        if cash < value:
+            raise ValueError("Insufficient cash at the observed price.")
+        cash -= value
+        shares += quantity
+        basis += value
+    elif side == "sell":
+        if shares < quantity or (close and shares != quantity):
+            raise ValueError("The position changed before the order could fill.")
+        disposed_cost = basis if shares == quantity else basis * quantity / shares
+        cash += value
+        realized += value - disposed_cost
+        shares -= quantity
+        basis -= disposed_cost
+    else:
+        raise ValueError("Unknown trade side.")
+    return {"cash": str(cash), "shares": shares, "cost_basis": str(basis), "realized": str(realized)}
+
+
 def _fill(connection, account, order, observation, price):
     job = _linked_job(connection, order["id"])
     if job:
@@ -232,32 +258,11 @@ def _fill(connection, account, order, observation, price):
         if reason:
             _reject_fill(connection, order["id"], job, reason)
             return
-    quantity = order["quantity"]
-    cash = Decimal(account["cash"])
-    basis = Decimal(account["cost_basis"])
-    realized = Decimal(account["realized"])
-    shares = account["shares"]
-    value = quantity * price
-    reason = None
-    if order["side"] == "buy":
-        if cash < value:
-            reason = "Insufficient cash at the observed price."
-        else:
-            cash -= value
-            shares += quantity
-            basis += value
-    elif shares < quantity or (order["action"] == "close" and shares != quantity):
-        reason = "The position changed before the order could fill."
-    else:
-        disposed_cost = basis if shares == quantity else basis * quantity / shares
-        cash += value
-        realized += value - disposed_cost
-        shares -= quantity
-        basis -= disposed_cost
-
     order_id = order["id"]
-    if reason:
-        _reject_fill(connection, order_id, job, reason)
+    try:
+        balances = trade_balances(account, order["side"], order["quantity"], price, close=order["action"] == "close")
+    except ValueError as error:
+        _reject_fill(connection, order_id, job, str(error))
         return
     executed_at = observation["received_at_utc"] if account["cursor_id"] is not None else stamp(datetime.now(UTC))
     connection.execute(
@@ -266,7 +271,7 @@ def _fill(connection, account, order, observation, price):
     connection.execute("UPDATE paper_orders SET status = 'filled' WHERE id = ?", (order_id,))
     connection.execute(
         "UPDATE paper_accounts SET cash = ?, shares = ?, cost_basis = ?, realized = ? WHERE id = ?",
-        (str(cash), shares, str(basis), str(realized), account["id"]),
+        (balances["cash"], balances["shares"], balances["cost_basis"], balances["realized"], account["id"]),
     )
     price_time = stamp(datetime.fromtimestamp(observation["source_time_ms"] / 1000, UTC))
     _pnl(connection, _account(connection, account["id"]), "Fill", order_id,
@@ -283,7 +288,21 @@ def _reject_fill(connection, order_id, job, reason):
         )
 
 
-def advance_replay_account(db_path, book, symbol, previous_id, observation_id, candles):
+def replay_account_cursor(db_path, book, symbol):
+    """Recover a committed step after navigation and protect next-receipt fills."""
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        if not _has_accounts(connection):
+            return None, False
+        row = connection.execute(
+            """SELECT cursor_id, EXISTS (
+                   SELECT 1 FROM paper_orders WHERE account_id = a.id AND status = 'pending'
+               ) FROM paper_accounts a WHERE id = ? AND symbol = ? AND cursor_id IS NOT NULL""",
+            (book, symbol),
+        ).fetchone()
+        return row or (None, False)
+
+
+def advance_replay_account(db_path, book, symbol, previous_id, observation_id, candles, *, skipping=False):
     with transaction(db_path) as connection:
         if not _has_accounts(connection):
             raise ValueError("Place a paper order before advancing this account.")
@@ -297,12 +316,18 @@ def advance_replay_account(db_path, book, symbol, previous_id, observation_id, c
         observation = _observation(connection, observation_id, symbol)
         if observation is None:
             raise ValueError("Replay observation is no longer available.")
+        previous = connection.execute("SELECT source, received_at_utc FROM observations WHERE id = ?", (previous_id,)).fetchone()
+        current = connection.execute("SELECT source, received_at_utc FROM observations WHERE id = ?", (observation_id,)).fetchone()
+        if previous[0] != current[0] or (current[1], observation_id) <= (previous[1], previous_id):
+            raise ValueError("Replay must move forward in the same recording.")
         _mark_candles(connection, account, candles)
         price = _price(observation["price"])
         if price is not None:
             orders = connection.execute(
                 "SELECT * FROM paper_orders WHERE account_id = ? AND status = 'pending' ORDER BY id", (book,)
             ).fetchall()
+            if skipping and orders:
+                raise ValueError("A new order needs the next receipt. Resume replay to process it.")
             for order in orders:
                 _fill(connection, _account(connection, book), order, observation, price)
         connection.execute("UPDATE paper_accounts SET cursor_id = ? WHERE id = ?", (observation_id, book))
@@ -315,12 +340,17 @@ def _live_fills(connection, book):
     matches = []
     for order in orders:
         rows = connection.execute(
-            """SELECT id, source_time_ms, received_at_utc, source_message_json ->> '$.price' AS price
+            """SELECT id, source_time_ms, received_at_utc, source_message_json ->> '$.price' AS price,
+                      source_message_json ->> '$.kind' AS kind
                FROM observations WHERE source = ? AND ticker = ? AND id > ? AND received_at_utc > ?
                ORDER BY received_at_utc, id""",
             (SOURCE, order["symbol"], order["after_id"], order["submitted_at"]),
         )
         for row in rows:
+            # The first snapshot after startup can still describe a much older trade.
+            if (row["kind"] == "stock_snapshot" and
+                    datetime.fromtimestamp(row["source_time_ms"] / 1000, UTC) < datetime.fromisoformat(order["submitted_at"])):
+                continue
             if (price := _price(row["price"])) is not None:
                 matches.append((row["received_at_utc"], row["id"], order["id"], order, row, price))
                 break

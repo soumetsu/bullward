@@ -4,6 +4,18 @@ Updated: 2026-12-06
 
 ## Current handoff
 
+**Stopping point, December 6.** The student reviewed Prompt 24 for commit and publication on the feature branch only. The clean source export passed the build, regression checks and both browser suites using installed packages. The running dashboard at http://127.0.0.1:5175/ returned the archived replay and reproduced the two-hour backtest. Use `git status -sb`, `git log -1` and the remote branch to verify the published revision on resume. Main remains the pre-migration baseline. Check hosted Actions separately. No merge, live AI demonstration or recording was requested for this stopping point.
+
+Bullward lives at `C:\Users\henry\Desktop\IST 402\Project 4 Invest`. Prompt 24 is on `yahoo-to-webull`, based on the reviewed eight-file push to main at `a036d25`. See [Prompt 24](../prompts/24-webull-replay-backtesting.md), [verification](../docs/verification.md) and [demo steps](../docs/demo.md). Historical sections below describe earlier versions.
+
+The backend now reads Webull stock snapshots, keeps Yahoo receipts isolated for replay and backtesting, and supports local phone verification. The verified key returned 403 MARKET_DATA_NOT_SUBSCRIBED. Next, check US stock snapshot access for this OpenAPI app and rerun `python -m backend.webull AAPL`. Keep secrets local. No software or dependency files changed during setup. The old yfinance manifest entry remains by request.
+
+The replay API, ledger, Vue navigation and indicator editor support inclusive date playback, receipt stepping, restoration and compact settings. The new backtest API, CLI and page share SMA and fill math. Decision chat uses a saved summary alongside vision and voice. All trading remains simulated. The student requested readiness only, with no live demo or recording. OpenAI model listing succeeded. Real generation and devices remain untested.
+
+On resume verify Git status, FastAPI on 8001, Vite on 5175 and the archived AAPL recording. Rerun `python -m scripts.check_webull`, `python -m scripts.check_backtest --recorded` on this machine, `npm --prefix frontend run build`, `python -m scripts.smoke_test --workstation` and `python -m scripts.smoke_test --voice-auto`. These checks passed during development after the corrections in the verification log. A fresh checkout has no private recording, so omit `--recorded` there.
+
+## Before Prompt 24
+
 Bullward is the local market workstation at `C:\Users\henry\Desktop\IST 402\Project 4 Invest`. The checkout is on `main` at `b43e09c`, matching the local `origin/main` ref. That commit published profiles and independent paper portfolios. It includes the earlier clean-checkout SmokeTest fix `059d4dc`. GitHub Actions run [46927855614](https://github.com/soumetsu/bullward/actions/runs/46927855614) passed on `b43e09c`.
 
 ### Working tree and services

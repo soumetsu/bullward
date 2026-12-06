@@ -69,6 +69,19 @@ def main():
         assert first[4]["observation"]["received_at"] == first[5]["observation"]["received_at"]
         assert first[4]["observation"]["source_time_ms"] < first[3]["observation"]["source_time_ms"]
         assert frames(database) == first
+        fast = []
+        cursor = None
+        while True:
+            item = replay_step(database, "AAPL", at("14:30:56"), at("14:32:11"),
+                               "1m", cursor, 6, step="minute")
+            cursor = item["observation"]["id"]
+            fast.append(cursor)
+            assert item == first[cursor - 1]
+            assert replay_step(database, "AAPL", at("14:30:56"), at("14:32:11"),
+                               "1m", cursor, 6, step="current") == item
+            if item["done"]:
+                break
+        assert fast == [1, 2, 4, 6]
         assert read_rows(database) == stored
         assert recorded_symbols(database)[0]["symbol"] == "AAPL"
         empty = replay_step(database, "AAPL", at("15:00:00"), at("15:01:00"), "1m", None, None)

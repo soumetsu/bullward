@@ -79,8 +79,22 @@ def serve(port):
             raise HTTPError(request.full_url, 503, "Fixture rejected the connection", {}, None)
         return provider_answer(answer)
 
+    def chat_transport(request, timeout):
+        assert request.full_url == "https://api.openai.com/v1/responses"
+        body = json.loads(request.data)
+        assert body["store"] is False and "tools" not in body
+        assert '"cash_after_fill": "993"' in body["instructions"]
+        if body["input"][-1]["content"] == "Fail":
+            raise TimeoutError
+        if body["input"][-1]["content"] == "Malformed":
+            return BytesIO(b'{"status":"completed","output":[]}')
+        assert len(body["input"]) in (1, 3)
+        return BytesIO(b'{"status":"completed","output":[{"type":"message","role":"assistant",'
+                       b'"content":[{"type":"output_text","text":"Controlled reply: cash after fill was $993."}]}]}')
+
     with (
         patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-only"}),
+        patch("backend.chat.urlopen", chat_transport),
         patch("backend.voice.urlopen", transport),
     ):
         uvicorn.run(main.app, host="127.0.0.1", port=port)

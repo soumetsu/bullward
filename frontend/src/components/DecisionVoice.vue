@@ -2,6 +2,7 @@
 import { onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { postJson, requestJson } from '../api'
 import { waitForIce } from '../voiceConnection'
+import DecisionChat from './DecisionChat.vue'
 
 const id = ref(new URLSearchParams(location.search).get('decision') ?? '')
 const summary = shallowRef(null)
@@ -181,7 +182,8 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="panel tool-panel" aria-labelledby="voice-heading">
-    <h1 id="voice-heading"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Decision voice</h1>
+    <h1 id="voice-heading"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Decision chat &amp; voice</h1>
+    <p v-if="!summary">Open a discussion from chart analysis or paper automation, or load a saved decision below.</p>
     <form class="tool-form" @submit.prevent="loadDecision">
       <label>Saved decision ID <input v-model="id" class="decision-id-input" :disabled="phase !== 'idle'" required></label>
       <button :disabled="phase !== 'idle' || loading">Load decision</button>
@@ -203,6 +205,9 @@ onBeforeUnmount(() => {
           Cash after fill ${{ summary.paper_outcome.cash_after_fill }}. Shares after fill {{ summary.paper_outcome.shares_after_fill }}.
         </template>
       </p>
+      <p>{{ summary.explanation }}</p>
+      <DecisionChat :key="summary.decision_id" :id="summary.decision_id" />
+      <h2>Discuss by voice</h2>
       <p class="muted">Start voice shares the selected read-only summary and microphone audio with OpenAI for this conversation.</p>
       <div class="automation-controls">
         <button :disabled="phase !== 'idle'" @click="start"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Start voice</button>

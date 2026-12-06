@@ -9,6 +9,8 @@ import PaperAutomation from './components/PaperAutomation.vue'
 import PaperPortfolios from './components/PaperPortfolios.vue'
 import ProfileSettings from './components/ProfileSettings.vue'
 import ReplayControls from './components/ReplayControls.vue'
+import Backtest from './components/Backtest.vue'
+import { savedReplay } from './replaySession'
 import { requestJson } from './api'
 import { indicatorColor, utcDate, utcTime } from './chartData'
 import { portfolioLabel } from './portfolioFormatting'
@@ -17,6 +19,7 @@ import './style.css'
 const popout = new URLSearchParams(location.search).get('panel')
 function openPanel(panel) {
   const url = new URL(location.href)
+  url.searchParams.set('source', replay ? 'replay' : 'live')
   url.searchParams.set('panel', panel)
   sessionStorage.setItem('invest-popout', JSON.stringify({ rows: rows.value, context: replayContext.value, indicators: indicators.value, selected: selectedTime.value, interval: interval.value, range: range.value }))
   window.open(url.href, '_blank', 'popup=yes,width=1100,height=760,resizable=yes,scrollbars=yes')
@@ -42,7 +45,20 @@ const automationActive = ref(false)
 const automationBusy = ref(false)
 const smaWindows = ref({ short: 2, long: 3 })
 const mode = new URLSearchParams(location.search).get('source')
-const replay = mode === 'replay'
+const restored = savedReplay()
+const replay = mode === 'replay' || (!mode && Boolean(restored))
+const backtest = mode === 'backtest'
+const chartTab = ref(!mode)
+function syncTab() {
+  chartTab.value = !new URLSearchParams(location.search).has('source')
+}
+function switchReplayTab(event) {
+  if (!replay || popout || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+  event.preventDefault()
+  history.pushState(null, '', event.currentTarget.href)
+  syncTab()
+  document.querySelector(chartTab.value ? '.chart-panel' : '.replay-controls')?.scrollIntoView({ block: 'nearest' })
+}
 const paper = mode === 'paper'
 const profilePage = mode === 'profile'
 const voice = mode === 'voice'
@@ -57,7 +73,7 @@ const portfolio = computed(() => portfolios.value.find(item => item.id === portf
 const portfolioLocked = computed(() => automationActive.value || automationBusy.value || decisionBusy.value)
 let workspaceRead, workspacePolling
 const intervals = { '1m': '1 minute', '5m': '5 minutes', '15m': '15 minutes', '1h': '1 hour', '1d': 'Daily' }
-const interval = ref('1m')
+const interval = ref(replay && restored?.selection?.interval in intervals ? restored.selection.interval : '1m')
 const ranges = {
   '1H': { label: 'Last hour', seconds: 3600, interval: '1m' },
   '1D': { label: 'Last day', seconds: 86400, interval: '5m' },
@@ -68,7 +84,7 @@ const ranges = {
 const range = ref('1H')
 const intervalLocked = computed(() => (replay && Boolean(popout)) ||
   replayBusy.value || automationActive.value || automationBusy.value)
-const source = ref('Yahoo Finance')
+const source = ref('Webull')
 const sourceTime = ref(null)
 const now = ref(Date.now())
 const feedStatus = ref('connecting')
@@ -79,9 +95,18 @@ const chartIndicators = computed(() => ({
   ...indicators.value, series: indicators.value.series.filter(item => !hiddenIndicators.value[item.type]),
 }))
 const feedLabels = {
-  connecting: 'Connecting to Yahoo Finance',
+  connecting: 'Connecting to Webull',
   waiting: 'Waiting for a price',
-  live: 'Receiving updates',
+  live: 'Polling Webull snapshots',
+  unconfigured: 'Set Webull credentials in the backend',
+  unauthorized: 'Webull authentication failed. Check credentials and token.',
+  token: 'Verify the Webull OpenAPI token in the Webull app.',
+  forbidden: 'Check Webull OpenAPI market data permissions',
+  subscription: 'Webull reports no US stock snapshot subscription for this OpenAPI key',
+  limited: 'Webull rate limit reached · retrying',
+  empty: 'No Webull snapshot available',
+  invalid: 'Webull snapshot unavailable or invalid',
+  unavailable: 'Webull unavailable · retrying',
   disconnected: 'Upstream disconnected · retrying',
   disabled: 'Feed disabled',
 }
@@ -228,8 +253,9 @@ function askAboutChart() {
 }
 
 onMounted(() => {
+  window.addEventListener('popstate', syncTab)
   refreshWorkspace()
-  if (!replay && !profilePage && !voice && !popout) {
+  if (!replay && !profilePage && !voice && !backtest && !popout) {
     workspacePolling = setInterval(() => {
       if (!document.hidden && !workspaceRead) refreshWorkspace()
     }, 5000)
@@ -247,7 +273,7 @@ onMounted(() => {
       return
     }
   }
-  if (replay || paper || voice || profilePage) {
+  if (replay || paper || voice || profilePage || backtest) {
     loading.value = false
     return
   }
@@ -255,6 +281,7 @@ onMounted(() => {
   clock = setInterval(() => { now.value = Date.now() }, 1000)
 })
 onBeforeUnmount(() => {
+  window.removeEventListener('popstate', syncTab)
   clearTimeout(retry)
   clearInterval(clock)
   clearInterval(workspacePolling)
@@ -269,10 +296,12 @@ onBeforeUnmount(() => {
   <header class="app-header">
     <a class="brand" href="/" aria-label="Project 4 Invest home"><span class="brand-mark">I↗</span> Project 4 <strong>Invest</strong></a>
     <nav aria-label="Workspace">
-      <a href="/">Live chart</a>
-      <a href="/?source=replay" :aria-current="replay ? 'page' : undefined">Replay</a>
+      <a href="/" @click="switchReplayTab" :aria-current="chartTab ? 'page' : undefined">Chart</a>
+      <a href="/?source=live" :aria-current="mode === 'live' ? 'page' : undefined">Live chart</a>
+      <a href="/?source=replay" @click="switchReplayTab" :aria-current="replay && !chartTab ? 'page' : undefined">Replay</a>
+      <a href="/?source=backtest" :aria-current="backtest ? 'page' : undefined">Backtest</a>
       <a href="/?source=paper" :aria-current="paper ? 'page' : undefined">Paper portfolios</a>
-      <a href="/?source=voice" :aria-current="voice ? 'page' : undefined">Decision voice</a>
+      <a href="/?source=voice" :aria-current="voice ? 'page' : undefined">Chat &amp; voice</a>
       <a class="profile-button" href="/?source=profile" aria-label="Profile"
          :aria-current="profilePage ? 'page' : undefined">
         <span class="profile-avatar" aria-hidden="true">{{ profile?.avatar || '👤' }}</span>
@@ -281,6 +310,7 @@ onBeforeUnmount(() => {
     </nav>
   </header>
   <main v-if="voice"><DecisionVoice /></main>
+  <main v-else-if="backtest"><Backtest /></main>
   <main v-else-if="profilePage || paper">
     <ProfileSettings v-if="profilePage && profile" :profile="profile" :profiles="workspace.profiles"
                      @select="selectProfile" @changed="refreshWorkspace({ profile: $event })" />
@@ -313,7 +343,7 @@ onBeforeUnmount(() => {
                     @context="replayContext = $event" @ready="replayReady = $event" @busy="replayBusy = $event" />
     <section v-if="loading" class="notice" role="status">Loading candles…</section>
     <section v-else-if="error" class="notice error" role="alert"><h2>Unable to load history</h2><p>{{ error }}</p><button @click="loadHistory">Retry</button></section>
-    <section v-else-if="!rows.length && !replay" class="notice" role="status"><h2>No candles available</h2><p>No regular-session candles have been recorded for this instrument.</p><button @click="loadHistory">Reload history</button></section>
+    <section v-else-if="!rows.length && !replay" class="notice" role="status"><h2>No candles available</h2><p>{{ feedLabels[feedStatus] }}. Open Replay for saved recordings.</p><button @click="loadHistory">Reload history</button></section>
     <template v-else-if="rows.length">
       <div class="analysis-grid">
         <section v-if="!popout || popout === 'chart'" class="panel chart-panel" aria-label="Price chart">
@@ -389,6 +419,7 @@ onBeforeUnmount(() => {
         <div v-if="candlesExpanded" id="candle-data" class="table-scroll"><table><thead><tr><th scope="col">Start (UTC)</th><th scope="col">Open</th><th scope="col">High</th><th scope="col">Low</th><th scope="col">Close</th><th scope="col">Volume (shares)</th></tr></thead><tbody><tr v-for="row in rows" :key="row.timestamp" :class="{ selected: selectedTime === row.timestamp }"><th scope="row"><button class="time-button" :aria-pressed="selectedTime === row.timestamp" @click="selectCandle(row.timestamp)">{{ utcDate(row.timestamp) }} · {{ utcTime(row.timestamp) }}</button></th><td>{{ price(row.open) }}</td><td>{{ price(row.high) }}</td><td>{{ price(row.low) }}</td><td>{{ price(row.close) }}</td><td>{{ count(row.volume) }}</td></tr></tbody></table></div>
       </section>
     </template>
+    <div v-if="replay && !popout" id="replay-ledger"></div>
     <PaperAutomation v-if="!popout && (replay || portfolio)" :key="replay ? 'replay' : portfolio.id"
                      :rows="rows" :symbol="replayContext?.symbol ?? symbol" :interval="interval"
                      :book="portfolio?.id" :portfolio-name="portfolio?.name"

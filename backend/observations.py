@@ -1,4 +1,4 @@
-"""SQLite storage for decoded Yahoo Finance observations."""
+"""SQLite storage for normalized market observations."""
 
 import argparse
 from contextlib import closing
@@ -8,7 +8,8 @@ from pathlib import Path
 import sqlite3
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "data" / "market-observations.sqlite3"
-SOURCE = "yahoo_finance"
+SOURCE = "webull"
+SOURCE_LABELS = {SOURCE: "Webull", "yahoo_finance": "Yahoo Finance (archive)"}
 
 
 def initialize_database(db_path: Path) -> None:
@@ -28,6 +29,8 @@ def initialize_database(db_path: Path) -> None:
             );
             CREATE UNIQUE INDEX IF NOT EXISTS observations_exact_message
                 ON observations(source, coalesce(source_event_id, ''), source_message_json);
+            CREATE INDEX IF NOT EXISTS observations_receipt_order
+                ON observations(source, ticker, received_at_utc, id);
             CREATE INDEX IF NOT EXISTS observations_source_order
                 ON observations(ticker, source_time_ms, id);
             CREATE INDEX IF NOT EXISTS observations_event
@@ -42,12 +45,15 @@ def record_observation(
     received_at: datetime,
     *,
     source_event_id: str | None = None,
+    source: str = SOURCE,
 ) -> int | None:
     """Insert a decoded message, returning its row ID or None for an exact repeat.
 
     Only supply source_event_id if the feed establishes the identity of a
-    revisable event. Yahoo price frames used here have no such identifier.
+    revisable event.
     """
+    if source not in SOURCE_LABELS:
+        raise ValueError("Unknown observation source.")
     if received_at.utcoffset() is None:
         raise ValueError("received_at must include a timezone")
     if source_event_id == "":
@@ -65,7 +71,7 @@ def record_observation(
         duplicate = connection.execute(
             """SELECT id FROM observations
                WHERE source = ? AND coalesce(source_event_id, '') = ? AND source_message_json = ?""",
-            (SOURCE, source_event_id or "", source_json),
+            (source, source_event_id or "", source_json),
         ).fetchone()
         if duplicate is not None:
             return None
@@ -75,7 +81,7 @@ def record_observation(
             previous = connection.execute(
                 """SELECT id FROM observations WHERE source = ? AND ticker = ? AND source_event_id = ?
                    ORDER BY id DESC LIMIT 1""",
-                (SOURCE, ticker, source_event_id),
+                (source, ticker, source_event_id),
             ).fetchone()
             if previous is not None:
                 revision_of_id = previous[0]
@@ -84,7 +90,7 @@ def record_observation(
             """INSERT INTO observations
                    (source, ticker, source_time_ms, received_at_utc, source_message_json, source_event_id, revision_of_id)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (SOURCE, ticker, source_time_ms, received_at_utc, source_json, source_event_id, revision_of_id),
+            (source, ticker, source_time_ms, received_at_utc, source_json, source_event_id, revision_of_id),
         )
         return inserted.lastrowid
 

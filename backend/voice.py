@@ -2,7 +2,7 @@
 
 from contextlib import closing
 import json
-import os
+from .settings import setting
 import sqlite3
 from typing import Annotated
 from urllib.error import HTTPError, URLError
@@ -103,7 +103,7 @@ def _is_audio_sdp(sdp):
 def exchange_voice_offer(summary, sdp):
     if not _is_audio_sdp(sdp):
         raise VoiceConnectionError(422, "The WebRTC offer has no microphone audio section.")
-    key = os.environ.get("OPENAI_API_KEY", "").strip()
+    key = setting("OPENAI_API_KEY", "OPEN_API_KEY")
     if not key:
         raise VoiceConnectionError(503, "Voice is unavailable. Set OPENAI_API_KEY in the backend environment.")
     payload = {

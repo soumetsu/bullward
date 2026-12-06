@@ -1,20 +1,18 @@
-"""Keep one upstream connection for the dashboard's AAPL feed."""
+"""Poll read-only Webull stock snapshots and record changes for the dashboard."""
 
 import asyncio
-from contextlib import AsyncExitStack
+from datetime import UTC, datetime
 import logging
 
 from .observations import record_observation
-from .yahoo_stream import receive_quote
+from .webull import WebullError, snapshot
 
 SYMBOL = "AAPL"
 logger = logging.getLogger(__name__)
 
 
-def yahoo_client():
-    from yfinance import AsyncWebSocket
-
-    return AsyncWebSocket(verbose=False)
+async def fetch_snapshot(symbol):
+    return await asyncio.to_thread(snapshot, symbol)
 
 
 class LiveFeed:
@@ -22,21 +20,20 @@ class LiveFeed:
         self.db_path = db_path
         self.status = "disabled"
 
-    async def run(self, client_factory=yahoo_client):
+    async def run(self, fetch=fetch_snapshot, delay=5):
+        self.status = "connecting"
         while True:
-            self.status = "connecting"
             try:
-                async with AsyncExitStack() as stack:
-                    async with asyncio.timeout(15):
-                        client = await stack.enter_async_context(client_factory())
-                        await client.subscribe(SYMBOL)
-                    self.status = "waiting"
-                    while True:
-                        async with asyncio.timeout(45):
-                            message, received_at, _ = await receive_quote(client, SYMBOL)
-                        await asyncio.to_thread(record_observation, self.db_path, message, received_at)
-                        self.status = "live"
+                message = await fetch(SYMBOL)
+                await asyncio.to_thread(record_observation, self.db_path, message, datetime.now(UTC))
+                self.status = "live"
+                await asyncio.sleep(delay)
+            except WebullError as error:
+                if self.status != error.status:
+                    logger.warning("%s", error)
+                self.status = error.status
+                await asyncio.sleep(900 if self.status in ("subscription", "forbidden") else 60)
             except Exception as error:
                 self.status = "disconnected"
-                logger.warning("Yahoo Finance feed disconnected (%s).", type(error).__name__)
-                await asyncio.sleep(10)
+                logger.warning("Could not record Webull snapshot (%s).", type(error).__name__)
+                await asyncio.sleep(15)

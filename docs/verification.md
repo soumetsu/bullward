@@ -1,5 +1,37 @@
 # Verification log
 
+## Prompt 24 · December 6, 2026
+
+### Final local verification
+
+The student reviewed the branch for publication. A clean `git checkout-index -a --prefix=...` export excluded local credentials and market data. Reusing installed Python 3.14.8 and copying existing frontend packages, the Vite build, three Node chart tests, Webull, replay, backtest, indicators, Prompt 9, portfolios, decisions, automation and voice checks all passed. Both automated browser modes passed there, including Chart navigation and restoration, ledger comparisons, chat and synthetic audio failure cleanup. This tests clean source with existing packages. Fresh dependency installation was outside the approved scope. `python -m pip check` and `git diff --cached --check` passed. The staged patch contained none of the configured secret values.
+
+The running Vite proxy returned archived December 3 replay receipt 197929 and reproduced the two-hour $999.8276 result with 42 fills. Webull status remained `subscription`. Check GitHub Actions separately for hosted results.
+
+### Original push and environment
+
+Read AGENTS, handoffs, preferences, design, inventory, README and earlier evidence. The eight reviewed pending files were committed and pushed on main as `a036d25`, then `yahoo-to-webull` was created and pushed. Remote hashes matched. Git initially lacked author configuration. Retried using the repository's existing GitHub no-reply author for this command only. The original report had two trailing spaces flagged by Git and was published as reviewed. Student report drafts are unchanged by the feature work.
+
+Windows 10.0.26300, active Python 3.14, Node 24.21.0. The initial project-local interpreter probe found no virtual environment. Reused the installed interpreter, pip packages and frontend npm tree. No installation, dependency manifest or lockfile edits. The sandbox blocked loopback probes. With local socket access, the original direct health, dashboard and proxied workspace returned 200, the 38-module build passed and `python -m scripts.smoke_test --workstation` passed. A shell glob and Windows text encoding failed during inspection/editing. Explicit paths and UTF-8 resolved them.
+
+### Webull and local services
+
+- `python -m backend.webull AAPL` initially returned HTTP 401 INVALID_TOKEN. The host clock matched within about one second. The response identified the access-token header. With student approval, `python -m scripts.verify_webull` completed phone verification and stored the token only in the ignored local environment file. The authenticated snapshot returned HTTP 403 MARKET_DATA_NOT_SUBSCRIBED. [Access notes](webull.md) cover the required permission. No live quote, subscription change or brokerage action.
+- `python -m scripts.check_webull` passed controlled normalization, permission failures, malformed responses, token file preservation and source isolation. Restarted the identified local backend on 8001 with no active automation or pending live orders. The two pending replay orders were left alone. Direct health, Vite 5175 and proxied workspace passed. Replay catalog reported the original AAPL archive and explicit Webull subscription denial.
+
+### Replay, indicators, paper accounts and historical evidence
+
+- `python -m scripts.check_replay` passed exact and minute steps, restoration, tied receipts, late correction and unchanged rows. On December 3 from 14:30 to 16:30 UTC, iterating minute steps through ID 207555 visited 121 frames from 8,133 receipts. The backend loop took 44.54 seconds before adding the receipt index to the existing store with `python -m backend.observations`, then 4.50 seconds. Browser scheduling, rendering and optional AI time are additional.
+- `python -m scripts.check_backtest --recorded` passed the independent average and crossover comparison on all 119 completed archive candles plus controlled prefix, stale quote, position, exit and source checks. The initial development run allowed some delayed quotes and ended at $1,000.0956. Tightening close and submission cutoffs produced 42 fills, $999.8276 equity and −0.01724%. See the [exact command and assumptions](backtesting.md). The previous handoff's checkpoint audit is a different calculation.
+- The storage, minute candle, timeframe, indicator, Prompt 9, portfolio, decision, automation and voice scripts passed with local inputs. All three `node --test frontend/src/chartData.test.js` tests passed. The updated frontend built 44 modules.
+- AutoLoop for `python -m scripts.smoke_test --workstation` first found a case-sensitive heading mismatch despite visible $1,040 backtest equity. Replaced the heading assertion with actual equity and order counts. The second run passed those checks but lost the browser context during navigation. Retrying transient navigation reads fixed it. The next run passed replay, chart return, indicator hiding, backtest, portfolio edits, three automation fills and SQLite agreement ($1,025 cash, $25 realized, flat). These two simulations use different rules.
+
+### AI and audio readiness
+
+`python -m scripts.check_demo` made only a model catalog request. The key listed gpt-6-luna, gpt-4.1-mini and gpt-live-1. No generation, live voice, physical microphone or screencast was requested after clarification. Billing, actual model replies and device audio remain unverified. The [demo guide](demo.md) covers those later steps.
+
+`python -m scripts.check_decisions` and `python -m scripts.check_automation` checked bad replies, unavailable services, chart mismatches, vetoes, eligibility and duplicate prevention. `python -m scripts.smoke_test --voice-auto` passed controlled grounded chat, follow-up, malformed and unavailable chat, synthetic WebRTC connection, stop, disconnect, HTTP 503 and denied microphone. SQLite stayed unchanged.
+
 This file records environment checks and repeatable project checks. Record failures as well as passes. Update the observed result whenever a check is rerun in a changed environment.
 
 ## Initial setup inspection — 2026-11-10

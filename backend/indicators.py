@@ -45,8 +45,40 @@ class IndicatorRequest(BaseModel):
     interval: Literal["1m", "5m", "15m", "1h", "1d"] = "1m"
 
 
-def sma(window):
-    return sum(Fraction(str(item.close)) for item in window) / len(window)
+class RollingMean:
+    def __init__(self, length):
+        self.length = length
+        self.window = deque()
+        self.total = Fraction(0)
+
+    def add(self, value):
+        self.window.append(value)
+        self.total += value
+        if len(self.window) > self.length:
+            self.total -= self.window.popleft()
+        return self.total / self.length if len(self.window) == self.length else None
+
+
+class SmaPair:
+    """Update once per completed close. Ties retain the previous nonzero side."""
+
+    def __init__(self, short, long):
+        if not 0 < short < long:
+            raise ValueError("The short window must be smaller than the long window.")
+        self.short = RollingMean(short)
+        self.long = RollingMean(long)
+        self.side = None
+
+    def add(self, close):
+        value = Fraction(str(close))
+        short, long = self.short.add(value), self.long.add(value)
+        crossover = None
+        if long is not None and short != long:
+            side = "up" if short > long else "down"
+            if self.side and self.side != side:
+                crossover = side
+            self.side = side
+        return short, long, crossover
 
 
 def price_range(window):
@@ -83,12 +115,16 @@ def available_types():
 
 
 def values(candles, kind, length):
-    calculate = {"sma": sma, "range": price_range}[kind]
+    if kind == "sma":
+        mean = RollingMean(length)
+        for item in candles:
+            yield mean.add(Fraction(str(item.close))) if item.ended else None
+        return
     window = deque(maxlen=min(length, len(candles)))
     for item in candles:
         if item.ended:
             window.append(item)
-        yield calculate(window) if item.ended and len(window) == length else None
+        yield price_range(window) if item.ended and len(window) == length else None
 
 
 def ema(samples, length):
@@ -199,13 +235,17 @@ def configured_series(item, candles, closes, interval):
 
 
 def calculate_indicators(request, configured=()):
-    if request.short >= request.long:
-        raise ValueError("The short window must be smaller than the long window.")
+    pair = SmaPair(request.short, request.long)
     candles = sorted(request.candles, key=lambda item: item.timestamp)
     if len({item.timestamp for item in candles}) != len(candles):
         raise ValueError("Candle times must be unique.")
-    short = list(values(candles, "sma", request.short))
-    long = list(values(candles, "sma", request.long))
+    short, long, crossovers = [], [], []
+    for candle in candles:
+        a, b, direction = pair.add(candle.close) if candle.ended else (None, None, None)
+        short.append(a)
+        long.append(b)
+        if direction:
+            crossovers.append({"timestamp": candle.timestamp, "direction": direction})
     closes = [candle.close if candle.ended else None for candle in candles]
     series = [
         {"id": "short", "type": "sma", "name": f"Short SMA ({request.short})", "values": short},
@@ -213,14 +253,6 @@ def calculate_indicators(request, configured=()):
     ]
     for item in configured:
         series.extend(configured_series(item, candles, closes, request.interval))
-    side = 0
-    crossovers = []
-    for candle, a, b in zip(candles, short, long, strict=True):
-        if a is not None and b is not None and a != b:
-            current = 1 if a > b else -1
-            if side and current != side:
-                crossovers.append({"timestamp": candle.timestamp, "direction": "up" if current > 0 else "down"})
-            side = current
     for item in series:
         if "points" in item:
             continue

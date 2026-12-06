@@ -12,6 +12,8 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket,
 from pydantic import BaseModel, Field
 
 from .candles import load_observed_minutes
+from .backtest import BacktestRequest, run_backtest
+from .chat import ChatError, Question, ask as ask_chat
 from .decisions import (
     DecisionRequest, SnapshotRequest, create_snapshot, get_capture, get_decision, get_snapshot, request_decision,
 )
@@ -21,7 +23,7 @@ from .indicators import (
 )
 from .live_feed import LiveFeed, SYMBOL
 from .observations import DEFAULT_DB_PATH, initialize_database
-from .paper import LIVE_BOOK, advance_replay_account, execute_action, paper_state, process_live_account
+from .paper import LIVE_BOOK, advance_replay_account, execute_action, paper_state, process_live_account, replay_account_cursor
 from .paper_automation import (
     AutomationAnalysis, AutomationStart, analyze_candle, automation_state, claim_candle,
     start_automation, stop_automation, stop_previous_runs,
@@ -80,7 +82,7 @@ async def lifespan(app):
 
 
 app = FastAPI(title="Project 4 Invest API", lifespan=lifespan)
-app.state.source_label = os.environ.get("INVEST_SOURCE_LABEL", "Yahoo Finance")
+app.state.source_label = os.environ.get("INVEST_SOURCE_LABEL", "Webull")
 
 
 @app.get("/api/health")
@@ -121,19 +123,33 @@ def replay(
     after_id: Annotated[int | None, Query(ge=1, le=9_223_372_036_854_775_807)] = None,
     through_id: Annotated[int | None, Query(ge=0, le=9_223_372_036_854_775_807)] = None,
     book: UUID | None = None,
+    source: str | None = None,
+    step: Literal["receipt", "minute", "current"] = "receipt",
 ):
     database = app.state.feed.db_path
     try:
-        frame = replay_step(database, symbol.upper(), start, end, interval, after_id, through_id)
-        if request.method == "POST":
+        symbol = symbol.upper()
+        advance = request.method == "POST"
+        stored, pending = replay_account_cursor(database, str(book), symbol) if book else (None, False)
+        if advance:
             if book is None or after_id is None or through_id is None:
                 raise ValueError("A paper replay account and its current observation are required.")
-            if frame["observation"]:
-                minutes = frame["candles"] if interval == "1m" else replay_step(
-                    database, symbol.upper(), start, end, "1m", after_id, through_id,
-                )["candles"]
-                advance_replay_account(database, str(book), symbol.upper(), after_id,
-                                       frame["observation"]["id"], minutes)
+            if step == "current":
+                raise ValueError("Restore a replay with GET.")
+            if pending:
+                step = "receipt"
+        elif step == "current" and stored is not None:
+            after_id = stored
+        frame = replay_step(database, symbol, start, end, "1m" if advance else interval,
+                            after_id, through_id, source=source, step=step)
+        if advance and frame["observation"]:
+            observation = frame["observation"]
+            advance_replay_account(database, str(book), symbol, after_id, observation["id"],
+                                   frame["candles"], skipping=step == "minute")
+            if interval != "1m":
+                frame["candles"] = aggregate_candles(frame["candles"], interval,
+                                                     datetime.fromisoformat(observation["received_at"]))
+        frame["has_account"] = stored is not None
         return frame
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
@@ -142,6 +158,14 @@ def replay(
 @app.get("/api/indicators")
 def indicator_catalog():
     return {"types": available_types(), "configured": configurations(app.state.feed.db_path)}
+
+
+@app.post("/api/backtest")
+def backtest(settings: BacktestRequest):
+    try:
+        return run_backtest(app.state.feed.db_path, settings)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 @app.post("/api/indicators")
@@ -306,8 +330,7 @@ def read_voice_summary(decision_id: UUID):
     return summary
 
 
-@app.post("/api/voice/sessions", status_code=201)
-def start_voice_session(offer: VoiceRequest, request: Request, response: Response):
+def require_local_dashboard(request: Request):
     origin = request.headers.get("origin")
     if origin:
         try:
@@ -316,7 +339,22 @@ def start_voice_session(offer: VoiceRequest, request: Request, response: Respons
         except ValueError:
             allowed = False
         if not allowed:
-            raise HTTPException(status_code=403, detail="Voice sessions are limited to the local dashboard.")
+            raise HTTPException(status_code=403, detail="Use the local dashboard.")
+
+
+@app.post("/api/decisions/{decision_id}/chat")
+def discuss(decision_id: UUID, question: Question, request: Request, response: Response):
+    require_local_dashboard(request)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return ask_chat(read_voice_summary(decision_id), question)
+    except ChatError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+
+@app.post("/api/voice/sessions", status_code=201)
+def start_voice_session(offer: VoiceRequest, request: Request, response: Response):
+    require_local_dashboard(request)
     summary = read_voice_summary(offer.decision_id)
     try:
         result = exchange_voice_offer(summary, offer.sdp)

@@ -16,9 +16,10 @@ from pydantic import AwareDatetime, BaseModel, Field
 
 from .candles import load_observed_minutes
 from .chart_capture import MAX_DATA_URL, decode_capture
+from .settings import setting
 from .indicators import IndicatorRequest, calculate_indicators, configurations
 from .live_feed import SYMBOL
-from .observations import SOURCE
+from .observations import SOURCE, SOURCE_LABELS
 from .paper import DEFAULT_ORDER_SIZE, LIVE_BOOK, STARTING_CASH, _has_accounts, is_live_book, stamp, transaction
 from .timeframes import EASTERN, INTERVAL_MINUTES, aggregate_candles, session_bounds
 
@@ -134,23 +135,23 @@ def _historical_account(connection, symbol, book, cutoff, through_id, at_id):
 
 def _replay_cutoff(connection, replay, symbol, cutoff):
     if replay is None:
-        return None, MAX_ROW, MAX_ROW, LIVE_BOOK
+        return None, MAX_ROW, MAX_ROW, LIVE_BOOK, SOURCE
     start = replay.start.astimezone(UTC)
     row = connection.execute(
-        """SELECT received_at_utc FROM observations
-           WHERE id = ? AND id <= ? AND ticker = ? AND source = ? AND received_at_utc >= ?""",
-        (replay.cursor, replay.through_id, symbol, SOURCE, stamp(start)),
+        """SELECT received_at_utc, source FROM observations
+           WHERE id = ? AND id <= ? AND ticker = ? AND received_at_utc >= ?""",
+        (replay.cursor, replay.through_id, symbol, stamp(start)),
     ).fetchone()
     if not row or start >= cutoff or row[0] < stamp(cutoff):
         raise ValueError("Replay must reach the candle close before its decision can be frozen.")
     at_id = replay.cursor if row[0] == stamp(cutoff) else MAX_ROW
-    return start, replay.through_id, at_id, str(replay.book) if replay.book else None
+    return start, replay.through_id, at_id, str(replay.book) if replay.book else None, row[1]
 
 
 def _read_evidence(db_path, request, cutoff, symbol):
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as connection, connection:
         connection.execute("BEGIN")
-        received_from, through_id, at_id, book = _replay_cutoff(connection, request.replay, symbol, cutoff)
+        received_from, through_id, at_id, book, provider = _replay_cutoff(connection, request.replay, symbol, cutoff)
         if request.replay is None:
             book = str(request.book)
             if not is_live_book(connection, book):
@@ -159,7 +160,7 @@ def _read_evidence(db_path, request, cutoff, symbol):
             raise ValueError("Replay analysis requires a replay account.")
         minutes, _ = load_observed_minutes(
             db_path, symbol, as_of=cutoff, received_from=received_from,
-            through_id=through_id, at_id=at_id, connection=connection,
+            through_id=through_id, at_id=at_id, connection=connection, source=provider,
         )
         account = _historical_account(connection, symbol, book, stamp(cutoff), through_id, at_id)
         test_data = connection.execute(
@@ -167,10 +168,10 @@ def _read_evidence(db_path, request, cutoff, symbol):
                  AND received_at_utc >= ? AND (received_at_utc, id) <= (?, ?)
                  AND id <= ? AND source_time_ms <= ?
                  AND source_message_json ->> '$.test_data' = 1 LIMIT 1""",
-            (SOURCE, symbol, stamp(received_from) if received_from else "", stamp(cutoff),
+            (provider, symbol, stamp(received_from) if received_from else "", stamp(cutoff),
              at_id, through_id, int(cutoff.timestamp() * 1000)),
         ).fetchone()
-    return minutes, account, test_data is not None
+    return minutes, account, test_data is not None, provider
 
 
 def create_snapshot(db_path, request, source):
@@ -183,7 +184,9 @@ def create_snapshot(db_path, request, source):
     if request.range_start and request.range_start > start:
         raise ValueError("The chart range must include the selected candle. Reset the view and recapture.")
     symbol = request.symbol.upper()
-    minutes, account, test_data = _read_evidence(db_path, request, cutoff, symbol)
+    minutes, account, test_data, provider = _read_evidence(db_path, request, cutoff, symbol)
+    if provider != SOURCE:
+        source = SOURCE_LABELS[provider]
     ended = [row for row in aggregate_candles(minutes, request.interval, cutoff) if row["ended"]]
     candles = [row["candle"] for row in ended]
     indicator_result = calculate_indicators(IndicatorRequest(
@@ -274,7 +277,7 @@ def _analyst_questions(chart):
 
 
 def ask_openai(snapshot, questions, image=None, context=None):
-    api_key = os.environ.get("OPENAI_API_KEY")
+    api_key = setting("OPENAI_API_KEY", "OPEN_API_KEY")
     if not api_key or not api_key.strip():
         raise ProviderFailure("provider_unconfigured", "Set OPENAI_API_KEY in the backend environment.")
     evidence = {"snapshot_id": snapshot["id"], **snapshot["facts"]}
@@ -312,7 +315,8 @@ def _call_role(role, ask, snapshot, image, context=None):
         response = ask(snapshot, role["questions"], image, context)
         role["call"] = "returned"
         rows = response.get("answers") if isinstance(response, dict) else None
-        if not isinstance(rows, list):
+        if (not isinstance(rows, list) or len(rows) != len(role["questions"])
+                or any(not isinstance(row, dict) for row in rows)):
             raise ProviderFailure("malformed_answer", "The provider did not return an answer list.")
         if isinstance(response.get("id"), str):
             role["provider_decision_id"] = response["id"]

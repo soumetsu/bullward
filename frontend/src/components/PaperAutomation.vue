@@ -157,6 +157,7 @@ onBeforeUnmount(() => {
   <FrozenChartCapture ref="exporter" />
   <section class="panel tool-panel" aria-labelledby="automation-heading">
     <h2 id="automation-heading">Paper automation</h2>
+    <p class="muted">When enabled, each new completed candle can send chart imagery, SMA values and simulated balances to OpenAI for two paid model calls. Only checked decisions can queue simulated orders.</p>
     <p class="muted">{{ symbol }} · {{ interval }} · SMA {{ windows.short }}/{{ windows.long }} · Simulated orders<span v-if="!replay"> · {{ portfolioName }}</span></p>
     <div class="automation-controls">
       <button :disabled="active || busy || stopping || (replay && !replayReady)" @click="start"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Start paper automation</button>
@@ -179,6 +180,7 @@ onBeforeUnmount(() => {
               <td>{{ job.verdict ?? '—' }}</td>
               <td><strong>{{ job.status }}</strong><br v-if="job.fill_price || job.reason">
                 {{ job.fill_price ? `${job.quantity} share(s) at ${money(job.fill_price)} · Order #${job.order_id}` : job.reason }}
+                <details v-if="job.explanation"><summary>Why this outcome?</summary>{{ job.explanation }}</details>
               </td>
               <td>
                 <a v-if="job.decision_id" :href="`/api/decisions/${job.decision_id}`">{{ job.decision_id }}</a>
@@ -186,7 +188,7 @@ onBeforeUnmount(() => {
                   {{ role === 'analyst' ? 'Analyst call' : 'Reviewer call' }} · <time :datetime="calledAt">{{ new Date(calledAt).toISOString().slice(0, 19).replace('T', ' ') }} UTC</time>
                 </div>
                 <template v-if="job.capture"><br><a :href="job.capture.url">Saved chart</a></template>
-                <template v-if="job.decision_id"><br><a :href="voiceLink(job.decision_id)" target="_blank" rel="noopener">Discuss by voice</a></template>
+                <template v-if="job.decision_id"><br><a :href="voiceLink(job.decision_id)" target="_blank" rel="noopener">Discuss in chat or by voice</a></template>
               </td>
             </tr>
           </tbody>

@@ -1,4 +1,4 @@
-"""Build one-minute candles from saved Yahoo Finance observations."""
+"""Build one-minute candles from saved market observations."""
 
 import argparse
 from contextlib import closing, nullcontext
@@ -50,7 +50,7 @@ def load_observed_minutes(
     received_from: datetime | None = None,
     through_id: int = 9_223_372_036_854_775_807,
     at_id: int = 9_223_372_036_854_775_807,
-    connection: sqlite3.Connection | None = None,
+    connection: sqlite3.Connection | None = None, source: str = SOURCE,
 ) -> tuple[list[CandleMinute], int | None]:
     """Return candles and the most recent effective source timestamp in milliseconds."""
     cutoff = as_of if as_of is not None else datetime.now(UTC)
@@ -80,7 +80,7 @@ def load_observed_minutes(
                WHERE id NOT IN (SELECT revision_of_id FROM known WHERE revision_of_id IS NOT NULL)
                ORDER BY source_time_ms, received_at_utc, id""",
             (
-                SOURCE, ticker, received_from.isoformat(timespec="microseconds") if received_from else "",
+                source, ticker, received_from.isoformat(timespec="microseconds") if received_from else "",
                 cutoff.isoformat(timespec="microseconds"), at_id, through_id,
                 int(cutoff.timestamp() * 1000),
             ),
@@ -115,7 +115,7 @@ def load_observed_minutes(
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("ticker", help="Yahoo Finance ticker")
+    parser.add_argument("ticker", help="Stock ticker")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="SQLite observation file path")
     parser.add_argument("--as-of", type=datetime.fromisoformat, help="Receipt cutoff in ISO 8601 with timezone")
     args = parser.parse_args()

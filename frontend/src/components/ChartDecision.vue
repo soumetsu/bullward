@@ -76,7 +76,7 @@ defineExpose({ ask })
       <p class="muted">Decision {{ decision.id }} · {{ decision.facts?.market_data }} market data</p>
       <div class="automation-controls">
         <a v-if="decision.capture" :href="decision.capture.url">Open saved PNG</a>
-        <a :href="voiceLink(decision.id)">Discuss by voice</a>
+        <a :href="voiceLink(decision.id)">Discuss in chat or by voice</a>
       </div>
     </template>
   </section>

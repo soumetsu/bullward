@@ -8,10 +8,14 @@ Source: the project owner's messages typed directly in this chat. These are stat
 - Support options trading as well as general market research.
 - Provide an automated trading bot and a general, clean interface for charts, indicators, and option chains.
 - Provide advising alongside charts and automation, with a Decisions API as part of the intended direction.
-- Consider TradingView and yfinance, and possibly a Webull API, as integrations.
+- Replace Yahoo Finance with Webull for market data. Keep all trading simulated.
+- Prioritize two SMAs, crossovers, understandable orders, fills, balances and P&L, and historical backtests with explicit timing, assumptions and limitations.
+- Connect checked AI decisions to SMA automation. Include grounded chat, chart vision and two-way live audio. Distinguish controlled tests from live observations.
 - Use Python, FastAPI, and Vue. Keep the existing project root and incorporate the owner's future images, examples, designs, and Markdown prompts.
 
 ## Interface and information priorities
+
+- Choose two replay dates, press Play and return to the chart to watch. Make the indicator setup panel smaller and hideable from within the panel.
 
 - Add a profile button in the workstation header and a paper portfolio selector on the right of the live chart heading. Show each portfolio's symbol first, then its name, value and daily percentage change. Show zero percent when flat or unchanged.
 - Create a default active profile and a default paper portfolio. Let users create profiles, select a generic profile picture and name the profile. Let each profile create and view multiple paper portfolios with editable names and decorative symbols and visible positions.
@@ -35,9 +39,11 @@ Source: the project owner's messages typed directly in this chat. These are stat
 
 ## Details still to be decided
 
-The owner has not yet specified the bot's strategy, brokerage/execution scope, alert thresholds or channels, stop-loss/take-profit calculation rules, options data provider, IV display format, or visual theme. Do not present implementation assumptions as user preferences.
+The owner has not yet specified the final AI provider mix, alert thresholds or channels, stop-loss/take-profit calculation rules, options data provider, IV display format, or visual theme. Do not present implementation assumptions as user preferences.
 
 ## Chat decision record
+
+- 2026-12-06: Webull replaces the earlier tentative provider choice. Requested two-date chart replay, compact hideable indicator settings, SMA simulation and backtesting, and later integrated AI interaction. All trading stays simulated. The follow-up replaces the live demo and screencast request for this session with readiness checks and a short guide. Keep dependency manifests unchanged. Approved local Webull phone verification.
 
 - 2026-12-06: Highlight the selected replay date range on the chart during Replay. Keep the live chart header as it is.
 

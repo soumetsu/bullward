@@ -12,3 +12,4 @@ __pycache__/
 
 # Local market observation database and SQLite sidecars
 /backend/data/market-observations.sqlite3*
+/backend/data/invest-*/

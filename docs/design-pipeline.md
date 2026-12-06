@@ -1,9 +1,17 @@
 # Design pipeline and data flow
 
-## Current chart flow (Prompt 4)
+## Current implementation (Prompt 24)
+
+The backend polls Webull over signed HTTPS and keeps the original Yahoo archive isolated by source. Replay pins the provider, receipt range and highest visible ID. An indexed seek advances to the first observation of the next receipt minute or the final receipt. Candle reconstruction still applies all known updates through that cursor. A pending paper order forces exact receipt stepping. The account cursor in SQLite takes precedence when recovering an interrupted write. The browser remembers only the selection and progress in this tab. Chart and Replay share the mounted player.
+
+Backtest streams one recording in receipt order. It shares the rolling SMA pair and average-cost fill calculation with the workstation. It uses a separate in-memory account and a stricter fill timestamp rule documented in [backtesting](backtesting.md). The model workflow stays opt-in. The vision analyst and reviewer receive a frozen chart and evidence. Python checks allowed answers, independently computed crossover, cash, shares, expiry and duplicate processing. Chat and speech receive a read-only saved summary and linked outcome. See [demo checks](demo.md) and [Webull access](webull.md).
+
+Earlier prompt sections below describe the implementation at the time. The Yahoo receiver and old replay controls have been superseded.
+
+## Chart flow
 
 ```text
-Yahoo Finance observations in SQLite
+Webull snapshots or a selected archive in SQLite
   -> regular-session candles -> WebSocket and GET /api/history
   -> Vite /api proxy -> Vue App.vue (loading/error/empty states)
   -> chartData.js (validate, sort, UTC ISO -> Unix seconds)

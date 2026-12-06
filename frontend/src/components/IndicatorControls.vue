@@ -19,6 +19,11 @@ const saveError = ref('')
 const calculationError = ref('')
 const saving = ref(false)
 const completed = ref(null)
+const expanded = ref(localStorage.getItem('indicator-editor') !== 'hidden')
+function toggleEditor() {
+  expanded.value = !expanded.value
+  localStorage.setItem('indicator-editor', expanded.value ? 'shown' : 'hidden')
+}
 const byType = computed(() => new Map(catalog.value?.types.map(item => [item.type, item])))
 const windowSetting = computed(() => byType.value.get(kind.value)?.settings.window)
 let pending
@@ -151,14 +156,20 @@ onBeforeUnmount(() => pending?.abort())
 
 <template>
   <section class="panel tool-panel" aria-labelledby="indicator-heading">
-    <h2 id="indicator-heading">Indicators</h2>
+    <div class="editor-heading">
+      <h2 id="indicator-heading">Indicators <small>· SMA {{ pair.short }} / {{ pair.long }}</small></h2>
+      <button class="quiet" :aria-expanded="expanded" aria-controls="indicator-editor" @click="toggleEditor">
+        {{ expanded ? 'Hide settings' : 'Show settings' }}
+      </button>
+    </div>
+    <p v-if="calculationError" role="alert">{{ calculationError }}</p>
+    <div id="indicator-editor" v-show="expanded">
     <form class="tool-form" @submit.prevent="applyWindows" novalidate>
       <label>Short SMA window <input v-model.number="shortInput" type="number" min="1" step="1"></label>
       <label>Long SMA window <input v-model.number="longInput" type="number" min="2" step="1"></label>
       <button :disabled="lockWindows">Apply SMA windows</button>
     </form>
     <p v-if="pairError" role="alert">{{ pairError }}</p>
-    <p v-if="calculationError" role="alert">{{ calculationError }}</p>
     <form v-if="catalog" class="tool-form" @submit.prevent="save" novalidate>
       <label>Indicator type <select v-model="kind" :disabled="editing !== null" @change="chooseType">
         <option v-for="item in catalog.types" :key="item.type" :value="item.type">{{ item.label }}</option>
@@ -178,9 +189,19 @@ onBeforeUnmount(() => pending?.abort())
         <p v-if="byType.get(item.type)?.guidance" class="indicator-guidance">{{ guidance(item.type, item.settings.window) }}</p>
       </li>
     </ul>
+    </div>
   </section>
 </template>
 
 <style scoped>
+.tool-panel { padding: 12px 16px; }
+.editor-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.editor-heading h2 { margin: 0; font-size: 1.02rem; }
+.editor-heading small { color: #486255; font-weight: 400; }
+#indicator-editor { font-size: .875rem; }
+#indicator-editor .tool-form { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin: 10px 0 0; }
+#indicator-editor input, #indicator-editor select, .tool-panel button { min-height: 32px; padding: 5px 9px; font-size: .875rem; }
+#indicator-editor input[type=number] { width: 7rem; }
+#indicator-editor .saved-indicators li { padding-block: 6px; }
 .indicator-guidance { color: #355449; line-height: 1.5; max-width: 80ch; margin: .5rem 0; }
 </style>

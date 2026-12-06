@@ -43,7 +43,11 @@ async function evaluate(fn, ...args) {
 async function wait(description, fn, ...args) {
   const deadline = Date.now() + 15_000
   while (Date.now() < deadline) {
-    const value = await evaluate(fn, ...args)
+    const value = await evaluate(fn, ...args).catch(error => {
+      // A link or reload can replace the document between two polling attempts.
+      if (/Inspected target navigated|Execution context was destroyed|Cannot find context/.test(error.message)) return false
+      throw error
+    })
     if (value) return value
     await delay(100)
   }
@@ -106,7 +110,7 @@ async function indicator(value, name = 'Smoke SMA') {
 
 async function checkIndicatorGuidance() {
   await send('Page.navigate', { url: base + '/?source=replay' })
-  await button('Start replay')
+  await button('Restart replay')
   await text('.replay-progress dd', 'T14:30:05')
   await wait('highlighted replay dates at the chart', () => {
     const label = document.querySelector('.chart-panel .replay-range')
@@ -350,7 +354,7 @@ async function workspace() {
 }
 
 async function checkProfilesAndPortfolios() {
-  await send('Page.navigate', { url: base + '/' })
+  await send('Page.navigate', { url: base + '/?source=live' })
   const defaults = await labeledField('Paper portfolio')
   assert.equal(defaults.value, 'live')
   assert.equal(defaults.options.length, 1)
@@ -426,6 +430,71 @@ async function checkProfilesAndPortfolios() {
   console.log('Browser PASS: automatic profile and Default portfolio, editable profile and portfolio, isolated positions and +5.00% daily value, and active profile after reload.')
 }
 
+async function checkDiscussion() {
+  const url = new URL(base)
+  const vetoed = url.searchParams.get('vetoed')
+  await send('Page.navigate', { url: base })
+  await text('.voice-findings', 'filled')
+  for (const [question, selector, expected] of [
+    ['What filled?', '[role=log]', '$993'],
+    ['What was left?', '[role=log]', 'What was left?'],
+    ['Fail', '[aria-label="Decision chat"] [role=alert]', 'could not reach'],
+    ['Malformed', '[aria-label="Decision chat"] [role=alert]', 'no complete text'],
+  ]) {
+    await labeledField('Question', question)
+    await button('Send question')
+    await text(selector, expected)
+  }
+  for (const end of ['End voice', 'Disconnect fixture peer']) {
+    await button('Start voice')
+    await text('.automation-controls', 'Voice connected')
+    await wait('remote audio', () => !!document.querySelector('audio')?.srcObject?.getAudioTracks().length)
+    await button(end)
+    await text('#voice-fixture-status', 'track ended')
+    await text('.automation-controls', end === 'End voice' ? 'Voice ended' : 'Voice disconnected')
+  }
+  url.searchParams.set('decision', vetoed)
+  url.searchParams.set('voice_fixture', 'failed')
+  await send('Page.navigate', { url: url.href })
+  await text('.voice-findings', 'skipped')
+  await button('Start voice')
+  await text('[role=alert]', 'HTTP 503')
+  await text('#voice-fixture-status', 'track ended')
+  url.searchParams.set('voice_fixture', 'denied')
+  await send('Page.navigate', { url: url.href })
+  await text('.voice-findings', 'skipped')
+  await button('Start voice')
+  await text('[role=alert]', 'denied')
+  await text('.automation-controls', 'Microphone off')
+  console.log('Browser PASS: controlled grounded chat, follow-up, malformed reply, outage, synthetic WebRTC, stop, disconnect, failed signaling and microphone denial.')
+}
+
+async function checkPlaybackAndBacktest() {
+  await button('Hide settings')
+  await wait('hidden editor with chart intact', () =>
+    !document.querySelector('#indicator-editor').getClientRects().length && !!document.querySelector('.chart-panel canvas'))
+  await button('Show settings')
+  await labeledField('Start date (UTC)', '2026-11-09')
+  await labeledField('Through date (UTC)', '2026-11-09')
+  await button('Play')
+  await text('.replay-progress dd', 'T14:')
+  await link('Chart')
+  await wait('chart restored during playback', () => location.search === '' && !!document.querySelector('.chart-panel canvas'))
+  await text('.replay-controls', 'Replay complete')
+  await text('.replay-progress dd', 'T14:43:05')
+  await link('Backtest')
+  await button('Run backtest')
+  await text('.backtest-result', '5 orders · 4 fills')
+  await text('.backtest-result .paper-balances dd', '$1,040.00', true)
+  await text('[aria-label="Backtest trades"]', 'filled')
+  await link('Chart')
+  await text('.replay-progress dd', 'T14:43:05')
+  await send('Page.reload')
+  await text('.replay-controls', 'Replay complete')
+  await text('.replay-progress dd', 'T14:43:05')
+  console.log('Browser PASS: hide/show indicator settings, inclusive same-day Play, Chart navigation, restored final receipt, backtest fills and equity.')
+}
+
 try {
   await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('Browser could not open DevTools connection')), 8000)
@@ -436,8 +505,26 @@ try {
   const attached = await send('Target.attachToTarget', { targetId, flatten: true }, false)
   sessionId = attached.sessionId
   await send('Page.enable')
+  if (new URL(base).searchParams.has('vetoed')) await checkDiscussion()
+  else await checkWorkstation()
+} catch (error) {
+  console.error(error)
+  if (sessionId) {
+    try {
+      console.error('Visible dashboard at failure:\n' + await evaluate(() => document.body.innerText.slice(0, 6500)))
+    } catch { /* the browser may already have exited */ }
+  }
+  process.exitCode = 1
+} finally {
+  if (socket.readyState === WebSocket.OPEN) {
+    await send('Browser.close', {}, false).catch(() => {})
+    socket.close()
+  }
+}
+
+async function checkWorkstation() {
   await send('Page.navigate', { url: base + '/?source=replay' })
-  await button('Start replay')
+  await button('Start paused')
   await text('.replay-progress dd', 'T14:30:05')
   for (const time of ['14:31:05', '14:32:05', '14:33:05', '14:34:05', '14:35:05']) await step(time)
   await checkDisclosureControls()
@@ -455,18 +542,6 @@ try {
   assert.ok(Array.isArray((await (await fetch(base + '/api/history')).json()).candles))
   await checkTimeControls()
   await checkIndicatorGuidance()
+  await checkPlaybackAndBacktest()
   await checkProfilesAndPortfolios()
-} catch (error) {
-  console.error(error)
-  if (sessionId) {
-    try {
-      console.error('Visible dashboard at failure:\n' + await evaluate(() => document.body.innerText.slice(0, 6500)))
-    } catch { /* the browser may already have exited */ }
-  }
-  process.exitCode = 1
-} finally {
-  if (socket.readyState === WebSocket.OPEN) {
-    await send('Browser.close', {}, false).catch(() => {})
-    socket.close()
-  }
 }
