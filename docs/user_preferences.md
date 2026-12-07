@@ -49,6 +49,8 @@ The owner has not yet specified the final AI provider mix, alert thresholds or c
 
 ## Chat decision record
 
+- December 7, 2026. Let each paper portfolio set starting funds, receive additional simulated funds, and show contributions separately from gains and losses.
+
 - December 7, 2026. Improve chart zoom and drag responsiveness by applying the proposed fixes. Commit the accumulated changes to the current branch.
 
 - December 7, 2026. Show only the user avatar in the header account control and move Paper portfolios to the right beside it.

@@ -3,6 +3,7 @@
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
 from hashlib import sha256
 import json
 import os
@@ -85,9 +86,10 @@ class DecisionRequest(BaseModel):
 
 
 class ProviderFailure(Exception):
-    def __init__(self, status, detail):
+    def __init__(self, status, detail, issue=None):
         super().__init__(detail)
         self.status = status
+        self.issue = issue
 
 
 def _candle_end(start, interval):
@@ -296,6 +298,43 @@ def _analyst_questions(chart):
     return questions
 
 
+def _openai_429(error):
+    try:
+        body = json.loads(error.read(16384))
+        detail = body.get("error", {}) if isinstance(body, dict) else {}
+    except (ValueError, UnicodeError, OSError, AttributeError):
+        detail = {}
+    detail = detail if isinstance(detail, dict) else {}
+    code, kind = detail.get("code"), detail.get("type")
+    quota = ("insufficient_quota", "billing_not_active", "credit_balance_exhausted",
+             "organization_spend_limit_exceeded", "project_spend_limit_exceeded",
+             "api_key_spend_limit_exceeded", "organization_usage_limit_exceeded", "usage_limit_exceeded")
+    if code in quota or kind in quota:
+        issue = {"kind": "quota"}
+        message = "OpenAI reports an API quota, credit or spending limit. Check the API project's billing and limits."
+    else:
+        rate_limited = code in ("rate_limit_exceeded", "slow_down") or kind == "rate_limit_error"
+        now = datetime.now(UTC)
+        retry_after = error.headers.get("Retry-After") if error.headers else None
+        try:
+            if retry_after and retry_after.isascii() and retry_after.isdigit():
+                retry_at = now + timedelta(seconds=int(retry_after))
+            elif retry_after:
+                retry_at = parsedate_to_datetime(retry_after)
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=UTC)
+            else:
+                retry_at = now + timedelta(seconds=30)
+        except (OverflowError, ValueError, TypeError):
+            retry_at = now + timedelta(seconds=30)
+        issue = {"kind": "rate_limit" if rate_limited else "unknown_429",
+                 "retry_at": stamp(max(now, retry_at))}
+        message = ("OpenAI temporarily limited requests. Try again after the wait."
+                   if rate_limited else
+                   "OpenAI returned HTTP 429 without a recognized reason. Wait before retrying and check API usage if it persists.")
+    return ProviderFailure("provider_error", message, issue)
+
+
 def ask_openai(snapshot, questions, image=None, context=None):
     api_key = setting("OPENAI_API_KEY", "OPEN_API_KEY")
     if not api_key or not api_key.strip():
@@ -317,9 +356,13 @@ def ask_openai(snapshot, questions, image=None, context=None):
         with urlopen(request, timeout=20) as response:
             return json.load(response)
     except HTTPError as error:
-        status = "timeout" if error.code in (408, 504) else "provider_error"
-        error.close()
-        raise ProviderFailure(status, f"OpenAI returned HTTP {error.code}.") from None
+        try:
+            if error.code == 429:
+                raise _openai_429(error) from None
+            status = "timeout" if error.code in (408, 504) else "provider_error"
+            raise ProviderFailure(status, f"OpenAI returned HTTP {error.code}.") from None
+        finally:
+            error.close()
     except (TimeoutError, URLError, OSError) as error:
         timeout = isinstance(error, TimeoutError) or isinstance(getattr(error, "reason", None), TimeoutError)
         raise ProviderFailure("timeout" if timeout else "provider_error",
@@ -363,6 +406,8 @@ def _call_role(role, ask, snapshot, image, context=None):
             role["call"] = "not_sent"
             role["called_at"] = None
         role.update(status=error.status, explanation=str(error))
+        if error.issue:
+            role["provider_issue"] = error.issue
 
 
 def _validate(action, facts):

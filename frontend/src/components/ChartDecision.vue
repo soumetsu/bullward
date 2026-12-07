@@ -1,5 +1,5 @@
 <script setup>
-import { shallowRef, ref, nextTick } from 'vue'
+import { computed, shallowRef, ref, nextTick, onBeforeUnmount } from 'vue'
 import { postJson } from '../api'
 import { voiceLink } from '../voiceConnection'
 import FrozenChartCapture from './FrozenChartCapture.vue'
@@ -12,22 +12,48 @@ const exporter = ref(null)
 const error = ref('')
 const busy = ref(false)
 const heading = ref(null)
+const now = ref(Date.now())
+let retryTimer
+const providerIssue = computed(() => decision.value?.analyst.provider_issue ?? decision.value?.reviewer.provider_issue)
+const retrySeconds = computed(() => providerIssue.value?.retry_at
+  ? Math.max(0, Math.ceil((Date.parse(providerIssue.value.retry_at) - now.value) / 1000))
+  : 0)
+const failureTitle = computed(() => ({
+  quota: 'OpenAI API limits reached',
+  rate_limit: 'OpenAI is temporarily rate-limiting analysis',
+  unknown_429: 'OpenAI declined the request with HTTP 429',
+})[providerIssue.value?.kind])
 const utc = (value) => value.replace('T', ' ').replace(/(?:\.0+)?(?:Z|\+00:00)$/, ' UTC')
 
-async function ask(selection) {
-  if (busy.value) return
+async function run(selection) {
+  if (busy.value || retrySeconds.value) {
+    heading.value?.focus()
+    return
+  }
   busy.value = true
   emit('busy', true)
+  clearInterval(retryTimer)
   error.value = ''
-  snapshot.value = null
-  capture.value = ''
   decision.value = null
+  if (selection) {
+    snapshot.value = null
+    capture.value = ''
+  }
   await nextTick()
   heading.value?.focus()
   try {
-    snapshot.value = await postJson('/api/decision-snapshots', selection)
-    capture.value = await exporter.value.take(snapshot.value)
+    if (selection) {
+      snapshot.value = await postJson('/api/decision-snapshots', selection)
+      capture.value = await exporter.value.take(snapshot.value)
+    }
     decision.value = await postJson('/api/decisions', { snapshot_id: snapshot.value.id, image_url: capture.value })
+    now.value = Date.now()
+    if (retrySeconds.value) {
+      retryTimer = setInterval(() => {
+        now.value = Date.now()
+        if (!retrySeconds.value) clearInterval(retryTimer)
+      }, 250)
+    }
   } catch (cause) {
     error.value = cause.message
   } finally {
@@ -36,7 +62,8 @@ async function ask(selection) {
   }
 }
 
-defineExpose({ ask })
+onBeforeUnmount(() => clearInterval(retryTimer))
+defineExpose({ ask: run })
 </script>
 
 <template>
@@ -50,7 +77,14 @@ defineExpose({ ask })
       <figcaption>{{ snapshot.facts.symbol }} · {{ snapshot.facts.interval }} · cutoff {{ utc(snapshot.facts.decision_time) }}</figcaption>
     </figure>
     <template v-if="decision">
-      <p><strong>Final check</strong> · {{ decision.status }} · {{ decision.eligible_for_paper_order ? 'Eligible for paper review workflow' : 'Ineligible for a paper order' }}</p>
+      <div v-if="providerIssue" role="alert">
+        <p><strong>{{ failureTitle }}</strong></p>
+        <p v-if="providerIssue.kind === 'quota'">Review <a href="https://platform.openai.com/usage" target="_blank" rel="noopener noreferrer">API usage</a> and <a href="https://platform.openai.com/settings/organization/billing/overview" target="_blank" rel="noopener noreferrer">billing</a> for the project attached to your key before retrying.</p>
+        <button :disabled="busy || retrySeconds > 0" @click="run()">
+          {{ retrySeconds ? `Retry available in ${retrySeconds}s` : 'Retry analysis of this chart' }}
+        </button>
+      </div>
+      <p v-else><strong>Final check</strong> · {{ decision.status }} · {{ decision.eligible_for_paper_order ? 'Eligible for paper review workflow' : 'Ineligible for a paper order' }}</p>
       <p>{{ decision.explanation }}</p>
       <p v-if="decision.visual_comparison">
         <strong>Crossover comparison</strong> · Analyst: {{ decision.visual_comparison.model }} ·

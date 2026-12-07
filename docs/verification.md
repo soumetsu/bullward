@@ -1,5 +1,17 @@
 # Verification log
 
+## Prompt 32 · Paper portfolio funding
+
+The Vite build, dashboard and portfolio checks passed. Run `python -m scripts.smoke_test --workstation` for the browser and SQLite check. The browser created a $1,200 portfolio, simulated a $50 gain, added $100 and verified $1,300 total contributed, $1,350 value and $50 gain. The daily percentage stayed at 4.17%. SQLite confirmed the starting funds and contribution.
+
+A separate legacy schema and duplicate-request probe passed after closing the temporary SQLite connection before Windows cleanup. It confirmed the migrated $1,000 baseline, a single balance update when retrying and owner enforcement. The backend restarted and the running workspace returned funding summaries for its existing portfolios.
+
+## Prompt 31 · Chart analysis HTTP 429
+
+The annotation confirmed a frozen chart and a rejected analyst call. The old record shows HTTP 429 and cannot identify its subtype. Controlled responses passed for rate limiting, quota, project spending limits, unreadable error payloads and redaction. The Vite build passed.
+
+`python -m scripts.smoke_test --workstation` passed in disposable Edge. The chart remained visible during the simulated 429, retry was disabled during the provider wait, and the same image hash was used on retry. The analyst and reviewer then completed, with no added paper orders or fills. FastAPI restarted and the local health route responded. No live OpenAI generation was run to test this fix.
+
 ## Prompt 30 · Chart interaction
 
 The Vite production build, four frontend chart tests, and the controlled indicator, replay and Webull checks passed. No dependencies changed. The first long-chart browser run passed wheel zoom but did not detect a drag redraw. Updated the browser driver to target the visible price pane and wait for the redraw before releasing the mouse.

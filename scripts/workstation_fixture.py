@@ -132,6 +132,10 @@ def serve(port, database):
         if candle == "14:33":
             assert role == "analyst"
             raise HTTPError(request.full_url, 503, "Controlled provider outage", {}, None)
+        if candle == "14:41" and role == "analyst" and sum(
+                call["snapshot_id"] == tag and call["role"] == "analyst" for call in calls) == 1:
+            error = BytesIO(b'{"error":{"code":"rate_limit_exceeded"}}')
+            raise HTTPError(request.full_url, 429, "Controlled rate limit", {"Retry-After": "2"}, error)
         return BytesIO(json.dumps({
             "id": f"smoke-{role}-{digest}",
             "answers": [{"name": name, "type": "choice", "choice": value} for name, value in choices.items()],
@@ -190,7 +194,7 @@ def check(database, calls):
         assert first_profile != other_profile and avatar and bio == "Edited in the workstation browser."
         for profile, name, expected_cash, expected_shares in [
             (first_profile, "Default", 1000, 0),
-            (first_profile, "Smoke portfolio edited", 750, 2),
+            (first_profile, "Smoke portfolio edited", 1050, 2),
             (other_profile, "Default", 1000, 0),
         ]:
             paper_id, cash, shares = connection.execute("""
@@ -198,6 +202,12 @@ def check(database, calls):
                 WHERE p.profile_id = ? AND p.name = ?
             """, (profile, name)).fetchone()
             assert (Decimal(cash), shares) == (expected_cash, expected_shares)
+            if expected_shares:
+                starting, contribution = connection.execute("""
+                    SELECT p.starting_cash, c.amount FROM paper_portfolios p
+                    JOIN portfolio_contributions c ON c.portfolio_id = p.id WHERE p.id = ?
+                """, (paper_id,)).fetchone()
+                assert (Decimal(starting), Decimal(contribution)) == (1200, 100)
             orders = connection.execute("""
                 SELECT o.action, o.quantity, f.price FROM paper_orders o
                 JOIN paper_fills f ON f.order_id = o.id WHERE o.account_id = ?
@@ -206,18 +216,25 @@ def check(database, calls):
                 [("buy", 2, 125)] if expected_shares else []
             )
     roles = Counter((call["snapshot_id"], call["role"], call["sha256"]) for call in calls)
-    assert len(captures) == 8
+    assert len(captures) == 9
     for snapshot, png, raw in captures:
         decision = json.loads(raw)
         digest = sha256(png).hexdigest()
         assert decision["capture"]["sha256"] == digest
-        assert roles.pop((snapshot, "analyst", digest)) == 1
+        analyst_call = (snapshot, "analyst", digest)
+        assert roles[analyst_call] > 0
+        roles[analyst_call] -= 1
+        if roles[analyst_call] == 0:
+            del roles[analyst_call]
         if decision["facts"]["candle_timestamp"][11:16] == "14:33":
             assert decision["status"] == "provider_error" and decision["reviewer"]["call"] == "not_sent"
+        elif decision["analyst"].get("provider_issue"):
+            assert decision["analyst"]["provider_issue"]["kind"] == "rate_limit"
+            assert decision["reviewer"]["call"] == "not_sent"
         else:
             assert roles.pop((snapshot, "reviewer", digest)) == 1
     assert not roles, roles
-    print("SQLite PASS: 3 fills, $1,025 cash, 0 shares, $25 realized, $0 unrealized; 7 automation captures and 1 manual analysis.", flush=True)
+    print("SQLite PASS: 3 fills, $1,025 cash, $25 realized; 7 automation captures and 2 manual attempts.", flush=True)
     print("SQLite PASS: profile edits and portfolio ownership persisted; one live portfolio owns its 2-share fill.", flush=True)
 
 

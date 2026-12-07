@@ -5,9 +5,9 @@ from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 import sqlite3
 from typing import Annotated
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints
 
 from .live_feed import SYMBOL
 from .observations import initialize_database
@@ -32,22 +32,32 @@ class PortfolioSettings(BaseModel):
     symbol: Icon = "◆"
 
 
-def _add_portfolio(connection, profile_id, settings, book):
+class PortfolioCreate(PortfolioSettings):
+    starting_cash: Annotated[Decimal, Field(ge=0, le=1_000_000_000, decimal_places=2)] = Decimal(STARTING_CASH)
+
+
+class Contribution(BaseModel):
+    amount: Annotated[Decimal, Field(gt=0, le=1_000_000_000, decimal_places=2)]
+    request_id: UUID
+
+
+def _add_portfolio(connection, profile_id, settings, book, starting_cash=STARTING_CASH):
+    starting_cash = str(starting_cash)
     connection.execute(
         "INSERT OR IGNORE INTO paper_accounts (id, symbol, cash) VALUES (?, ?, ?)",
-        (book, SYMBOL, STARTING_CASH),
+        (book, SYMBOL, starting_cash),
     )
     return dict(connection.execute(
-        """INSERT INTO paper_portfolios (id, profile_id, name, symbol)
-           VALUES (?, ?, ?, ?) RETURNING *""",
-        (book, profile_id, settings.name, settings.symbol),
+        """INSERT INTO paper_portfolios (id, profile_id, name, symbol, starting_cash)
+           VALUES (?, ?, ?, ?, ?) RETURNING *""",
+        (book, profile_id, settings.name, settings.symbol, starting_cash),
     ).fetchone())
 
 
 def initialize_workspace(db_path):
     if db_path.exists():
         with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
-            if reader.execute("SELECT 1 FROM sqlite_master WHERE name = 'paper_portfolios'").fetchone():
+            if reader.execute("SELECT 1 FROM sqlite_master WHERE name = 'portfolio_contributions'").fetchone():
                 return
     initialize_database(db_path)
     initialize_paper(db_path)
@@ -61,7 +71,16 @@ def initialize_workspace(db_path):
             CREATE TABLE IF NOT EXISTS paper_portfolios (
                 id TEXT PRIMARY KEY REFERENCES paper_accounts(id),
                 profile_id TEXT NOT NULL REFERENCES workstation_profiles(id),
-                name TEXT NOT NULL, symbol TEXT NOT NULL
+                name TEXT NOT NULL, symbol TEXT NOT NULL, starting_cash TEXT NOT NULL DEFAULT '1000'
+            )
+        """)
+        if "starting_cash" not in {row["name"] for row in connection.execute("PRAGMA table_info(paper_portfolios)")}:
+            connection.execute("ALTER TABLE paper_portfolios ADD COLUMN starting_cash TEXT NOT NULL DEFAULT '1000'")
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS portfolio_contributions (
+                portfolio_id TEXT NOT NULL REFERENCES paper_portfolios(id),
+                request_id TEXT NOT NULL, amount TEXT NOT NULL, added_at TEXT NOT NULL,
+                PRIMARY KEY (portfolio_id, request_id)
             )
         """)
         connection.execute(
@@ -77,10 +96,17 @@ def _portfolio_balances(connection, portfolio, price, previous_price, day_start)
     cash = Decimal(portfolio["cash"])
     mark = price or (Decimal(portfolio["cost_basis"]) / shares if shares else Decimal(0))
     value = cash + shares * mark
+    starting = Decimal(portfolio["starting_cash"])
+    contributions = connection.execute(
+        "SELECT amount, added_at FROM portfolio_contributions WHERE portfolio_id = ?",
+        (portfolio["id"],),
+    ).fetchall()
+    added = sum((Decimal(row["amount"]) for row in contributions), Decimal(0))
+    total_funded = starting + added
     change = delta = Decimal(0) if not shares else None
     if shares and price is not None and day_start:
         previous = connection.execute(
-            """SELECT p.cash, p.shares FROM paper_fills f
+            """SELECT p.cash, p.shares, f.executed_at FROM paper_fills f
                JOIN paper_orders o ON o.id = f.order_id
                JOIN paper_pnl p ON p.account_id = o.account_id
                  AND p.event = 'Fill' AND p.event_key = CAST(o.id AS TEXT)
@@ -88,18 +114,24 @@ def _portfolio_balances(connection, portfolio, price, previous_price, day_start)
                ORDER BY f.executed_at DESC, f.order_id DESC LIMIT 1""",
             (portfolio["id"], stamp(day_start)),
         ).fetchone()
+        day_cutoff = stamp(day_start)
+        day_funding = sum(Decimal(row["amount"]) for row in contributions if row["added_at"] >= day_cutoff)
         if previous is None:
-            baseline = Decimal(STARTING_CASH)
+            baseline = total_funded - day_funding
         elif previous["shares"] and previous_price is None:
             baseline = None
         else:
-            baseline = Decimal(previous["cash"]) + previous["shares"] * (previous_price or 0)
-        if baseline:
-            delta = value - baseline
-            change = delta / baseline * 100
+            since_fill = sum(Decimal(row["amount"]) for row in contributions
+                             if previous["executed_at"] < row["added_at"] < day_cutoff)
+            baseline = Decimal(previous["cash"]) + previous["shares"] * (previous_price or 0) + since_fill
+        if baseline is not None:
+            delta = value - baseline - day_funding
+            change = delta / baseline * 100 if baseline else None
     result = dict(portfolio)
     del result["cost_basis"]
-    return {**result, "value": str(value), "day_change": str(delta) if delta is not None else None,
+    return {**result, "value": str(value), "extra_funds": str(added),
+            "total_contributed": str(total_funded), "gain_loss": str(value - total_funded),
+            "day_change": str(delta) if delta is not None else None,
             "day_change_percent": float(round(change, 4)) if change is not None else None}
 
 
@@ -154,12 +186,36 @@ def update_profile(db_path, profile_id, settings):
         return dict(profile)
 
 
-def create_portfolio(db_path, profile_id, settings):
+def create_portfolio(db_path, profile_id, settings, *, starting_cash=STARTING_CASH):
     initialize_workspace(db_path)
     with transaction(db_path) as connection:
         if not connection.execute("SELECT 1 FROM workstation_profiles WHERE id = ?", (profile_id,)).fetchone():
             raise LookupError("Profile not found.")
-        return _add_portfolio(connection, profile_id, settings, str(uuid4()))
+        return _add_portfolio(connection, profile_id, settings, str(uuid4()), starting_cash)
+
+
+def add_contribution(db_path, profile_id, book, contribution):
+    initialize_workspace(db_path)
+    with transaction(db_path) as connection:
+        portfolio = connection.execute(
+            """SELECT a.cash FROM paper_portfolios p JOIN paper_accounts a ON a.id = p.id
+               WHERE p.id = ? AND p.profile_id = ?""", (book, profile_id),
+        ).fetchone()
+        if portfolio is None:
+            raise LookupError("Portfolio not found.")
+        request_id = str(contribution.request_id)
+        previous = connection.execute(
+            "SELECT amount FROM portfolio_contributions WHERE portfolio_id = ? AND request_id = ?",
+            (book, request_id),
+        ).fetchone()
+        if previous is not None:
+            if Decimal(previous["amount"]) != contribution.amount:
+                raise ValueError("This funding request was already used for a different amount.")
+            return
+        connection.execute("INSERT INTO portfolio_contributions VALUES (?, ?, ?, ?)",
+                           (book, request_id, str(contribution.amount), stamp(datetime.now(UTC))))
+        cash = Decimal(portfolio["cash"]) + contribution.amount
+        connection.execute("UPDATE paper_accounts SET cash = ? WHERE id = ?", (str(cash), book))
 
 
 def update_portfolio(db_path, profile_id, book, settings):

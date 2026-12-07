@@ -377,6 +377,7 @@ async function checkProfilesAndPortfolios() {
   await button('New paper portfolio')
   await text('#portfolio-details', 'Create a paper portfolio', true)
   await labeledField('Portfolio name', 'Smoke portfolio')
+  await labeledField('Starting funds (USD)', '1200')
   const symbols = await labeledField('Portfolio symbol')
   const symbol = symbols.options.find(option => option.value !== symbols.value).value
   await labeledField('Portfolio symbol', symbol)
@@ -386,16 +387,24 @@ async function checkProfilesAndPortfolios() {
   assert.deepEqual(afterPortfolio.profiles.map(profile => profile.id), [defaultProfile])
   assert.equal(afterPortfolio.portfolios.length, 2)
   await labeledField('Paper portfolio', createdPortfolio)
-  await text('[data-testid="paper-cash"]', '$1,000.00', true)
+  await text('[data-testid="paper-cash"]', '$1,200.00', true)
   await field('[aria-labelledby="paper-heading"] input[type="number"]', '2')
   await button('Buy')
   await text('[aria-labelledby="paper-heading"] [role="status"]', 'pending')
   assert.ok(Number.isSafeInteger((await fixture('portfolio-price/fill', 'POST')).row_id))
   await text('[data-testid="paper-shares"]', '2', true)
-  await text('[data-testid="paper-cash"]', '$750.00', true)
+  await text('[data-testid="paper-cash"]', '$950.00', true)
   await text('[aria-label="Positions"]', 'AAPL')
   assert.ok(Number.isSafeInteger((await fixture('portfolio-price/mark', 'POST')).row_id))
-  await labeledField('Paper portfolio', null, '$1,050.00 · +5.00%')
+  await labeledField('Paper portfolio', null, '$1,250.00 · +4.17%')
+  await labeledField('Additional funds (USD)', '100')
+  await button('Add simulated funds')
+  await text('.portfolio-summary [role="status"]', '$100.00 added')
+  await text('[data-testid="paper-cash"]', '$1,050.00', true)
+  await labeledField('Paper portfolio', null, '$1,350.00 · +4.17%')
+  const funded = (await workspace()).portfolios.find(item => item.id === createdPortfolio)
+  assert.deepEqual([funded.starting_cash, funded.extra_funds, funded.total_contributed, funded.gain_loss].map(Number),
+    [1200, 100, 1300, 50])
 
   await labeledField('Portfolio name', 'Smoke portfolio edited')
   await button('Save portfolio')
@@ -442,7 +451,7 @@ async function checkProfilesAndPortfolios() {
   const state = await workspace()
   assert.equal(state.portfolios.find(item => item.id === createdPortfolio).symbol, symbol)
   assert.equal(state.profiles.find(item => item.id === newProfile).avatar, avatar)
-  console.log('Browser PASS: user-account navigation and distinct paper portfolio creation, stable user count, isolated positions and +5.00% daily value, and active user after reload.')
+  console.log('Browser PASS: custom starting funds, separate contributions and gains, isolated positions and active user after reload.')
 }
 
 async function checkDiscussion() {
@@ -651,9 +660,16 @@ async function checkWorkstation() {
   await selectCandle('14:41')
   const beforeManual = await counts(3, 3)
   await button('Ask about chart')
+  await text('#chart-decision [role="alert"]', 'temporarily rate-limiting')
+  await wait('retained chart and disabled retry during provider wait', () =>
+    !!document.querySelector('#chart-decision figure img') &&
+    !!document.querySelector('#chart-decision [role="alert"] button:disabled'))
+  await button('Retry analysis of this chart')
   await text('#chart-decision', 'Final check · valid')
   await text('#chart-decision time', 'UTC')
-  assert.equal((await counts(3, 3)).calls.length, beforeManual.calls.length + 2)
+  const attempts = (await counts(3, 3)).calls.slice(beforeManual.calls.length)
+  assert.deepEqual(attempts.map(call => call.role), ['analyst', 'analyst', 'reviewer'])
+  assert.equal(new Set(attempts.map(call => call.sha256)).size, 1)
   assert.equal((await fetch(base + '/api/chart-exercise', { method: 'POST' })).status, 404)
   assert.ok(Array.isArray((await (await fetch(base + '/api/history')).json()).candles))
   await checkTimeControls()

@@ -37,7 +37,8 @@ from .replay import recorded_symbols, replay_step
 from .timeframes import aggregate_candles
 from .voice import VoiceConnectionError, VoiceRequest, decision_voice_summary, exchange_voice_offer
 from .workspace import (
-    PortfolioSettings, ProfileSettings, create_portfolio, create_profile, update_portfolio, update_profile, workspace,
+    Contribution, PortfolioCreate, PortfolioSettings, ProfileSettings, add_contribution, create_portfolio,
+    create_profile, update_portfolio, update_profile, workspace,
 )
 
 Interval = Literal["1m", "5m", "15m", "1h", "1d"]
@@ -236,11 +237,23 @@ def edit_profile(profile_id: UUID, settings: ProfileSettings):
 
 
 @app.post("/api/profiles/{profile_id}/portfolios", status_code=201)
-def add_portfolio(profile_id: UUID, settings: PortfolioSettings):
+def add_portfolio(profile_id: UUID, settings: PortfolioCreate):
     try:
-        return create_portfolio(app.state.feed.db_path, str(profile_id), settings)
+        return create_portfolio(app.state.feed.db_path, str(profile_id), settings, starting_cash=settings.starting_cash)
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+@app.post("/api/profiles/{profile_id}/portfolios/{book}/contributions")
+def fund_portfolio(profile_id: UUID, book: UUID | Literal["live"], contribution: Contribution, request: Request):
+    require_local_dashboard(request)
+    try:
+        add_contribution(app.state.feed.db_path, str(profile_id), str(book), contribution)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return {"id": str(book)}
 
 
 @app.patch("/api/profiles/{profile_id}/portfolios/{book}")

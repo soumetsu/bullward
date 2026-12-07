@@ -14,6 +14,10 @@ const symbols = { '●': 'Circle', '◆': 'Diamond', '★': 'Star', '▲': 'Tria
 const editingNew = ref(false)
 const name = ref('')
 const symbol = ref('')
+const startingCash = ref('1000')
+const addedCash = ref('')
+const fundingNotice = ref('')
+let fundingRequest
 const saving = ref(false)
 const orderBusy = ref(false)
 const error = ref('')
@@ -24,6 +28,10 @@ function resetForm(create = false) {
   editingNew.value = create
   name.value = create ? '' : props.portfolio.name
   symbol.value = create ? '●' : props.portfolio.symbol
+  startingCash.value = '1000'
+  addedCash.value = ''
+  fundingNotice.value = ''
+  fundingRequest = undefined
   error.value = ''
 }
 
@@ -35,10 +43,30 @@ async function save() {
   const payload = { name: name.value.trim(), symbol: symbol.value }
   try {
     const portfolio = editingNew.value
-      ? await postJson(collection, payload)
+      ? await postJson(collection, { ...payload, starting_cash: startingCash.value })
       : await patchJson(`${collection}/${props.portfolio.id}`, payload)
     editingNew.value = false
     emit('changed', portfolio.id)
+  } catch (cause) {
+    error.value = cause.message
+  } finally {
+    saving.value = false
+  }
+}
+
+async function fund() {
+  if (locked.value) return
+  saving.value = true
+  error.value = ''
+  fundingNotice.value = ''
+  const amount = String(addedCash.value)
+  if (fundingRequest?.amount !== amount) fundingRequest = { amount, request_id: crypto.randomUUID() }
+  try {
+    await postJson(`/api/profiles/${props.profile.id}/portfolios/${props.portfolio.id}/contributions`, fundingRequest)
+    fundingRequest = undefined
+    addedCash.value = ''
+    fundingNotice.value = `${money(amount)} added to simulated cash.`
+    emit('ordered')
   } catch (cause) {
     error.value = cause.message
   } finally {
@@ -80,6 +108,22 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
         <div><dt>Portfolio value</dt><dd>{{ money(portfolio.value) }}</dd></div>
         <div><dt>Day change</dt><dd :class="{ 'positive-change': Number(portfolio.day_change_percent) > 0, 'negative-change': Number(portfolio.day_change_percent) < 0 }">{{ dayChange(portfolio.day_change_percent) }}</dd></div>
       </dl>
+      <section v-if="!editingNew" aria-labelledby="portfolio-funding">
+        <h3 id="portfolio-funding">Funding and performance</h3>
+        <dl class="paper-balances">
+          <div><dt>Starting funds</dt><dd>{{ money(portfolio.starting_cash) }}</dd></div>
+          <div><dt>Funds added later</dt><dd>{{ money(portfolio.extra_funds) }}</dd></div>
+          <div><dt>Total contributed</dt><dd>{{ money(portfolio.total_contributed) }}</dd></div>
+          <div><dt>Gain or loss since creation</dt><dd>{{ money(portfolio.gain_loss) }}</dd></div>
+        </dl>
+        <form class="tool-form" @submit.prevent="fund">
+          <label>Additional funds (USD)
+            <input v-model="addedCash" type="number" min="0.01" max="1000000000" step="0.01" required :disabled="locked">
+          </label>
+          <button type="submit" :disabled="locked || !addedCash">Add simulated funds</button>
+        </form>
+        <p v-if="fundingNotice" role="status">{{ fundingNotice }}</p>
+      </section>
       <section v-if="!editingNew" aria-labelledby="portfolio-positions">
         <h3 id="portfolio-positions">Positions</h3>
         <p v-if="!portfolio.shares" class="muted">No open positions.</p>
@@ -94,6 +138,9 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
           <select v-model="symbol" :disabled="locked">
             <option v-for="(label, glyph) in choices" :key="glyph" :value="glyph">{{ glyph }} {{ label }}</option>
           </select>
+        </label>
+        <label v-if="editingNew" class="wide-field">Starting funds (USD)
+          <input v-model="startingCash" type="number" min="0" max="1000000000" step="0.01" required :disabled="locked">
         </label>
         <div class="account-tools">
           <button class="primary-action" :disabled="locked || !name.trim()">{{ editingNew ? 'Create paper portfolio' : 'Save portfolio' }}</button>

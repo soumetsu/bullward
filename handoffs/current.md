@@ -4,6 +4,10 @@ Updated: 2026-12-07
 
 ## Current handoff
 
+**Prompt 32, December 7.** Paper portfolios support custom starting cash and later simulated contributions. Existing portfolios retain the original $1,000 funding baseline. SQLite migration adds the baseline and contribution ledger. Deposits update simulated cash atomically and use a retry ID. Contributions are excluded from gains. See [verification](../docs/verification.md). Run `python -m scripts.smoke_test --workstation` and `npm.cmd --prefix frontend run build` on resume. Changes are local on `yahoo-to-webull` after df0871b.
+
+**Prompt 31, December 7.** A live chart annotation showed a successful frozen capture followed by OpenAI HTTP 429. The original saved explanation lacks the provider reason. The backend now records only a safe quota or rate-limit classification and a retry time when applicable. The chart panel displays the classification and lets the user retry the same frozen image. The broker and simulation paths are unaffected. Check with `python -m scripts.smoke_test --workstation` and `npm.cmd --prefix frontend run build`. Changes are local on `yahoo-to-webull` following df0871b. See [verification](../docs/verification.md).
+
 **Prompt 30, December 7.** Bullward now limits inspector work during gestures, pages rendered candle history and uses incremental updates. See [design notes](../docs/design-pipeline.md) and [verification](../docs/verification.md). The repository is at `C:\Users\henry\Desktop\IST 402\Project 4 Invest` on `yahoo-to-webull`. Recheck with `npm.cmd --prefix frontend run build` and `python -m scripts.smoke_test --workstation`. The production overnight feed still requires access. All trade execution is local and simulated.
 
 **Prompt 29, December 7.** The Bullward header groups Paper portfolios and the avatar-only User accounts link on the right. The account link keeps its accessible label and shows the active user name on hover. App.vue, style.css and the workstation browser test changed. Verify with `npm.cmd --prefix frontend run build` and `python -m scripts.smoke_test --workstation`. Changes are local pending review.
