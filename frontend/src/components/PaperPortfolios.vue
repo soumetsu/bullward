@@ -51,25 +51,36 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
 
 <template>
   <div class="page-heading">
-    <h1>Paper portfolios</h1>
-    <label class="book-picker portfolio-picker">
-      Paper portfolio
-      <select :value="portfolio.id" :disabled="locked" @change="emit('select', $event.target.value)">
-        <option v-for="item in portfolios" :key="item.id" :value="item.id">{{ portfolioLabel(item) }}</option>
-      </select>
-    </label>
+    <div>
+      <h1>Paper portfolios</h1>
+      <p class="intro">Simulated trading for <a href="/?source=profile">{{ profile.name }}</a>.</p>
+    </div>
+    <div class="account-tools">
+      <label class="book-picker portfolio-picker">
+        Paper portfolio
+        <select :value="portfolio.id" :disabled="locked || editingNew" @change="emit('select', $event.target.value)">
+          <option v-for="item in portfolios" :key="item.id" :value="item.id">{{ portfolioLabel(item) }}</option>
+        </select>
+      </label>
+      <button class="primary-action" type="button" :disabled="locked || editingNew" @click="resetForm(true)">
+        New paper portfolio
+      </button>
+    </div>
   </div>
   <div class="portfolio-layout">
     <section class="panel tool-panel portfolio-summary" aria-labelledby="portfolio-details">
       <div class="account-tools">
-        <h2 id="portfolio-details"><span aria-hidden="true">{{ portfolio.symbol }}</span> {{ portfolio.name }}</h2>
-        <button v-if="!editingNew" type="button" :disabled="locked" @click="resetForm(true)">New portfolio</button>
+        <h2 id="portfolio-details">
+          <template v-if="editingNew">Create a paper portfolio</template>
+          <template v-else><span aria-hidden="true">{{ portfolio.symbol }}</span> {{ portfolio.name }}</template>
+        </h2>
       </div>
-      <dl class="paper-balances">
-        <div><dt>Account value</dt><dd>{{ money(portfolio.value) }}</dd></div>
+      <p v-if="editingNew" class="form-note">Adds a separate simulated balance and positions for {{ profile.name }}.</p>
+      <dl v-if="!editingNew" class="paper-balances">
+        <div><dt>Portfolio value</dt><dd>{{ money(portfolio.value) }}</dd></div>
         <div><dt>Day change</dt><dd :class="{ 'positive-change': Number(portfolio.day_change_percent) > 0, 'negative-change': Number(portfolio.day_change_percent) < 0 }">{{ dayChange(portfolio.day_change_percent) }}</dd></div>
       </dl>
-      <section aria-labelledby="portfolio-positions">
+      <section v-if="!editingNew" aria-labelledby="portfolio-positions">
         <h3 id="portfolio-positions">Positions</h3>
         <p v-if="!portfolio.shares" class="muted">No open positions.</p>
         <table v-else aria-labelledby="portfolio-positions" aria-label="Positions">
@@ -85,13 +96,13 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
           </select>
         </label>
         <div class="account-tools">
-          <button class="primary-action" :disabled="locked || !name.trim()">{{ editingNew ? 'Create portfolio' : 'Save portfolio' }}</button>
+          <button class="primary-action" :disabled="locked || !name.trim()">{{ editingNew ? 'Create paper portfolio' : 'Save portfolio' }}</button>
           <button v-if="editingNew" type="button" :disabled="locked" @click="resetForm()">Cancel</button>
         </div>
       </form>
       <p v-if="error" role="alert">{{ error }}</p>
     </section>
-    <PaperAccount :key="portfolio.id" :book="portfolio.id" :symbol="portfolio.ticker" :live="true"
+    <PaperAccount v-if="!editingNew" :key="portfolio.id" :book="portfolio.id" :symbol="portfolio.ticker" :live="true"
                   :show-replay-history="portfolio.id === 'live'" :locked="saving"
                   @busy="orderBusy = $event" @ordered="emit('ordered')" />
   </div>

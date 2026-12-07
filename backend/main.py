@@ -1,5 +1,6 @@
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, closing, suppress
+import sqlite3
 from datetime import UTC, datetime
 import logging
 import os
@@ -22,6 +23,10 @@ from .indicators import (
     configurations, save_configuration, update_indicator_window,
 )
 from .live_feed import LiveFeed, SYMBOL
+from .market_bars import Session, merge_minutes
+from .overview import coverage
+from .webull import check_paper
+from .paper import fill_paused_order
 from .observations import DEFAULT_DB_PATH, initialize_database
 from .paper import LIVE_BOOK, advance_replay_account, execute_action, paper_state, process_live_account, replay_account_cursor
 from .paper_automation import (
@@ -40,6 +45,7 @@ Symbol = Literal["AAPL"]
 
 
 class PaperOrderRequest(BaseModel):
+    quote_id: Annotated[int | None, Field(ge=1, le=2**63 - 1)] = None
     request_id: UUID
     action: Literal["buy", "sell", "close", "hold", "wait"]
     quantity: object = None
@@ -61,6 +67,8 @@ async def watch_paper_account(database):
 async def lifespan(app):
     database = Path(os.environ.get("INVEST_OBSERVATIONS_DB", DEFAULT_DB_PATH))
     app.state.feed = LiveFeed(database)
+    app.state.paper_feed = LiveFeed(database.with_name(database.name + ".paper-bars.sqlite3"))
+    await asyncio.to_thread(initialize_database, app.state.paper_feed.db_path)
     tasks = []
     enabled = os.environ.get("INVEST_LIVE_FEED", "1") != "0"
     if enabled or not database.exists():
@@ -69,6 +77,8 @@ async def lifespan(app):
     if enabled:
         tasks = [
             asyncio.create_task(app.state.feed.run()),
+            asyncio.create_task(app.state.feed.run_bars()),
+            asyncio.create_task(app.state.paper_feed.run_bars(paper=True)),
             asyncio.create_task(watch_paper_account(database)),
         ]
     try:
@@ -90,19 +100,32 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-def market_history(db_path, symbol, interval):
+def market_history(db_path, symbol, interval, session="RTH"):
     as_of = datetime.now(UTC)
-    minutes, source_time = load_observed_minutes(db_path, symbol, as_of=as_of)
+    with closing(sqlite3.connect(db_path)) as db:
+        minutes, source_time = load_observed_minutes(db_path, symbol, as_of=as_of, connection=db)
+        minutes = merge_minutes(db, symbol, minutes, session, as_of, as_of)
     return aggregate_candles(minutes, interval, as_of), source_time
 
 
 @app.get("/api/history")
-def chart_history(symbol: Symbol = SYMBOL, interval: Interval = "1m"):
-    rows, source_time = market_history(app.state.feed.db_path, symbol, interval)
+def chart_history(symbol: Symbol = SYMBOL, interval: Interval = "1m", session: Session = "RTH", paper: bool = False):
+    feed = app.state.paper_feed if paper else app.state.feed
+    rows, source_time = market_history(feed.db_path, symbol, interval, session)
     return {
-        "symbol": symbol, "interval": interval, "source": app.state.source_label,
+        "symbol": symbol, "interval": interval, "source": "Webull PaperTrade" if paper else app.state.source_label,
+        "session": session, "bars_status": feed.bars,
         "latest_source_ms": source_time, "candles": rows,
     }
+
+
+@app.post("/api/history/refresh", status_code=202)
+async def refresh_history(request: Request, paper: bool = False):
+    require_local_dashboard(request)
+    feed = app.state.paper_feed if paper else app.state.feed
+    feed.refresh.set()
+    feed.retry_quote.set()
+    return {"requested": True}
 
 
 @app.get("/api/replay/symbols")
@@ -239,9 +262,31 @@ def submit_paper_order(order: PaperOrderRequest):
         raise HTTPException(status_code=422, detail="The live paper account uses AAPL observations.")
     try:
         return execute_action(app.state.feed.db_path, str(order.book), order.symbol.upper(),
-                              order.action, str(order.request_id), order.quantity, order.cursor)
+                              order.action, str(order.request_id), order.quantity, order.cursor, order.quote_id)
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+class PausedFill(BaseModel):
+    book: UUID
+    symbol: str
+    cursor: Annotated[int, Field(ge=1, le=2**63 - 1)]
+
+
+@app.post("/api/paper/orders/{order_id}/fill")
+def fill_at_cursor(order_id: int, selection: PausedFill):
+    try:
+        return fill_paused_order(app.state.feed.db_path, str(selection.book), selection.symbol,
+                                 order_id, selection.cursor)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@app.get("/api/status")
+def service_status():
+    feed = app.state.feed
+    return {**coverage(feed.db_path), "snapshot": feed.status, "history": dict(feed.bars),
+            "checked_at": datetime.now(UTC).isoformat()}
 
 
 @app.post("/api/decision-snapshots", status_code=201)
@@ -342,6 +387,13 @@ def require_local_dashboard(request: Request):
             raise HTTPException(status_code=403, detail="Use the local dashboard.")
 
 
+@app.post("/api/status/webull-paper")
+def paper_access(request: Request, response: Response):
+    require_local_dashboard(request)
+    response.headers["Cache-Control"] = "no-store"
+    return check_paper()
+
+
 @app.post("/api/decisions/{decision_id}/chat")
 def discuss(decision_id: UUID, question: Question, request: Request, response: Response):
     require_local_dashboard(request)
@@ -365,24 +417,35 @@ def start_voice_session(offer: VoiceRequest, request: Request, response: Respons
 
 
 @app.websocket("/api/candles/live")
-async def live_candles(socket: WebSocket, symbol: Symbol = SYMBOL, interval: Interval = "1m"):
+async def live_candles(socket: WebSocket, symbol: Symbol = SYMBOL, interval: Interval = "1m", session: Session = "RTH",
+                       paper: bool = False):
     await socket.accept()
-    feed = socket.app.state.feed
+    feed = socket.app.state.paper_feed if paper else socket.app.state.feed
+    feed.viewers += 1
+    feed.viewed.set()
     previous = None
     last_status = None
+    revision = None
     try:
         while True:
-            rows, source_time = await asyncio.to_thread(market_history, feed.db_path, symbol, interval)
-            current = {row["candle"]["timestamp"]: row for row in rows}
-            metadata = (feed.status, source_time)
+            # Rebuild only on writes or a minute boundary. A session can contain thousands of bars.
+            version = (feed.db_path.stat().st_mtime_ns, int(datetime.now(UTC).timestamp()) // 60)
+            if version != revision:
+                rows, source_time = await asyncio.to_thread(market_history, feed.db_path, symbol, interval, session)
+                current = {row["candle"]["timestamp"]: row for row in rows}
+                revision = version
+            else:
+                current = previous
+            metadata = (feed.status, source_time, tuple(feed.bars.items()))
             initial = previous is None
             updated = rows if initial else [row for key, row in current.items() if previous.get(key) != row]
             removed = [] if initial else sorted(previous.keys() - current.keys())
             if initial or updated or removed or metadata != last_status:
                 await socket.send_json({
                     "type": "snapshot" if initial else "update",
-                    "symbol": symbol, "interval": interval, "source": socket.app.state.source_label,
+                    "symbol": symbol, "interval": interval, "source": "Webull PaperTrade" if paper else socket.app.state.source_label,
                     "feed_status": metadata[0], "latest_source_ms": metadata[1],
+                    "session": session, "bars_status": feed.bars,
                     "candles": updated, "removed": removed,
                 })
             previous, last_status = current, metadata
@@ -394,3 +457,5 @@ async def live_candles(socket: WebSocket, symbol: Symbol = SYMBOL, interval: Int
                 break
     except WebSocketDisconnect:
         pass
+    finally:
+        feed.viewers -= 1

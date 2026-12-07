@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { CandlestickSeries, HistogramSeries, LineSeries, TickMarkType, createChart, createSeriesMarkers } from 'lightweight-charts'
-import { DOWN_COLOR, UP_COLOR, indicatorColor, recentLogicalRange, toChartData, utcTime } from '../chartData'
+import { DOWN_COLOR, UP_COLOR, candleIndex, indicatorColor, recentLogicalRange, toChartData, utcTime } from '../chartData'
 
 const props = defineProps({
   rows: { type: Array, required: true },
@@ -12,20 +12,36 @@ const props = defineProps({
   flatColor: { type: String, default: '' },
   showPriceLine: { type: Boolean, default: true },
   lookback: { type: Number, default: null },
+  conflate: Boolean,
+  hasOlder: Boolean,
 })
-const emit = defineEmits(['select', 'hover'])
+const emit = defineEmits(['select', 'hover', 'older'])
 const host = ref(null)
 let chart, priceSeries, volumeSeries
 let markers
 const lines = new Map()
+const linePoints = new Map()
 const oscillatorTypes = computed(() => new Set(props.indicators.series
   .map(item => item.type).filter(type => type === 'macd' || type === 'rsi')))
 let byTime = new Map()
 let times = []
 let followingPreset = true
+let hoverFrame, olderFrame, hovered, lastHover
+let hoverBlockedUntil = 0
+let loadingSeries = false
 function showSelection(timestamp) {
   const row = byTime.get(Date.parse(timestamp) / 1000)
-  if (row) chart?.setCrosshairPosition(row.close, row.time, priceSeries)
+  if (!row || !chart) return
+  const scale = chart.timeScale()
+  const visible = scale.getVisibleRange()
+  if (visible && (row.time < visible.from || row.time > visible.to)) {
+    const view = scale.getVisibleLogicalRange()
+    const index = times.indexOf(row.time)
+    const span = view.to - view.from
+    stopFollowingPreset()
+    scale.setVisibleLogicalRange({ from: index - span / 2, to: index + span / 2 })
+  }
+  chart.setCrosshairPosition(row.close, row.time, priceSeries)
 }
 function resetView() {
   followingPreset = true
@@ -41,8 +57,12 @@ function resetView() {
 }
 
 function stopFollowingPreset() { followingPreset = false }
+function navigateChart() {
+  stopFollowingPreset()
+  hoverBlockedUntil = performance.now() + 120
+}
 function onPointerMove(event) {
-  if ((event.buttons & 1) && (event.movementX || event.movementY)) stopFollowingPreset()
+  if ((event.buttons & 1) && (event.movementX || event.movementY)) navigateChart()
 }
 function visibleRange() { return chart?.timeScale().getVisibleRange() }
 function screenshot() { return chart.takeScreenshot(true, false) }
@@ -53,6 +73,7 @@ function showIndicators() {
     if (!active.has(id)) {
       chart.removeSeries(line)
       lines.delete(id)
+      linePoints.delete(id)
     }
   }
   const oscillatorPanes = new Map()
@@ -74,14 +95,30 @@ function showIndicators() {
         ...(item.type === 'rsi' ? { autoscaleInfoProvider: () => ({ priceRange: { minValue: 0, maxValue: 100 } }) } : {}),
       }, paneIndex))
     }
-    lines.get(item.id).setData(item.points.map(({ timestamp, value }) => ({
+    const first = renderedRows[0]?.timestamp
+    const last = renderedRows.at(-1)?.timestamp
+    const end = last ? candleIndex(item.points, last) : 0
+    const afterLast = end + Number(item.points[end]?.timestamp === last)
+    const points = first ? item.points.slice(candleIndex(item.points, first), afterLast) : []
+    const previous = linePoints.get(item.id)
+    const pointData = ({ timestamp, value }) => ({
       time: Date.parse(timestamp) / 1000, ...(value === null ? {} : { value }),
-    })))
+    })
+    const line = lines.get(item.id)
+    if (previous && points.length >= previous.length && previous.every((point, index) =>
+      point.timestamp === points[index].timestamp && point.value === points[index].value)) {
+      for (let index = previous.length; index < points.length; index++) line.update(pointData(points[index]))
+    } else {
+      line.setData(points.map(pointData))
+    }
+    linePoints.set(item.id, points)
   }
 }
 function showMarkers() {
   if (!chart) return
-  markers.setMarkers([...(props.showSmaMarkers ? props.indicators.crossovers : []).map(({ timestamp, direction }) => ({
+  const first = renderedRows[0]?.timestamp
+  const crossovers = props.showSmaMarkers && first ? props.indicators.crossovers.slice(candleIndex(props.indicators.crossovers, first)) : []
+  markers.setMarkers([...crossovers.filter(({ timestamp }) => byTime.has(Date.parse(timestamp) / 1000)).map(({ timestamp, direction }) => ({
     time: Date.parse(timestamp) / 1000,
     position: direction === 'up' ? 'belowBar' : 'aboveBar',
     shape: direction === 'up' ? 'arrowUp' : 'arrowDown',
@@ -91,34 +128,56 @@ function showMarkers() {
     time: Date.parse(label.timestamp) / 1000, position: 'aboveBar', shape: 'circle', color: '#182b42', text: label.text,
   }))].sort((a, b) => a.time - b.time))
 }
+let renderedRows = []
 function load(newRows, oldRows) {
   if (!chart) return
-  const { candles, prices, volumes } = toChartData(newRows)
+  const oldFirst = times[0]
+  const oldCount = times.length
+  const oldLast = times.at(-1)
+  const oldView = !followingPreset && chart.timeScale().getVisibleLogicalRange()
+  const tail = oldRows ? oldRows.length - 1 : -1
+  const canUpdate = tail >= 0 && newRows.length >= oldRows.length &&
+    newRows[tail].timestamp === oldRows[tail].timestamp &&
+    oldRows.every((row, index) => index === tail || row === newRows[index])
+  const { candles, prices, volumes } = toChartData(canUpdate ? newRows.slice(tail) : newRows)
   if (props.flatColor) {
     for (const price of prices) {
       if (price.open === price.close) price.color = props.flatColor
     }
   }
-  const oldTimes = times
-  times = prices.map(({ time }) => time)
-  byTime = new Map(candles.map((row) => [row.time, row]))
-  // A change at the latest timestamp can be applied without resetting the viewport.
-  const tail = oldRows ? oldRows.length - 1 : -1
-  const canUpdate = tail >= 0 && newRows.length >= oldRows.length &&
-    newRows[tail].timestamp === oldRows[tail].timestamp &&
-    oldRows.slice(0, tail).every((row, index) => row === newRows[index])
-  if (canUpdate) {
-    for (let index = tail; index < prices.length; index++) {
-      priceSeries.update(prices[index])
-      volumeSeries.update(volumes[index])
+  renderedRows = newRows
+  loadingSeries = true
+  try {
+    if (canUpdate) {
+      for (let index = 0; index < prices.length; index++) {
+        const { time } = prices[index]
+        times[tail + index] = time
+        byTime.set(time, candles[index])
+        priceSeries.update(prices[index])
+        volumeSeries.update(volumes[index])
+      }
+    } else {
+      times = prices.map(({ time }) => time)
+      byTime = new Map(candles.map(row => [row.time, row]))
+      priceSeries.setData(prices)
+      volumeSeries.setData(volumes)
+      if (oldFirst !== times[0] || oldCount !== times.length) {
+        showIndicators()
+        showMarkers()
+      }
     }
-  } else {
-    priceSeries.setData(prices)
-    volumeSeries.setData(volumes)
+    if (!oldCount || (followingPreset && (times.length !== oldCount ||
+        times[0] !== oldFirst || times.at(-1) !== oldLast))) {
+      resetView()
+    } else if (oldView && !canUpdate && oldFirst !== times[0]) {
+      const shift = times.indexOf(oldFirst)
+      if (shift > 0) chart.timeScale().setVisibleLogicalRange({
+        from: oldView.from + shift, to: oldView.to + shift,
+      })
+    }
+  } finally {
+    loadingSeries = false
   }
-  if (!oldTimes.length || (followingPreset && (times.length !== oldTimes.length ||
-      times[0] !== oldTimes[0] || times.at(-1) !== oldTimes.at(-1)))) resetView()
-  showSelection(props.selected)
 }
 onMounted(() => {
   chart = createChart(host.value, {
@@ -127,7 +186,8 @@ onMounted(() => {
       panes: { separatorColor: '#e3e9e5', separatorHoverColor: '#c7d9d0' } },
     grid: { vertLines: { color: '#f0f3f1' }, horzLines: { color: '#eef2ef' } },
     rightPriceScale: { borderColor: '#e3e9e5' },
-    timeScale: { timeVisible: true, secondsVisible: false, borderColor: '#e3e9e5',
+    timeScale: { timeVisible: true, secondsVisible: false, borderColor: '#e3e9e5', enableConflation: props.conflate,
+      ...(props.conflate ? { minBarSpacing: 0.05 } : {}),
       tickMarkFormatter: (time, type) => type === TickMarkType.Time ? utcTime(time * 1000) : null },
     localization: { locale: 'en-US', timeFormatter: (time) => new Date(time * 1000).toISOString().replace('T', ' ').replace('.000Z', ' UTC') },
   })
@@ -142,24 +202,45 @@ onMounted(() => {
     const row = byTime.get(time)
     if (row) emit(event, row.timestamp)
   }
-  chart.subscribeCrosshairMove((point) => inspect('hover', point))
+  chart.subscribeCrosshairMove(({ time }) => {
+    if (loadingSeries || props.selected || performance.now() < hoverBlockedUntil) return
+    hovered = byTime.get(time)?.timestamp
+    if (hoverFrame !== undefined) return
+    hoverFrame = requestAnimationFrame(() => {
+      hoverFrame = undefined
+      if (!props.selected && hovered && hovered !== lastHover && performance.now() >= hoverBlockedUntil) {
+        lastHover = hovered
+        emit('hover', hovered)
+      }
+    })
+  })
   chart.subscribeClick((point) => inspect('select', point))
+  chart.timeScale().subscribeVisibleLogicalRangeChange(range => {
+    if (followingPreset || loadingSeries || !props.hasOlder || !range || range.from > 50 || olderFrame !== undefined) return
+    olderFrame = requestAnimationFrame(() => {
+      olderFrame = undefined
+      if (!followingPreset && props.hasOlder && chart.timeScale().getVisibleLogicalRange()?.from <= 50) emit('older')
+    })
+  })
   load(props.rows)
-  showIndicators()
-  showMarkers()
+  showSelection(props.selected)
 })
 watch(() => props.rows, load)
 watch(() => props.lookback, resetView)
 watch(() => props.selected, showSelection)
 watch(() => props.indicators, showIndicators)
 watch([() => props.indicators, () => props.showSmaMarkers, () => props.labels], showMarkers)
-onBeforeUnmount(() => chart?.remove())
+onBeforeUnmount(() => {
+  cancelAnimationFrame(hoverFrame)
+  cancelAnimationFrame(olderFrame)
+  chart?.remove()
+})
 defineExpose({ resetView, visibleRange, screenshot })
 </script>
 
 <template>
   <div ref="host" class="chart-canvas" :style="{ '--oscillator-height': oscillatorTypes.size * 100 + 'px' }"
-       @wheel.passive="stopFollowingPreset" @pointermove="onPointerMove" @touchmove.passive="stopFollowingPreset"
+       @wheel.passive="navigateChart" @pointermove.capture="onPointerMove" @touchmove.passive="navigateChart"
        role="img" aria-label="Candlesticks with volume and active indicators. Use the candle inspector for exact values."></div>
 </template>
 <style scoped>

@@ -248,6 +248,8 @@ def main():
                     browser_url += '/?source=voice&decision=' + decisions['filled']
                 elif options.replay or options.prompt9 or chart or options.automation:
                     browser_url += '/?source=replay'
+                elif options.live or options.fixture:
+                    browser_url += '/?source=live'
                 print(f'BROWSER URL: {browser_url}', flush=True)
                 if options.voice_auto:
                     from scripts.workstation_runner import run_browser

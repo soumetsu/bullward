@@ -27,6 +27,8 @@ function toggleEditor() {
 const byType = computed(() => new Map(catalog.value?.types.map(item => [item.type, item])))
 const windowSetting = computed(() => byType.value.get(kind.value)?.settings.window)
 let pending
+const closedRows = computed(() => props.rows.filter(row => row.ended))
+const indicatorFields = ['timestamp', 'close', 'high', 'low', 'volume', 'observed_minutes', 'expected_minutes']
 const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0
 
 function chooseType() {
@@ -114,7 +116,7 @@ function clearEditor() {
 
 async function calculate() {
   pending?.abort()
-  if (!props.rows.length) {
+  if (!closedRows.value.length || !catalog.value) {
     completed.value = 0
     emit('result', { series: [], crossovers: [] })
     return
@@ -125,7 +127,7 @@ async function calculate() {
   try {
     const result = await postJson('/api/indicators/calculate', {
       ...pair.value, interval: props.interval,
-      candles: props.rows.map(({ timestamp, close, high, low, volume, ended, observed_minutes, expected_minutes }) =>
+      candles: closedRows.value.map(({ timestamp, close, high, low, volume, ended, observed_minutes, expected_minutes }) =>
         ({ timestamp, close, high, low, volume, ended, observed_minutes, expected_minutes })),
     }, request.signal)
     if (!request.signal.aborted) {
@@ -150,7 +152,13 @@ onMounted(async () => {
     saveError.value = error.message
   }
 })
-watch([() => props.rows, () => props.interval, pair, catalog], calculate, { immediate: true })
+watch([closedRows, () => props.interval, pair, catalog], ([rows, interval, windows, settings], previous) => {
+  const [oldRows, oldInterval, oldWindows, oldSettings] = previous
+  const sameInput = oldRows?.length === rows.length && interval === oldInterval &&
+    windows === oldWindows && settings === oldSettings && rows.every((row, index) =>
+      row === oldRows[index] || indicatorFields.every(field => row[field] === oldRows[index][field]))
+  if (!sameInput) calculate()
+}, { immediate: true })
 onBeforeUnmount(() => pending?.abort())
 </script>
 

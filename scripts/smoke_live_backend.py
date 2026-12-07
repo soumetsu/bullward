@@ -58,5 +58,8 @@ if __name__ == "__main__":
     async def run(feed):
         await run_until_disconnected(feed, Path(directory), fixture, original_run)
 
-    with patch.object(LiveFeed, "run", run):
+    async def offline_bars(feed, *, paper=False):
+        await asyncio.Event().wait()
+
+    with patch.object(LiveFeed, "run", run), patch.object(LiveFeed, "run_bars", offline_bars):
         uvicorn.run(app, host="127.0.0.1", port=int(port))

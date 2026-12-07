@@ -9,10 +9,11 @@ import PaperAutomation from './components/PaperAutomation.vue'
 import PaperPortfolios from './components/PaperPortfolios.vue'
 import ProfileSettings from './components/ProfileSettings.vue'
 import ReplayControls from './components/ReplayControls.vue'
+import Overview from './components/Overview.vue'
 import Backtest from './components/Backtest.vue'
 import { savedReplay } from './replaySession'
-import { requestJson } from './api'
-import { indicatorColor, utcDate, utcTime } from './chartData'
+import { postJson, requestJson } from './api'
+import { candleIndex, indicatorColor, mergeCandleDelta, utcDate, utcTime } from './chartData'
 import { portfolioLabel } from './portfolioFormatting'
 import './style.css'
 
@@ -20,6 +21,7 @@ const popout = new URLSearchParams(location.search).get('panel')
 function openPanel(panel) {
   const url = new URL(location.href)
   url.searchParams.set('source', replay ? 'replay' : 'live')
+  if (!replay) url.searchParams.set('session', session.value)
   url.searchParams.set('panel', panel)
   sessionStorage.setItem('invest-popout', JSON.stringify({ rows: rows.value, context: replayContext.value, indicators: indicators.value, selected: selectedTime.value, interval: interval.value, range: range.value }))
   window.open(url.href, '_blank', 'popup=yes,width=1100,height=760,resizable=yes,scrollbars=yes')
@@ -27,6 +29,10 @@ function openPanel(panel) {
 const rows = ref([])
 const crossoversExpanded = ref(false)
 const candlesExpanded = ref(false)
+const candlePage = ref(0)
+const CANDLE_PAGE_SIZE = 100
+const CHART_PAGE_SIZE = 1500
+const chartStart = ref(null)
 const showSmaMarkers = ref(false)
 const indicatorTypes = { sma: 'SMA', ema: 'EMA', rsi: 'RSI', macd: 'MACD', vwap: 'VWAP' }
 const hiddenIndicators = ref({})
@@ -46,23 +52,20 @@ const automationBusy = ref(false)
 const smaWindows = ref({ short: 2, long: 3 })
 const mode = new URLSearchParams(location.search).get('source')
 const restored = savedReplay()
-const replay = mode === 'replay' || (!mode && Boolean(restored))
+const replay = mode === 'replay'
 const backtest = mode === 'backtest'
-const chartTab = ref(!mode)
-function syncTab() {
-  chartTab.value = !new URLSearchParams(location.search).has('source')
-}
-function switchReplayTab(event) {
-  if (!replay || popout || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
-  event.preventDefault()
-  history.pushState(null, '', event.currentTarget.href)
-  syncTab()
-  document.querySelector(chartTab.value ? '.chart-panel' : '.replay-controls')?.scrollIntoView({ block: 'nearest' })
-}
+const technical = mode === 'technical'
+const dashboard = !mode || mode === 'dashboard'
 const paper = mode === 'paper'
 const profilePage = mode === 'profile'
 const voice = mode === 'voice'
 const symbol = 'AAPL'
+const sessions = { RTH: 'Regular', PRE: 'Premarket', ATH: 'After hours', OVN: 'Overnight', ALL: 'All sessions' }
+const sandbox = mode === 'live' && new URLSearchParams(location.search).get('feed') === 'paper'
+const initialSession = new URLSearchParams(location.search).get('session')
+const session = ref(Object.hasOwn(sessions, initialSession) ? initialSession : 'ALL')
+const barsStatus = ref({})
+const refreshing = ref(false)
 const workspace = ref(null)
 const workspaceError = ref('')
 const profileId = ref(localStorage.getItem('invest-workspace-profile'))
@@ -84,7 +87,7 @@ const ranges = {
 const range = ref('1H')
 const intervalLocked = computed(() => (replay && Boolean(popout)) ||
   replayBusy.value || automationActive.value || automationBusy.value)
-const source = ref('Webull')
+const source = ref(sandbox ? 'Webull PaperTrade' : 'Webull')
 const sourceTime = ref(null)
 const now = ref(Date.now())
 const feedStatus = ref('connecting')
@@ -111,12 +114,31 @@ const feedLabels = {
   disabled: 'Feed disabled',
 }
 let socket, retry, clock
-const selected = computed(() => rows.value.find((row) => row.timestamp === selectedTime.value))
+const selected = computed(() => {
+  const row = rows.value[candleIndex(rows.value, selectedTime.value)]
+  return row?.timestamp === selectedTime.value ? row : undefined
+})
+const chartStartIndex = computed(() => range.value === 'All' || !chartStart.value
+  ? 0 : candleIndex(rows.value, chartStart.value))
+const chartRows = computed(() => chartStartIndex.value ? rows.value.slice(chartStartIndex.value) : rows.value)
+const lastCandlePage = computed(() => Math.max(0, Math.ceil(rows.value.length / CANDLE_PAGE_SIZE) - 1))
+const currentCandlePage = computed(() => Math.min(candlePage.value, lastCandlePage.value))
+const candlePageEnd = computed(() => rows.value.length - currentCandlePage.value * CANDLE_PAGE_SIZE)
+const candlePageRows = computed(() => rows.value.slice(Math.max(0, candlePageEnd.value - CANDLE_PAGE_SIZE), candlePageEnd.value))
+const selectedOutsidePage = computed(() => selected.value &&
+  (selectedTime.value < candlePageRows.value[0]?.timestamp || selectedTime.value > candlePageRows.value.at(-1)?.timestamp))
 const latest = computed(() => rows.value.at(-1))
+const historyStatus = computed(() => {
+  const statuses = session.value === 'ALL' ? Object.values(barsStatus.value) : [barsStatus.value[session.value]]
+  if (!statuses.length || statuses.includes('connecting')) return 'Checking Webull history'
+  if (statuses.every(value => value === 'updated')) return 'Webull OpenAPI history connected'
+  if (statuses.includes('updated')) return 'Some sessions could not refresh'
+  if (statuses.includes('subscription')) return 'OpenAPI denied the stock data subscription'
+  return feedLabels[statuses[0]] ?? 'Checking Webull history'
+})
 const selectedIndicators = computed(() => {
-  const index = rows.value.indexOf(selected.value)
   return indicators.value.series.map(item => {
-    const point = item.points[index]
+    const point = item.points[candleIndex(item.points, selectedTime.value)]
     return { id: item.id, name: item.name, point: point?.timestamp === selectedTime.value ? point : null }
   })
 })
@@ -132,12 +154,26 @@ const count = (value) => value === null ? 'Unknown' : value.toLocaleString('en-U
 
 function setRows(nextRows) {
   const followLatest = !selectionPinned.value && selectedTime.value === latest.value?.timestamp
+  if (!nextRows.length || !rows.value.length || nextRows[0].timestamp !== rows.value[0].timestamp) {
+    candlePage.value = 0
+    chartStart.value = nextRows.at(-CHART_PAGE_SIZE)?.timestamp ?? nextRows[0]?.timestamp ?? null
+  }
   rows.value = nextRows
   if (!selected.value) selectionPinned.value = false
   if (followLatest || !selected.value) selectedTime.value = latest.value?.timestamp ?? ''
 }
 
+function loadOlder() {
+  if (chartStartIndex.value > 0) {
+    chartStart.value = rows.value[Math.max(0, chartStartIndex.value - CHART_PAGE_SIZE)].timestamp
+  }
+}
+
 function selectCandle(timestamp) {
+  if (chartStartIndex.value > 0 && timestamp < chartStart.value) {
+    const index = candleIndex(rows.value, timestamp)
+    chartStart.value = rows.value[Math.max(0, index - 100)].timestamp
+  }
   selectionPinned.value = true
   selectedTime.value = timestamp
 }
@@ -151,7 +187,8 @@ function connect(clearHistory = false) {
   socketStatus.value = 'Connecting'
   const url = new URL('/api/candles/live', location.href)
   url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
-  url.search = new URLSearchParams({ symbol, interval: interval.value })
+  url.search = new URLSearchParams({ symbol, interval: interval.value, session: session.value })
+  if (sandbox) url.searchParams.set('paper', 'true')
   const connection = new WebSocket(url)
   socket = connection
   connection.onopen = () => {
@@ -163,12 +200,11 @@ function connect(clearHistory = false) {
     if (message.symbol !== symbol || message.interval !== interval.value) return
     source.value = message.source
     feedStatus.value = message.feed_status
+    barsStatus.value = message.bars_status ?? {}
     sourceTime.value = message.latest_source_ms
     if (message.type === 'snapshot' || message.candles.length || message.removed.length) {
-      const merged = new Map(message.type === 'snapshot' ? [] : rows.value.map((row) => [row.timestamp, row]))
-      for (const timestamp of message.removed) merged.delete(timestamp)
-      for (const { candle, ...status } of message.candles) merged.set(candle.timestamp, { ...candle, ...status })
-      setRows([...merged.values()].sort((a, b) => a.timestamp.localeCompare(b.timestamp)))
+      const changed = message.candles.map(({ candle, ...status }) => ({ ...candle, ...status }))
+      setRows(mergeCandleDelta(message.type === 'snapshot' ? [] : rows.value, changed, message.removed))
     }
     loading.value = false
     error.value = ''
@@ -179,6 +215,18 @@ function connect(clearHistory = false) {
     loading.value = false
     if (!rows.value.length) error.value = 'The dashboard lost its connection to FastAPI.'
     retry = setTimeout(connect, 3000)
+  }
+}
+
+async function refreshHistory() {
+  refreshing.value = true
+  try {
+    await postJson('/api/history/refresh' + (sandbox ? '?paper=true' : ''), {})
+    connect()
+  } catch (cause) {
+    error.value = cause.message
+  } finally {
+    refreshing.value = false
   }
 }
 
@@ -248,12 +296,11 @@ function askAboutChart() {
   chartDecision.value.ask({
     symbol: replaySymbol ?? symbol, interval: interval.value, timestamp: selectedTime.value,
     range_start: rangeStart(selectedTime.value), ...smaWindows.value,
-    ...(replay ? { replay: { start, cursor, through_id, book: replayBook } } : { book: portfolioId.value }),
+    ...(replay ? { replay: { start, cursor, through_id, book: replayBook } } : { book: portfolioId.value, chart_session: session.value }),
   })
 }
 
 onMounted(() => {
-  window.addEventListener('popstate', syncTab)
   refreshWorkspace()
   if (!replay && !profilePage && !voice && !backtest && !popout) {
     workspacePolling = setInterval(() => {
@@ -265,7 +312,7 @@ onMounted(() => {
     if (saved.range in ranges) range.value = saved.range
     if (saved.interval in intervals) interval.value = saved.interval
     if (replay) {
-      rows.value = saved.rows || []
+      setRows(saved.rows || [])
       replayContext.value = saved.context || null
       indicators.value = saved.indicators || { series: [], crossovers: [] }
       selectedTime.value = saved.selected || ''
@@ -273,7 +320,7 @@ onMounted(() => {
       return
     }
   }
-  if (replay || paper || voice || profilePage || backtest) {
+  if (dashboard || technical || replay || paper || voice || profilePage || backtest) {
     loading.value = false
     return
   }
@@ -281,7 +328,6 @@ onMounted(() => {
   clock = setInterval(() => { now.value = Date.now() }, 1000)
 })
 onBeforeUnmount(() => {
-  window.removeEventListener('popstate', syncTab)
   clearTimeout(retry)
   clearInterval(clock)
   clearInterval(workspacePolling)
@@ -296,20 +342,27 @@ onBeforeUnmount(() => {
   <header class="app-header">
     <a class="brand" href="/" aria-label="Project 4 Invest home"><span class="brand-mark">I↗</span> Project 4 <strong>Invest</strong></a>
     <nav aria-label="Workspace">
-      <a href="/" @click="switchReplayTab" :aria-current="chartTab ? 'page' : undefined">Chart</a>
+      <a href="/" :aria-current="dashboard ? 'page' : undefined">Dashboard</a>
       <a href="/?source=live" :aria-current="mode === 'live' ? 'page' : undefined">Live chart</a>
-      <a href="/?source=replay" @click="switchReplayTab" :aria-current="replay && !chartTab ? 'page' : undefined">Replay</a>
+      <a href="/?source=replay"  :aria-current="replay ? 'page' : undefined">Replay</a>
       <a href="/?source=backtest" :aria-current="backtest ? 'page' : undefined">Backtest</a>
-      <a href="/?source=paper" :aria-current="paper ? 'page' : undefined">Paper portfolios</a>
       <a href="/?source=voice" :aria-current="voice ? 'page' : undefined">Chat &amp; voice</a>
-      <a class="profile-button" href="/?source=profile" aria-label="Profile"
-         :aria-current="profilePage ? 'page' : undefined">
-        <span class="profile-avatar" aria-hidden="true">{{ profile?.avatar || '👤' }}</span>
-        <span>{{ profile?.name ?? 'Profile' }}</span>
-      </a>
+      <a href="/?source=technical" :aria-current="technical ? 'page' : undefined">Technical</a>
+      <div class="header-actions">
+        <a class="paper-nav" href="/?source=paper" :aria-current="paper ? 'page' : undefined">Paper portfolios</a>
+        <a class="profile-button" href="/?source=profile" aria-label="User accounts"
+           :title="profile?.name || 'User accounts'" :aria-current="profilePage ? 'page' : undefined">
+          <span class="profile-avatar" aria-hidden="true">{{ profile?.avatar || '👤' }}</span>
+        </a>
+      </div>
     </nav>
   </header>
-  <main v-if="voice"><DecisionVoice /></main>
+  <main v-if="dashboard || technical">
+    <p v-if="workspaceError" role="alert">Workspace unavailable. {{ workspaceError }} <button @click="refreshWorkspace()">Retry</button></p>
+    <Overview :technical="technical" :market="workspace?.market" :profile="profile" :portfolios="portfolios"
+              :sessions="sessions" :labels="feedLabels" :resume="!!restored" @select="selectPortfolio" />
+  </main>
+  <main v-else-if="voice"><DecisionVoice /></main>
   <main v-else-if="backtest"><Backtest /></main>
   <main v-else-if="profilePage || paper">
     <ProfileSettings v-if="profilePage && profile" :profile="profile" :profiles="workspace.profiles"
@@ -322,8 +375,8 @@ onBeforeUnmount(() => {
   </main>
   <main v-else :class="popout ? `popout popout-${popout}` : ''">
     <div class="page-heading">
-      <div><p class="eyebrow">MARKET RESEARCH</p><h1>{{ replay ? 'Replay' : 'Price & volume' }}</h1></div>
-      <label v-if="!replay && !popout && portfolio" class="book-picker portfolio-picker">
+      <div><p class="eyebrow">MARKET RESEARCH</p><h1>{{ replay ? 'Replay' : sandbox ? 'PaperTrade chart' : 'Price & volume' }}</h1></div>
+      <label v-if="!sandbox && !replay && !popout && portfolio" class="book-picker portfolio-picker">
         Paper portfolio
         <select :value="portfolio.id" :disabled="portfolioLocked" @change="selectPortfolio($event.target.value)">
           <option v-for="item in portfolios" :key="item.id" :value="item.id">{{ portfolioLabel(item) }}</option>
@@ -333,6 +386,28 @@ onBeforeUnmount(() => {
         {{ workspaceError }} <button @click="refreshWorkspace()">Retry</button>
       </p>
     </div>
+    <div v-if="!replay && (!popout || popout === 'chart')" class="market-session">
+      <div>
+        <strong>{{ sandbox ? 'PaperTrade sandbox' : 'Production data' }}</strong>
+        <small v-if="sandbox">May be delayed or synthetic. Chart only. No account or order changes.</small>
+        <small><a :href="sandbox ? '/?source=live' : '/?source=live&feed=paper'">{{ sandbox ? 'View production chart' : 'Open PaperTrade chart' }}</a></small>
+      </div>
+      <label>Trading session
+        <select v-model="session" :disabled="portfolioLocked" @change="connect(true)">
+          <option v-for="(label, key) in sessions" :key="key" :value="key">{{ label }}</option>
+        </select>
+      </label>
+      <div role="status">
+        <strong>{{ symbol }} · {{ source }}</strong>
+        <span v-if="latest"> · {{ rows.length.toLocaleString() }} candles · Latest {{ utcDate(latest.timestamp) }} {{ utcTime(latest.timestamp) }} UTC</span>
+        <small v-if="sandbox">{{ historyStatus }} · Completed minutes refresh about once a minute while open.</small>
+        <small v-else>{{ historyStatus }} · {{ feedStatus === 'live' ? 'Snapshot polling active' : 'Live snapshots unavailable' }}
+          <template v-if="latest && feedStatus !== 'live'"> · Showing saved history</template>
+        </small>
+        <small v-if="session !== 'RTH'">Daily bars are grouped by session. <a v-if="!sandbox" href="/?source=live&session=RTH">Regular chart with paper automation</a></small>
+      </div>
+      <button :disabled="refreshing" @click="refreshHistory">Refresh Webull</button>
+    </div>
     <ChartTimeControls v-if="!popout && !rows.length" class="panel chart-time-standalone"
                        position="above" :presets="ranges" :range="range" :intervals="intervals"
                        :interval="interval" :interval-locked="intervalLocked"
@@ -341,9 +416,9 @@ onBeforeUnmount(() => {
                     :automation-active="automationActive" :automation-busy="automationBusy"
                     @frame="setRows($event.map(({ candle, ...status }) => ({ ...candle, ...status })))"
                     @context="replayContext = $event" @ready="replayReady = $event" @busy="replayBusy = $event" />
-    <section v-if="loading" class="notice" role="status">Loading candles…</section>
+    <section v-if="loading || (!replay && !rows.length && !error && historyStatus === 'Checking Webull history')" class="notice" role="status">Loading candles…</section>
     <section v-else-if="error" class="notice error" role="alert"><h2>Unable to load history</h2><p>{{ error }}</p><button @click="loadHistory">Retry</button></section>
-    <section v-else-if="!rows.length && !replay" class="notice" role="status"><h2>No candles available</h2><p>{{ feedLabels[feedStatus] }}. Open Replay for saved recordings.</p><button @click="loadHistory">Reload history</button></section>
+    <section v-else-if="!rows.length && !replay" class="notice" role="status"><h2>No candles available</h2><p>{{ historyStatus }}. Saved candles appear here when available.</p><button @click="loadHistory">Reload history</button></section>
     <template v-else-if="rows.length">
       <div class="analysis-grid">
         <section v-if="!popout || popout === 'chart'" class="panel chart-panel" aria-label="Price chart">
@@ -353,6 +428,7 @@ onBeforeUnmount(() => {
               – <time :datetime="replayContext.end">{{ utcDate(replayContext.end) }}</time> UTC
               <span v-if="!latest.ended"> · Latest candle forming</span>
             </p>
+            <p v-else-if="sandbox">Webull PaperTrade · Sandbox prices may be delayed or synthetic</p>
             <p v-else-if="!latest.ended">Latest candle forming</p>
             <div class="chart-actions"><span class="interval">{{ intervals[interval] }} · UTC</span><button class="quiet" aria-label="Pop out chart" title="Pop out chart" @click="openPanel('chart')">↗</button><button class="quiet" @click="chart?.resetView()">Reset view</button></div>
           </div>
@@ -373,7 +449,8 @@ onBeforeUnmount(() => {
               <p>Add indicators in the Indicators panel to enable their chart toggles.</p>
             </details>
           </ChartTimeControls>
-          <CandleChart ref="chart" :rows="rows" :selected="selectedTime" :indicators="chartIndicators"
+          <CandleChart ref="chart" :rows="chartRows" :selected="selectionPinned ? selectedTime : ''" :indicators="chartIndicators"
+                       :conflate="true" :has-older="chartStartIndex > 0" @older="loadOlder"
                        :show-sma-markers="showSmaMarkers" :lookback="ranges[range].seconds"
                        @select="selectCandle" @hover="!selectionPinned && (selectedTime = $event)" />
           <ChartTimeControls position="below" :presets="ranges" :range="range" :intervals="intervals"
@@ -399,13 +476,21 @@ onBeforeUnmount(() => {
           </div>
         </section>
         <aside v-if="selected && (!popout || popout === 'inspector')" class="panel inspector" aria-labelledby="inspector-title">
-          <button class="quiet" @click="openPanel('inspector')">Pop out inspector ↗</button><p class="eyebrow">CANDLE INSPECTOR</p><h2 id="inspector-title">{{ utcDate(selected.timestamp) }}</h2>
+          <button class="quiet" @click="openPanel('inspector')">Pop out inspector ↗</button><p class="eyebrow">CANDLE INSPECTOR</p><h2 id="inspector-title">{{ sandbox ? "PaperTrade · " : "" }}{{ utcDate(selected.timestamp) }}</h2>
           <label for="candle-time">Candle start · UTC</label>
-          <select id="candle-time" v-model="selectedTime" @change="selectionPinned = true"><option v-for="row in rows" :key="row.timestamp" :value="row.timestamp">{{ utcDate(row.timestamp) }} · {{ utcTime(row.timestamp) }} UTC</option></select>
+          <select id="candle-time" :value="selectedTime" @change="selectCandle($event.target.value)">
+            <option v-if="selectedOutsidePage" :value="selectedTime">{{ utcDate(selectedTime) }} · {{ utcTime(selectedTime) }} UTC</option>
+            <option v-for="row in candlePageRows" :key="row.timestamp" v-memo="[row.timestamp]" :value="row.timestamp">{{ utcDate(row.timestamp) }} · {{ utcTime(row.timestamp) }} UTC</option>
+          </select>
+          <div v-if="lastCandlePage" class="chart-actions candle-pages" aria-label="Candle pages">
+            <button type="button" :disabled="currentCandlePage === lastCandlePage" @click="candlePage = currentCandlePage + 1">Older candles</button>
+            <button type="button" :disabled="currentCandlePage === 0" @click="candlePage = currentCandlePage - 1">Newer candles</button>
+            <small>Page {{ currentCandlePage + 1 }} of {{ lastCandlePage + 1 }}</small>
+          </div>
           <dl class="price-grid"><div v-for="field in ['open', 'high', 'low', 'close']" :key="field"><dt>{{ field }}</dt><dd :data-testid="`selected-${field}`">{{ price(selected[field]) }}</dd></div></dl>
           <div class="volume-detail"><span class="label">Candle volume</span><strong data-testid="selected-volume">{{ count(selected.volume) }} <small v-if="selected.volume !== null">shares</small></strong></div>
           <p class="inspector-note">{{ selected.ended ? 'Interval ended' : 'Forming' }} · {{ selected.observed_minutes }} of {{ selected.expected_minutes }} minutes observed</p>
-          <button :disabled="decisionBusy || !selected.ended || (replay ? !replayContext : !portfolio)"
+          <button v-if="!sandbox" :disabled="decisionBusy || !selected.ended || (replay ? !replayContext : !portfolio)"
                   aria-controls="chart-decision" @click="askAboutChart"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Ask about chart</button>
           <dl v-if="selectedIndicators.length" class="indicator-values">
             <div v-for="item in selectedIndicators" :key="item.id">
@@ -416,11 +501,11 @@ onBeforeUnmount(() => {
       </div>
       <section class="panel data-panel" aria-labelledby="data-title">
         <div class="panel-heading"><h2 id="data-title">Candle data · {{ rows.length }} candles</h2><div class="chart-actions"><button :aria-expanded="candlesExpanded" aria-controls="candle-data" @click="candlesExpanded = !candlesExpanded">{{ candlesExpanded ? 'Show fewer candles' : 'Show more candles' }}</button><button v-if="!replay" class="quiet" @click="loadHistory">Refresh data</button></div></div>
-        <div v-if="candlesExpanded" id="candle-data" class="table-scroll"><table><thead><tr><th scope="col">Start (UTC)</th><th scope="col">Open</th><th scope="col">High</th><th scope="col">Low</th><th scope="col">Close</th><th scope="col">Volume (shares)</th></tr></thead><tbody><tr v-for="row in rows" :key="row.timestamp" :class="{ selected: selectedTime === row.timestamp }"><th scope="row"><button class="time-button" :aria-pressed="selectedTime === row.timestamp" @click="selectCandle(row.timestamp)">{{ utcDate(row.timestamp) }} · {{ utcTime(row.timestamp) }}</button></th><td>{{ price(row.open) }}</td><td>{{ price(row.high) }}</td><td>{{ price(row.low) }}</td><td>{{ price(row.close) }}</td><td>{{ count(row.volume) }}</td></tr></tbody></table></div>
+        <div v-if="candlesExpanded" id="candle-data" class="table-scroll"><table><thead><tr><th scope="col">Start (UTC)</th><th scope="col">Open</th><th scope="col">High</th><th scope="col">Low</th><th scope="col">Close</th><th scope="col">Volume (shares)</th></tr></thead><tbody><tr v-for="row in candlePageRows" :key="row.timestamp" :class="{ selected: selectedTime === row.timestamp }"><th scope="row"><button class="time-button" :aria-pressed="selectedTime === row.timestamp" @click="selectCandle(row.timestamp)">{{ utcDate(row.timestamp) }} · {{ utcTime(row.timestamp) }}</button></th><td>{{ price(row.open) }}</td><td>{{ price(row.high) }}</td><td>{{ price(row.low) }}</td><td>{{ price(row.close) }}</td><td>{{ count(row.volume) }}</td></tr></tbody></table></div>
       </section>
     </template>
     <div v-if="replay && !popout" id="replay-ledger"></div>
-    <PaperAutomation v-if="!popout && (replay || portfolio)" :key="replay ? 'replay' : portfolio.id"
+    <PaperAutomation v-if="!sandbox && !popout && (replay || (portfolio && session === 'RTH'))" :key="replay ? 'replay' : portfolio.id"
                      :rows="rows" :symbol="replayContext?.symbol ?? symbol" :interval="interval"
                      :book="portfolio?.id" :portfolio-name="portfolio?.name"
                      :windows="smaWindows" :replay="replay" :replay-context="replayContext"
@@ -429,17 +514,21 @@ onBeforeUnmount(() => {
                      @account-ready="replayControls?.enablePaperAccount()" />
     <IndicatorControls :rows="rows" :interval="interval" :lock-windows="automationActive || automationBusy"
                        @result="indicators = $event" @windows="smaWindows = $event" />
-    <section v-if="!replay" class="summary-grid" aria-label="Market feed">
+    <section v-if="!replay && !sandbox" class="summary-grid" aria-label="Market feed">
       <div class="summary-card"><button class="quiet" @click="openPanel('quote')">Pop out quote ↗</button><span class="label">Instrument</span><strong>{{ symbol }}</strong><span class="muted">{{ intervals[interval] }} · {{ source }}</span></div>
       <div class="summary-card"><span class="label">Latest source observation</span><strong class="numeric">{{ sourceAge }}</strong><span v-if="sourceTime !== null" class="muted">{{ new Date(sourceTime).toISOString() }}</span></div>
       <div class="summary-card"><span class="label">Upstream feed</span><strong role="status">{{ socketStatus === 'Connected' ? feedLabels[feedStatus] : 'Status unavailable' }}</strong><span class="muted">Dashboard socket · {{ socketStatus }}</span></div>
     </section>
-    <ChartDecision :key="replay ? 'replay-decision' : portfolio?.id" ref="chartDecision" @busy="decisionBusy = $event" />
+    <ChartDecision v-if="!sandbox" :key="replay ? 'replay-decision' : portfolio?.id" ref="chartDecision" @busy="decisionBusy = $event" />
     <footer class="attribution">TradingView Lightweight Charts™<br>Copyright (с) 2025 TradingView, Inc. <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView</a> · <a href="https://tradingview.github.io/lightweight-charts/docs" target="_blank" rel="noopener noreferrer">Chart documentation</a></footer>
   </main>
 </template>
 
 <style>
+.market-session { display:flex; align-items:center; flex-wrap:wrap; gap:12px 20px; margin-bottom:18px; font-size:14px; }
+.market-session label { display:grid; gap:4px; font-size:12px; }
+.market-session small { display:block; margin-top:4px; color:#486255; }
+.market-session button { margin-left:auto; }
 .chart-panel .panel-heading { justify-content: flex-end; padding-block: 10px; }
 .chart-panel .panel-heading p { margin: 0 auto 0 0; }
 .chart-panel .panel-heading .replay-range {

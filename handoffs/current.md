@@ -1,8 +1,48 @@
 # Current project state
 
-Updated: 2026-12-06
+Updated: 2026-12-07
 
 ## Current handoff
+
+**Prompt 30, December 7.** Bullward now limits inspector work during gestures, pages rendered candle history and uses incremental updates. See [design notes](../docs/design-pipeline.md) and [verification](../docs/verification.md). The repository is at `C:\Users\henry\Desktop\IST 402\Project 4 Invest` on `yahoo-to-webull`. Recheck with `npm.cmd --prefix frontend run build` and `python -m scripts.smoke_test --workstation`. The production overnight feed still requires access. All trade execution is local and simulated.
+
+**Prompt 29, December 7.** The Bullward header groups Paper portfolios and the avatar-only User accounts link on the right. The account link keeps its accessible label and shows the active user name on hover. App.vue, style.css and the workstation browser test changed. Verify with `npm.cmd --prefix frontend run build` and `python -m scripts.smoke_test --workstation`. Changes are local pending review.
+
+**December 7 entitlement update.** The prior production denial below was resolved for regular, premarket and after-hours data after Nasdaq Basic Non-Display was enabled. A fresh AAPL snapshot and chart candle reached the running backend. Production overnight still reports subscription denial. PaperTrade and the Webull connector passed. See [verification](../docs/verification.md).
+
+**Prompt 28, December 7.** Bullward at `C:\Users\henry\Desktop\IST 402\Project 4 Invest` is a local trading simulator. The header distinguishes [User accounts](http://127.0.0.1:5175/?source=profile) from [Paper portfolios](http://127.0.0.1:5175/?source=paper). The account page links directly to portfolio management. The portfolio page has a prominent creation action and a distinct form. App.vue, ProfileSettings.vue, PaperPortfolios.vue, PaperAccount.vue, Overview.vue, style.css and the workstation browser test changed. See [Prompt 28](../prompts/28-user-accounts-and-paper-portfolios.md).
+
+The checked Webull production key still returns 403 subscription denial during regular trading. PaperTrade returned accounts and AAPL bars. See [verification](../docs/verification.md) for checks and the browser test correction. On resume inspect Git status, rerun `python -m scripts.smoke_test --workstation` and `npm.cmd --prefix frontend run build` and recheck the production endpoint after any entitlement change. Prompts 25–28 remain local on yahoo-to-webull pending student review. Preserve report2.md and keep the local environment file private.
+
+## Earlier handoff · Prompt 27
+
+**Prompt 27, December 7.** Bullward remains a local simulated workstation at `C:\Users\henry\Desktop\IST 402\Project 4 Invest`. The [PaperTrade chart](http://127.0.0.1:5175/?source=live&feed=paper) is open and updating. Both charts default to all sessions and retain history. Technical offers a read-only sandbox check. FastAPI restarted on 8001 and Vite is on 5175.
+
+Backend Webull signing, feed polling and API routes now isolate sandbox credentials and cached bars. App.vue and Overview.vue expose the separate chart and checks. Dashboard marks, orders and automation still exclude sandbox prices. Production OpenAPI returned 403 during regular trading. The connector supplied 725 additional production minutes. See [Prompt 27](../prompts/27-webull-paper-and-extended-hours.md), [Webull setup](../docs/webull.md) and [verification](../docs/verification.md).
+
+On resume inspect Git status and rerun `python -m scripts.check_webull`, `python -m scripts.check_dashboard`, `python -m scripts.smoke_test --workstation` and `npm.cmd --prefix frontend run build`. These passed. Both actual charts passed session checks after retrying the production browser with a fresh profile. Next verify production quote entitlement and observe new extended-session bars during those hours. Keep the local environment file private. Prompts 25–27 remain uncommitted on yahoo-to-webull pending student review. Preserve report2.md.
+
+## Earlier handoff · Prompt 26
+
+**Prompt 26, December 6.** Bullward, the simulated workstation in `C:\Users\henry\Desktop\IST 402\Project 4 Invest`, now opens on [Dashboard](http://127.0.0.1:5175/). [Technical](http://127.0.0.1:5175/?source=technical) reports saved data and access. FastAPI restarted on 8001. Vite serves the changes on 5175. Direct Webull requests still report subscription denial. The clock shows the scheduled session even when prices are old.
+
+Overview.vue, navigation, paper and replay controls, backend overview, workspace, replay, paper and API routes implement the [annotated request](../prompts/26-dashboard-and-paused-orders.md). Paused manual orders use the recorded last trade. Existing pending manual replay orders have a fill button. Live portfolios can select a recorded Webull trade when available. Automation remains separate. See [credential examples](../docs/webull.md). Do not inspect or edit the local environment file.
+
+On resume check Git status, run `python -m scripts.check_dashboard`, `python -m scripts.smoke_test --workstation` and `npm.cmd --prefix frontend run build`. All passed after two browser test corrections documented in [verification](../docs/verification.md). Prompt 25 and 26 changes remain local on yahoo-to-webull. Preserve report2.md and obtain student review before committing. Next verify production quote entitlement and a fresh snapshot. Extend the exchange calendar before 2027. No Webull order integration is enabled.
+
+## Earlier handoff · Prompt 25
+
+**Prompt 25, December 6.** Bullward is a simulated workstation at `C:\Users\henry\Desktop\IST 402\Project 4 Invest`. Local edits on `yahoo-to-webull` follow published commit 11f7e01. Preserve the student's separate report2.md edits. Review these new changes with the student before any commit. No dependencies changed.
+
+Open [Live chart](http://127.0.0.1:5175/?source=live) and choose Trading session. Both services restarted successfully (API 8001, Vite 5175). The Webull connector supplied 6,937 genuine AAPL minutes across four sessions in the ignored local database. A fresh checkout needs its own import or direct data access. The backend reads the ignored root .env. Git showed no tracked file or reachable history for it.
+
+The backend Webull client, feed, new market_bars store, timeframes, API, decisions and automation now distinguish acquired chart history from recorded execution observations. App.vue adds session selection and refresh. Scripts include the new import command, controlled fixtures and browser checks. README, preferences, inventory, design and [Webull instructions](../docs/webull.md) describe the changes.
+
+On resume, inspect Git status and rerun `python -m scripts.check_webull`, `python -m scripts.check_timeframes`, `python -m scripts.smoke_test --workstation` and `npm.cmd --prefix frontend run build`. All passed after repairing an obsolete timeframe fixture. See [verification](../docs/verification.md) for additional checks and [Prompt 25](../prompts/25-webull-chart-history.md).
+
+Next, verify US stock OpenAPI permissions for the associated account. Signed snapshots and historical requests still returned 403 MARKET_DATA_NOT_SUBSCRIBED. Retry `python -m backend.webull AAPL` and **Refresh Webull**, then verify a new bar and snapshot before claiming live access. The desktop connector is independent. Imported chart bars never generate historical simulated fills.
+
+## Earlier handoff · Prompt 24
 
 **Stopping point, December 6.** The student reviewed Prompt 24 for commit and publication on the feature branch only. The clean source export passed the build, regression checks and both browser suites using installed packages. The running dashboard at http://127.0.0.1:5175/ returned the archived replay and reproduced the two-hour backtest. Use `git status -sb`, `git log -1` and the remote branch to verify the published revision on resume. Main remains the pre-migration baseline. Check hosted Actions separately. No merge, live AI demonstration or recording was requested for this stopping point.
 

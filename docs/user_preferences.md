@@ -9,11 +9,17 @@ Source: the project owner's messages typed directly in this chat. These are stat
 - Provide an automated trading bot and a general, clean interface for charts, indicators, and option chains.
 - Provide advising alongside charts and automation, with a Decisions API as part of the intended direction.
 - Replace Yahoo Finance with Webull for market data. Keep all trading simulated.
+- Use Webull for the main candlestick chart and general workstation market data as well as replay. Use the local environment keys and keep the environment file out of Git.
 - Prioritize two SMAs, crossovers, understandable orders, fills, balances and P&L, and historical backtests with explicit timing, assumptions and limitations.
 - Connect checked AI decisions to SMA automation. Include grounded chat, chart vision and two-way live audio. Distinguish controlled tests from live observations.
 - Use Python, FastAPI, and Vue. Keep the existing project root and incorporate the owner's future images, examples, designs, and Markdown prompts.
 
 ## Interface and information priorities
+
+- Make local user accounts visually distinct from paper portfolios. Give paper portfolios and their creation action more prominence.
+
+- Start on a chart-free Dashboard with paper accounts, portfolio and AAPL changes, market status, time and chart access. Show service availability and archives on a Technical tab.
+- Allow simulated manual orders to fill while paused at the current price or ask for liquid stocks.
 
 - Choose two replay dates, press Play and return to the chart to watch. Make the indicator setup panel smaller and hideable from within the panel.
 
@@ -42,6 +48,18 @@ Source: the project owner's messages typed directly in this chat. These are stat
 The owner has not yet specified the final AI provider mix, alert thresholds or channels, stop-loss/take-profit calculation rules, options data provider, IV display format, or visual theme. Do not present implementation assumptions as user preferences.
 
 ## Chat decision record
+
+- December 7, 2026. Improve chart zoom and drag responsiveness by applying the proposed fixes. Commit the accumulated changes to the current branch.
+
+- December 7, 2026. Show only the user avatar in the header account control and move Paper portfolios to the right beside it.
+
+- December 7, 2026. Separate user-account and paper-portfolio management so creating a portfolio does not get confused with creating a user. Recheck Webull after the subscription upgrade.
+
+- December 7, 2026. Check Webull PaperTrade and production chart access during regular hours. Keep the Webull chart visible outside regular trading hours too.
+
+- December 6, 2026. Replace the duplicate Chart tab with Dashboard. Keep replay accessible separately. Add Technical and paused fills. Explain both Webull key pairs with placeholders and leave the local environment file private.
+
+- 2026-12-06: Confirmed Webull as the general data source and requested chart candles through Webull tools and OpenAPI, a subscription recheck, both service restarts and verification that Git excludes the environment file.
 
 - 2026-12-06: Webull replaces the earlier tentative provider choice. Requested two-date chart replay, compact hideable indicator settings, SMA simulation and backtesting, and later integrated AI interaction. All trading stays simulated. The follow-up replaces the live demo and screencast request for this session with readiness checks and a short guide. Keep dependency manifests unchanged. Approved local Webull phone verification.
 

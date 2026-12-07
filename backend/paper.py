@@ -91,15 +91,53 @@ def _observation(connection, row_id, symbol):
     ).fetchone()
 
 
-def execute_action(db_path, book, symbol, action, request_id, quantity=None, cursor=None):
-    """Submit a manual intent for the next observed price."""
+def _last_trade(connection, symbol):
+    if not connection.execute("SELECT 1 FROM observations WHERE source=? AND ticker=? LIMIT 1",
+                              (SOURCE, symbol)).fetchone():
+        return None
+    row = connection.execute(
+        """SELECT id FROM observations WHERE ticker=? AND source=?
+           ORDER BY source_time_ms DESC, id DESC LIMIT 1""", (symbol, SOURCE)
+    ).fetchone()
+    return _observation(connection, row[0], symbol) if row else None
+
+
+def fill_manual(connection, book, symbol, order, cursor, quote_id):
+    """Use only the pinned receipt. Never convert an automation order into an instant fill."""
+    if order["status"] != "pending":
+        return dict(order)
+    account = _account(connection, book)
+    if (not account or account["symbol"] != symbol or account["cursor_id"] != cursor
+            or order["account_id"] != book or _linked_job(connection, order["id"])):
+        raise ValueError("Only a manual order in the current account can fill here.")
+    quote = _observation(connection, cursor, symbol) if cursor else _last_trade(connection, symbol)
+    if not quote or quote["id"] != quote_id or (price := _price(quote["price"])) is None:
+        raise ValueError("The displayed trade changed or is unavailable. Check the price and try again.")
+    _fill(connection, account, order, quote, price)
+    return dict(connection.execute("SELECT * FROM paper_orders WHERE id=?", (order["id"],)).fetchone())
+
+
+def fill_paused_order(db_path, book, symbol, order_id, cursor):
+    with transaction(db_path) as connection:
+        order = connection.execute("SELECT * FROM paper_orders WHERE id=? AND account_id=?",
+                                   (order_id, book)).fetchone()
+        if not order or not cursor:
+            raise ValueError("Choose a pending replay order.")
+        return fill_manual(connection, book, symbol, order, cursor, cursor)
+
+
+def execute_action(db_path, book, symbol, action, request_id, quantity=None, cursor=None, quote_id=None):
+    """Manual orders can explicitly pin a price. Other orders wait for a later receipt."""
     if action in ("hold", "wait"):
         return None
     if action not in ("buy", "sell", "close"):
         raise ValueError("Unknown paper action.")
     initialize_paper(db_path)
     with transaction(db_path) as connection:
-        return submit_order(connection, book, symbol, action, request_id, quantity, cursor)
+        order = submit_order(connection, book, symbol, action, request_id, quantity, cursor)
+        if quote_id is not None:
+            return fill_manual(connection, book, symbol, order, cursor, quote_id)
+        return order
 
 
 def ensure_account(connection, book, symbol, cursor):
@@ -275,7 +313,7 @@ def _fill(connection, account, order, observation, price):
     )
     price_time = stamp(datetime.fromtimestamp(observation["source_time_ms"] / 1000, UTC))
     _pnl(connection, _account(connection, account["id"]), "Fill", order_id,
-         observation["received_at_utc"], price_time, price)
+         executed_at, price_time, price)
     if job:
         connection.execute("UPDATE paper_automation_jobs SET status = 'filled' WHERE id = ?", (job["id"],))
 
@@ -418,4 +456,9 @@ def paper_state(db_path, book, symbol):
                    FROM paper_accounts a JOIN paper_orders o ON a.id = o.account_id
                    WHERE a.cursor_id IS NOT NULL GROUP BY a.id ORDER BY MIN(o.id) DESC"""
             )]
-    return {"account": account, "orders": orders, "pnl": pnl, "replays": books}
+        quote = _last_trade(connection, symbol) if is_live_book(connection, book) else None
+        for order in orders:
+            if order["status"] == "pending":
+                order["manual"] = _linked_job(connection, order["id"]) is None
+    return {"account": account, "orders": orders, "pnl": pnl, "replays": books,
+            "last_trade": dict(quote) if quote and _price(quote["price"]) else None}

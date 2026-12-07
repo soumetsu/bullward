@@ -2,7 +2,7 @@
 
 [Latest commit](https://github.com/soumetsu/bullward/commit/b43e09c6b6b2c81c4dac5baef6cdca589330d5c0) (current version, update after the backtest and verification are added)
 
-Video Link (Google Drive): [add the accessible 30-second to 1-minute Part 4.2 recording]
+Video Link (Google Drive): 
 
 This is my app, Bullward. It shows an Apple candlestick chart using Yahoo Finance in Python and TradingView's Lightweight Charts. I can replay recorded market activity and inspect individual candles. For this part I added short and long simple moving averages and crossover markers. I use completed candles for signals so a crossover cannot fire while a candle is still forming.
 

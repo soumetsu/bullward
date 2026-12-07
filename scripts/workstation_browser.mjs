@@ -363,14 +363,28 @@ async function checkProfilesAndPortfolios() {
   const defaultProfile = initial.default_profile_id
   assert.deepEqual(initial.profiles.map(profile => profile.id), [defaultProfile])
 
-  await link('Paper portfolios')
-  await button('New portfolio')
+  await link('User accounts')
+  await text('h1', 'User accounts', true)
+  await wait('right-aligned portfolios and avatar-only user account', () => {
+    const actions = document.querySelector('.header-actions')
+    const avatar = actions?.querySelector('.profile-button')
+    const nav = actions?.closest('nav')
+    return avatar?.children.length === 1 && actions.firstElementChild.classList.contains('paper-nav') &&
+      Math.abs(actions.getBoundingClientRect().right - nav.getBoundingClientRect().right) < 2
+  })
+  await link('Manage paper portfolios')
+  await text('h1', 'Paper portfolios', true)
+  await button('New paper portfolio')
+  await text('#portfolio-details', 'Create a paper portfolio', true)
   await labeledField('Portfolio name', 'Smoke portfolio')
   const symbols = await labeledField('Portfolio symbol')
   const symbol = symbols.options.find(option => option.value !== symbols.value).value
   await labeledField('Portfolio symbol', symbol)
-  await button('Create portfolio')
+  await button('Create paper portfolio')
   const createdPortfolio = await labeledField('Paper portfolio', null, 'Smoke portfolio')
+  const afterPortfolio = await workspace()
+  assert.deepEqual(afterPortfolio.profiles.map(profile => profile.id), [defaultProfile])
+  assert.equal(afterPortfolio.portfolios.length, 2)
   await labeledField('Paper portfolio', createdPortfolio)
   await text('[data-testid="paper-cash"]', '$1,000.00', true)
   await field('[aria-labelledby="paper-heading"] input[type="number"]', '2')
@@ -390,21 +404,22 @@ async function checkProfilesAndPortfolios() {
   await text('[data-testid="paper-cash"]', '$1,000.00', true)
   await text('[data-testid="paper-shares"]', '0', true)
 
-  await link('Profile')
-  await button('New profile')
-  await labeledField('Profile name', 'Smoke profile')
+  await link('User accounts')
+  await button('New user account')
+  await text('#profile-form-heading', 'Create a user account', true)
+  await labeledField('User display name', 'Smoke profile')
   const avatars = await labeledField('Profile picture')
   const avatar = avatars.options.find(option => option.value !== avatars.value).value
   await labeledField('Profile picture', avatar)
   await labeledField('Bio', 'Created in the workstation browser.')
-  await button('Create profile')
-  const newProfile = await labeledField('Active profile', null, 'Smoke profile')
-  await labeledField('Active profile', newProfile)
-  await labeledField('Profile name', 'Smoke profile edited')
+  await button('Create user account')
+  const newProfile = await labeledField('Active user account', null, 'Smoke profile')
+  await labeledField('Active user account', newProfile)
+  await labeledField('User display name', 'Smoke profile edited')
   await labeledField('Bio', 'Edited in the workstation browser.')
-  await button('Save profile')
+  await button('Save user account')
   await wait('renamed active profile in header', () =>
-    document.querySelector('header [aria-label="Profile"]')?.innerText.includes('Smoke profile edited'))
+    document.querySelector('header [aria-label="User accounts"]')?.title === 'Smoke profile edited')
   await link('Live chart')
   const other = await labeledField('Paper portfolio')
   assert.notEqual(other.value, 'live')
@@ -412,11 +427,11 @@ async function checkProfilesAndPortfolios() {
   assert.match(other.options[0].label, /^\S+\s+Default.*\$1,000\.00.*0\.00%/)
   await send('Page.reload')
   await wait('active profile restored after reload', () =>
-    document.querySelector('header [aria-label="Profile"]')?.innerText.includes('Smoke profile edited'))
+    document.querySelector('header [aria-label="User accounts"]')?.title === 'Smoke profile edited')
   assert.equal((await labeledField('Paper portfolio')).value, other.value)
 
-  await link('Profile')
-  await labeledField('Active profile', defaultProfile)
+  await link('User accounts')
+  await labeledField('Active user account', defaultProfile)
   await link('Paper portfolios')
   await labeledField('Paper portfolio', createdPortfolio)
   await text('[data-testid="paper-shares"]', '2', true)
@@ -427,7 +442,7 @@ async function checkProfilesAndPortfolios() {
   const state = await workspace()
   assert.equal(state.portfolios.find(item => item.id === createdPortfolio).symbol, symbol)
   assert.equal(state.profiles.find(item => item.id === newProfile).avatar, avatar)
-  console.log('Browser PASS: automatic profile and Default portfolio, editable profile and portfolio, isolated positions and +5.00% daily value, and active profile after reload.')
+  console.log('Browser PASS: user-account navigation and distinct paper portfolio creation, stable user count, isolated positions and +5.00% daily value, and active user after reload.')
 }
 
 async function checkDiscussion() {
@@ -478,8 +493,14 @@ async function checkPlaybackAndBacktest() {
   await labeledField('Through date (UTC)', '2026-11-09')
   await button('Play')
   await text('.replay-progress dd', 'T14:')
-  await link('Chart')
-  await wait('chart restored during playback', () => location.search === '' && !!document.querySelector('.chart-panel canvas'))
+  await link('Dashboard')
+  await text('.overview', 'Paper portfolios')
+  await wait('dashboard without chart', () => !document.querySelector('.chart-panel, .replay-controls'))
+  await link('Technical')
+  await text('.overview', 'Yahoo Finance (archive)')
+  await text('.overview', 'Webull OpenAPI')
+  await link('Dashboard')
+  await link('Return to replay')
   await text('.replay-controls', 'Replay complete')
   await text('.replay-progress dd', 'T14:43:05')
   await link('Backtest')
@@ -487,12 +508,106 @@ async function checkPlaybackAndBacktest() {
   await text('.backtest-result', '5 orders · 4 fills')
   await text('.backtest-result .paper-balances dd', '$1,040.00', true)
   await text('[aria-label="Backtest trades"]', 'filled')
-  await link('Chart')
+  await link('Replay')
   await text('.replay-progress dd', 'T14:43:05')
   await send('Page.reload')
   await text('.replay-controls', 'Replay complete')
   await text('.replay-progress dd', 'T14:43:05')
-  console.log('Browser PASS: hide/show indicator settings, inclusive same-day Play, Chart navigation, restored final receipt, backtest fills and equity.')
+  await button('Buy')
+  await text('[data-testid="paper-shares"]', '1', true)
+  await text('[data-testid="paper-cash"]', '$890.00', true)
+  await text('.replay-progress dd', 'T14:43:05')
+  await button('Close position')
+  await text('[data-testid="paper-shares"]', '0', true)
+  await button('Restart replay')
+  await text('.replay-progress dd', 'T14:30:05')
+  await button('Buy')
+  await text('[data-testid="paper-cash"]', '$920.00', true)
+  await text('.replay-progress dd', 'T14:30:05')
+  await labeledField('Execution', 'next')
+  await button('Close position')
+  await text('[aria-labelledby="paper-heading"] [role="status"]', 'pending')
+  await wait('fill existing pending manual order', () => {
+    const target = [...document.querySelectorAll('button')].find(b => b.innerText.includes('now at $80.00'))
+    if (!target || target.disabled) return false
+    target.click()
+    return true
+  })
+  await text('[data-testid="paper-cash"]', '$1,000.00', true)
+  await text('.replay-progress dd', 'T14:30:05')
+  console.log('Browser PASS: dashboard, technical status, replay restoration, paused and final fills, backtest and indicators.')
+}
+
+async function checkWebullChart() {
+  const paper = new URL(base).searchParams.has('paper')
+  await send('Page.navigate', { url: new URL('/?source=live' + (paper ? '&feed=paper' : ''), base).href })
+  await wait('all sessions by default', () => document.querySelector('.market-session select')?.value === 'ALL')
+  if (paper) {
+    await text('.market-session', 'PaperTrade sandbox')
+    await wait('sandbox chart without execution', () => !!document.querySelector('.chart-panel canvas') &&
+      !document.querySelector('.automation-controls, [aria-controls="chart-decision"]'))
+  }
+  for (const [session, interval] of [['RTH','1m'], ['PRE','1m'], ['ATH','1m'], ['OVN','1m'], ['ALL','1m'], ['RTH','5m'], ['RTH','1d']]) {
+    const response = await fetch(new URL('/api/history?session=' + session + '&interval=' + interval + '&paper=' + paper, base))
+    assert.equal(response.status, 200)
+    const { candles } = await response.json()
+    assert.ok(candles.length, 'No bars for ' + session)
+    await field('.market-session select', session)
+    await field('#timeframe', interval)
+    const last = candles.at(-1).candle
+    await wait('rendered chart and matching inspector', (count, stamp, close) =>
+      document.querySelector('.chart-panel canvas')?.width > 0 &&
+      document.querySelector('#candle-time')?.options.length === Math.min(100, count) &&
+      document.querySelector('#candle-time')?.value === stamp &&
+      document.querySelector('[data-testid="selected-close"]')?.innerText === close,
+      candles.length, last.timestamp, last.close.toFixed(2))
+    await text('.indicator-legend', 'Short SMA')
+    console.log('Chart PASS', session, interval, candles.length, last.timestamp, last.close)
+  }
+}
+
+async function checkLongChart() {
+  assert.equal(await fixture('long-chart', 'POST'), 1950)
+  await send('Page.navigate', { url: base + '/?source=live' })
+  await text('.market-session', '1,972 candles')
+  await button('Show more candles')
+  await wait('100 recent candles in picker and table', () =>
+    document.querySelector('#candle-time')?.options.length === 100 &&
+    document.querySelectorAll('#candle-data tbody tr').length === 100)
+  await button('Older candles')
+  await text('.candle-pages', 'Page 2 of 20')
+  const older = await evaluate(() => document.querySelector('#candle-data tbody .time-button').innerText)
+  await button('Newer candles')
+  await text('.candle-pages', 'Page 1 of 20')
+  assert.notEqual(await evaluate(() => document.querySelector('#candle-data tbody .time-button').innerText), older)
+  await button('Show fewer candles')
+
+  await evaluate(() => document.querySelector('.chart-canvas').scrollIntoView({ block: 'center' }))
+  const point = await wait('visible price pane', () => {
+    const canvas = [...document.querySelectorAll('.chart-canvas canvas')]
+      .find(item => item.clientWidth > 150 && item.clientHeight > 100)
+    if (!canvas) return false
+    const { left, top, width } = canvas.getBoundingClientRect()
+    const x = Math.floor(left + width / 2)
+    const y = Math.floor(top + 60)
+    return document.elementFromPoint(x, y)?.closest('.chart-canvas') ? { x, y } : false
+  })
+  const pixels = () => [...document.querySelectorAll('.chart-canvas canvas')].map(canvas => canvas.toDataURL()).join('')
+  let previous = await evaluate(pixels)
+  await send('Input.dispatchMouseEvent', { type: 'mouseWheel', ...point, deltaX: 0, deltaY: -120 })
+  await wait('wheel zoom redraws the large chart', before =>
+    [...document.querySelectorAll('.chart-canvas canvas')].map(canvas => canvas.toDataURL()).join('') !== before, previous)
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point })
+  await evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  previous = await evaluate(pixels)
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', buttons: 1, clickCount: 1 })
+  for (const distance of [20, 45, 85]) {
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x + distance, y: point.y, buttons: 1 })
+  }
+  await wait('drag redraws the large chart', before =>
+    [...document.querySelectorAll('.chart-canvas canvas')].map(canvas => canvas.toDataURL()).join('') !== before, previous)
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x + 85, y: point.y, button: 'left', clickCount: 1 })
+  console.log('Browser PASS: paged inspector and table, wheel zoom and drag on 1,972 candles.')
 }
 
 try {
@@ -506,6 +621,7 @@ try {
   sessionId = attached.sessionId
   await send('Page.enable')
   if (new URL(base).searchParams.has('vetoed')) await checkDiscussion()
+  else if (new URL(base).searchParams.has('check-bars')) await checkWebullChart()
   else await checkWorkstation()
 } catch (error) {
   console.error(error)
@@ -544,4 +660,7 @@ async function checkWorkstation() {
   await checkIndicatorGuidance()
   await checkPlaybackAndBacktest()
   await checkProfilesAndPortfolios()
+  assert.equal(await fixture('chart-bars', 'POST'), 20)
+  await checkWebullChart()
+  await checkLongChart()
 }

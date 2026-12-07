@@ -11,9 +11,37 @@ export function indicatorColor(item) {
   return item.type === 'macd' ? '#3561a2' : '#7052a8'
 }
 export const utcTime = (timestamp) => new Date(timestamp).toISOString().slice(11, 16)
-export const utcDate = (timestamp) => new Intl.DateTimeFormat('en-US', {
+const utcDateFormat = new Intl.DateTimeFormat('en-US', {
   month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC',
-}).format(new Date(timestamp))
+})
+export const utcDate = (timestamp) => utcDateFormat.format(new Date(timestamp))
+
+export function candleIndex(rows, timestamp) {
+  let start = 0
+  let end = rows.length
+  while (start < end) {
+    const middle = Math.floor((start + end) / 2)
+    if (rows[middle].timestamp < timestamp) start = middle + 1
+    else end = middle
+  }
+  return start
+}
+
+export function mergeCandleDelta(rows, candles, removed) {
+  if (!removed.length && rows.length && candles.every((row, index) =>
+    row.timestamp >= (candles[index - 1] ?? rows.at(-1)).timestamp)) {
+    const next = rows.slice()
+    for (const row of candles) {
+      if (row.timestamp === next.at(-1).timestamp) next[next.length - 1] = row
+      else next.push(row)
+    }
+    return next
+  }
+  const merged = new Map(rows.map(row => [row.timestamp, row]))
+  for (const timestamp of removed) merged.delete(timestamp)
+  for (const row of candles) merged.set(row.timestamp, row)
+  return Array.from(merged.values()).sort((a, b) => a.timestamp.localeCompare(b.timestamp))
+}
 
 export function recentLogicalRange(times, seconds) {
   const last = times.length - 1

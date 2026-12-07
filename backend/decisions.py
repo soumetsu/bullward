@@ -19,6 +19,8 @@ from .chart_capture import MAX_DATA_URL, decode_capture
 from .settings import setting
 from .indicators import IndicatorRequest, calculate_indicators, configurations
 from .live_feed import SYMBOL
+from .market_bars import Session, candle_session, merge_minutes
+from .timeframes import trading_bounds
 from .observations import SOURCE, SOURCE_LABELS
 from .paper import DEFAULT_ORDER_SIZE, LIVE_BOOK, STARTING_CASH, _has_accounts, is_live_book, stamp, transaction
 from .timeframes import EASTERN, INTERVAL_MINUTES, aggregate_candles, session_bounds
@@ -66,6 +68,7 @@ class ReplayContext(BaseModel):
 
 
 class SnapshotRequest(BaseModel):
+    chart_session: Session | None = None
     symbol: Annotated[str, Field(min_length=1, max_length=64, pattern=r"^\S+$")] = SYMBOL
     interval: Interval = "1m"
     timestamp: AwareDatetime
@@ -162,6 +165,10 @@ def _read_evidence(db_path, request, cutoff, symbol):
             db_path, symbol, as_of=cutoff, received_from=received_from,
             through_id=through_id, at_id=at_id, connection=connection, source=provider,
         )
+        if request.replay is None:
+            # Only manual inspection may use history downloaded after the candle closed.
+            known_at = datetime.now(UTC) if request.chart_session else cutoff
+            minutes = merge_minutes(connection, symbol, minutes, request.chart_session or "RTH", cutoff, known_at)
         account = _historical_account(connection, symbol, book, stamp(cutoff), through_id, at_id)
         test_data = connection.execute(
             """SELECT 1 FROM observations WHERE source = ? AND ticker = ?
@@ -176,7 +183,17 @@ def _read_evidence(db_path, request, cutoff, symbol):
 
 def create_snapshot(db_path, request, source):
     start = request.timestamp.astimezone(UTC)
-    cutoff = _candle_end(start, request.interval)
+    if request.chart_session:
+        if request.replay:
+            raise ValueError("Use recorded observations for replay decisions.")
+        session = candle_session(start, request.chart_session)
+        opened, closed = trading_bounds(start, session)
+        duration = timedelta(minutes=INTERVAL_MINUTES[request.interval])
+        if (request.interval == "1d" and start != opened) or (start - opened) % duration:
+            raise ValueError("Choose the beginning of a chart candle.")
+        cutoff = closed if request.interval == "1d" else min(start + duration, closed)
+    else:
+        cutoff = _candle_end(start, request.interval)
     if cutoff > datetime.now(UTC):
         raise ValueError("The selected candle is still forming.")
     if request.short >= request.long:
@@ -222,6 +239,9 @@ def create_snapshot(db_path, request, source):
     if request.range_start:
         candles = [candle for candle in candles if datetime.fromisoformat(candle["timestamp"]) >= request.range_start]
     chart_times = {candle["timestamp"] for candle in candles}
+    if request.chart_session:
+        facts.update(market_data="retrospective", chart_session=request.chart_session,
+                     evidence_note="Chart may include bars downloaded after the cutoff. Analysis only.")
     for item in indicator_result["series"]:
         item["points"] = [point for point in item["points"] if point["timestamp"] in chart_times]
     indicator_result["crossovers"] = [

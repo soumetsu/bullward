@@ -1,8 +1,28 @@
 # Design pipeline and data flow
 
-## Current implementation (Prompt 24)
+## Chart interaction performance (Prompt 30)
 
-The backend polls Webull over signed HTTPS and keeps the original Yahoo archive isolated by source. Replay pins the provider, receipt range and highest visible ID. An indexed seek advances to the first observation of the next receipt minute or the final receipt. Candle reconstruction still applies all known updates through that cursor. A pending paper order forces exact receipt stepping. The account cursor in SQLite takes precedence when recovering an interrupted write. The browser remembers only the selection and progress in this tab. Chart and Replay share the mounted player.
+The chart keeps hover updates to one per animation frame and suppresses inspector updates during drag or zoom. Clicks and picker choices can pin the crosshair. Candle lookup uses the sorted timestamps. A shared pager limits the inspector and expanded table to 100 candles per page.
+
+The chart starts with the recent 1,500 candles, prepends older pages when the visible range approaches the left edge, and shifts the logical range to keep the same bars in view. All explicitly loads the full available range. Lightweight Charts can conflate points at subpixel spacing. This changes drawing density only. Full cached history still supplies indicator warm-up and precise candle inspection.
+
+The browser applies tail deltas to candle and volume series. Indicator inputs change on candle close, corrections or settings changes. Identical closed inputs skip requests. Indicator lines append new points when the previous points match and rebuild when a correction changes earlier values.
+
+## Dashboard and manual fills (Prompt 26)
+
+Dashboard owns the home route. Replay restores its session on its own page. The Eastern clock runs independently of the last price. Scheduled sessions use the 2026 exchange calendar and do not detect halts. The latest Webull trade or completed minute close marks AAPL, including extended hours. Change compares with the last available earlier regular session. Overnight belongs to the following trading date. Missing comparisons stay unavailable on Dashboard. Flat portfolios retain the owner's zero-change convention.
+
+Paused manual fills pin a receipt ID. The server validates the current cursor or latest Webull trade inside the ledger transaction, checks cash and holdings, and uses the recorded last price. Full liquidity, no spread, no slippage and zero fees are simplifying assumptions. An existing manual replay order can fill at the current cursor by explicit request. Automated orders and backtests retain their later-price rules. Technical reads local counts and polling outcomes without probing external AI or broker services.
+
+## Webull chart history (Prompt 25)
+
+The signed batch request and the local Webull export importer share one minute validator and SQLite store. Each changed bar keeps its acquisition time. HTTP and WebSocket chart reads prefer completed provider candles over overlapping snapshot minutes. The chart groups by exchange session before aggregating intervals. Overnight crosses midnight. Missing minutes stay empty.
+
+Chart history can be retrospective. Automated decisions restrict versions to those acquired by the decision cutoff. Only actual recorded observations advance replay, backtests and simulated execution. Importing a week of candles cannot manufacture an earlier fill. See [Webull access](webull.md).
+
+## Replay and simulation (Prompt 24)
+
+The backend polls Webull over signed HTTPS and keeps the original Yahoo archive isolated by source. Replay pins the provider, receipt range and highest visible ID. An indexed seek advances to the first observation of the next receipt minute or the final receipt. Candle reconstruction still applies all known updates through that cursor. A pending paper order forces exact receipt stepping. The account cursor in SQLite takes precedence when recovering an interrupted write. The browser remembers only the selection and progress in this tab. Return to Replay to restore the player.
 
 Backtest streams one recording in receipt order. It shares the rolling SMA pair and average-cost fill calculation with the workstation. It uses a separate in-memory account and a stricter fill timestamp rule documented in [backtesting](backtesting.md). The model workflow stays opt-in. The vision analyst and reviewer receive a frozen chart and evidence. Python checks allowed answers, independently computed crossover, cash, shares, expiry and duplicate processing. Chat and speech receive a read-only saved summary and linked outcome. See [demo checks](demo.md) and [Webull access](webull.md).
 

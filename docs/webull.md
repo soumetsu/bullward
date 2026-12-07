@@ -1,5 +1,43 @@
 # Webull market data
 
+## Chart history and live access
+
+Both charts default to **All sessions**. They retain completed candles across closures and restarts. Use **Trading session** to isolate premarket, regular, after-hours or overnight. The displayed time identifies the latest available bar. A quiet or closed market can leave it unchanged.
+
+- [Production chart](http://127.0.0.1:5175/?source=live) uses production Webull observations and saved connector history. On December 7, the subscription recheck at 09:50 Eastern still returned HTTP 403 for snapshots and all four candle sessions. A connector import brought saved history through the 09:40 Eastern minute. The connector does not continuously update this chart.
+- [PaperTrade chart](http://127.0.0.1:5175/?source=live&feed=paper) uses the [sandbox host](https://developer.webull.com/apis/docs/AI-friendly-Resources/skills/). It requests completed minutes about once a minute while viewed. Its separate local database keeps sandbox prices out of portfolio marks, decisions, replay and fills. Indicators work here. Sandbox data can be delayed or synthetic.
+- On **Technical**, press **Check PaperTrade**, or run `python -m backend.webull --paper-check`. This reads the [sandbox account list](https://developer.webull.com/apis/docs/trade-api/account/) and a small AAPL sample. It shows counts, timestamps and sanitized errors. No account identifiers are displayed and no orders are sent.
+
+Open **Live chart** at http://127.0.0.1:5175/?source=live. Choose **Trading session** and use the existing range and candle interval controls. Times are UTC. Daily aggregation makes one candle per selected session. The existing exchange calendar covers 2026. Session VWAP remains regular-hours only.
+
+The connected Webull tool supplied 6,937 AAPL one-minute OHLCV bars for November 30 through December 4 trading dates. The local SQLite cache retains these across restarts. The desktop connector has independent access. It cannot continuously refresh the standalone FastAPI process. The signed OpenAPI calls using this project's local credentials still returned HTTP 403 on December 6. Confirm **Advanced Quotes → My Permission** on the account associated with the OpenAPI application. See [Webull's permission FAQ](https://developer.webull.com/apis/docs/market-data-api/faq/).
+
+**Refresh Webull** requests another direct check. With permission, the backend requests up to 1,200 recent minute bars per session using the signed [batch bars request](https://github.com/webull-inc/webull-openapi-python-sdk/blob/HEAD/webull/data/request/get_batch_historical_bars_request.py). It polls roughly once per minute after success and backs off on access failures. The separate snapshot poll supplies developing regular-session observations. Completed provider bars take priority for overlapping chart minutes. Missing minutes are left empty. The displayed latest timestamp is the start of the newest candle.
+
+For another local import, save a Webull tool export outside Git with a top-level AAPL symbol and result array of minute bars. Each row needs time with timezone, trading_session and OHLC prices. Volume is optional. Run `python -m scripts.import_webull_bars PATH`. Repeated identical bars are skipped. A fresh checkout contains no private history.
+
+Imported candles carry their actual acquisition times. Manual **Ask about chart** can inspect them retrospectively. Automated decisions can only use versions already available at their cutoff. Historical downloads never create fills, replay receipts or historical account activity. Replay and the receipt-based backtest still require actual recordings.
+
+## Direct credentials
+
+The application name in Webull is a label. The local variable names below must match the backend. Keep each key paired with its own secret and environment. This example contains placeholders only.
+
+```dotenv
+# Production market data
+WEBULL_API_KEY=production_key_here
+WEBULL_API_SECRET=production_secret_here
+# Only when token verification is required
+WEBULL_ACCESS_TOKEN=verified_production_token_here
+
+# Separate read-only PaperTrade checks and chart
+WEBULL_PAPER_API_KEY=paper_key_here
+WEBULL_PAPER_API_SECRET=paper_secret_here
+# Only if required by the sandbox
+WEBULL_PAPER_ACCESS_TOKEN=verified_paper_token_here
+```
+
+The local simulator needs no PaperTrade key. A future integration could compare local fills against Webull's separate sandbox ledger. Sandbox prices can be delayed or synthetic. The second pair does not grant production quote permissions. See [Webull environments](https://developer.webull.com/apis/docs/authentication/IndividualApplicationAPI/).
+
 Bullward polls the [US stock snapshot endpoint](https://developer.webull.com/apis/docs/reference/snapshot/) for AAPL about every five seconds. It has no brokerage order route. The backend uses the [Webull signature format](https://developer.webull.com/apis/docs/authentication/signature/) over HTTPS. No SDK installation is needed.
 
 1. Supply `WEBULL_API_KEY` and `WEBULL_API_SECRET` through backend environment variables or the ignored root `.env`. Use the production OpenAPI app credentials. Keep them out of browser code, Git and recordings.
@@ -7,4 +45,4 @@ Bullward polls the [US stock snapshot endpoint](https://developer.webull.com/api
 3. Retry the snapshot. On December 6 the phone check succeeded, then the snapshot returned HTTP 403 `MARKET_DATA_NOT_SUBSCRIBED`. Check the US stock snapshot entitlement for this OpenAPI app with Webull. Phone authentication and quote permission are separate. No subscription was changed. After access changes, restart FastAPI or wait up to 15 minutes for the next permission retry.
 4. With access, check **Live chart** during a regular session. Compare the source time, price and UTC receipt against SQLite. A successful weekend response can contain an old trade. Run `python -m scripts.check_webull` for local controlled checks.
 
-The recorder stores normalized last price, market time, receipt time and cumulative volume when supplied. Identical snapshots keep their first receipt. Polling can miss trades, extrema and volume timing. The app shows unknown volume without a usable baseline. Candles use the existing 2026 regular-session calendar. There is no automatic historical download, Yahoo fallback or brokerage connection. A fresh checkout needs recordings for replay. Existing Yahoo rows remain selectable as a separate archive. The active live chart and portfolio marks use Webull only. Without a Webull mark, portfolio summaries use cost basis and zero daily change.
+The snapshot recorder stores normalized last price, market time, receipt time and cumulative volume when supplied. Identical snapshots keep their first receipt. Polling can miss trades, extrema and volume timing. Unknown volume stays blank without a usable baseline. There is no Yahoo fallback or brokerage connection. Existing Yahoo rows remain selectable as a separate archive. Portfolio marks use the latest available Webull snapshot or completed candle. Without a mark, Dashboard estimates open positions at cost and flags unavailable changes.

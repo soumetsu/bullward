@@ -1,7 +1,7 @@
 """Local profiles and metadata for independently simulated portfolios."""
 
 from contextlib import closing
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 import sqlite3
 from typing import Annotated
@@ -10,8 +10,9 @@ from uuid import uuid4
 from pydantic import BaseModel, StringConstraints
 
 from .live_feed import SYMBOL
-from .observations import SOURCE, initialize_database
-from .paper import LIVE_BOOK, STARTING_CASH, _price, initialize_paper, stamp, transaction
+from .observations import initialize_database
+from .overview import latest_mark, market_session
+from .paper import LIVE_BOOK, STARTING_CASH, initialize_paper, stamp, transaction
 from .timeframes import EASTERN
 
 
@@ -71,32 +72,12 @@ def initialize_workspace(db_path):
             _add_portfolio(connection, DEFAULT_PROFILE_ID, PortfolioSettings(name="Default"), LIVE_BOOK)
 
 
-def _market_price(connection, before=None):
-    cutoff = int(before.timestamp() * 1000) if before else 2**63 - 1
-    rows = connection.execute(
-        """SELECT o.source_time_ms, o.source_message_json ->> '$.price' AS price
-           FROM observations o WHERE o.ticker = ? AND o.source = ? AND o.source_time_ms < ?
-             AND (o.source_event_id IS NULL OR NOT EXISTS (
-                 SELECT 1 FROM observations r
-                 WHERE r.source = o.source AND r.ticker = o.ticker AND r.source_event_id = o.source_event_id
-                   AND r.revision_of_id = o.id
-             ))
-           ORDER BY o.source_time_ms DESC, o.id DESC""",
-        (SYMBOL, SOURCE, cutoff),
-    )
-    for row in rows:
-        if (price := _price(row["price"])) is not None:
-            time_at_price = datetime.fromtimestamp(row["source_time_ms"] / 1000, UTC)
-            return price, time_at_price
-    return None, None
-
-
 def _portfolio_balances(connection, portfolio, price, previous_price, day_start):
     shares = portfolio["shares"]
     cash = Decimal(portfolio["cash"])
     mark = price or (Decimal(portfolio["cost_basis"]) / shares if shares else Decimal(0))
     value = cash + shares * mark
-    change = Decimal(0)
+    change = delta = Decimal(0) if not shares else None
     if shares and price is not None and day_start:
         previous = connection.execute(
             """SELECT p.cash, p.shares FROM paper_fills f
@@ -114,10 +95,12 @@ def _portfolio_balances(connection, portfolio, price, previous_price, day_start)
         else:
             baseline = Decimal(previous["cash"]) + previous["shares"] * (previous_price or 0)
         if baseline:
-            change = (value - baseline) / baseline * 100
+            delta = value - baseline
+            change = delta / baseline * 100
     result = dict(portfolio)
     del result["cost_basis"]
-    return {**result, "value": str(value), "day_change_percent": float(round(change, 4))}
+    return {**result, "value": str(value), "day_change": str(delta) if delta is not None else None,
+            "day_change_percent": float(round(change, 4)) if change is not None else None}
 
 
 def workspace(db_path):
@@ -130,15 +113,21 @@ def workspace(db_path):
             """SELECT p.*, a.symbol AS ticker, a.cash, a.shares, a.cost_basis
                FROM paper_portfolios p JOIN paper_accounts a ON a.id = p.id ORDER BY p.rowid"""
         ).fetchall()
-        price = previous_price = day_start = None
-        if any(row["shares"] for row in portfolios):
-            price, observed_at = _market_price(reader)
-            if observed_at:
-                day_start = datetime.combine(observed_at.astimezone(EASTERN).date(), time.min, EASTERN)
-                previous_price, _ = _market_price(reader, day_start)
-                day_start = day_start.astimezone(UTC)
+        now = datetime.now(UTC)
+        price, observed_at, session, kind = latest_mark(reader, SYMBOL, now)
+        previous_price = previous_at = day_start = None
+        if observed_at:
+            local = (observed_at - (timedelta(minutes=1) if kind == "minute close" else timedelta())).astimezone(EASTERN)
+            day = local.date() + timedelta(days=int(session == "OVN" and local.hour >= 20))
+            day_start = datetime.combine(day, time.min, EASTERN).astimezone(UTC)
+            previous_price, previous_at, _, _ = latest_mark(reader, SYMBOL, day_start, regular=True)
+        market = dict(symbol=SYMBOL, session=market_session(now), now=now.isoformat(),
+                      price=float(price) if price else None, price_session=session, kind=kind,
+                      observed_at=observed_at.isoformat() if observed_at else None,
+                      previous=float(previous_price) if previous_price else None,
+                      previous_at=previous_at.isoformat() if previous_at else None)
         summaries = [_portfolio_balances(reader, row, price, previous_price, day_start) for row in portfolios]
-    return {"default_profile_id": DEFAULT_PROFILE_ID, "profiles": profiles, "portfolios": summaries}
+    return {"default_profile_id": DEFAULT_PROFILE_ID, "profiles": profiles, "portfolios": summaries, "market": market}
 
 
 def create_profile(db_path, settings):

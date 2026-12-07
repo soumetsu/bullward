@@ -167,6 +167,8 @@ def _scope_clock(connection, run, request):
 
 
 def claim_candle(db_path, run_id, request, source):
+    if request.chart_session:
+        raise ValueError("Retrospective chart analysis cannot drive automation.")
     start = request.timestamp.astimezone(UTC)
     cutoff = stamp(_candle_end(start, request.interval))
     candle = start.strftime("%Y-%m-%dT%H:%M:%SZ")

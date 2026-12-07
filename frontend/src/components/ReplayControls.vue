@@ -90,6 +90,7 @@ function publishContext() {
 function orderSubmitted() {
   hasOrders.value = true
   publishContext()
+  remember()
 }
 
 async function loadCatalog() {
@@ -258,7 +259,8 @@ defineExpose({ enablePaperAccount: orderSubmitted })
   </section>
   <Teleport defer to="#replay-ledger">
     <PaperAccount v-if="observation" :key="book" :book="book" :symbol="recording.symbol" :cursor="observation.id"
-                :locked="loading || playing || finished || automationBusy"
+                :locked="loading || playing || automationBusy" :replay-price="observation.price"
+                :finished="finished"
                 @ordered="orderSubmitted"
                 @busy="ordering = $event" />
   </Teleport>

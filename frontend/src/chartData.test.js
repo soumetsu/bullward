@@ -1,11 +1,21 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { recentLogicalRange, toChartData } from './chartData.js'
+import { candleIndex, mergeCandleDelta, recentLogicalRange, toChartData } from './chartData.js'
 
 const rows = [
   { timestamp: '2026-11-09T14:30:00Z', open: 100, high: 103, low: 99, close: 102, volume: 1200 },
   { timestamp: '2026-11-09T14:31:00Z', open: 102, high: 104, low: 100, close: 101, volume: 850 },
 ]
+test('live tail deltas retain unchanged candles and historical corrections keep order', () => {
+  const changed = { ...rows[1], close: 103 }
+  const appended = { ...rows[1], timestamp: '2026-11-09T14:32:00Z' }
+  const updated = mergeCandleDelta(rows, [changed, appended], [])
+  assert.deepEqual(updated, [rows[0], changed, appended])
+  assert.equal(updated[0], rows[0])
+  const correction = { ...rows[0], close: 100 }
+  assert.deepEqual(mergeCandleDelta(updated, [correction], [changed.timestamp]), [correction, appended])
+  assert.equal(candleIndex(updated, changed.timestamp), 1)
+})
 test('UTC minutes become distinct, aligned second timestamps in both chart series', () => {
   const { prices, volumes } = toChartData([...rows].reverse())
   assert.equal(prices[1].time - prices[0].time, 60)

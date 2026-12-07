@@ -66,7 +66,7 @@ def replay_step(db_path: Path, ticker: str, start: datetime, end: datetime,
                 raise ValueError("The replay cursor does not belong to this selection.")
         # Play visits the first receipt of each new minute, then the final
         # receipt. The candle query still includes every intervening update.
-        query = """SELECT received_at_utc, id, source_time_ms FROM observations
+        query = """SELECT received_at_utc, id, source_time_ms, source_message_json ->> '$.price' FROM observations
                    WHERE source = ? AND ticker = ? AND received_at_utc >= ? AND received_at_utc < ?
                      AND id <= ? AND (received_at_utc, id)"""
         params = (source, ticker, *bounds, through_id)
@@ -87,13 +87,13 @@ def replay_step(db_path: Path, ticker: str, start: datetime, end: datetime,
     if not frames:
         return {"observation": None, "candles": [], "done": True, "through_id": through_id}
 
-    receipt, row_id, source_time_ms = frames[0]
+    receipt, row_id, source_time_ms, price = frames[0]
     as_of = datetime.fromisoformat(receipt)
     minutes, _ = load_observed_minutes(
         db_path, ticker, as_of=as_of, received_from=start, through_id=through_id, at_id=row_id, source=source,
     )
     return {
-        "observation": {"id": row_id, "received_at": receipt, "source_time_ms": source_time_ms},
+        "observation": {"id": row_id, "received_at": receipt, "source_time_ms": source_time_ms, "price": price},
         "candles": aggregate_candles(minutes, interval, as_of),
         "done": len(frames) == 1,
         "through_id": through_id,

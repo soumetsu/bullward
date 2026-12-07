@@ -1,4 +1,4 @@
-"""Read one US stock snapshot from Webull OpenAPI. No account or trading endpoints."""
+"""Read US stock snapshots and historical candles from Webull OpenAPI."""
 
 import argparse
 import base64
@@ -18,7 +18,9 @@ from .settings import setting
 
 
 HOST = "api.webull.com"
+PAPER_HOST = "api.sandbox.webull.com"
 SNAPSHOTS = "/market-data/stocks/snapshots/list"
+BARS = "/market-data/stocks/bars/list"
 ERRORS = {
     "unconfigured": "Set WEBULL_API_KEY and WEBULL_API_SECRET locally.",
     "unauthorized": "Webull rejected authentication. Check the OpenAPI credentials and UTC clock.",
@@ -34,14 +36,15 @@ ERRORS = {
 
 class WebullError(Exception):
     def __init__(self, status, http_status=None):
+        self.http_status = http_status
         self.status = status
         suffix = f" (HTTP {http_status})" if http_status else ""
         super().__init__(ERRORS[status] + suffix)
 
 
-def signed_headers(path, params, key, secret, timestamp, nonce, body=None):
+def signed_headers(path, params, key, secret, timestamp, nonce, body=None, *, host=HOST):
     headers = {
-        "host": HOST, "x-app-key": key, "x-timestamp": timestamp,
+        "host": host, "x-app-key": key, "x-timestamp": timestamp,
         "x-signature-algorithm": "HMAC-SHA256", "x-signature-version": "1.0",
         "x-signature-nonce": nonce,
     }
@@ -77,21 +80,23 @@ def normalize_snapshot(rows, ticker):
     return message
 
 
-def snapshot(ticker):
-    key, secret = setting("WEBULL_API_KEY"), setting("WEBULL_API_SECRET")
+def _market_request(path, params, body=None, *, paper=False):
+    host, prefix = (PAPER_HOST, "WEBULL_PAPER_") if paper else (HOST, "WEBULL_")
+    key, secret = setting(prefix + "API_KEY"), setting(prefix + "API_SECRET")
     if not key or not secret:
         raise WebullError("unconfigured")
-    if not re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,15}", ticker):
-        raise ValueError("Supply one US stock symbol.")
-    params = {"category": "US_STOCK", "symbols": ticker}
-    headers = signed_headers(SNAPSHOTS, params, key, secret,
-                             datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), uuid4().hex)
-    if token := setting("WEBULL_ACCESS_TOKEN"):
+    headers = signed_headers(path, params, key, secret,
+                             datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), uuid4().hex, body, host=host)
+    if token := setting(prefix + "ACCESS_TOKEN"):
         headers["x-access-token"] = token
     # A fixed HTTPS destination and no redirects keep signed headers on the Webull host.
-    connection = HTTPSConnection(HOST, timeout=10)
+    connection = HTTPSConnection(host, timeout=10)
     try:
-        connection.request("GET", SNAPSHOTS + "?" + urlencode(params), headers=headers)
+        if body is None:
+            connection.request("GET", path + ("?" + urlencode(params) if params else ""), headers=headers)
+        else:
+            headers["Content-Type"] = "application/json"
+            connection.request("POST", path, body=body, headers=headers)
         response = connection.getresponse()
         if response.status != 200:
             detail = response.read(8192).lower()
@@ -109,7 +114,56 @@ def snapshot(ticker):
         raise WebullError("invalid") from None
     finally:
         connection.close()
-    return normalize_snapshot(rows, ticker)
+    return rows
+
+
+def snapshot(ticker):
+    if not re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,15}", ticker):
+        raise ValueError("Supply one US stock symbol.")
+    return normalize_snapshot(_market_request(SNAPSHOTS, {"category": "US_STOCK", "symbols": ticker}), ticker)
+
+
+def stock_minutes(ticker, session, count=1200, *, paper=False):
+    body = json.dumps({"symbols": [ticker], "category": "US_STOCK", "timespan": "M1",
+                       "count": count, "real_time_required": True, "trading_sessions": session},
+                      separators=(",", ":")).encode()
+    groups = _market_request(BARS, {}, body, paper=paper)
+    if isinstance(groups, dict):
+        groups = groups.get("result")
+    if not isinstance(groups, list):
+        raise WebullError("invalid")
+    for group in groups:
+        if isinstance(group, dict) and group.get("symbol") == ticker:
+            rows = group.get("result")
+            if isinstance(rows, list) and rows:
+                return rows
+    raise WebullError("empty")
+
+
+def check_paper():
+    """Return only sanitized sandbox results. No identifiers, trading calls or storage."""
+    def accounts():
+        rows = _market_request("/trading/accounts/list", {}, paper=True)
+        if not isinstance(rows, list) or not all(isinstance(r, dict) and r.get("account_id") for r in rows):
+            raise WebullError("invalid")
+        return {"count": len(rows)}
+
+    def bars():
+        rows = stock_minutes("AAPL", "RTH", 5, paper=True)
+        try:
+            latest = max(datetime.fromisoformat(row["time"]) for row in rows)
+        except (KeyError, TypeError, ValueError):
+            raise WebullError("invalid") from None
+        return {"count": len(rows), "latest": latest.isoformat()}
+
+    result = {}
+    for name, probe in (("accounts", accounts), ("bars", bars)):
+        try:
+            result[name] = {"status": "ok", **probe()}
+        except WebullError as error:
+            result[name] = {"status": error.status, "http": error.http_status}
+    result["checked_at"] = datetime.now(UTC).isoformat()
+    return result
 
 
 def main():
@@ -117,7 +171,11 @@ def main():
     parser.add_argument("ticker", nargs="?", default="AAPL")
     parser.add_argument("--record", action="store_true", help="Also save this observation to SQLite")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
+    parser.add_argument("--paper-check", action="store_true", help="Check sandbox accounts and AAPL bars, read only")
     args = parser.parse_args()
+    if args.paper_check:
+        print(json.dumps(check_paper()))
+        return
     try:
         message = snapshot(args.ticker.strip().upper())
         received = datetime.now(UTC)

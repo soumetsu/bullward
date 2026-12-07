@@ -2,7 +2,7 @@
 
 from collections import Counter
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from io import BytesIO
@@ -56,6 +56,15 @@ def serve(port, database):
         assert row_id == index + 1
     calls = []
 
+    @app.post("/api/workstation-smoke/chart-bars")
+    def chart_bars():
+        from backend.market_bars import store_bars
+        rows = [dict(time=f"2026-11-09T{hour}:{minute:02}:00Z", trading_session=session,
+                     open=90, high=120, low=80, close=100 + minute, volume=500)
+                for session, hour in [("OVN", "03"), ("PRE", "10"), ("RTH", "15"), ("ATH", "22")]
+                for minute in range(5)]
+        return store_bars(database, LIVE_SYMBOL, rows, "Controlled fixture")
+
     @app.get("/api/workstation-smoke/state")
     def smoke_state():
         with closing(read_database(database)) as connection:
@@ -65,6 +74,19 @@ def serve(port, database):
                 for key, table in [("orders", "paper_orders"), ("fills", "paper_fills"), ("observations", "observations")]
             }
         return {**counts, "calls": calls}
+
+    @app.post("/api/workstation-smoke/long-chart")
+    def long_chart():
+        from backend.market_bars import store_bars
+        rows = []
+        for day in range(16, 21):
+            start = datetime(2026, 11, day, 14, 30, tzinfo=UTC)
+            for minute in range(390):
+                time = start + timedelta(minutes=minute)
+                price = 100 + minute % 20
+                rows.append(dict(time=time.isoformat(), trading_session="RTH",
+                                 open=price, high=price + 1, low=price, close=price + 1, volume=500))
+        return store_bars(database, LIVE_SYMBOL, rows, "Controlled fixture")
 
     @app.post("/api/workstation-smoke/duplicate")
     def duplicate_buy_fill():

@@ -28,6 +28,25 @@ def session_bounds(day):
     return start, end
 
 
+def trading_bounds(minute, session="RTH"):
+    local = minute.astimezone(EASTERN)
+    day = local.date()
+    if session == "OVN" and local.hour >= 20:
+        day += timedelta(days=1)
+    regular = session_bounds(day)
+    if not regular or session == "RTH":
+        return regular
+    def at(date, hour):
+        return datetime.combine(date, time(hour), EASTERN).astimezone(UTC)
+    if session == "PRE":
+        return at(day, 4), regular[0]
+    if session == "ATH":
+        return regular[1], at(day, 20)
+    if session == "OVN":
+        return at(day - timedelta(days=1), 20), at(day, 4)
+    return None
+
+
 def aggregate_candles(minutes: list[CandleMinute], interval: str, as_of: datetime) -> list[dict]:
     duration = timedelta(minutes=INTERVAL_MINUTES[interval])
     one_minute = timedelta(minutes=1)
@@ -35,12 +54,12 @@ def aggregate_candles(minutes: list[CandleMinute], interval: str, as_of: datetim
     for row in minutes:
         candle = row["candle"]
         minute = datetime.fromisoformat(candle["timestamp"])
-        session = session_bounds(minute.astimezone(EASTERN).date())
+        session = trading_bounds(minute, row.get("session", "RTH"))
         if session is None or not session[0] <= minute < session[1] or minute > as_of:
             continue
         opened, closed = session
-        start = opened + ((minute - opened) // duration) * duration
-        end = min(start + duration, closed)
+        start = opened if interval == "1d" else opened + ((minute - opened) // duration) * duration
+        end = closed if interval == "1d" else min(start + duration, closed)
         buckets.setdefault((start, end), {})[minute] = candle
 
     result = []

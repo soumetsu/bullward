@@ -2,7 +2,6 @@
 
 from datetime import datetime
 
-from backend.main import history
 from backend.timeframes import aggregate_candles, session_bounds
 
 
@@ -18,7 +17,10 @@ def minute(stamp, volume):
 
 
 def main():
-    rows = [{"candle": candle, "ended": True} for candle in history()]
+    rows = [minute(f"2026-11-09T14:{30+i}:00", volume)
+            for i, volume in enumerate((1000, 1200, 1350))]
+    for row, prices in zip(rows, [(100, 102, 99, 101), (101, 104, 100, 103), (103, 105, 102, 104)]):
+        row["candle"].update(zip(("open", "high", "low", "close"), prices))
     cutoff = utc("2026-11-09T14:33:00")
     five, = aggregate_candles(rows, "5m", cutoff)
     assert five == {

@@ -1,5 +1,92 @@
 # Verification log
 
+## Prompt 30 · Chart interaction
+
+The Vite production build, four frontend chart tests, and the controlled indicator, replay and Webull checks passed. No dependencies changed. The first long-chart browser run passed wheel zoom but did not detect a drag redraw. Updated the browser driver to target the visible price pane and wait for the redraw before releasing the mouse.
+
+Run `python -m scripts.smoke_test --workstation`. The rerun passed in disposable Edge with 1,972 one-minute candles, including wheel zoom, drag and 100-row picker and table pages. The suite also passed indicator, replay, simulation, SQLite and session regressions. This verifies interaction and behavior under a larger fixture. It does not measure frame rate on the user's browser.
+
+Whitespace validation passed apart from the existing blank video-link line in report2.md, which was preserved for the requested all-changes commit. Environment files and local databases are ignored.
+
+The first commit command stopped because this environment had no Git author identity. The retry used the branch's existing GitHub noreply identity for one command.
+
+## Prompt 29 · December 7, 2026
+
+`npm.cmd --prefix frontend run build` passed. `python -m scripts.smoke_test --workstation` passed in disposable Edge. The browser verified the right-aligned Paper portfolios and avatar group, the avatar-only account control, account navigation and active user restoration after reload. The working diff passed whitespace checks excluding the preexisting report2.md edits.
+
+## December 7 · Nasdaq Basic Non-Display recheck
+
+The configured production key returned an AAPL snapshot at 11:20 Eastern and recent regular, premarket and after-hours candles. Overnight still returned HTTP 403 with subscription status. The Webull connector returned a current AAPL snapshot and PaperTrade returned five sandbox accounts and five sample candles. Requested local refresh and verified the regular chart API served the 11:20 candle with regular, premarket and after-hours marked updated.
+
+## Prompt 28 · December 7, 2026
+
+### User accounts and paper portfolios
+
+The Vite production build passed with 46 modules. Existing Python 3.14.8, Node 24.21.0 and installed frontend packages were reused. `python -m pip check`, `python -m scripts.check_dashboard` and `python -m scripts.check_webull` passed.
+
+Run `python -m scripts.smoke_test --workstation` to exercise both creation flows in a disposable browser and database. The first run queried the portfolio total before the creation request completed and saw one portfolio. The rerun passed after the test waited for the new portfolio to appear in the picker. It confirmed that a new paper portfolio leaves the user count unchanged and that user switching, portfolio positions, account balances and reload behavior still work.
+
+### Webull recheck during regular hours
+
+At 09:50 Eastern, the configured production AAPL snapshot and five-bar requests for regular, premarket, after-hours and overnight all returned HTTP 403 with the subscription status. The running app accepted a refresh request. Its cached production chart had 7,662 minute candles. The read-only PaperTrade check succeeded both directly and through the Technical endpoint. It returned five sandbox accounts and five sampled AAPL minute bars, with the latest sample stamped 09:52 Eastern on the second check. The project environment file was neither inspected nor edited. No broker orders were sent.
+
+## Prompt 27 · December 7, 2026
+
+### PaperTrade API
+
+During regular trading, `python -m backend.webull --paper-check` and the local status POST returned five sandbox accounts and five sampled AAPL bars. Separate sandbox calls returned 1,200 rows per session including a forming regular minute. The chart stores only completed minutes. The open browser advanced automatically from 09:41 to 09:43 Eastern and showed 4,801 cached candles. No identifiers were displayed, no broker orders were submitted and the project environment file was neither inspected nor edited.
+
+### Production API
+
+`python -m backend.webull AAPL` and separate signed minute requests for RTH, PRE, ATH and OVN returned HTTP 403 MARKET_DATA_NOT_SUBSCRIBED after the open. The independent connector returned current AAPL trades. Imported 725 completed minutes through 09:40 Eastern using `python -m scripts.import_webull_bars PATH`. Removed the temporary export. Production history now has 7,662 minutes. This import provides a fixed update.
+
+### Extended hours and regressions
+
+Restarted FastAPI on 8001. Vite served the UI on 5175. Disposable Edge checked rendered charts, counts, latest times and prices against each feed's history for all four sessions, combined minutes, regular five-minute and daily views. PaperTrade passed. Reusing the browser profile for production failed to connect to DevTools. Retrying with a fresh temporary profile passed. This verified extended-session history during regular hours. Continuous delivery during an actual extended session remains unobserved.
+
+The controlled `python -m scripts.smoke_test --workstation` passed with isolated services, browser and ledger. `python -m scripts.check_webull` passed sandbox host, credential isolation, redaction and production regression checks. `python -m scripts.check_dashboard`, `python -m pip check` and `npm.cmd --prefix frontend run build` passed on existing Python 3.14.8 and Node 24.21. No dependency changes. Whitespace checks passed excluding the student's existing report2.md edits.
+
+## Prompt 26 · December 6, 2026
+
+### Dashboard and Technical
+
+The sandbox could not see the local listeners. Host checks found both services and confirmed the old API returned 404 for the new route. Restarted the identified FastAPI process on 8001. Vite on 5175 picked up the UI edits. The proxied status route returned 225,682 Yahoo receipts, 6,937 saved Webull minutes and subscription denial. Verified Dashboard in the open browser after reload. It showed overnight hours, the Eastern clock, the default paper account and the December 4 saved $344.75 price, down $2.10 from $346.85. This was a historical comparison.
+
+### Paused simulated orders
+
+`python -m scripts.check_dashboard` passed schedule, mark selection, source separation, insufficient cash, pinned prices, duplicate prevention, pending fills and superseded quote checks. The existing check_portfolios, check_replay, check_timeframes, check_webull, check_prompt9 and check_automation modules also passed. Provider and automation test responses were controlled.
+
+Repeat SmokeTest with `python -m scripts.smoke_test --workstation`. The first run stopped on changed zero-fee wording. The second found CSS capitalizing the archive label. Restored explicit zero-fee wording and sentence case. The third passed in disposable Edge with isolated services and SQLite, including dashboard navigation, restoration, manual buys and closes at paused and final receipts, filling a queued order without advancing, and unchanged automated results.
+
+### Credentials and build
+
+Checked variable names in source and Webull documentation. Did not inspect or edit the project's environment file. The running application uses its normal settings. No broker order, sandbox connection or live AI test. Reused Python 3.14.8 and Node 24.21. `python -m pip check` passed and `npm.cmd --prefix frontend run build` built 46 modules. No installation or manifest change.
+
+## Prompt 25 · December 6, 2026
+
+### Credentials and Git
+
+Confirmed the backend resolved all three Webull settings from the root `.env` without process overrides. No values were printed. `git check-ignore -v .env` matched line 2. `git ls-files -- .env` and `git log --all --oneline -- .env` returned nothing. No such file appeared in the reachable object list.
+
+### Direct subscription check
+
+`python -m backend.webull AAPL` and signed daily and minute history checks returned HTTP 403 MARKET_DATA_NOT_SUBSCRIBED, including regular, premarket, after-hours and overnight requests. Earlier GET probes returned 400/404. The implemented request uses POST /market-data/stocks/bars/list. Successful live updates through this key remain unverified.
+
+### Webull connector and chart
+
+The connected Webull stock bars tools returned AAPL history. `python -m scripts.import_webull_bars PATH` stored 6,937 minutes for November 30 through December 4 trading dates. Repeating the import added zero. The temporary export was removed. Only the ignored local database retains these bars.
+
+Restarted FastAPI on 8001 and Vite on 5175. Health and the dashboard responded successfully. Edge rendered the chart and indicator legend. The inspector matched the API across regular (1,950), premarket (1,643), after hours (1,190), overnight (2,154) and combined (6,937) views. The final regular minute opened at 20:59 UTC December 4 and closed at $345.87, matching Webull. Regular aggregation returned 390 five-minute and five daily bars. The refreshed in-app tab showed 1,950 candles and the saved-history warning.
+
+### Repeatable checks
+
+Windows build 26300, Python 3.14.8 and Node 24.21 reused installed packages. `python -m pip check` passed. `npm.cmd --prefix frontend run build` passed with 44 modules. No installs or manifest changes.
+
+- Run `python -m scripts.smoke_test --workstation` for local services, browser session selection and SQLite checks. Passed with controlled data. The separate `--voice-auto` mode also passed with simulated services.
+- Run `python -m scripts.check_webull` for controlled request signing, validation, version visibility and duplicate handling. Passed. The first `python -m scripts.check_timeframes` failed on an obsolete history import. Replacing that fixture with three explicit minutes fixed the failure on rerun.
+- The same module command passed for `check_replay`, `check_indicators`, `check_decisions`, `check_automation` and `check_backtest --recorded`. The archived Yahoo run reproduced 42 simulated fills and $999.8276. No live AI, audio or brokerage action.
+- The full whitespace check flagged existing student whitespace in report2.md. Left that file untouched. Hosted run 47628933902 passed for the previous commit only.
+
 ## Prompt 24 · December 6, 2026
 
 ### Final local verification

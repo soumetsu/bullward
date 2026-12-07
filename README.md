@@ -2,7 +2,7 @@
 
 Bullward is a local AAPL workstation built with FastAPI, Vue, SQLite and Lightweight Charts. It displays recorded market activity, indicators, paper accounts and historical strategy results. **Every order and fill is simulated.** No brokerage execution API is connected.
 
-- [Webull setup and permissions](docs/webull.md). The live source is now Webull. The local key passed phone verification but lacked US stock snapshot permission at the December 6 check. Existing Yahoo recordings remain available in Replay and Backtest.
+- [Webull setup and permissions](docs/webull.md). Open **Live chart** and use **Trading session** to view regular, premarket, after-hours, overnight or combined candles. Saved Webull history remains visible when direct refresh fails. The December 6 connector import is local to this machine. Existing Yahoo recordings remain available in Replay and Backtest.
 - [Historical SMA results and assumptions](docs/backtesting.md)
 - [Short demo checklist](docs/demo.md) and [observed verification results](docs/verification.md)
 - [Feature inventory](docs/feature-inventory.md) and [owner preferences](docs/user_preferences.md)
@@ -29,6 +29,12 @@ Open the Vue app at `http://127.0.0.1:5175/`. The backend health route is at `ht
 
 
 Build the frontend from `frontend/` with `npm run build`. The exact checks and observed results are in `docs/verification.md`.
+
+## Dashboard and Technical
+
+Both Webull charts start on **All sessions** and retain history outside regular hours. Use [PaperTrade chart](http://127.0.0.1:5175/?source=live&feed=paper) for automatically refreshed sandbox candles. **Technical → Check PaperTrade** tests read access. Sandbox prices can be delayed or synthetic and stay isolated from trading. For local automation choose **Regular** on the production chart.
+
+Home shows the active profile’s simulated portfolios, the Eastern market clock and the last known AAPL price with its comparison time. Select a portfolio to open its ledger. **Live chart** and **Replay** open their respective charts. **Technical** reports local archive coverage and recent Webull access results.
 
 ## Chart workflow and SmokeTest
 
@@ -62,7 +68,7 @@ Run `python -m scripts.check_minute_candles` for the disposable storage and calc
 
 ## Replay a recorded session
 
-Open **Replay**, choose the recording if several are available, set two inclusive UTC dates and press **Play**. **Chart** keeps this replay visible. **Live chart** opens Webull separately. The current tab remembers the selection, frozen receipt ceiling, cursor, interval and paper book. A reload restores playback except when automation was armed. Leaving the workstation stops automation. A chart pop-out is a frozen copy.
+Open **Replay**, choose the recording if several are available, set two inclusive UTC dates and press **Play**. **Dashboard → Return to replay** restores the player. **Live chart** opens Webull separately. The current tab remembers the selection, frozen receipt ceiling, cursor, interval and paper book. A reload restores playback except when automation was armed. Leaving the workstation stops automation. A chart pop-out is a frozen copy.
 
 Play advances by receipt minute and includes the last update. Every intervening observation contributes to the candles. Pending orders switch playback to individual receipts. Use **Pause**, **Start paused** or **Restart replay** and **Next observation** for precise stepping. Restart creates a separate simulated book. Dates select stored receipts only. The HTTP API retains its exclusive upper time bound.
 
@@ -88,7 +94,9 @@ The live chart selector shows the symbol, name, equity and daily percentage chan
 
 Use **Hide settings** inside the compact Indicators panel to collapse its editor while calculations continue. **Show settings** restores the form. Use **Apply SMA windows** to set the short and long windows. The chart draws both averages and marks confirmed crossovers. Under **Indicators**, choose EMA, MACD, RSI, session VWAP, SMA or rolling price range. The panel suggests candle intervals and shows warm-up requirements. Enter a name and choose **Add indicator** to save the configuration in SQLite. Select a completed candle to inspect its values. See the [indicator guide](docs/indicator-guide.md) for recommended intervals, examples and calculation details.
 
-Open **Paper account** to see the live AAPL paper account. In a recorded session, pause **Replay** to submit orders against that run's separate paper account. Each account starts with $1,000. A buy, sell, or close stays pending until the next eligible stored price for the symbol. The simulator fills at that price with zero fees and rechecks available cash and shares. Hold and wait leave the account as it is. Use the account selector to reopen the order and P&L history of any replay that has orders.
+Open **Paper portfolios** for live paper accounts. Pause **Replay** for its separate account. Manual replay orders default to the displayed recorded trade, even at the final frame. Use the fill button for a pending manual replay order or select **Next eligible trade** to practice delayed execution. Live portfolios default to waiting and can explicitly use the last recorded Webull trade when available. Check its timestamp first. Cached chart bars alone cannot fill an order.
+
+Each account starts with $1,000. The simulator assumes full execution at the last trade with zero fees, spread and slippage. It checks cash and shares. Hold and wait leave balances unchanged. Use the account selector to reopen the order and P&L history of any replay that has orders.
 
 The P&L table records fills and completed regular-session one-minute candle valuations while shares are held. Realized and unrealized P&L use weighted average purchase cost. The event and price times are shown in UTC. The paper-account balance is simulated. Existing replay observations remain read-only.
 
@@ -96,7 +104,7 @@ Run `python -m scripts.check_prompt9` for the calculations and `python scripts/s
 
 1. Play **SMA** with windows 2 and 3. Reset the chart view and check the upward marker at 14:34 UTC and the downward marker at 14:36 UTC.
 2. Play **RANGE**. Add **Range 2** and **Range 3** as rolling price ranges. Select 14:32 UTC and compare 5 and 6. Submit a window of zero to check the validation message. Refresh and verify that both valid settings return.
-3. Start **AAPL**. Buy 4 at the first frame and advance once to fill at $100. Advance through 14:32:05 UTC and sell 1, then advance once to fill at $110. Advance through 14:33:01 UTC and close the position, then advance once to fill at $105. Try to sell one more share and verify the rejection.
+3. Start **AAPL** paused and choose **Next eligible trade**. Buy 4 at the first frame and advance once to fill at $100. Advance through 14:32:05 UTC and sell 1, then advance once to fill at $110. Advance through 14:33:01 UTC and close the position, then advance once to fill at $105. Try to sell one more share and verify the rejection.
 4. Check **P&L history**, then create the empty `restart` file in the printed fixture directory. The runner resends the first request and restarts FastAPI. Open **Paper account**, select the saved AAPL replay, and compare the history again. Write PASS to the printed result file after the check.
 
 ## Decisions on a completed candle
@@ -127,7 +135,7 @@ See the [workstation feature inventory](docs/feature-inventory.md) for current f
 
 ## Paper automation
 
-On the live chart or in a paused Replay, choose the interval and SMA windows, then select **Start paper automation**. Keep the dashboard open. The automation starts with the next completed candle and saves a separate chart capture and review for each newly completed candle. In Replay, playback waits for analysis before moving to the next observation. The automation table shows the crossover, proposal, verdict, saved decision ID, and order or skip.
+On the live chart or in a paused Replay, choose the interval and SMA windows, then select **Start paper automation**. Keep that chart page open. The automation starts with the next completed candle and saves a separate chart capture and review for each newly completed candle. In Replay, playback waits for analysis before moving to the next observation. The automation table shows the crossover, proposal, verdict, saved decision ID, and order or skip.
 
 An accepted, eligible buy, sell, or close queues a paper order for the next observed price after submission. Cash and shares are checked again at the fill. The decision expires five minutes after the candle close. Replay uses its recorded clock for this check. A newly received price from before the cutoff is skipped. Hold and wait create no order. **Stop paper automation** cancels pending automated orders and prevents later model replies from placing orders. Restarting FastAPI disarms prior runs while keeping their history.
 
