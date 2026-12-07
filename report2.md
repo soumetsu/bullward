@@ -1,6 +1,6 @@
 [GitHub repository](https://github.com/soumetsu/bullward)
 
-[Latest published commit](https://github.com/soumetsu/bullward/commit/11f7e01fb172ecfa95d997e18bed27d08d7e298d)
+[Submitted application commit](https://github.com/soumetsu/bullward/commit/bef3373e67a91ba7e7df41bd9372eb036fe0702e)
 
 Video Link (Google Drive): https://drive.google.com/file/d/1KFdqUmAZ--jPLeJB7u2ESVuD3_NJ_8ac/view?usp=drive_link
 
