@@ -10,16 +10,22 @@ Bullward is a local workstation at `C:\Users\henry\Desktop\IST 402\Project 4 Inv
 
 | Ref | Application revision | State |
 | --- | --- | --- |
-| `codex/more-tickers-and-more-features` | `64ac907` | Active local implementation for Prompts 33–43. The following documentation commit records this revision. |
+| `codex/more-tickers-and-more-features` | `64ac907` | Base for Prompts 33–43. Prompt 44 follows on this branch, which tracks origin. |
 | `yahoo-to-webull` | `66df0dd` | Earlier Webull application and Report 2. Four commits ahead of the tracked remote before this handoff edit. |
 | `origin/yahoo-to-webull` | `11f7e01` | Last observed published Webull branch. |
 | `main` and `origin/main` | `a036d25` | Yahoo Finance version. The backend still has the Yahoo receiver here. |
 
 The user asked whether the Yahoo version could be kept on a separate branch while promoting Webull to main. Verified that main is an ancestor of the Webull branch. If the user requests the promotion, verify the current remote refs, preserve the Yahoo tip as `yahoo-finance-legacy`, then fast-forward main. No archive branch or promotion has been made.
 
-[Report 2](../report2.md) links to application commit `bef3373`. The link will resolve once the commit is published. The Drive video link is present. Instructor access and the required 30–60 second duration remain unverified. Canvas calls the submission file `report.md`. See the report review notes in the chat for brief coverage gaps around accounting, verification and backtest limitations.
+[Report 2](../report2.md) links to application commit `bef3373`. The linked revision is included in the published feature branch history. The Drive video link is present. Instructor access and the required 30–60 second duration remain unverified. Canvas calls the submission file `report.md`. See the report review notes in the chat for brief coverage gaps around accounting, verification and backtest limitations.
 
 ### Resume here · December 8, 2026
+
+Prompt 44 replaces inline chat with a bottom-left launcher on Live chart and Replay. The drawer has editable suggestions and a left history list. Browser storage retains up to 20 chats per profile and 30 exchanges per chat. SQLite still supplies comparison evidence. See README and verification for migration, checks and limits. No backend restart or dependency change. Refresh the page. Live provider checks remain pending.
+
+The student requested publication. Pushed through `62ac13c` and set upstream tracking. Prompt 44 targets the same feature branch. On resume compare `git rev-parse HEAD` with `git ls-remote origin refs/heads/codex/more-tickers-and-more-features`. No merge or main promotion.
+
+### Earlier local checkpoint · December 8, 2026
 
 The student authorized the local commit. Revision `64ac907` includes the workstation changes, SDK pins, prompts, screenshots, checks and documentation. No push or merge was requested. Remote refs above are cached locally. Report 2 still points to the earlier revision. Confirm publication separately before submission.
 

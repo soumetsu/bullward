@@ -82,7 +82,7 @@ async function openSide(name) {
   await nextTick()
   const target = document.getElementById(name === 'chat' ? 'chart-agent-question' : 'decision-title')
   target?.closest('.side-open')?.scrollTo(0, 0)
-  document.querySelector('.chart-panel')?.scrollIntoView({ block: 'start' })
+  if (name === 'analysis') document.querySelector('.chart-panel')?.scrollIntoView({ block: 'start' })
   target?.focus({ preventScroll: true })
 }
 function closeSide() {
@@ -660,11 +660,21 @@ onBeforeUnmount(() => {
       <div class="summary-card"><span class="label">Latest source observation</span><strong class="numeric">{{ sourceAge }}</strong><span v-if="sourceTime !== null" class="muted">{{ new Date(sourceTime).toISOString() }}</span></div>
       <div class="summary-card"><span class="label">Upstream feed</span><strong role="status">{{ socketStatus === 'Connected' ? feedLabels[feedStatus] : 'Status unavailable' }}</strong><span class="muted">Dashboard socket · {{ socketStatus }}</span></div>
     </section>
-    <div class="assistant-pane" :class="{ 'side-open': side === 'chat' }" @keydown.esc="closeSide">
-      <button v-if="side === 'chat'" class="close-side" @click="closeSide">Close chat</button>
-      <ChartAgentChat v-if="!sandbox && !popout" :current-chart="currentChatChart" :apply-assessment="applyChatAssessment"
-                    @new-chat="chartDecision?.clearChatAssessment(); openSide('chat')" />
-    </div>
+    <template v-if="!sandbox && !popout">
+      <button class="chat-launch" aria-controls="chart-agent-chat" :aria-expanded="side === 'chat'"
+              aria-label="Toggle chart chat" title="Chart chat" @click="side === 'chat' ? closeSide() : openSide('chat')">
+        <svg viewBox="0 0 32 32" width="30" height="30" fill="none" aria-hidden="true">
+          <path d="M24 12v7a6 6 0 0 1-6 6h-7l-6 4 1-7a6 6 0 0 1-2-5v-5a6 6 0 0 1 6-6h6" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+          <path fill="currentColor" d="M24 1q1 6 7 7-6 1-7 7-1-6-7-7 6-1 7-7ZM14 11q1 4 5 5-4 1-5 5-1-4-5-5 4-1 5-5Z"/>
+        </svg>
+      </button>
+      <div v-show="side === 'chat'" class="side-open chat-window" @keydown.esc="closeSide">
+        <ChartAgentChat v-if="profile" :key="profileId" :profile="profileId" :ticker="replay ? replayContext?.symbol : symbol"
+                        :can-assess="!!chatCandle && !chartResearchOnly" :current-chart="currentChatChart"
+                        :apply-assessment="applyChatAssessment" @close="closeSide"
+                        @new-chat="chartDecision?.clearChatAssessment(); openSide('chat')" />
+      </div>
+    </template>
     <div class="assistant-pane" :class="{ 'side-open': side === 'analysis', 'chart-decision-active': !!popout }" @keydown.esc="closeSide">
       <button v-if="side === 'analysis'" class="close-side" @click="closeSide">Close analysis</button>
       <ChartDecision v-if="!sandbox" :key="replay ? 'replay-decision' : portfolio?.id + symbol" ref="chartDecision" @busy="decisionBusy = $event" />
@@ -708,6 +718,9 @@ onBeforeUnmount(() => {
 body:has(.popout) .app-header { display: none; }
 .analysis-grid.expanded { grid-template-columns: minmax(0, 1fr); }
 .side-open { position: fixed; inset: 0 0 0 auto; z-index: 100; width: min(460px, 100vw); box-sizing: border-box; overflow: auto; overscroll-behavior: contain; background: #f5f8f5; padding: 12px; box-shadow: -6px 0 28px #163c3226; }
+.chat-launch { position: fixed; bottom: max(22px, env(safe-area-inset-bottom)); left: 22px; z-index: 98; width: 56px; height: 56px; padding: 0; display: grid; place-items: center; border: 1px solid #ffffff80; border-radius: 50%; background: #12564d; color: white; box-shadow: 0 5px 18px #113e3540; }
+.chat-launch:hover { background: #093f39; color: white; }
+.side-open.chat-window { width: min(700px, 100vw); padding: 0; background: white; }
 .close-side { display: block; margin: 0 0 12px auto; position: sticky; top: 0; z-index: 2; background: white; }
 .side-open .decision-roles { grid-template-columns: minmax(0, 1fr); }
 .side-open img { max-width: 100%; }

@@ -16,7 +16,7 @@
 | Manual AI chart analysis | Select a completed candle from live or recorded data. Ask about chart freezes the chart and shows analyst and reviewer answers, the independent crossover check and UTC call times. This action creates a saved analysis without placing an order. |
 | Backtest | Run historical SMA crossovers on a single recording, inspect orders, fills, skips and performance. See [execution rules and evidence](backtesting.md). |
 | Decision chat | Discuss a saved decision and linked simulated outcome with bounded follow-up history. No order tools. |
-| Chart chat | Ask about rules, assess the current chart, or compare with the preceding eligible assessment of the same ticker, mode, and market source in this chat. Expand tool results and inspect the current assessment in Chart analysis. Refresh restores the tab transcript. New chat starts a separate conversation. |
+| Chart chat | Ask about rules, assess the current chart, or compare with the preceding eligible assessment of the same ticker, mode, and market source in this chat. Expand tool results and inspect the current assessment in Chart analysis. The circular launcher opens a drawer with editable suggestions and a left history list stored in this browser by profile. New chat starts a separate conversation. |
 | Decision voice | Open a saved decision by ID or its voice link. Review the summary, start or end a microphone session, and discuss the decision with OpenAI over WebRTC. |
 
 ## Removed from the running app

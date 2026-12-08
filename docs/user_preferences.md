@@ -16,6 +16,8 @@ Source: the project owner's messages typed directly in this chat. These are stat
 
 ## Interface and information priorities
 
+- December 8 chat decision. Remove the small introductory line, improve the suggested questions, add a circular AI chat launcher at bottom left and show earlier conversations on the left of the window.
+
 - December 8 chat decision. Allow collapsing the candle inspector, choosing the simulated account and stock in Paper order, seeing the Ask about chart result immediately, and opening New chat at the side.
 
 - Hide the live candle data panel. Use session symbols for extended hours, a colored status dot beside Latest and a playback symbol in Replay.

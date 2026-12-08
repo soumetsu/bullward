@@ -697,6 +697,10 @@ async function checkWorkstation() {
 }
 
 async function checkChartAgentChat() {
+  await button('Toggle chart chat')
+  await wait('chat suggestions', () => document.querySelectorAll('.starters button').length >= 2)
+  await evaluate(() => document.querySelector('.starters button').click())
+  assert.match(await evaluate(() => document.querySelector('#chart-agent-question').value), /moving averages/)
   const panel = '#chart-agent-chat'
   const last = panel + ' article:last-child'
   const callCount = async () => (await counts(3, 3)).calls.length
@@ -797,7 +801,7 @@ async function chartChatScreenshot(name, includeAnalysis = false) {
 async function checkChartHistory(ask, callCount) {
   const last = '#chart-agent-chat article:last-child'
   const readTool = async () => evaluate(selector => JSON.parse(document.querySelector(selector + ' details pre').textContent), last)
-  const chatId = async () => evaluate(() => JSON.parse(sessionStorage.getItem('invest-chart-chat-v1')).id)
+  const chatId = async () => evaluate(() => document.querySelector('#chart-agent-chat').dataset.conversation)
   const verifyAssessment = async (choice, probability, offset) => {
     await text(last + ' .assessment-summary', 'Choice: ' + choice)
     const result = await readTool()
@@ -817,6 +821,7 @@ async function checkChartHistory(ask, callCount) {
   await wait('focused chat drawer', () => document.activeElement.id === 'chart-agent-question' &&
     !!document.querySelector('.side-open #chart-agent-chat'))
   await button('Close chat')
+  await button('Toggle chart chat')
   const conversation = await chatId()
   const before = await callCount()
   await ask('What does WAIT mean in this app?')
@@ -832,6 +837,7 @@ async function checkChartHistory(ask, callCount) {
   await chartChatScreenshot('02-first-assessment', true)
 
   await send('Page.reload')
+  await button('Toggle chart chat')
   await text(last, "Run the decision on the chart I'm looking at.")
   assert.equal(await chatId(), conversation)
   await selectCandle('14:41')
@@ -856,6 +862,10 @@ async function checkChartHistory(ask, callCount) {
   await text(last, 'There is no earlier assessment for this ticker and data mode in this chat.')
   assert.equal(await callCount(), before + 6)
   await chartChatScreenshot('04-new-chat', true)
+  await evaluate(() => document.querySelectorAll('.saved-chat')[1].click())
+  await text(last, 'Earlier SMOKE')
+  assert.equal(await chatId(), conversation)
+  await button('Close chat')
   console.log('Browser PASS: rule, first assessment, comparison after refresh, matching choices and probabilities, and New chat isolation.')
 }
 

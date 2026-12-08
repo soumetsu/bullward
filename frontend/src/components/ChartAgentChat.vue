@@ -4,24 +4,34 @@ import { askChartAgent } from '../chartCapture'
 import ChartAssessment from './ChartAssessment.vue'
 import FrozenChartCapture from './FrozenChartCapture.vue'
 
-const props = defineProps({ currentChart: Function, applyAssessment: Function })
-const emit = defineEmits(['new-chat'])
+const props = defineProps({ profile: String, ticker: String, canAssess: Boolean, currentChart: Function, applyAssessment: Function })
+const emit = defineEmits(['new-chat', 'close'])
 const storageKey = 'invest-chart-chat-v1'
 const transcriptLimit = 30
 const replyContextLimit = 12
 
-function restore() {
-  try {
-    const saved = JSON.parse(sessionStorage.getItem(storageKey))
-    if (saved?.id && Array.isArray(saved.messages)) return saved
-  } catch { /* Continue with an empty conversation if browser storage is unavailable. */ }
-  return { id: crypto.randomUUID(), messages: [] }
+const archiveKey = 'bullward-chats:' + (props.profile || 'default')
+const warning = ref('')
+const suggestions = [
+  ['Explain the rules', 'How do the moving averages trigger a buy or sell in this app?'],
+  ['Hold or wait?', 'What is the difference between HOLD and WAIT in this strategy?'],
+  ['Assess this chart', 'Run a fresh decision on the current chart and explain the result.'],
+  ['Compare assessments', 'Run a new decision and compare it with the previous assessment in this chat.'],
+]
+function load(store, key) {
+  try { return JSON.parse(window[store].getItem(key)) } catch { return null }
 }
-
-const restored = restore()
+function blank() { return { id: crypto.randomUUID(), messages: [] } }
+const saved = load('localStorage', archiveKey)
+const chats = ref(Array.isArray(saved) ? saved : [])
+const legacy = load('sessionStorage', storageKey)
+const activeId = load('sessionStorage', archiveKey)
+const restored = chats.value.find(item => item.id === activeId) ??
+  (legacy?.id && Array.isArray(legacy.messages) ? legacy : activeId ? { id: activeId, messages: [] } : chats.value[0] ?? blank())
 const conversationId = ref(restored.id)
 const question = ref('')
 const messages = ref(restored.messages)
+const historyOpen = ref(false)
 const busy = ref(false)
 const exporter = ref(null)
 const transcript = ref(null)
@@ -30,18 +40,34 @@ const toolLabels = { read_decision_rules: 'Decision rules', assess_current_chart
 onBeforeUnmount(() => pending?.abort())
 
 function save() {
+  if (messages.value.length) {
+    const existing = chats.value.find(item => item.id === conversationId.value)
+    const entry = { id: conversationId.value, messages: messages.value, ticker: props.ticker,
+      title: existing?.title || messages.value[0].question, updated: Date.now() }
+    const stored = load('localStorage', archiveKey)
+    const recent = Array.isArray(stored) && !warning.value ? stored : chats.value
+    const others = recent.filter(item => item.id !== entry.id)
+    chats.value = [entry, ...others].slice(0, 20)
+  }
   try {
-    sessionStorage.setItem(storageKey, JSON.stringify({ id: conversationId.value, messages: messages.value }))
-  } catch { /* Chat remains usable in memory if browser storage is unavailable. */ }
+    sessionStorage.setItem(archiveKey, JSON.stringify(conversationId.value))
+    localStorage.setItem(archiveKey, JSON.stringify(chats.value))
+    sessionStorage.removeItem(storageKey)
+    warning.value = ''
+  } catch { warning.value = 'Browser storage is unavailable or full. Recent changes may only last until refresh.' }
 }
+if (legacy?.messages && restored === legacy) save()
 
-function newChat() {
+async function selectChat(item) {
   if (busy.value) return
-  conversationId.value = crypto.randomUUID()
-  messages.value = []
+  conversationId.value = item.id
+  messages.value = item.messages
   question.value = ''
-  save()
+  historyOpen.value = false
+  try { sessionStorage.setItem(archiveKey, JSON.stringify(item.id)) } catch { warning.value = 'Could not remember this selection.' }
   emit('new-chat')
+  await nextTick()
+  if (transcript.value) transcript.value.scrollTop = transcript.value.scrollHeight
 }
 
 async function send(text = question.value) {
@@ -86,14 +112,31 @@ async function send(text = question.value) {
 </script>
 
 <template>
-  <section id="chart-agent-chat" class="panel tool-panel" aria-labelledby="chart-agent-title">
-    <FrozenChartCapture ref="exporter" />
-    <div class="chart-chat-heading">
-      <h2 id="chart-agent-title">Chart chat</h2>
-      <button type="button" :disabled="busy" @click="newChat">New chat</button>
+  <Teleport to="body"><FrozenChartCapture ref="exporter" /></Teleport>
+  <section id="chart-agent-chat" :data-conversation="conversationId" aria-labelledby="chart-agent-title">
+    <div class="history" :class="{ expanded: historyOpen }">
+      <button class="primary" :disabled="busy" @click="selectChat(blank())">New chat</button>
+      <strong>Recent chats</strong>
+      <small v-if="!chats.length">Your conversations will appear here.</small>
+      <button v-for="item in chats" :key="item.id" class="saved-chat" :title="item.title"
+              :aria-current="item.id === conversationId ? 'true' : undefined" :disabled="busy" @click="selectChat(item)">
+        <span>{{ item.title }}</span><small>{{ item.ticker }} {{ new Date(item.updated).toLocaleString() }}</small>
+      </button>
     </div>
-    <p v-if="!messages.length" class="muted">New conversation. Ask about a rule or request a fresh chart assessment.</p>
+    <div class="conversation">
+    <div class="chart-chat-heading">
+      <button class="mobile-history" :aria-expanded="historyOpen" @click="historyOpen = !historyOpen">Chats</button>
+      <h2 id="chart-agent-title">Chart chat <small>{{ ticker }}</small></h2>
+      <button aria-label="Close chat" title="Close chat" @click="emit('close')">&#215;</button>
+    </div>
+    <p v-if="warning" role="alert">{{ warning }}</p>
     <div ref="transcript" class="chart-chat-messages" role="log" aria-label="Chart chat messages">
+      <div v-if="!messages.length" class="starters">
+        <h3>What would you like to explore?</h3>
+        <button v-for="[label, prompt] in suggestions.slice(0, canAssess ? 4 : 2)" :key="label"
+                @click="question = prompt; $refs.composer.focus()">{{ label }} <span aria-hidden="true">&#8599;</span></button>
+        <small v-if="!canAssess">For an assessment, select a completed AAPL live candle or open Replay.</small>
+      </div>
       <article v-for="(message, index) in messages" :key="index">
         <p><strong>You</strong> · {{ message.question }}</p>
         <p v-if="message.answer"><strong>Assistant</strong> · {{ message.answer }}</p>
@@ -115,11 +158,12 @@ async function send(text = question.value) {
       </article>
     </div>
     <p v-if="busy" role="status">Waiting for the chart assistant…</p>
-    <form class="tool-form" @submit.prevent="send()">
-      <label for="chart-agent-question">Ask about a rule or this chart</label>
-      <input id="chart-agent-question" v-model="question" maxlength="1200" placeholder="What does WAIT mean?" required>
-      <button :disabled="busy || !question.trim()">Send</button>
+    <form class="composer" @submit.prevent="send()">
+
+      <input ref="composer" aria-label="Message chart assistant" id="chart-agent-question" v-model="question" maxlength="1200" placeholder="Ask about the chart or strategy…" required>
+      <button class="primary" :disabled="busy || !question.trim()">Send</button>
     </form>
+    </div>
   </section>
 </template>
 
@@ -131,4 +175,34 @@ article p:not(.assessment-summary) { white-space: pre-wrap; overflow-wrap: anywh
 pre { overflow: auto; max-height: 15rem; }
 .chart-chat-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 input { width: min(29rem, 100%); min-width: 0; flex: 1 1 14rem; }
+#chart-agent-chat { height: 100%; display: grid; grid-template-columns: 205px minmax(0, 1fr); color: #183932; }
+.history { background: #f2f6f3; border-right: 1px solid #dae5df; padding: 18px 12px; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+.history strong { margin: 22px 8px 6px; font-size: .8rem; }
+.saved-chat { text-align: left; background: transparent; border-color: transparent; padding: 10px; min-width: 0; }
+.saved-chat span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.saved-chat small, h2 small { color: #506b64; font-weight: 400; font-size: .78rem; }
+.saved-chat:hover, .saved-chat[aria-current] { background: #dcece4; }
+.conversation { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.chart-chat-heading { padding: 16px 20px; border-bottom: 1px solid #e3ebe6; }
+h2 { margin: 0; font-size: 1.15rem; }
+h2 small { margin-left: 8px; }
+.chart-chat-heading button { font-size: 1.35rem; padding: 4px 10px; }
+.chart-chat-messages { flex: 1; max-height: none; padding: 20px; align-content: start; }
+.starters { display: grid; gap: 10px; margin: clamp(12px, 10vh, 110px) auto 0; width: min(100%, 350px); }
+.starters h3 { font-size: 1.4rem; line-height: 1.25; margin: 0 0 12px; }
+.starters button { display: flex; justify-content: space-between; text-align: left; padding: 14px 16px; border-radius: 12px; }
+.starters span { color: #367862; }
+article { min-width: 0; line-height: 1.5; }
+article > p:first-child { background: #eff6f2; border-radius: 14px 14px 2px 14px; padding: 10px 14px; margin-left: 10%; }
+.composer { display: flex; gap: 8px; padding: 14px 16px max(16px, env(safe-area-inset-bottom)); border-top: 1px solid #dae5df; }
+.composer input { padding: 12px; border-radius: 12px; }
+.primary { background: #16584b; color: white; border-radius: 10px; }
+.primary:hover:enabled { background: #103f36; color: white; }
+.mobile-history { display: none; }
+@media (max-width: 560px) {
+  #chart-agent-chat { grid-template-columns: minmax(0, 1fr); }
+  .chart-chat-heading .mobile-history { display: block; font-size: .85rem; }
+  .history { display: none; }
+  .history.expanded { display: flex; position: absolute; z-index: 1; top: 70px; bottom: 0; left: 0; width: min(270px, 85vw); box-shadow: 4px 8px 18px #18393225; }
+}
 </style>

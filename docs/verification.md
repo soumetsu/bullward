@@ -1,5 +1,15 @@
 # Verification log
 
+## Prompt 44 · December 8, 2026
+
+### Chart chat
+
+`npm.cmd --prefix frontend run build` passed with 55 modules. `C:\Python314\python.exe -B -m scripts.smoke_test --workstation` passed in disposable Edge with controlled provider replies. Checked launcher, editable suggestion, New chat isolation, refresh, reopening the earlier conversation with its original ID and comparison, and existing chart and portfolio behavior. Live OpenAI, narrow screen layout and storage exhaustion were not exercised.
+
+### Publication
+
+`git push -u origin codex/more-tickers-and-more-features` published the previous commits through `62ac13c`. The chat update follows on that branch.
+
 ## Local commit and handoff · 2026-12-08
 
 Reviewed `git status -sb`, `git branch -avv`, the report link and staged paths. `git diff --cached --check` passed. The first commit failed because Git lacked an author identity. Used the preceding four commits’ GitHub noreply identity for these commands only. Implementation commit `64ac907` succeeded. Updated the handoff and corrected the feature inventory. No remote publication or new runtime checks during this documentation and commit step.
