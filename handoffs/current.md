@@ -1,8 +1,62 @@
 # Current project state
 
-Updated: 2026-12-07
+Updated: 2026-12-08
 
 ## Current handoff
+
+Bullward is a local workstation at `C:\Users\henry\Desktop\IST 402\Project 4 Invest`. The active feature branch adds Webull US stock ticker selection to the chart. Live automation remains scoped to AAPL and all order execution is simulated.
+
+### Branches and submission
+
+| Ref | Application revision | State |
+| --- | --- | --- |
+| `codex/more-tickers-and-more-features` | `64ac907` | Active local implementation for Prompts 33–43. The following documentation commit records this revision. |
+| `yahoo-to-webull` | `66df0dd` | Earlier Webull application and Report 2. Four commits ahead of the tracked remote before this handoff edit. |
+| `origin/yahoo-to-webull` | `11f7e01` | Last observed published Webull branch. |
+| `main` and `origin/main` | `a036d25` | Yahoo Finance version. The backend still has the Yahoo receiver here. |
+
+The user asked whether the Yahoo version could be kept on a separate branch while promoting Webull to main. Verified that main is an ancestor of the Webull branch. If the user requests the promotion, verify the current remote refs, preserve the Yahoo tip as `yahoo-finance-legacy`, then fast-forward main. No archive branch or promotion has been made.
+
+[Report 2](../report2.md) links to application commit `bef3373`. The link will resolve once the commit is published. The Drive video link is present. Instructor access and the required 30–60 second duration remain unverified. Canvas calls the submission file `report.md`. See the report review notes in the chat for brief coverage gaps around accounting, verification and backtest limitations.
+
+### Resume here · December 8, 2026
+
+The student authorized the local commit. Revision `64ac907` includes the workstation changes, SDK pins, prompts, screenshots, checks and documentation. No push or merge was requested. Remote refs above are cached locally. Report 2 still points to the earlier revision. Confirm publication separately before submission.
+
+The last restart served the updated workspace and MSFT paper routes through Vite on 5175 with FastAPI on 8001. Recheck availability on resume. The build, portfolio checks and disposable Edge suite passed during implementation. See [verification](../docs/verification.md) for commands and failures. Next verify real OpenAI chart responses and non-AAPL Webull pricing in an isolated simulated portfolio if requested. Keep live automation and live AI assessments scoped to AAPL. Earlier review, restart and commit reminders below describe their original sessions.
+
+### Historical implementation notes · December 8, 2026
+
+- Prompt 43, December 8. Updated Vue chart controls, chat, order form, holdings, FastAPI quote polling, SQLite paper accounting, decision cash context and checks. Manual live paper orders now support multiple stocks per portfolio. Live automation and chart assessments remain AAPL only. Existing primary positions stay in paper_accounts and additional holdings use paper_positions. The backend was restarted and the frontend proxy checked. Build, portfolio and Edge checks passed after restoring flat portfolio return behavior. See [verification](../docs/verification.md) for commands and startup retry. Refresh the workstation. Next verify live provider behavior if requested. No dependency changes or commit. Review before committing.
+
+- Prompt 42, December 8. Chart chat compares the current assessment with the latest completed result for the same conversation, ticker, data mode and market source. The tab retains its transcript and conversation ID across refresh, and SQLite retains the assessment references across backend restarts against the same database. New chat starts a fresh ID. The SDK check, Edge workstation SmokeTest, and Vite build passed. Edge verified rule lookup, SMOKE `hold` at 14:40 UTC (64.0%), the later `wait` at 14:42 UTC (82.0%), a matching chart update, and New chat isolation. The exact steps and four screenshots are in [verification](../docs/verification.md). No dependencies changed and no commit was made. Reload any running backend and refresh the UI before use. Live OpenAI comparison remains unverified.
+
+- Prompt 41, December 8. Chart chat is available on Live chart and Replay. It uses the SDK agent and browser capture, shows expandable tool results, offers clarification choices, and shares the current assessment and preview with Chart analysis. Older chart results stay in chat. The final workstation SmokeTest and Vite build passed. Edge compared the same IDs, ticker, cutoff, choice, returned probability, and exact PNG, and verified rule routing, clarification, a provider failure, and a delayed assessment. See [verification](../docs/verification.md) for commands and the two formatting corrections. No dependency changes or commit. Reload a running backend to pick up the agent and probability changes. The next check is a live OpenAI chart chat session if requested.
+
+- Prompt 40, December 8. Bullward now registers `read_decision_rules` and `assess_current_chart` through the Agents SDK and exposes `/api/chart-agent`. The tools use the existing SMA rule definitions and read-only Decisions workflow. The frontend shares browser capture with Ask about chart and provides an agent request helper. The controlled SDK, browser request binding, Vite build, and existing workstation SmokeTest passed. See [verification](../docs/verification.md) for the commands and failures corrected. Restart a running backend to serve this route. Next, if requested, verify rule routing, ambiguity, and a chart assessment with live OpenAI before integrating the chat interface. No dependency changes or commit.
+
+- Prompt 39, December 8. The student selected and approved `openai-agents==0.26.0` with `openai==3.52.0`. Installed both with the existing `C:\Python314\python.exe` and recorded both pins in `backend/requirements.txt`. The constrained dry run preserved `websockets==17.4` and all other existing package versions. `AsyncOpenAI`, `Agent`, `Runner`, and `function_tool` imported successfully, both distribution versions matched, and `pip check` passed before and after installation. See [Prompt 39](../prompts/39-agents-sdk-setup.md) and [verification](../docs/verification.md). No restart is needed for this setup. Ask about chart already exists. The student reports funding OpenAI, and a successful live chart response after funding remains to be checked. Agent tool integration is a separate follow-up if requested.
+
+- Activity 4 Agents SDK assessment, December 8. The feature is feasible as a read-only chat layer over the existing rule lookup and chart-assessment functions; the existing Decisions API and analyst/reviewer flow can remain authoritative. The current Decision chat only explains one saved decision and its paper outcome; it does not expose chart/rule function tools or expandable tool-call records. Safe scope: only rule lookup and chart assessment tools, strict ticker/snapshot binding and stale-result rejection, no account/order/trading tools, controlled-response browser checks first, and deliberate tracing/privacy settings. The course page's SDK pins need current compatibility review. Before implementation, inspect the intended Python environment and dependency impact, then obtain approval before installing the SDK or changing manifests per `AGENTS.md`. Next concrete step, if requested: prepare that dependency/version plan and implement the two read-only tools in stages. This was a read-only source and prompt audit; no package, source, or verification-log changes were made.
+- Prompt 38, December 8. Updated chart status, socket metadata, live table visibility, browser checks and docs. The running backend serves the new fields. Build, Webull, decisions and workstation checks passed. The live Ask about chart test used a saved AAPL image and snapshot in a disposable database. OpenAI reported quota on the analyst call. Retry after project API capacity is available and verify both roles. See [verification](../docs/verification.md). Keep this handoff current at meaningful milestones and session end. Changes await review.
+
+- Prompt 37 updated the Vue chart, search and inspector controls, browser checks, prompt archive and project docs. The build and workstation SmokeTest passed, including Enter submission and control alignment. The local proxy health check passed. See [verification](../docs/verification.md). Recheck the branch and rerun the listed checks on resume. Student review is pending before commit.
+
+- Prompt 36 added stock lookup, logos and daily change through the backend stock routes and Vue search and inspector components. Live paging moved to the expanded data table. The running backend includes the corrected Google ranking. Browser, build, chart and Webull checks passed. See [verification](../docs/verification.md) for commands, source checks and the expired in-app inspection. Recheck the running routes and SmokeTest on resume. Changes await student review before commit.
+
+- Prompt 35 moved manual entry to Live chart and added sourced market readings and combined holdings. Changes span the dashboard, chart, portfolio components, workspace API, new benchmark reader, browser fixture, prompt archive and docs. FastAPI was reloaded after checking idle automation. The proxied dashboard API returned all six real prices. The build, dashboard, portfolio and workstation checks passed. See [verification](../docs/verification.md) for commands and the corrected inspection error. Review the uncommitted changes on the feature branch before committing.
+
+- Restarted Uvicorn on 8001 and Vite on 5175 after the ticker changes. The dashboard and both health routes returned HTTP 200. A client connected through Vite and received 1,200 MSFT regular-session candles from Webull. See [verification](../docs/verification.md). On resume, check those routes before relying on the running processes.
+
+- Prompt 34 changed the Webull chart feed, history routes, Vue chart, smoke fixture and documentation. The ticker SmokeTest passed in disposable Edge and a direct read-only MSFT request returned five Webull candles. The sandboxed SmokeTest timed out on loopback before the approved host rerun passed. See [verification](../docs/verification.md) for the build and other checks. On resume, check the active branch and rerun the workstation SmokeTest before relying on it. Browser rendering with actual provider candles remains unverified.
+
+- Nasdaq Basic Non-Display enabled production Webull AAPL snapshots and regular, premarket and after-hours bars. Production overnight still returned a subscription error. Saved overnight candles remain visible. The separate PaperTrade account and chart checks passed.
+- The workstation browser suite and Vite build passed for chart paging, replay, simulated fills, indicators and portfolio funding. A controlled HTTP 429 test verified retry with the same frozen chart. Live OpenAI recovery remains unverified. The historical SMA backtest produced 42 fills and $999.8276 ending equity. See [verification](../docs/verification.md) and [backtest assumptions](../docs/backtesting.md).
+- On resume, inspect `git status -sb`, `git branch -vv` and the report's linked commit. For code changes, run `npm.cmd --prefix frontend run build` and `python -m scripts.smoke_test --workstation`. Before submission, verify the published branch, a passing GitHub Actions run for the submitted revision, and the video link.
+
+This documentation update verified local Git state and the branch ancestry. Earlier notes below preserve the state at the time of each handoff.
+
+## Earlier handoff · Prompts 28–32
 
 **Prompt 32, December 7.** Paper portfolios support custom starting cash and later simulated contributions. Existing portfolios retain the original $1,000 funding baseline. SQLite migration adds the baseline and contribution ledger. Deposits update simulated cash atomically and use a retry ID. Contributions are excluded from gains. See [verification](../docs/verification.md). Run `python -m scripts.smoke_test --workstation` and `npm.cmd --prefix frontend run build` on resume. Changes are local on `yahoo-to-webull` after df0871b.
 
@@ -336,3 +390,6 @@ FastAPI and Vite are running on ports 8001 and 5175. Dashboard, direct health, a
 ## Service restart — 2026-12-01
 
 FastAPI and Vite are running on ports 8001 and 5175. Dashboard, direct and proxied health checks passed. The backend accepted dashboard WebSocket connections. Recheck service availability on resume.
+# Part 4.3 app assessment · December 7, 2026
+
+Project 4 Invest is the simulated trading workstation at `C:\Users\henry\Desktop\IST 402\Project 4 Invest`. Prompt 33 assessed the app against Part 4.3 and updated the prompt archive, preference record and verification log. `python -m scripts.check_automation` and `python -m scripts.check_voice` passed. Local `yahoo-to-webull` was at `66df0dd`, four ahead of the tracking ref `11f7e01`. GitHub DNS failed during the remote probe. Existing local edits were preserved. Remaining app evidence includes live model generation, physical two-way speech, a live-model simulated outcome and clean-checkout verification of the selected revision. No app source or report was changed.

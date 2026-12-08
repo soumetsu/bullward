@@ -1,5 +1,9 @@
 # Verification log
 
+## Local commit and handoff · 2026-12-08
+
+Reviewed `git status -sb`, `git branch -avv`, the report link and staged paths. `git diff --cached --check` passed. The first commit failed because Git lacked an author identity. Used the preceding four commits’ GitHub noreply identity for these commands only. Implementation commit `64ac907` succeeded. Updated the handoff and corrected the feature inventory. No remote publication or new runtime checks during this documentation and commit step.
+
 ## Prompt 43 · Chart controls and paper orders · 2026-12-08
 
 ### Inspector, analysis and chat
