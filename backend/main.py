@@ -67,6 +67,9 @@ async def poll_order_quotes(application):
         while True:
             wanted = await asyncio.to_thread(watched_symbols, state.feed.db_path)
             wanted.update(symbol for symbol, paper in state.chart_feeds if not paper)
+            now = asyncio.get_running_loop().time()
+            state.order_views = {key: expiry for key, expiry in state.order_views.items() if expiry > now}
+            wanted.update(state.order_views)
             wanted.discard(SYMBOL)
             for symbol in workers.keys() - wanted:
                 state.quote_feeds.pop(symbol, None)
@@ -103,6 +106,7 @@ async def lifespan(app):
     enabled = os.environ.get("INVEST_LIVE_FEED", "1") != "0"
     app.state.live_enabled = enabled
     app.state.chart_feeds = {}
+    app.state.order_views = {}
     if enabled or not database.exists():
         await asyncio.to_thread(initialize_database, database)
     await asyncio.to_thread(initialize_paper, database)
@@ -340,8 +344,11 @@ def edit_portfolio(profile_id: UUID, book: UUID | Literal["live"], settings: Por
 
 
 @app.get("/api/paper")
-def paper_account(book: UUID | Literal["live"] = LIVE_BOOK, symbol: str = SYMBOL):
-    return paper_state(app.state.feed.db_path, str(book), symbol.upper())
+async def paper_account(book: UUID | Literal["live"] = LIVE_BOOK, symbol: str = SYMBOL, watch_quote: bool = False):
+    ticker = symbol.upper()
+    if watch_quote and re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,15}", ticker):
+        app.state.order_views[ticker] = asyncio.get_running_loop().time() + 12
+    return await asyncio.to_thread(paper_state, app.state.feed.db_path, str(book), ticker)
 
 
 @app.post("/api/paper/orders")

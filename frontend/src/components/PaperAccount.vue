@@ -39,6 +39,7 @@ async function refresh() {
   read = pending
   try {
     const query = new URLSearchParams({ book: selectedBook.value, symbol: props.symbol })
+    if (props.ordersOnly && props.live) query.set("watch_quote", "true")
     const next = await requestJson(`/api/paper?${query}`, { signal: pending.signal })
     if (!pending.signal.aborted) state.value = next
   } catch (cause) {
@@ -123,6 +124,11 @@ onBeforeUnmount(() => {
 <template>
   <section class="panel tool-panel" aria-labelledby="paper-heading">
     <h2 id="paper-heading">{{ archived ? 'Replay trading history' : historyOnly ? 'Portfolio history' : live ? 'Paper order · ' + symbol + ' · ' + portfolioName : 'Replay paper trading' }}</h2>
+    <div v-if="ordersOnly" class="order-quote">
+      <small>{{ symbol }} · Last recorded trade</small>
+      <strong>{{ quote ? money(quote.price) : 'Quote unavailable' }}</strong>
+      <small v-if="quote">{{ utc(new Date(quote.source_time_ms).toISOString()) }} · May be stale</small>
+    </div>
     <slot />
     <label v-if="showReplayHistory && state?.replays?.length" class="book-picker">Trading history
       <select v-model="historyBook" :disabled="submitting || !!retry">
@@ -154,7 +160,7 @@ onBeforeUnmount(() => {
         </button>
         <button v-if="retry" type="button" :disabled="submitting" @click="order(retry.action)">Retry same request</button>
       </form>
-      <p v-if="live && !historyOnly && !archived && quote">Last recorded trade · {{ utc(new Date(quote.source_time_ms).toISOString()) }}. This price may be stale.</p>
+      <p v-if="live && !ordersOnly && !historyOnly && !archived && quote">Last recorded trade · {{ utc(new Date(quote.source_time_ms).toISOString()) }}. This price may be stale.</p>
       <p v-if="live && !historyOnly && !archived && !quote">No recorded Webull trade yet. Orders can wait for the next trade.</p>
       <p v-if="!live && !archived && useQuote">Manual orders fill at the displayed replay trade while paused, including the final frame.</p>
       <template v-if="!live && !archived && quote">

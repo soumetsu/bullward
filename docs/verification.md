@@ -1,5 +1,15 @@
 # Verification log
 
+## Prompt 45 · December 8, 2026
+
+### Build and workstation
+
+`npm.cmd --prefix frontend run build` passed with 55 modules. `git diff --check` passed. The first `C:\Python314\python.exe -B -m scripts.smoke_test --workstation` run timed out on the header layout assertion. Moved the theme control after Paper portfolios to preserve account navigation. The full rerun passed in Edge and SQLite, including Enter with a different chart ticker, Show in chart, quote labeling, range volume visibility, collapsing details and toggling themes. Streaming tint was not visually checked.
+
+### Running services
+
+Confirmed idle automation before restarting FastAPI. The Vite proxy returned healthy status and the VTI order route returned the selected ticker. The sandbox denied a separate loopback price query, retried on the host. The returned VTI last trade was $357.76 with source timestamp 1796763599757 ms. Freshness was not assumed. No user orders submitted.
+
 ## Prompt 44 · December 8, 2026
 
 ### Chart chat

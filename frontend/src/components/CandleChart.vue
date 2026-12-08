@@ -179,6 +179,15 @@ function load(newRows, oldRows) {
     loadingSeries = false
   }
 }
+function applyTheme() {
+  const dark = document.documentElement.dataset.theme === 'dark'
+  const grid = { color: dark ? '#30413f' : '#eef2ef' }
+  chart.applyOptions({
+    layout: { background: { type: 'solid', color: dark ? '#172322' : '#ffffff' }, textColor: dark ? '#cad8d4' : '#66736e' },
+    grid: { vertLines: grid, horzLines: grid },
+  })
+}
+const themeObserver = new MutationObserver(applyTheme)
 onMounted(() => {
   chart = createChart(host.value, {
     autoSize: true,
@@ -191,6 +200,8 @@ onMounted(() => {
       tickMarkFormatter: (time, type) => type === TickMarkType.Time ? utcTime(time * 1000) : null },
     localization: { locale: 'en-US', timeFormatter: (time) => new Date(time * 1000).toISOString().replace('T', ' ').replace('.000Z', ' UTC') },
   })
+  applyTheme()
+  themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
   priceSeries = chart.addSeries(CandlestickSeries, { upColor: UP_COLOR, downColor: DOWN_COLOR, borderVisible: false, wickUpColor: UP_COLOR, wickDownColor: DOWN_COLOR,
     priceLineVisible: props.showPriceLine,
     priceFormat: { type: 'price', precision: 2, minMove: 0.01 } }, 0)
@@ -233,6 +244,7 @@ watch([() => props.indicators, () => props.showSmaMarkers, () => props.labels], 
 onBeforeUnmount(() => {
   cancelAnimationFrame(hoverFrame)
   cancelAnimationFrame(olderFrame)
+  themeObserver.disconnect()
   chart?.remove()
 })
 defineExpose({ resetView, visibleRange, screenshot })

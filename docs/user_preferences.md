@@ -16,6 +16,8 @@ Source: the project owner's messages typed directly in this chat. These are stat
 
 ## Interface and information priorities
 
+- December 8 chat decision. Enter selects the order ticker, Show in chart displays it, and the ticket needs a quote. Put range statistics above collapsible candle details and volume, defaulting to one day. Offer light and dark modes and a slight tan tint while candles stream.
+
 - December 8 chat decision. Remove the small introductory line, improve the suggested questions, add a circular AI chat launcher at bottom left and show earlier conversations on the left of the window.
 
 - December 8 chat decision. Allow collapsing the candle inspector, choosing the simulated account and stock in Paper order, seeing the Ask about chart result immediately, and opening New chat at the side.

@@ -21,6 +21,10 @@ The user asked whether the Yahoo version could be kept on a separate branch whil
 
 ### Resume here · December 8, 2026
 
+Prompt 45 follows published Prompt 44 (`57a2fbf`) on the same feature branch. Local commit requested. See [verification](../docs/verification.md) for checks and corrections. The Vue order ticket now selects its ticker on Enter and can show it on the chart. FastAPI polls the selected ticker while the ticket is open. The inspector has range statistics and collapsible candle details. Theme selection persists locally and streaming adds a warm tint. No dependency changes. Restarted the idle backend and checked health and VTI through Vite. Refresh the workstation. Next visually review both themes during streaming and check live provider behavior. Recheck Git and service state on resume.
+
+### Earlier chat checkpoint · December 8, 2026
+
 Prompt 44 replaces inline chat with a bottom-left launcher on Live chart and Replay. The drawer has editable suggestions and a left history list. Browser storage retains up to 20 chats per profile and 30 exchanges per chat. SQLite still supplies comparison evidence. See README and verification for migration, checks and limits. No backend restart or dependency change. Refresh the page. Live provider checks remain pending.
 
 The student requested publication. Pushed through `62ac13c` and set upstream tracking. Prompt 44 targets the same feature branch. On resume compare `git rev-parse HEAD` with `git ls-remote origin refs/heads/codex/more-tickers-and-more-features`. No merge or main promotion.

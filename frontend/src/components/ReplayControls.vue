@@ -8,7 +8,7 @@ const props = defineProps({
   automationActive: Boolean,
   automationBusy: Boolean,
 })
-const emit = defineEmits(['frame', 'context', 'ready', 'busy'])
+const emit = defineEmits(['frame', 'context', 'ready', 'busy', 'playing'])
 const catalog = ref(null)
 const recording = ref(null)
 const start = ref('')
@@ -16,6 +16,7 @@ const end = ref('')
 const observation = ref(null)
 const loading = ref(false)
 const playing = ref(false)
+watch(playing, value => emit('playing', value))
 const finished = ref(false)
 const hasCandles = ref(false)
 const status = ref('')
