@@ -130,6 +130,20 @@ def check(database):
         closed = portfolios(database)[book]
         assert (closed["shares"], Decimal(closed["cash"]), Decimal(closed["value"])) == (0, 1040, 1040)
         assert float(closed["day_change_percent"]) == 0
+
+        execute_action(database, LIVE_BOOK, "MSFT", "buy", str(uuid4()), 2)
+        receipt = at(10, "15:00:30")
+        record_observation(database, {"id": "MSFT", "time": int(receipt.timestamp()*1000), "price": 50}, receipt)
+        PaperClock.current = at(10, "15:00:40")
+        process_live_account(database)
+        msft = paper_state(database, LIVE_BOOK, "MSFT")
+        assert msft["account"]["shares"] == 2 and Decimal(msft["account"]["cash"]) == 800
+        assert paper_state(database, LIVE_BOOK, "AAPL")["account"]["shares"] == 1
+        assert paper_state(database, book, "MSFT")["account"]["shares"] == 0
+        assert Decimal(portfolios(database)[LIVE_BOOK]["value"]) == 1030
+        execute_action(database, LIVE_BOOK, "MSFT", "close", str(uuid4()), quote_id=msft["last_trade"]["id"])
+        assert paper_state(database, LIVE_BOOK, "MSFT")["account"]["shares"] == 0
+        assert paper_state(database, LIVE_BOOK, "AAPL")["account"]["shares"] == 1
     print("PASS: default migration, profile edits, isolated live fills, chart evidence and daily portfolio values")
 
 

@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field, StringConstraints
 from .live_feed import SYMBOL
 from .observations import initialize_database
 from .overview import latest_mark, market_session
-from .paper import LIVE_BOOK, STARTING_CASH, initialize_paper, stamp, transaction
+from .paper import LIVE_BOOK, STARTING_CASH, holdings as open_positions, initialize_paper, stamp, transaction
 from .timeframes import EASTERN
 
 
@@ -91,11 +91,15 @@ def initialize_workspace(db_path):
             _add_portfolio(connection, DEFAULT_PROFILE_ID, PortfolioSettings(name="Default"), LIVE_BOOK)
 
 
-def _portfolio_balances(connection, portfolio, price, previous_price, day_start):
-    shares = portfolio["shares"]
+def _portfolio_balances(connection, portfolio, marks, day_start):
+    positions = list(open_positions(connection, portfolio["id"]))
     cash = Decimal(portfolio["cash"])
-    mark = price or (Decimal(portfolio["cost_basis"]) / shares if shares else Decimal(0))
-    value = cash + shares * mark
+    value = cash
+    estimated = False
+    for item in positions:
+        mark = marks(item["symbol"])[0]
+        estimated |= mark is None
+        value += mark * item["shares"] if mark else Decimal(item["cost_basis"])
     starting = Decimal(portfolio["starting_cash"])
     contributions = connection.execute(
         "SELECT amount, added_at FROM portfolio_contributions WHERE portfolio_id = ?",
@@ -103,32 +107,35 @@ def _portfolio_balances(connection, portfolio, price, previous_price, day_start)
     ).fetchall()
     added = sum((Decimal(row["amount"]) for row in contributions), Decimal(0))
     total_funded = starting + added
-    change = delta = Decimal(0) if not shares else None
-    if shares and price is not None and day_start:
-        previous = connection.execute(
-            """SELECT p.cash, p.shares, f.executed_at FROM paper_fills f
-               JOIN paper_orders o ON o.id = f.order_id
-               JOIN paper_pnl p ON p.account_id = o.account_id
-                 AND p.event = 'Fill' AND p.event_key = CAST(o.id AS TEXT)
-               WHERE o.account_id = ? AND f.executed_at < ?
-               ORDER BY f.executed_at DESC, f.order_id DESC LIMIT 1""",
-            (portfolio["id"], stamp(day_start)),
-        ).fetchone()
-        day_cutoff = stamp(day_start)
-        day_funding = sum(Decimal(row["amount"]) for row in contributions if row["added_at"] >= day_cutoff)
-        if previous is None:
-            baseline = total_funded - day_funding
-        elif previous["shares"] and previous_price is None:
-            baseline = None
+    change = delta = None
+    if positions and day_start:
+        cutoff = stamp(day_start)
+        funding = sum(Decimal(row["amount"]) for row in contributions if row["added_at"] >= cutoff)
+        baseline = total_funded - funding
+        previous = {}
+        for row in connection.execute("""
+            SELECT o.symbol, p.shares, f.price, o.side, o.quantity FROM paper_orders o
+            JOIN paper_fills f ON f.order_id=o.id
+            JOIN paper_pnl p ON p.account_id=o.account_id AND p.event='Fill' AND p.event_key=CAST(o.id AS TEXT)
+            WHERE o.account_id=? AND f.executed_at<? ORDER BY f.executed_at, o.id""", (portfolio["id"], cutoff)):
+            baseline += Decimal(row["price"]) * row["quantity"] * (1 if row["side"] == "sell" else -1)
+            previous[row["symbol"]] = row["shares"]
+        for ticker, quantity in previous.items():
+            if quantity:
+                prior = latest_mark(connection, ticker, day_start, regular=True)[0]
+                if prior is None:
+                    break
+                baseline += prior * quantity
         else:
-            since_fill = sum(Decimal(row["amount"]) for row in contributions
-                             if previous["executed_at"] < row["added_at"] < day_cutoff)
-            baseline = Decimal(previous["cash"]) + previous["shares"] * (previous_price or 0) + since_fill
-        if baseline is not None:
-            delta = value - baseline - day_funding
-            change = delta / baseline * 100 if baseline else None
+            if not estimated:
+                delta = value - baseline - funding
+                change = delta / baseline * 100 if baseline else None
+    elif not positions:
+        change = delta = Decimal(0)
     result = dict(portfolio)
     del result["cost_basis"]
+    result["positions"] = [dict(symbol=p["symbol"], shares=p["shares"]) for p in positions]
+    result["estimated"] = estimated
     return {**result, "value": str(value), "extra_funds": str(added),
             "total_contributed": str(total_funded), "gain_loss": str(value - total_funded),
             "day_change": str(delta) if delta is not None else None,
@@ -158,8 +165,23 @@ def workspace(db_path):
                       observed_at=observed_at.isoformat() if observed_at else None,
                       previous=float(previous_price) if previous_price else None,
                       previous_at=previous_at.isoformat() if previous_at else None)
-        summaries = [_portfolio_balances(reader, row, price, previous_price, day_start) for row in portfolios]
-    return {"default_profile_id": DEFAULT_PROFILE_ID, "profiles": profiles, "portfolios": summaries, "market": market}
+        cache = {SYMBOL: (price, observed_at)}
+        def marks(ticker):
+            if ticker not in cache:
+                cache[ticker] = latest_mark(reader, ticker, now)[:2]
+            return cache[ticker]
+
+        summaries = [_portfolio_balances(reader, row, marks, day_start) for row in portfolios]
+        holdings = {}
+        for book in summaries:
+            for item in book["positions"]:
+                ticker = item["symbol"]
+                mark, when = marks(ticker)
+                holdings.setdefault(ticker, dict(symbol=ticker, shares=0, price=float(mark) if mark else None,
+                                                 observed_at=when.isoformat() if when else None))
+                holdings[ticker]["shares"] += item["shares"]
+    return {"default_profile_id": DEFAULT_PROFILE_ID, "profiles": profiles, "portfolios": summaries,
+            "market": market, "holdings": list(holdings.values())}
 
 
 def create_profile(db_path, settings):

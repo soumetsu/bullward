@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
 const [endpoint, base] = process.argv.slice(2)
@@ -388,12 +390,18 @@ async function checkProfilesAndPortfolios() {
   assert.equal(afterPortfolio.portfolios.length, 2)
   await labeledField('Paper portfolio', createdPortfolio)
   await text('[data-testid="paper-cash"]', '$1,200.00', true)
+  assert.equal(await evaluate(() => Boolean(document.querySelector('[aria-labelledby="paper-heading"] form'))), false)
+  await link('Live chart')
   await field('[aria-labelledby="paper-heading"] input[type="number"]', '2')
   await button('Buy')
   await text('[aria-labelledby="paper-heading"] [role="status"]', 'pending')
   assert.ok(Number.isSafeInteger((await fixture('portfolio-price/fill', 'POST')).row_id))
   await text('[data-testid="paper-shares"]', '2', true)
   await text('[data-testid="paper-cash"]', '$950.00', true)
+  await link('Dashboard')
+  await text('.holdings', 'AAPL')
+  await text('.holdings', '2 shares')
+  await link('Paper portfolios')
   await text('[aria-label="Positions"]', 'AAPL')
   assert.ok(Number.isSafeInteger((await fixture('portfolio-price/mark', 'POST')).row_id))
   await labeledField('Paper portfolio', null, '$1,250.00 · +4.17%')
@@ -504,6 +512,12 @@ async function checkPlaybackAndBacktest() {
   await text('.replay-progress dd', 'T14:')
   await link('Dashboard')
   await text('.overview', 'Paper portfolios')
+  await text('.markets', 'Nasdaq Composite')
+  await text('.markets', 'WTI crude oil')
+  await text('.markets', 'FRED')
+  await text('.markets', 'Webull')
+  await text('.markets', '$200.00')
+  await text('.holdings', 'No open positions')
   await wait('dashboard without chart', () => !document.querySelector('.chart-panel, .replay-controls'))
   await link('Technical')
   await text('.overview', 'Yahoo Finance (archive)')
@@ -550,7 +564,7 @@ async function checkPlaybackAndBacktest() {
 async function checkWebullChart() {
   const paper = new URL(base).searchParams.has('paper')
   await send('Page.navigate', { url: new URL('/?source=live' + (paper ? '&feed=paper' : ''), base).href })
-  await wait('all sessions by default', () => document.querySelector('.market-session select')?.value === 'ALL')
+  await wait('all sessions by default', () => document.querySelector('.stock-search select')?.value === 'ALL')
   if (paper) {
     await text('.market-session', 'PaperTrade sandbox')
     await wait('sandbox chart without execution', () => !!document.querySelector('.chart-panel canvas') &&
@@ -561,7 +575,7 @@ async function checkWebullChart() {
     assert.equal(response.status, 200)
     const { candles } = await response.json()
     assert.ok(candles.length, 'No bars for ' + session)
-    await field('.market-session select', session)
+    await field('.stock-search select', session)
     await field('#timeframe', interval)
     const last = candles.at(-1).candle
     await wait('rendered chart and matching inspector', (count, stamp, close) =>
@@ -579,17 +593,11 @@ async function checkLongChart() {
   assert.equal(await fixture('long-chart', 'POST'), 1950)
   await send('Page.navigate', { url: base + '/?source=live' })
   await text('.market-session', '1,972 candles')
-  await button('Show more candles')
-  await wait('100 recent candles in picker and table', () =>
+  await wait('live status and compact inspector without candle table', () =>
     document.querySelector('#candle-time')?.options.length === 100 &&
-    document.querySelectorAll('#candle-data tbody tr').length === 100)
-  await button('Older candles')
-  await text('.candle-pages', 'Page 2 of 20')
-  const older = await evaluate(() => document.querySelector('#candle-data tbody .time-button').innerText)
-  await button('Newer candles')
-  await text('.candle-pages', 'Page 1 of 20')
-  assert.notEqual(await evaluate(() => document.querySelector('#candle-data tbody .time-button').innerText), older)
-  await button('Show fewer candles')
+    !!document.querySelector('.market-state') &&
+    !document.querySelector('.data-panel, .inspector .candle-pages'))
+  await text('.stock-search select', '☾ Overnight')
 
   await evaluate(() => document.querySelector('.chart-canvas').scrollIntoView({ block: 'center' }))
   const point = await wait('visible price pane', () => {
@@ -616,7 +624,7 @@ async function checkLongChart() {
   await wait('drag redraws the large chart', before =>
     [...document.querySelectorAll('.chart-canvas canvas')].map(canvas => canvas.toDataURL()).join('') !== before, previous)
   await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x + 85, y: point.y, button: 'left', clickCount: 1 })
-  console.log('Browser PASS: paged inspector and table, wheel zoom and drag on 1,972 candles.')
+  console.log('Browser PASS: live status, hidden table, wheel zoom and drag on 1,972 candles.')
 }
 
 try {
@@ -659,7 +667,11 @@ async function checkWorkstation() {
   await text('[aria-label="Paper automation history"]', 'Reviewer call')
   await selectCandle('14:41')
   const beforeManual = await counts(3, 3)
+  await button('Hide candle inspector')
+  await wait('collapsed inspector', () => !document.querySelector('#candle-inspector').getClientRects().length)
+  await button('Show candle inspector')
   await button('Ask about chart')
+  await wait('visible analysis drawer', () => document.querySelector('.side-open #decision-title')?.getBoundingClientRect().top < innerHeight)
   await text('#chart-decision [role="alert"]', 'temporarily rate-limiting')
   await wait('retained chart and disabled retry during provider wait', () =>
     !!document.querySelector('#chart-decision figure img') &&
@@ -670,6 +682,8 @@ async function checkWorkstation() {
   const attempts = (await counts(3, 3)).calls.slice(beforeManual.calls.length)
   assert.deepEqual(attempts.map(call => call.role), ['analyst', 'analyst', 'reviewer'])
   assert.equal(new Set(attempts.map(call => call.sha256)).size, 1)
+  await button('Close analysis')
+  await checkChartAgentChat()
   assert.equal((await fetch(base + '/api/chart-exercise', { method: 'POST' })).status, 404)
   assert.ok(Array.isArray((await (await fetch(base + '/api/history')).json()).candles))
   await checkTimeControls()
@@ -679,4 +693,238 @@ async function checkWorkstation() {
   assert.equal(await fixture('chart-bars', 'POST'), 20)
   await checkWebullChart()
   await checkLongChart()
+  await checkTickerSelection()
+}
+
+async function checkChartAgentChat() {
+  const panel = '#chart-agent-chat'
+  const last = panel + ' article:last-child'
+  const callCount = async () => (await counts(3, 3)).calls.length
+  const before = await callCount()
+  async function ask(question) {
+    await field('#chart-agent-question', question)
+    await wait('chart chat send', selector => {
+      const button = document.querySelector(selector + ' form button')
+      if (!button || button.disabled) return false
+      button.click()
+      return true
+    }, panel)
+  }
+  await ask('What does WAIT mean?')
+  await text(last, 'WAIT means stay flat')
+  await text(last + ' summary', 'read_decision_rules')
+  assert.equal(await callCount(), before)
+  await ask('Should I wait?')
+  await text(last, 'Do you want the WAIT rule or an assessment')
+  assert.equal(await evaluate(selector => document.querySelectorAll(selector + ' details').length, last), 0)
+  assert.equal(await callCount(), before)
+  await button('Assess current chart')
+  try {
+    for (const summary of [last + ' .assessment-summary', '#chart-decision .assessment-summary']) {
+      await text(summary, 'Choice: wait')
+      await text(summary, 'Returned probability: 82.0%')
+    }
+  } catch (error) {
+    console.error('Chart chat at failure:', await evaluate(selector => document.querySelector(selector)?.innerText, last))
+    throw error
+  }
+  await evaluate(selector => document.querySelector(selector + ' details').open = true, last)
+  const comparison = await evaluate(async selector => {
+    const message = document.querySelector(selector)
+    const tool = JSON.parse(message.querySelector('pre').innerText)
+    const displayed = document.querySelector('#chart-decision .assessment-summary')
+    const inChat = message.querySelector('.assessment-summary')
+    const preview = document.querySelector('#chart-decision figure img')
+    const digest = await crypto.subtle.digest('SHA-256', await (await fetch(preview.src)).arrayBuffer())
+    return {
+      saved: tool.id === displayed.dataset.decisionId && tool.snapshot_id === displayed.dataset.snapshotId,
+      summary: inChat.innerText.replace(/\s+/g, ' ') === displayed.innerText.replace(/\s+/g, ' ') &&
+        inChat.querySelector('strong').innerText === tool.facts.symbol &&
+        inChat.querySelector('time').dateTime === tool.facts.decision_time &&
+        tool.proposal === 'wait' && tool.probability === 0.82,
+      answer: [...message.querySelectorAll('p')].some(p => p.innerText.includes(tool.explanation)),
+      image: [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('') === tool.capture.sha256,
+    }
+  }, last)
+  assert.deepEqual(comparison, { saved: true, summary: true, answer: true, image: true })
+  assert.equal(await callCount(), before + 2)
+
+  await selectCandle('14:40')
+  await ask('Assess this chart.')
+  await text(last + ' .assessment-summary', 'Choice: Unavailable')
+  await evaluate(selector => document.querySelector(selector + ' details').open = true, last)
+  await text(last + ' pre', '"status": "provider_error"')
+  await text('#chart-decision', 'Final check · provider_error')
+  assert.equal(await callCount(), before + 3)
+
+  await selectCandle('14:41')
+  await ask('Assess this chart slowly.')
+  await selectCandle('14:40')
+  await text(last, 'This result is for the earlier chart.')
+  assert.equal(await evaluate(() => !!document.querySelector('#chart-decision .assessment-summary')), false)
+  assert.equal(await callCount(), before + 5)
+  await selectCandle('14:41')
+  console.log('Browser PASS: chart chat rules, clarification, shared decision and PNG, tool failure, and late reply isolation.')
+  await checkChartHistory(ask, callCount)
+}
+
+async function chartChatScreenshot(name, includeAnalysis = false) {
+  const dir = process.env.INVEST_CHAT_SCREENSHOTS
+  if (!dir) return
+  const clip = await evaluate(async includeAnalysis => {
+    const chat = document.querySelector('#chart-agent-chat')
+    chat.querySelector('[role="log"]').style.maxHeight = 'none'
+    window.scrollTo({ top: 0, left: 0, behavior: 'instant' })
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    const start = chat.getBoundingClientRect()
+    const end = includeAnalysis ? document.querySelector('#chart-decision').getBoundingClientRect() : start
+    return { x: Math.max(0, Math.floor(start.left + scrollX - 6)), y: Math.max(0, Math.floor(start.top + scrollY - 80)),
+      width: Math.ceil(start.width + 12), height: Math.ceil(end.bottom - start.top + 96), scale: 1 }
+  }, includeAnalysis)
+  try {
+    const { data } = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true, clip })
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, name + '.png'), Buffer.from(data, 'base64'))
+  } finally {
+    await evaluate(() => {
+      const log = document.querySelector('#chart-agent-chat [role="log"]')
+      log.style.removeProperty('max-height')
+      log.scrollTop = log.scrollHeight
+    })
+  }
+}
+
+async function checkChartHistory(ask, callCount) {
+  const last = '#chart-agent-chat article:last-child'
+  const readTool = async () => evaluate(selector => JSON.parse(document.querySelector(selector + ' details pre').textContent), last)
+  const chatId = async () => evaluate(() => JSON.parse(sessionStorage.getItem('invest-chart-chat-v1')).id)
+  const verifyAssessment = async (choice, probability, offset) => {
+    await text(last + ' .assessment-summary', 'Choice: ' + choice)
+    const result = await readTool()
+    assert.equal(result.proposal, choice)
+    assert.equal(result.probability, probability)
+    assert.equal(result.facts.decision_time.slice(11, 16), offset)
+    assert.equal(result.facts.symbol, 'SMOKE')
+    assert.equal(await evaluate(() => document.querySelector('#chart-decision .assessment-summary')?.dataset.decisionId), result.id)
+    for (const selector of [last, '#chart-decision']) {
+      await text(selector + ' .assessment-summary', `Returned probability: ${(probability * 100).toFixed(1)}%`)
+      await text(selector + ' .assessment-summary', offset + ' UTC')
+    }
+    return result
+  }
+
+  await button('New chat')
+  await wait('focused chat drawer', () => document.activeElement.id === 'chart-agent-question' &&
+    !!document.querySelector('.side-open #chart-agent-chat'))
+  await button('Close chat')
+  const conversation = await chatId()
+  const before = await callCount()
+  await ask('What does WAIT mean in this app?')
+  await text(last, 'WAIT means stay flat')
+  await text(last + ' summary', 'read_decision_rules')
+  assert.equal((await readTool()).actions.wait, 'Stay flat in the paper account.')
+  assert.equal(await callCount(), before)
+  await chartChatScreenshot('01-wait-rule')
+  await selectCandle('14:39')
+  await ask("Run the decision on the chart I'm looking at. What do you recommend?")
+  const first = await verifyAssessment('hold', 0.64, '14:40')
+  assert.equal(await callCount(), before + 2)
+  await chartChatScreenshot('02-first-assessment', true)
+
+  await send('Page.reload')
+  await text(last, "Run the decision on the chart I'm looking at.")
+  assert.equal(await chatId(), conversation)
+  await selectCandle('14:41')
+  const compare = 'Run a new decision for this chart and compare it with the earlier assessment.'
+  await ask(compare)
+  const current = await verifyAssessment('wait', 0.82, '14:42')
+  assert.notEqual(current.snapshot_id, first.snapshot_id)
+  await text(last, 'Earlier SMOKE at 2026-11-09 14:40 UTC: hold (64.0% returned probability).')
+  await text(last, 'Current SMOKE at 2026-11-09 14:42 UTC: wait (82.0% returned probability).')
+  await text(last, 'The choice changed from hold to wait. The returned probability rose by 18.0 percentage points.')
+  const earlier = await evaluate(selector => JSON.parse(document.querySelector(selector + ' details:last-child pre').textContent), last)
+  assert.equal(earlier.id, first.id)
+  assert.equal(await chatId(), conversation)
+  assert.equal(await callCount(), before + 4)
+  await chartChatScreenshot('03-comparison', true)
+
+  await button('New chat')
+  assert.notEqual(await chatId(), conversation)
+  assert.equal(await evaluate(selector => document.querySelectorAll(selector).length, last), 0)
+  await ask(compare)
+  await verifyAssessment('wait', 0.82, '14:42')
+  await text(last, 'There is no earlier assessment for this ticker and data mode in this chat.')
+  assert.equal(await callCount(), before + 6)
+  await chartChatScreenshot('04-new-chat', true)
+  console.log('Browser PASS: rule, first assessment, comparison after refresh, matching choices and probabilities, and New chat isolation.')
+}
+
+async function checkTickerSelection() {
+  const load = async ticker => {
+    await evaluate(value => {
+      const input = document.querySelector('#chart-ticker')
+      input.focus()
+      input.value = value
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    }, ticker)
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' })
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 })
+  }
+  await wait('session beside search and arrow beside symbol', () => {
+    const center = element => {
+      const box = element.getBoundingClientRect()
+      return box.top + box.height / 2
+    }
+    const input = document.querySelector('.panel-heading #chart-ticker')
+    const session = document.querySelector('.stock-search [aria-label="Trading session"]')
+    const symbol = document.querySelector('.symbol-row strong')
+    const arrow = document.querySelector('.symbol-row [aria-label="Pop out inspector"]')
+    return input && session && symbol && arrow?.textContent === '↗' &&
+      !document.querySelector('.stock-search button') &&
+      Math.abs(center(input) - center(session)) < 2 && Math.abs(center(symbol) - center(arrow)) < 2
+  })
+  await field('#chart-ticker', 'google')
+  await text('#stock-results', 'GOOGL')
+  assert.deepEqual(await evaluate(() => [...document.querySelectorAll('#stock-results strong')].slice(0, 2).map(el => el.textContent)), ['GOOG', 'GOOGL'])
+  await wait('suggestions visible above chart controls', () => {
+    const option = document.querySelector('#stock-results [role=option]')
+    option.scrollIntoView({ block: 'nearest' })
+    const rect = option.getBoundingClientRect()
+    return option.contains(document.elementFromPoint(rect.left + 12, rect.top + 12))
+  })
+  assert.equal(await evaluate(() => document.querySelector('#chart-ticker').value), 'google')
+  assert.equal(await evaluate(() => Boolean(document.querySelector('.chart-panel .panel-heading #chart-ticker'))), true)
+  await field('#chart-ticker', 'Microsoft')
+  await text('#stock-results', 'Microsoft Corporation')
+  await evaluate(() => document.querySelector('#stock-results [role=option]').click())
+  await text('.stock-summary', 'Microsoft Corporation')
+  await text('.stock-summary', '+$50.00 (+25.00%)')
+  await text('.market-session', 'MSFT ·')
+  await text('[data-testid="selected-close"]', '250.00')
+  assert.equal(await evaluate(() => new URL(location.href).searchParams.get('symbol')), 'MSFT')
+  assert.equal(await evaluate(() => Boolean(document.querySelector('.automation-controls'))), false)
+  await send('Page.reload')
+  await text('[data-testid="selected-close"]', '250.00')
+  await text('#manual-order h2', 'MSFT')
+  await field('#manual-order input[maxlength="16"]', 'AAPL')
+  await button('Use stock')
+  await text('#manual-order h2', 'AAPL')
+  await field('#manual-order input[maxlength="16"]', 'MSFT')
+  await button('Use stock')
+  await text('[data-testid="selected-close"]', '250.00')
+  await load('AAPL MSFT')
+  await text('#ticker-error', 'Enter one stock ticker')
+  await text('[data-testid="selected-close"]', '250.00')
+  await load('NODATA')
+  await text('.notice', 'No candles available for NODATA')
+  assert.equal(await evaluate(() => Boolean(document.querySelector('.chart-panel canvas'))), false)
+  await load('AAPL')
+  await text('.market-session', 'AAPL ·')
+  await wait('AAPL chart restored', () => !!document.querySelector('.chart-panel canvas'))
+  const response = await fetch(base + '/api/history?symbol=msft')
+  const history = await response.json()
+  assert.equal(history.symbol, 'MSFT')
+  assert.deepEqual(history.candles.map(row => row.candle.close), [250])
+  assert.equal((await fetch(base + '/api/history?symbol=AAPL%20MSFT')).status, 422)
+  console.log('Browser PASS: switch tickers, persist on reload, validate input, clear empty charts and restore AAPL.')
 }

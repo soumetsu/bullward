@@ -1,10 +1,14 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { nextTick, computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import StockSearch from './components/StockSearch.vue'
+import StockSummary from './components/StockSummary.vue'
 import CandleChart from './components/CandleChart.vue'
 import ChartTimeControls from './components/ChartTimeControls.vue'
 import ChartDecision from './components/ChartDecision.vue'
+import ChartAgentChat from './components/ChartAgentChat.vue'
 import DecisionVoice from './components/DecisionVoice.vue'
 import IndicatorControls from './components/IndicatorControls.vue'
+import PaperAccount from './components/PaperAccount.vue'
 import PaperAutomation from './components/PaperAutomation.vue'
 import PaperPortfolios from './components/PaperPortfolios.vue'
 import ProfileSettings from './components/ProfileSettings.vue'
@@ -21,7 +25,10 @@ const popout = new URLSearchParams(location.search).get('panel')
 function openPanel(panel) {
   const url = new URL(location.href)
   url.searchParams.set('source', replay ? 'replay' : 'live')
-  if (!replay) url.searchParams.set('session', session.value)
+  if (!replay) {
+    url.searchParams.set('session', session.value)
+    url.searchParams.set('symbol', symbol.value)
+  }
   url.searchParams.set('panel', panel)
   sessionStorage.setItem('invest-popout', JSON.stringify({ rows: rows.value, context: replayContext.value, indicators: indicators.value, selected: selectedTime.value, interval: interval.value, range: range.value }))
   window.open(url.href, '_blank', 'popup=yes,width=1100,height=760,resizable=yes,scrollbars=yes')
@@ -59,7 +66,30 @@ const dashboard = !mode || mode === 'dashboard'
 const paper = mode === 'paper'
 const profilePage = mode === 'profile'
 const voice = mode === 'voice'
-const symbol = 'AAPL'
+const defaultSymbol = 'AAPL'
+const stockSymbolPattern = /^[A-Z][A-Z0-9.\-]{0,15}$/
+const initialSymbol = new URLSearchParams(location.search).get('symbol')?.trim().toUpperCase()
+const symbol = ref(stockSymbolPattern.test(initialSymbol ?? '') ? initialSymbol : defaultSymbol)
+const inspectorOpen = ref(true)
+const side = ref('')
+const draft = ref(symbol.value)
+watch(symbol, value => { draft.value = value; side.value = '' })
+const targetTicker = computed(() => draft.value.trim().toUpperCase())
+let opener
+async function openSide(name) {
+  if (!side.value) opener = document.activeElement
+  side.value = name
+  await nextTick()
+  const target = document.getElementById(name === 'chat' ? 'chart-agent-question' : 'decision-title')
+  target?.closest('.side-open')?.scrollTo(0, 0)
+  document.querySelector('.chart-panel')?.scrollIntoView({ block: 'start' })
+  target?.focus({ preventScroll: true })
+}
+function closeSide() {
+  side.value = ''
+  opener?.focus({ preventScroll: true })
+}
+const chartResearchOnly = computed(() => !replay && symbol.value !== defaultSymbol)
 const sessions = { RTH: 'Regular', PRE: 'Premarket', ATH: 'After hours', OVN: 'Overnight', ALL: 'All sessions' }
 const sandbox = mode === 'live' && new URLSearchParams(location.search).get('feed') === 'paper'
 const initialSession = new URLSearchParams(location.search).get('session')
@@ -73,7 +103,8 @@ const portfolioId = ref(null)
 const profile = computed(() => workspace.value?.profiles.find(item => item.id === profileId.value))
 const portfolios = computed(() => workspace.value?.portfolios.filter(item => item.profile_id === profileId.value) ?? [])
 const portfolio = computed(() => portfolios.value.find(item => item.id === portfolioId.value))
-const portfolioLocked = computed(() => automationActive.value || automationBusy.value || decisionBusy.value)
+const orderBusy = ref(false)
+const portfolioLocked = computed(() => orderBusy.value || automationActive.value || automationBusy.value || decisionBusy.value)
 let workspaceRead, workspacePolling
 const intervals = { '1m': '1 minute', '5m': '5 minutes', '15m': '15 minutes', '1h': '1 hour', '1d': 'Daily' }
 const interval = ref(replay && restored?.selection?.interval in intervals ? restored.selection.interval : '1m')
@@ -92,6 +123,26 @@ const sourceTime = ref(null)
 const now = ref(Date.now())
 const feedStatus = ref('connecting')
 const socketStatus = ref('Connecting')
+const scheduled = ref('unknown')
+const latestMinute = ref(null)
+const sessionIcons = { PRE: '☀︎', ATH: '◒', OVN: '☾' }
+const chartSessions = { ...sessions }
+for (const [key, icon] of Object.entries(sessionIcons)) chartSessions[key] = icon + ' ' + sessions[key]
+const chartStatus = computed(() => {
+  const phase = scheduled.value
+  const label = chartSessions[phase] || ''
+  if (socketStatus.value !== 'Connected') return { state: 'stopped', text: 'Disconnected' }
+  if (phase === 'closed') return { state: 'closed', text: 'Market closed' }
+  if (!label) return { state: 'closed', text: 'Schedule unavailable' }
+  if (session.value !== 'ALL' && session.value !== phase) {
+    return { state: 'closed', text: sessions[session.value] + ' closed · ' + label }
+  }
+  const age = now.value - Date.parse(latestMinute.value)
+  const polling = ['updated', 'connecting'].includes(barsStatus.value[phase]) ||
+    (phase === 'RTH' && feedStatus.value === 'live')
+  if (!polling || !(age >= 0 && age <= 180000)) return { state: 'delayed', text: label + ' · Delayed or stopped' }
+  return { state: 'live', text: label + ' · Live' }
+})
 const indicators = ref({ series: [], crossovers: [] })
 const availableIndicators = computed(() => new Set(indicators.value.series.map(item => item.type)))
 const chartIndicators = computed(() => ({
@@ -187,7 +238,7 @@ function connect(clearHistory = false) {
   socketStatus.value = 'Connecting'
   const url = new URL('/api/candles/live', location.href)
   url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
-  url.search = new URLSearchParams({ symbol, interval: interval.value, session: session.value })
+  url.search = new URLSearchParams({ symbol: symbol.value, interval: interval.value, session: session.value })
   if (sandbox) url.searchParams.set('paper', 'true')
   const connection = new WebSocket(url)
   socket = connection
@@ -197,10 +248,12 @@ function connect(clearHistory = false) {
   connection.onmessage = ({ data }) => {
     if (socket !== connection) return
     const message = JSON.parse(data)
-    if (message.symbol !== symbol || message.interval !== interval.value) return
+    if (message.symbol !== symbol.value || message.interval !== interval.value) return
     source.value = message.source
     feedStatus.value = message.feed_status
     barsStatus.value = message.bars_status ?? {}
+    scheduled.value = message.scheduled_session
+    latestMinute.value = message.latest_minute
     sourceTime.value = message.latest_source_ms
     if (message.type === 'snapshot' || message.candles.length || message.removed.length) {
       const changed = message.candles.map(({ candle, ...status }) => ({ ...candle, ...status }))
@@ -218,10 +271,36 @@ function connect(clearHistory = false) {
   }
 }
 
+function changeSession(next) {
+  session.value = next
+  connect(true)
+}
+
+function selectSymbol(next) {
+  if (portfolioLocked.value) return
+  if (symbol.value === next) return
+  symbol.value = next
+  const url = new URL(location.href)
+  url.searchParams.set('symbol', next)
+  history.replaceState(history.state, '', url)
+  sourceTime.value = null
+  feedStatus.value = 'connecting'
+  barsStatus.value = {}
+  indicators.value = { series: [], crossovers: [] }
+  connect(true)
+}
+
+function chartLink({ paperFeed = false, regular = false } = {}) {
+  const params = new URLSearchParams({ source: 'live', symbol: symbol.value })
+  if (paperFeed) params.set('feed', 'paper')
+  if (regular) params.set('session', 'RTH')
+  return '/?' + params
+}
+
 async function refreshHistory() {
   refreshing.value = true
   try {
-    await postJson('/api/history/refresh' + (sandbox ? '?paper=true' : ''), {})
+    await postJson('/api/history/refresh?' + new URLSearchParams({ symbol: symbol.value, paper: sandbox }), {})
     connect()
   } catch (cause) {
     error.value = cause.message
@@ -258,6 +337,7 @@ function rangeStart(timestamp) {
 
 function selectPortfolio(id) {
   if (portfolioLocked.value || !portfolios.value.some(item => item.id === id)) return
+  if (side.value === 'analysis') closeSide()
   portfolioId.value = id
   localStorage.setItem(`invest-workspace-portfolio-${profileId.value}`, id)
 }
@@ -290,14 +370,48 @@ async function refreshWorkspace({ profile: nextProfile, portfolio: nextPortfolio
   }
 }
 
-function askAboutChart() {
-  if (!selected.value?.ended || (replay ? !replayContext.value : !portfolio.value)) return
+function chartSelection(timestamp) {
+  if (!timestamp || chartResearchOnly.value || (replay ? !replayContext.value : !portfolio.value)) return null
   const { symbol: replaySymbol, start, cursor, through_id, book: replayBook } = replayContext.value ?? {}
-  chartDecision.value.ask({
-    symbol: replaySymbol ?? symbol, interval: interval.value, timestamp: selectedTime.value,
-    range_start: rangeStart(selectedTime.value), ...smaWindows.value,
+  return {
+    symbol: replaySymbol ?? symbol.value, interval: interval.value, timestamp,
+    range_start: rangeStart(timestamp), ...smaWindows.value,
     ...(replay ? { replay: { start, cursor, through_id, book: replayBook } } : { book: portfolioId.value, chart_session: session.value }),
-  })
+  }
+}
+
+let chartRevision = 0
+const chatCandle = computed(() => selected.value?.ended ? selected.value : chartRows.value.findLast(row => row.ended))
+watch(() => JSON.stringify([
+  symbol.value, session.value, interval.value, range.value, chartStart.value, selectedTime.value,
+  chatCandle.value, replayContext.value?.cursor, replayContext.value?.start, replayContext.value?.symbol,
+  replayContext.value?.through_id, replayContext.value?.book, portfolioId.value, smaWindows.value,
+]), () => {
+  chartRevision += 1
+  chartDecision.value?.clearChatAssessment()
+}, { flush: 'sync' })
+
+function currentChatChart() {
+  const selection = chartSelection(chatCandle.value?.timestamp)
+  return { selection, revision: chartRevision, view: JSON.stringify(chart.value?.visibleRange() ?? null) }
+}
+
+function applyChatAssessment(request, frozen, result) {
+  const current = currentChatChart()
+  const { snapshot } = frozen
+  if (request.revision !== current.revision || request.view !== current.view ||
+      !current.selection || result.facts?.symbol !== current.selection.symbol ||
+      result.facts?.candle_timestamp !== current.selection.timestamp ||
+      result.snapshot_id !== snapshot.id || result.capture?.snapshot_id !== snapshot.id) return false
+  return chartDecision.value?.showChatAssessment(frozen, result) ?? false
+}
+
+function askAboutChart() {
+  const selection = chartSelection(chatCandle.value?.timestamp)
+  if (!selection) return
+  chartRevision += 1
+  chartDecision.value.ask(selection)
+  if (!popout) openSide('analysis')
 }
 
 onMounted(() => {
@@ -359,7 +473,7 @@ onBeforeUnmount(() => {
   </header>
   <main v-if="dashboard || technical">
     <p v-if="workspaceError" role="alert">Workspace unavailable. {{ workspaceError }} <button @click="refreshWorkspace()">Retry</button></p>
-    <Overview :technical="technical" :market="workspace?.market" :profile="profile" :portfolios="portfolios"
+    <Overview :holdings="workspace?.holdings" :technical="technical" :market="workspace?.market" :profile="profile" :portfolios="portfolios"
               :sessions="sessions" :labels="feedLabels" :resume="!!restored" @select="selectPortfolio" />
   </main>
   <main v-else-if="voice"><DecisionVoice /></main>
@@ -390,22 +504,23 @@ onBeforeUnmount(() => {
       <div>
         <strong>{{ sandbox ? 'PaperTrade sandbox' : 'Production data' }}</strong>
         <small v-if="sandbox">May be delayed or synthetic. Chart only. No account or order changes.</small>
-        <small><a :href="sandbox ? '/?source=live' : '/?source=live&feed=paper'">{{ sandbox ? 'View production chart' : 'Open PaperTrade chart' }}</a></small>
+        <small><a :href="chartLink({ paperFeed: !sandbox })">{{ sandbox ? 'View production chart' : 'Open PaperTrade chart' }}</a></small>
       </div>
-      <label>Trading session
-        <select v-model="session" :disabled="portfolioLocked" @change="connect(true)">
-          <option v-for="(label, key) in sessions" :key="key" :value="key">{{ label }}</option>
-        </select>
-      </label>
+      <StockSearch v-if="!rows.length || error" :symbol="symbol" :disabled="portfolioLocked"
+                   :sessions="chartSessions" :session="session" @session="changeSession" @select="selectSymbol" />
       <div role="status">
         <strong>{{ symbol }} · {{ source }}</strong>
-        <span v-if="latest"> · {{ rows.length.toLocaleString() }} candles · Latest {{ utcDate(latest.timestamp) }} {{ utcTime(latest.timestamp) }} UTC</span>
+        <span v-if="latest"> · {{ rows.length.toLocaleString() }} candles</span>
+        · <span class="market-state" :class="chartStatus.state">{{ chartStatus.text }}</span>
+        <span v-if="latest"> · Latest {{ utcDate(latest.timestamp) }} {{ utcTime(latest.timestamp) }} UTC</span>
         <small v-if="sandbox">{{ historyStatus }} · Completed minutes refresh about once a minute while open.</small>
-        <small v-else>{{ historyStatus }} · {{ feedStatus === 'live' ? 'Snapshot polling active' : 'Live snapshots unavailable' }}
-          <template v-if="latest && feedStatus !== 'live'"> · Showing saved history</template>
+        <small v-else>{{ historyStatus }}<template v-if="!chartResearchOnly"> · {{ feedStatus === 'live' ? 'Snapshot polling active' : 'Live snapshots unavailable' }}
+          <template v-if="latest && feedStatus !== 'live'"> · Showing saved history</template></template>
         </small>
-        <small v-if="session !== 'RTH'">Daily bars are grouped by session. <a v-if="!sandbox" href="/?source=live&session=RTH">Regular chart with paper automation</a></small>
+        <small v-if="session !== 'RTH'">Daily bars are grouped by session. <a v-if="!sandbox && !chartResearchOnly" :href="chartLink({ regular: true })">Regular chart with paper automation</a></small>
+        <small v-if="chartResearchOnly && !sandbox">Live automation and AI decisions are available for AAPL.</small>
       </div>
+      <a v-if="!sandbox && !popout && portfolio" href="#manual-order">Paper order</a>
       <button :disabled="refreshing" @click="refreshHistory">Refresh Webull</button>
     </div>
     <ChartTimeControls v-if="!popout && !rows.length" class="panel chart-time-standalone"
@@ -418,19 +533,25 @@ onBeforeUnmount(() => {
                     @context="replayContext = $event" @ready="replayReady = $event" @busy="replayBusy = $event" />
     <section v-if="loading || (!replay && !rows.length && !error && historyStatus === 'Checking Webull history')" class="notice" role="status">Loading candles…</section>
     <section v-else-if="error" class="notice error" role="alert"><h2>Unable to load history</h2><p>{{ error }}</p><button @click="loadHistory">Retry</button></section>
-    <section v-else-if="!rows.length && !replay" class="notice" role="status"><h2>No candles available</h2><p>{{ historyStatus }}. Saved candles appear here when available.</p><button @click="loadHistory">Reload history</button></section>
+    <section v-else-if="!rows.length && !replay" class="notice" role="status"><h2>No candles available for {{ symbol }}</h2><p>{{ historyStatus }}. Saved candles appear here when available.</p><button @click="loadHistory">Reload history</button></section>
     <template v-else-if="rows.length">
-      <div class="analysis-grid">
+      <div class="analysis-grid" :class="{ expanded: !inspectorOpen }">
         <section v-if="!popout || popout === 'chart'" class="panel chart-panel" aria-label="Price chart">
           <div class="panel-heading">
+            <StockSearch v-if="!replay" :symbol="symbol" :disabled="portfolioLocked"
+                         :sessions="chartSessions" :session="session" @session="changeSession" @select="selectSymbol" />
             <p v-if="replay && replayContext?.end" class="replay-range">
-              Replay of <time :datetime="replayContext.start">{{ utcDate(replayContext.start) }}</time>
+              <span aria-hidden="true">▶︎</span> Replay of <time :datetime="replayContext.start">{{ utcDate(replayContext.start) }}</time>
               – <time :datetime="replayContext.end">{{ utcDate(replayContext.end) }}</time> UTC
               <span v-if="!latest.ended"> · Latest candle forming</span>
             </p>
+            <p v-else-if="replay">▶︎ Replay</p>
             <p v-else-if="sandbox">Webull PaperTrade · Sandbox prices may be delayed or synthetic</p>
             <p v-else-if="!latest.ended">Latest candle forming</p>
-            <div class="chart-actions"><span class="interval">{{ intervals[interval] }} · UTC</span><button class="quiet" aria-label="Pop out chart" title="Pop out chart" @click="openPanel('chart')">↗</button><button class="quiet" @click="chart?.resetView()">Reset view</button></div>
+            <div class="chart-actions">
+              <button v-if="!popout" :aria-expanded="inspectorOpen" aria-controls="candle-inspector" @click="inspectorOpen = !inspectorOpen">{{ inspectorOpen ? 'Hide' : 'Show' }} candle inspector</button>
+              <button v-if="!sandbox && !popout" @click="openSide('chat')">Chart chat</button>
+              <span class="interval">{{ intervals[interval] }} · UTC</span><button class="quiet" aria-label="Pop out chart" title="Pop out chart" @click="openPanel('chart')">↗</button><button class="quiet" @click="chart?.resetView()">Reset view</button></div>
           </div>
           <ChartTimeControls position="above" :presets="ranges" :range="range" :intervals="intervals"
                              :interval="interval" :interval-locked="intervalLocked"
@@ -475,14 +596,18 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </section>
-        <aside v-if="selected && (!popout || popout === 'inspector')" class="panel inspector" aria-labelledby="inspector-title">
-          <button class="quiet" @click="openPanel('inspector')">Pop out inspector ↗</button><p class="eyebrow">CANDLE INSPECTOR</p><h2 id="inspector-title">{{ sandbox ? "PaperTrade · " : "" }}{{ utcDate(selected.timestamp) }}</h2>
+        <aside id="candle-inspector" v-show="inspectorOpen" v-if="selected && (!popout || popout === 'inspector')" class="panel inspector" aria-labelledby="inspector-title">
+          <StockSummary v-if="!replay" :key="symbol" :symbol="symbol" :paper="sandbox">
+            <button class="quiet" aria-label="Pop out inspector" title="Pop out inspector" @click="openPanel('inspector')">↗</button>
+          </StockSummary>
+          <button v-else class="quiet" aria-label="Pop out inspector" title="Pop out inspector" @click="openPanel('inspector')">↗</button>
+          <p class="eyebrow">CANDLE INSPECTOR</p><h2 id="inspector-title">{{ sandbox ? "PaperTrade · " : "" }}{{ utcDate(selected.timestamp) }}</h2>
           <label for="candle-time">Candle start · UTC</label>
           <select id="candle-time" :value="selectedTime" @change="selectCandle($event.target.value)">
             <option v-if="selectedOutsidePage" :value="selectedTime">{{ utcDate(selectedTime) }} · {{ utcTime(selectedTime) }} UTC</option>
             <option v-for="row in candlePageRows" :key="row.timestamp" v-memo="[row.timestamp]" :value="row.timestamp">{{ utcDate(row.timestamp) }} · {{ utcTime(row.timestamp) }} UTC</option>
           </select>
-          <div v-if="lastCandlePage" class="chart-actions candle-pages" aria-label="Candle pages">
+          <div v-if="replay && lastCandlePage" class="chart-actions candle-pages" aria-label="Candle pages">
             <button type="button" :disabled="currentCandlePage === lastCandlePage" @click="candlePage = currentCandlePage + 1">Older candles</button>
             <button type="button" :disabled="currentCandlePage === 0" @click="candlePage = currentCandlePage - 1">Newer candles</button>
             <small>Page {{ currentCandlePage + 1 }} of {{ lastCandlePage + 1 }}</small>
@@ -490,8 +615,9 @@ onBeforeUnmount(() => {
           <dl class="price-grid"><div v-for="field in ['open', 'high', 'low', 'close']" :key="field"><dt>{{ field }}</dt><dd :data-testid="`selected-${field}`">{{ price(selected[field]) }}</dd></div></dl>
           <div class="volume-detail"><span class="label">Candle volume</span><strong data-testid="selected-volume">{{ count(selected.volume) }} <small v-if="selected.volume !== null">shares</small></strong></div>
           <p class="inspector-note">{{ selected.ended ? 'Interval ended' : 'Forming' }} · {{ selected.observed_minutes }} of {{ selected.expected_minutes }} minutes observed</p>
-          <button v-if="!sandbox" :disabled="decisionBusy || !selected.ended || (replay ? !replayContext : !portfolio)"
+          <button v-if="!sandbox && !chartResearchOnly" :disabled="decisionBusy || !chatCandle || (replay ? !replayContext : !portfolio)"
                   aria-controls="chart-decision" @click="askAboutChart"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Ask about chart</button>
+          <small v-if="!sandbox && !chartResearchOnly && !selected.ended">Analysis uses the latest completed candle.</small>
           <dl v-if="selectedIndicators.length" class="indicator-values">
             <div v-for="item in selectedIndicators" :key="item.id">
               <dt>{{ item.name }}</dt><dd>{{ item.point?.value == null ? 'Unavailable' : price(item.point.value) }}<small v-if="item.point?.partial"> · partial session</small></dd>
@@ -499,13 +625,28 @@ onBeforeUnmount(() => {
           </dl>
         </aside>
       </div>
-      <section class="panel data-panel" aria-labelledby="data-title">
-        <div class="panel-heading"><h2 id="data-title">Candle data · {{ rows.length }} candles</h2><div class="chart-actions"><button :aria-expanded="candlesExpanded" aria-controls="candle-data" @click="candlesExpanded = !candlesExpanded">{{ candlesExpanded ? 'Show fewer candles' : 'Show more candles' }}</button><button v-if="!replay" class="quiet" @click="loadHistory">Refresh data</button></div></div>
+      <section v-if="replay" class="panel data-panel" aria-labelledby="data-title">
+        <div class="panel-heading"><h2 id="data-title">Candle data · {{ rows.length }} candles</h2><div class="chart-actions"><button :aria-expanded="candlesExpanded" aria-controls="candle-data" @click="candlesExpanded = !candlesExpanded">{{ candlesExpanded ? 'Show fewer candles' : 'Show more candles' }}</button></div></div>
         <div v-if="candlesExpanded" id="candle-data" class="table-scroll"><table><thead><tr><th scope="col">Start (UTC)</th><th scope="col">Open</th><th scope="col">High</th><th scope="col">Low</th><th scope="col">Close</th><th scope="col">Volume (shares)</th></tr></thead><tbody><tr v-for="row in candlePageRows" :key="row.timestamp" :class="{ selected: selectedTime === row.timestamp }"><th scope="row"><button class="time-button" :aria-pressed="selectedTime === row.timestamp" @click="selectCandle(row.timestamp)">{{ utcDate(row.timestamp) }} · {{ utcTime(row.timestamp) }}</button></th><td>{{ price(row.open) }}</td><td>{{ price(row.high) }}</td><td>{{ price(row.low) }}</td><td>{{ price(row.close) }}</td><td>{{ count(row.volume) }}</td></tr></tbody></table></div>
       </section>
     </template>
     <div v-if="replay && !popout" id="replay-ledger"></div>
-    <PaperAutomation v-if="!sandbox && !popout && (replay || (portfolio && session === 'RTH'))" :key="replay ? 'replay' : portfolio.id"
+    <PaperAccount v-if="!replay && !sandbox && !popout && portfolio"
+                  id="manual-order" :key="portfolio.id + symbol" :locked="targetTicker !== symbol" live orders-only :book="portfolio.id"
+                  :portfolio-name="portfolio.name" :symbol="symbol" @busy="orderBusy = $event"
+                  @ordered="refreshWorkspace()">
+      <form class="tool-form" @submit.prevent="stockSymbolPattern.test(targetTicker) && selectSymbol(targetTicker)">
+        <label>Paper account
+          <select :value="portfolio.id" :disabled="portfolioLocked" @change="selectPortfolio($event.target.value)">
+            <option v-for="item in portfolios" :key="item.id" :value="item.id">{{ item.name }}</option>
+          </select>
+        </label>
+        <label>Stock ticker<input v-model="draft" maxlength="16" :disabled="portfolioLocked" @focus="$event.target.select()" /></label>
+        <button :disabled="portfolioLocked || !stockSymbolPattern.test(targetTicker) || targetTicker === symbol">Use stock</button>
+        <small>{{ targetTicker !== symbol ? 'Confirm the ticker to update the chart and enable orders.' : 'Orders use the chart ticker.' }}</small>
+      </form>
+    </PaperAccount>
+    <PaperAutomation v-if="!sandbox && !popout && (replay || (!chartResearchOnly && portfolio && session === 'RTH'))" :key="replay ? 'replay' : portfolio.id"
                      :rows="rows" :symbol="replayContext?.symbol ?? symbol" :interval="interval"
                      :book="portfolio?.id" :portfolio-name="portfolio?.name"
                      :windows="smaWindows" :replay="replay" :replay-context="replayContext"
@@ -519,14 +660,28 @@ onBeforeUnmount(() => {
       <div class="summary-card"><span class="label">Latest source observation</span><strong class="numeric">{{ sourceAge }}</strong><span v-if="sourceTime !== null" class="muted">{{ new Date(sourceTime).toISOString() }}</span></div>
       <div class="summary-card"><span class="label">Upstream feed</span><strong role="status">{{ socketStatus === 'Connected' ? feedLabels[feedStatus] : 'Status unavailable' }}</strong><span class="muted">Dashboard socket · {{ socketStatus }}</span></div>
     </section>
-    <ChartDecision v-if="!sandbox" :key="replay ? 'replay-decision' : portfolio?.id" ref="chartDecision" @busy="decisionBusy = $event" />
+    <div class="assistant-pane" :class="{ 'side-open': side === 'chat' }" @keydown.esc="closeSide">
+      <button v-if="side === 'chat'" class="close-side" @click="closeSide">Close chat</button>
+      <ChartAgentChat v-if="!sandbox && !popout" :current-chart="currentChatChart" :apply-assessment="applyChatAssessment"
+                    @new-chat="chartDecision?.clearChatAssessment(); openSide('chat')" />
+    </div>
+    <div class="assistant-pane" :class="{ 'side-open': side === 'analysis', 'chart-decision-active': !!popout }" @keydown.esc="closeSide">
+      <button v-if="side === 'analysis'" class="close-side" @click="closeSide">Close analysis</button>
+      <ChartDecision v-if="!sandbox" :key="replay ? 'replay-decision' : portfolio?.id + symbol" ref="chartDecision" @busy="decisionBusy = $event" />
+    </div>
     <footer class="attribution">TradingView Lightweight Charts™<br>Copyright (с) 2025 TradingView, Inc. <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView</a> · <a href="https://tradingview.github.io/lightweight-charts/docs" target="_blank" rel="noopener noreferrer">Chart documentation</a></footer>
   </main>
 </template>
 
 <style>
 .market-session { display:flex; align-items:center; flex-wrap:wrap; gap:12px 20px; margin-bottom:18px; font-size:14px; }
-.market-session label { display:grid; gap:4px; font-size:12px; }
+.market-state { white-space:nowrap; }
+.market-state::before { content:""; display:inline-block; width:9px; height:9px; margin-right:6px; border-radius:50%; background:#738078; }
+.market-state.live::before { background:#098544; }
+.market-state.delayed::before { background:#bb7200; }
+.market-state.stopped::before { background:#b63730; }
+.chart-panel:has(.stock-search) { overflow:visible; }
+.chart-panel .panel-heading { flex-wrap:wrap; }
 .market-session small { display:block; margin-top:4px; color:#486255; }
 .market-session button { margin-left:auto; }
 .chart-panel .panel-heading { justify-content: flex-end; padding-block: 10px; }
@@ -551,6 +706,12 @@ onBeforeUnmount(() => {
 .crossover-list { width: 100%; max-height: 240px; overflow: auto; display: flex; flex-wrap: wrap; gap: 8px; }
 #candle-data { max-height: 360px; overflow: auto; }
 body:has(.popout) .app-header { display: none; }
+.analysis-grid.expanded { grid-template-columns: minmax(0, 1fr); }
+.side-open { position: fixed; inset: 0 0 0 auto; z-index: 100; width: min(460px, 100vw); box-sizing: border-box; overflow: auto; overscroll-behavior: contain; background: #f5f8f5; padding: 12px; box-shadow: -6px 0 28px #163c3226; }
+.close-side { display: block; margin: 0 0 12px auto; position: sticky; top: 0; z-index: 2; background: white; }
+.side-open .decision-roles { grid-template-columns: minmax(0, 1fr); }
+.side-open img { max-width: 100%; }
+.side-open .chart-decision { overflow-wrap: anywhere; }
 .popout > :not(.analysis-grid, .summary-grid, .chart-decision-active, .capture-render) { display: none !important; }
 .popout .analysis-grid { grid-template-columns: 1fr; }
 .popout-chart .summary-grid, .popout-chart .inspector { display: none !important; }

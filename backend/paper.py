@@ -64,14 +64,50 @@ def _has_accounts(connection):
     ).fetchone() is not None
 
 
+def has_positions(connection):
+    return connection.execute("SELECT 1 FROM sqlite_master WHERE name='paper_positions'").fetchone() is not None
+
+
 def initialize_paper(db_path):
     with closing(sqlite3.connect(db_path)) as connection, connection:
         if not _has_accounts(connection):
             connection.executescript(SCHEMA)
+        if not has_positions(connection):
+            connection.execute("""CREATE TABLE IF NOT EXISTS paper_positions (
+                account_id TEXT REFERENCES paper_accounts(id), symbol TEXT NOT NULL,
+                shares INTEGER NOT NULL CHECK(shares >= 0), cost_basis TEXT NOT NULL,
+                PRIMARY KEY(account_id, symbol))""")
 
 
 def _account(connection, book):
     return connection.execute("SELECT * FROM paper_accounts WHERE id = ?", (book,)).fetchone()
+
+
+def position(connection, book, symbol):
+    # Existing accounts retain their original position. All positions share cash and realized P&L.
+    account = _account(connection, book)
+    if not account or account["cursor_id"] is not None or symbol == account["symbol"]:
+        return account
+    row = connection.execute("SELECT shares, cost_basis FROM paper_positions WHERE account_id=? AND symbol=?",
+                             (book, symbol)).fetchone() if has_positions(connection) else None
+    return dict(account, symbol=symbol, shares=row[0] if row else 0, cost_basis=row[1] if row else "0")
+
+
+def holdings(connection, book):
+    primary = _account(connection, book)
+    if primary["shares"]:
+        yield primary
+    if has_positions(connection):
+        for row in connection.execute("SELECT symbol FROM paper_positions WHERE account_id=? AND shares>0", (book,)):
+            yield position(connection, book, row[0])
+
+
+def watched_symbols(db_path):
+    with closing(sqlite3.connect(db_path)) as db:
+        return {row[0] for row in db.execute("""
+            SELECT symbol FROM paper_positions WHERE shares>0 UNION
+            SELECT o.symbol FROM paper_orders o JOIN paper_accounts a ON a.id=o.account_id
+            WHERE a.cursor_id IS NULL AND o.status='pending'""")}
 
 
 def is_live_book(connection, book):
@@ -106,7 +142,7 @@ def fill_manual(connection, book, symbol, order, cursor, quote_id):
     """Use only the pinned receipt. Never convert an automation order into an instant fill."""
     if order["status"] != "pending":
         return dict(order)
-    account = _account(connection, book)
+    account = position(connection, book, symbol)
     if (not account or account["symbol"] != symbol or account["cursor_id"] != cursor
             or order["account_id"] != book or _linked_job(connection, order["id"])):
         raise ValueError("Only a manual order in the current account can fill here.")
@@ -147,7 +183,7 @@ def ensure_account(connection, book, symbol, cursor):
         "INSERT OR IGNORE INTO paper_accounts (id, symbol, cash, cursor_id) VALUES (?, ?, ?, ?)",
         (book, symbol, STARTING_CASH, cursor),
     )
-    account = _account(connection, book)
+    account = position(connection, book, symbol)
     if symbol != account["symbol"] or cursor != account["cursor_id"]:
         raise ValueError("The order must use the current paper account and replay observation.")
     return account
@@ -211,6 +247,13 @@ def _price(value):
 def _pnl(connection, account, event, key, event_time, price_time, price):
     realized = Decimal(account["realized"])
     unrealized = account["shares"] * price - Decimal(account["cost_basis"])
+    for other in holdings(connection, account["id"]):
+        if other["symbol"] == account["symbol"]:
+            continue
+        mark = connection.execute("SELECT price FROM paper_pnl WHERE account_id=? AND symbol=? ORDER BY id DESC LIMIT 1",
+                                  (account["id"], other["symbol"])).fetchone()
+        if mark:
+            unrealized += other["shares"] * Decimal(mark[0]) - Decimal(other["cost_basis"])
     connection.execute(
         """INSERT INTO paper_pnl (account_id, symbol, event, event_key, event_time, price_time,
            price, cash, shares, realized, unrealized, total) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -224,7 +267,7 @@ def _mark_candles(connection, account, candles):
     if not account["shares"]:
         return
     last = connection.execute(
-        "SELECT event_time FROM paper_pnl WHERE account_id = ? ORDER BY id DESC LIMIT 1", (account["id"],)
+        "SELECT event_time FROM paper_pnl WHERE account_id = ? AND symbol = ? ORDER BY id DESC LIMIT 1", (account["id"], account["symbol"])
     ).fetchone()
     for row in candles:
         candle = row["candle"]
@@ -232,7 +275,7 @@ def _mark_candles(connection, account, candles):
         if row["ended"] and (not last or ended_at > last["event_time"]):
             price = _price(candle["close"])
             if price is not None:
-                _pnl(connection, account, "Candle close", candle["timestamp"],
+                _pnl(connection, account, "Candle close", account["symbol"] + "/" + candle["timestamp"],
                      ended_at, ended_at, price)
 
 
@@ -307,12 +350,17 @@ def _fill(connection, account, order, observation, price):
         "INSERT INTO paper_fills VALUES (?, ?, ?, ?)", (order_id, observation["id"], str(price), executed_at)
     )
     connection.execute("UPDATE paper_orders SET status = 'filled' WHERE id = ?", (order_id,))
-    connection.execute(
-        "UPDATE paper_accounts SET cash = ?, shares = ?, cost_basis = ?, realized = ? WHERE id = ?",
-        (balances["cash"], balances["shares"], balances["cost_basis"], balances["realized"], account["id"]),
-    )
+    book = account["id"]
+    connection.execute("UPDATE paper_accounts SET cash=?, realized=? WHERE id=?",
+                       (balances["cash"], balances["realized"], book))
+    if _account(connection, book)["symbol"] == account["symbol"]:
+        connection.execute("UPDATE paper_accounts SET shares=?, cost_basis=? WHERE id=?",
+                           (balances["shares"], balances["cost_basis"], book))
+    else:
+        connection.execute("INSERT OR REPLACE INTO paper_positions VALUES (?, ?, ?, ?)",
+                           (book, account["symbol"], balances["shares"], balances["cost_basis"]))
     price_time = stamp(datetime.fromtimestamp(observation["source_time_ms"] / 1000, UTC))
-    _pnl(connection, _account(connection, account["id"]), "Fill", order_id,
+    _pnl(connection, position(connection, book, account["symbol"]), "Fill", order_id,
          executed_at, price_time, price)
     if job:
         connection.execute("UPDATE paper_automation_jobs SET status = 'filled' WHERE id = ?", (job["id"],))
@@ -408,9 +456,10 @@ def process_live_account(db_path):
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
         if not _has_accounts(reader):
             return
+        extra = "OR EXISTS (SELECT 1 FROM paper_positions WHERE account_id=a.id AND shares>0)" if has_positions(reader) else ""
         books = reader.execute(
-            """SELECT id FROM paper_accounts AS a WHERE cursor_id IS NULL AND
-               (shares > 0 OR EXISTS (SELECT 1 FROM paper_orders WHERE account_id = a.id AND status = 'pending'))"""
+            f"""SELECT id FROM paper_accounts AS a WHERE cursor_id IS NULL AND
+               (shares > 0 {extra} OR EXISTS (SELECT 1 FROM paper_orders WHERE account_id = a.id AND status = 'pending'))"""
         ).fetchall()
         if not books:
             return
@@ -419,13 +468,12 @@ def process_live_account(db_path):
         cutoff = datetime.now(UTC)
         for (book,) in books:
             for receipt, row_id, _, order, observation, price in _live_fills(connection, book):
-                account = _account(connection, book)
+                account = position(connection, book, order["symbol"])
                 if account["shares"]:
                     candles = _live_candles(db_path, account["symbol"], datetime.fromisoformat(receipt), row_id)
                     _mark_candles(connection, account, candles)
                 _fill(connection, account, order, observation, price)
-            account = _account(connection, book)
-            if account["shares"]:
+            for account in holdings(connection, book):
                 symbol = account["symbol"]
                 if symbol not in latest_candles:
                     latest_candles[symbol] = _live_candles(db_path, symbol, cutoff)
@@ -439,7 +487,7 @@ def paper_state(db_path, book, symbol):
         connection.row_factory = sqlite3.Row
         connection.execute("BEGIN")
         if _has_accounts(connection):
-            stored = _account(connection, book)
+            stored = position(connection, book, symbol)
             if stored:
                 account = dict(stored)
                 orders = [dict(row) for row in connection.execute(

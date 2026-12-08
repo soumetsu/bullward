@@ -16,6 +16,16 @@ Source: the project owner's messages typed directly in this chat. These are stat
 
 ## Interface and information priorities
 
+- December 8 chat decision. Allow collapsing the candle inspector, choosing the simulated account and stock in Paper order, seeing the Ask about chart result immediately, and opening New chat at the side.
+
+- Hide the live candle data panel. Use session symbols for extended hours, a colored status dot beside Latest and a playback symbol in Replay.
+
+- Keep the session dropdown beside ticker search with no visible title. Enter loads the chart. Show the inspector pop-out as an arrow beside the stock symbol.
+
+- Place company and ticker search next to the chart interval and UTC controls. Show suggestions with stock icons without autofilling the query. Include the company name, icon and daily change in the inspector. Keep inspector paging controls in Replay only.
+
+- Put manual paper order entry on Live chart. Show broad market benchmarks, oil, Bitcoin and held tickers across portfolios on Dashboard. Prefer Webull, supplement missing coverage with public sources and identify the connection for each price.
+
 - Make local user accounts visually distinct from paper portfolios. Give paper portfolios and their creation action more prominence.
 
 - Start on a chart-free Dashboard with paper accounts, portfolio and AAPL changes, market status, time and chart access. Show service availability and archives on a Technical tab.
@@ -48,6 +58,22 @@ Source: the project owner's messages typed directly in this chat. These are stat
 The owner has not yet specified the final AI provider mix, alert thresholds or channels, stop-loss/take-profit calculation rules, options data provider, IV display format, or visual theme. Do not present implementation assumptions as user preferences.
 
 ## Chat decision record
+
+- December 8, 2026. Requested Chart chat history, comparisons with an earlier assessment of the same ticker and data mode within one conversation, a New chat control, and screenshots of the verified flow.
+- December 8, 2026. Requested a chart chat panel with expandable tool results and one consistent assessment in chat and on the chart. For unclear requests such as “Should I wait?”, offer a rule explanation or chart assessment. Keep responses for earlier charts off the current chart.
+- December 8, 2026. Requested a read-only chart agent with rule lookup and explicit chart assessment tools. Bind assessments to a browser capture, ask for clarification on ambiguous requests, and verify tool registration before adding the chat interface.
+- December 8, 2026. Selected Agents SDK `0.26.0` for backend dependency setup, replacing the initial `0.24.0` request while retaining `openai==3.52.0`.
+- December 8, 2026. Requested session and freshness indicators, hiding the live candle panel, regular handoff updates and a tested explanation of Ask about chart.
+
+- December 8, 2026. Replace Load ticker with Enter, put the session dropdown in its place and align the inspector arrow with the ticker.
+
+- December 8, 2026. Requested chart-header search with suggestions for names such as Google and Anthropic, stock icons, daily change and a simpler live candle inspector.
+
+- December 7, 2026. Move the order window out of Paper portfolios. Replace the Apple-only dashboard quote with broad markets and portfolio holdings. Approved public prices where Webull lacks coverage and requested explicit source labels.
+
+- December 7, 2026. Create a branch named More tickers and more features and let the user enter any stock ticker on the chart. Webull remains the selected market-data provider.
+
+- December 7, 2026. Use Part 4.3 as a benchmark for assessing the app, excluding the report and recording. The project is intended to go beyond the rubric and may deviate from it.
 
 - December 7, 2026. Let each paper portfolio set starting funds, receive additional simulated funds, and show contributions separately from gains and losses.
 

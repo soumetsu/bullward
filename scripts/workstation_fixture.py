@@ -1,7 +1,8 @@
 """Offline market recording and Decisions transport for the workstation SmokeTest."""
 
 from collections import Counter
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
+import asyncio
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
@@ -19,11 +20,14 @@ from urllib.error import HTTPError
 import uvicorn
 
 from backend.chart_capture import decode_capture
+from backend.chart_agent import run_chart_agent
 from backend.live_feed import SYMBOL as LIVE_SYMBOL
 from backend.main import app
 from backend.observations import initialize_database, record_observation
 from backend.paper import LIVE_BOOK, process_live_account
+from backend.webull import WebullError
 from scripts.check_prompt9 import at, save
+from scripts.check_chart_agent import ScriptedModel
 
 SYMBOL = "SMOKE"
 EVENTS = [
@@ -55,6 +59,21 @@ def serve(port, database):
         row_id = record(database, index)
         assert row_id == index + 1
     calls = []
+    agent_snapshots = set()
+
+    async def chart_agent_fixture(database, question):
+        if question.question == "Should I wait?":
+            replies = [("text", "Do you want the WAIT rule or an assessment of the current chart?")]
+        elif question.question.startswith(("Assess", "Run the decision", "Run a new decision")):
+            if question.chart:
+                agent_snapshots.add(str(question.chart.snapshot_id))
+            if "slowly" in question.question:
+                await asyncio.sleep(2)
+            tool_action = "compare" if "compare" in question.question else "tool"
+            replies = [(tool_action, "assess_current_chart"), ("text", "Assessment complete.")]
+        else:
+            replies = [("tool", "read_decision_rules"), ("text", "WAIT means stay flat in the paper account.")]
+        return await run_chart_agent(database, question, model=ScriptedModel(*replies))
 
     @app.post("/api/workstation-smoke/chart-bars")
     def chart_bars():
@@ -87,6 +106,22 @@ def serve(port, database):
                 rows.append(dict(time=time.isoformat(), trading_session="RTH",
                                  open=price, high=price + 1, low=price, close=price + 1, volume=500))
         return store_bars(database, LIVE_SYMBOL, rows, "Controlled fixture")
+
+    def chart_minutes(ticker, session, *, paper=False):
+        if ticker != "MSFT" or session != "RTH":
+            raise WebullError("empty")
+        return [dict(time="2026-11-09T15:00:00Z", trading_session=session,
+                     open=240, high=260, low=230, close=250, volume=500)]
+
+    lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def chart_fixture_lifespan(application):
+        async with lifespan(application):
+            application.state.live_enabled = True
+            yield
+
+    app.router.lifespan_context = chart_fixture_lifespan
 
     @app.post("/api/workstation-smoke/duplicate")
     def duplicate_buy_fill():
@@ -128,20 +163,39 @@ def serve(port, database):
             assert review["backend_rule_result"] == "passed"
             choices = {"verdict": VETO if candle == "14:38" else "accept"}
         assert [question["name"] for question in payload["questions"]] == list(choices)
-        calls.append({"candle": candle, "role": role, "snapshot_id": tag, "sha256": digest})
-        if candle == "14:33":
+        agent = tag in agent_snapshots
+        calls.append({"candle": candle, "role": role, "snapshot_id": tag, "sha256": digest, "agent": agent})
+        if candle == "14:33" or (agent and candle == "14:40"):
             assert role == "analyst"
             raise HTTPError(request.full_url, 503, "Controlled provider outage", {}, None)
-        if candle == "14:41" and role == "analyst" and sum(
+        if not agent and candle == "14:41" and role == "analyst" and sum(
                 call["snapshot_id"] == tag and call["role"] == "analyst" for call in calls) == 1:
             error = BytesIO(b'{"error":{"code":"rate_limit_exceeded"}}')
             raise HTTPError(request.full_url, 429, "Controlled rate limit", {"Retry-After": "2"}, error)
         return BytesIO(json.dumps({
             "id": f"smoke-{role}-{digest}",
-            "answers": [{"name": name, "type": "choice", "choice": value} for name, value in choices.items()],
+            "answers": [{"name": name, "type": "choice", "choice": value,
+                         **({"probabilities": [{"value": value, "probability": 0.64 if candle == "14:39" else 0.82}]}
+                            if agent and name == "action" else {})} for name, value in choices.items()],
         }).encode())
 
-    with patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-only"}), patch("backend.decisions.urlopen", transport):
+    with (patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-only"}),
+          patch("backend.main.run_chart_agent", chart_agent_fixture),
+          patch("backend.decisions.urlopen", transport),
+          patch("backend.stocks.read_listings", return_value={
+              "AAPL": "Apple Inc.", "MSFT": "Microsoft Corporation",
+              "GOOG": "Alphabet Inc. - Class C", "GOOGL": "Alphabet Inc. - Class A",
+              "FUND": "Google ecosystem ETF",
+          }),
+          patch("backend.stocks.logo", return_value=None),
+          patch("backend.stocks._market_request", return_value=[
+              dict(symbol="MSFT", price="250", pre_close="200", last_trade_time=1794236400000),
+          ]),
+          patch("backend.benchmarks.daily_price", return_value=dict(price=100, previous=99, observed_at="2026-11-09")),
+          patch("backend.benchmarks.crypto_prices", return_value={
+              "BTCUSD": dict(price=200, previous=205, observed_at="2026-11-09T15:00:00Z"),
+          }),
+          patch("backend.live_feed.stock_minutes", chart_minutes)):
         uvicorn.run(app, host="127.0.0.1", port=port)
 
 
@@ -216,7 +270,7 @@ def check(database, calls):
                 [("buy", 2, 125)] if expected_shares else []
             )
     roles = Counter((call["snapshot_id"], call["role"], call["sha256"]) for call in calls)
-    assert len(captures) == 9
+    assert len(captures) == 15
     for snapshot, png, raw in captures:
         decision = json.loads(raw)
         digest = sha256(png).hexdigest()
@@ -226,7 +280,8 @@ def check(database, calls):
         roles[analyst_call] -= 1
         if roles[analyst_call] == 0:
             del roles[analyst_call]
-        if decision["facts"]["candle_timestamp"][11:16] == "14:33":
+        candle = decision["facts"]["candle_timestamp"][11:16]
+        if candle == "14:33" or (candle == "14:40" and any(call["agent"] and call["snapshot_id"] == snapshot for call in calls)):
             assert decision["status"] == "provider_error" and decision["reviewer"]["call"] == "not_sent"
         elif decision["analyst"].get("provider_issue"):
             assert decision["analyst"]["provider_issue"]["kind"] == "rate_limit"

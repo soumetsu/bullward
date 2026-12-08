@@ -1,6 +1,6 @@
 # Bullward · Project 4 Invest
 
-Bullward is a local AAPL workstation built with FastAPI, Vue, SQLite and Lightweight Charts. It displays recorded market activity, indicators, paper accounts and historical strategy results. **Every order and fill is simulated.** No brokerage execution API is connected.
+Bullward is a local stock workstation built with FastAPI, Vue, SQLite and Lightweight Charts. It displays recorded market activity, indicators, paper accounts and historical strategy results. **Every order and fill is simulated.** No brokerage execution API is connected.
 
 - [Webull setup and permissions](docs/webull.md). Open **Live chart** and use **Trading session** to view regular, premarket, after-hours, overnight or combined candles. Saved Webull history remains visible when direct refresh fails. The December 6 connector import is local to this machine. Existing Yahoo recordings remain available in Replay and Backtest.
 - [Historical SMA results and assumptions](docs/backtesting.md)
@@ -39,6 +39,10 @@ Home shows the active profile’s simulated portfolios, the Eastern market clock
 ## Chart workflow and SmokeTest
 
 Crossover history and candle data start collapsed. Use **Show more crossovers** or **Show more candles** to render their entries; **Show fewer** removes them again. The prominent **Show SMA markers / Hide SMA markers** button in the chart Indicators menu controls chart arrows/text independently. Markers start off in the main workstation; SMA lines remain visible.
+
+Use **Hide candle inspector** to widen the chart. **Ask about chart** opens analysis on the right and uses the latest completed candle when the selected one is forming. **Chart chat** opens the current conversation. **New chat** starts a separate conversation in the side panel. Close either panel with its Close button or Escape while focused inside.
+
+In **Paper order**, select a portfolio, enter a ticker and choose **Use stock**. This also switches the chart. Stocks share portfolio cash and have separate positions. Webull snapshots are polled for the displayed production ticker and additional stocks with open positions or pending orders. A pending order needs an eligible trade. Live automation and AI assessments remain limited to AAPL.
 
 Open the dashboard to view AAPL at one minute by default. The timeframe selector also offers 5 minutes, 15 minutes, 1 hour, and Daily. Each switch receives a history snapshot and then updates for that interval on a new WebSocket. Hover the chart, use the candle-time selector, or select a table row to inspect OHLC and volume. The inspector shows whether the interval is forming and how many minutes have observations. The dashboard reports Webull feed status separately from its FastAPI socket and shows the UTC time and age of the newest source observation.
 
@@ -130,6 +134,14 @@ The OpenAI provider uses the backend's `OPENAI_API_KEY` environment variable. Th
 ## Ask about chart and review
 
 Select a completed candle and click **Ask about chart**. The app freezes the chart at that candle and displays the AI analyst and reviewer results, the crossover check and call timestamps. The manual action does not submit orders. Live AI calls require `OPENAI_API_KEY`. Run `python -m scripts.check_decisions` to test the backend with controlled replies.
+
+On Live chart or Replay, open **Chart chat** and ask “What does WAIT mean?” or “Assess the current chart.” Live assessments use the existing AAPL paper portfolio workflow. For “Should I wait?”, choose **Explain the rule** or **Assess current chart**. Expand a tool result to see what the backend returned. Chat and Chart analysis share the same decision, including the provider’s probability when supplied. If the chart changes during analysis, the reply stays in chat with its original ticker and time.
+
+After assessing a chart, move to a later candle and ask “Run a new decision for this chart and compare it with the earlier assessment.” The comparison uses the last completed assessment in this conversation with the same ticker, Live or Replay mode, and market data source. It reports both cutoffs and any returned probabilities. **New chat** starts with a fresh conversation ID and an empty transcript.
+
+The browser keeps the conversation ID and the latest 30 messages in the tab's session storage. Refreshing the tab restores the transcript. The next message sends the ID and up to 12 recent context turns. SQLite links that conversation ID to saved Decisions API results, so the assessment tool can retrieve a matching previous result after a backend restart against the same database. Closing the tab normally ends access to the transcript. Starting a new chat leaves the saved decision records in SQLite and gives the new conversation its own history.
+
+`POST /api/chart-agent` accepts `question` and an optional `chart` with `snapshot_id` and the tagged PNG `image_url`. It returns `answer`, the original `tools` results, and an `error` if the agent run fails. `python -m scripts.check_chart_agent` checks the SDK connections, and `python -m scripts.smoke_test --workstation` exercises the chat in Edge or Chromium with controlled replies.
 
 See the [workstation feature inventory](docs/feature-inventory.md) for current features and retired demos.
 

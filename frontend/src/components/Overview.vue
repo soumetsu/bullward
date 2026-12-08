@@ -4,7 +4,7 @@ import { postJson, requestJson } from '../api'
 import { dayChange, money } from '../portfolioFormatting'
 
 const props = defineProps({
-  technical: Boolean, market: Object, profile: Object, portfolios: Array,
+  technical: Boolean, market: Object, profile: Object, portfolios: Array, holdings: Array,
   sessions: Object, labels: Object, resume: Boolean,
 })
 defineEmits(['select'])
@@ -38,8 +38,10 @@ const eastern = new Intl.DateTimeFormat('en-US', {
 const time = value => value ? eastern.format(new Date(value)) : 'Unavailable'
 const signed = n => n == null ? 'Unavailable' : (Number(n) > 0 ? '+' : '') + money(n)
 const tone = n => n > 0 ? 'gain' : n < 0 ? 'loss' : ''
-const quoteChange = computed(() => props.market?.previous && props.market.price != null
-  ? props.market.price - props.market.previous : null)
+const benchmarks = ref(null)
+const points = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+const change = item => 100 * (item.price / item.previous - 1)
+const observed = item => item.series ? item.observed_at : time(item.observed_at)
 const sessionName = computed(() => {
   const key = props.market?.session
   if (key === 'RTH') return 'Regular market open'
@@ -57,6 +59,11 @@ async function check() {
   if (pending) return
   pending = new AbortController()
   try {
+    if (!props.technical) {
+      benchmarks.value = await requestJson('/api/benchmarks', { signal: pending.signal })
+      failed.value = false
+      return
+    }
     status.value = await requestJson('/api/status', { signal: pending.signal })
     failed.value = false
   } catch {
@@ -80,7 +87,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
       <div class="clock"><strong><i :class="{ open: market?.session === 'RTH' }"></i>{{ sessionName }}</strong>
         <small>{{ time(now) }} · US exchange schedule</small></div>
     </div>
-    <p v-if="failed" role="alert">Service status unavailable. <button @click="check">Retry</button></p>
+    <p v-if="failed" role="alert">Unable to refresh this dashboard. <button @click="check">Retry</button></p>
     <template v-if="technical">
       <p v-if="!status && !failed">Reading service status…</p>
       <template v-if="status">
@@ -126,21 +133,34 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
       </template>
     </template>
     <template v-else>
-      <section class="panel quote">
-        <div><p class="eyebrow">WEBULL · {{ sessions[market?.price_session] || 'STOCK' }}</p>
-          <h2>AAPL <span>Apple Inc.</span></h2>
-          <div class="price">{{ money(market?.price) }}</div>
-          <strong v-if="quoteChange != null" :class="tone(quoteChange)">
-            {{ signed(quoteChange) }} ({{ dayChange(100 * quoteChange / market.previous) }})
-          </strong>
-          <small v-if="market?.previous">Compared with {{ money(market.previous) }} at {{ time(market.previous_at) }}</small>
-          <small v-else>Previous regular-session price unavailable</small>
-          <p v-if="market?.observed_at">Last known {{ market.kind }} · {{ time(market.observed_at) }}</p>
-          <p v-else>No Webull price available yet.</p>
-          <a href="/?source=technical">{{ status?.snapshot === 'live' ? 'Snapshot polling active' : 'Live snapshots unconfirmed' }} · Service details</a>
+      <section aria-labelledby="markets-heading" class="panel markets">
+        <div class="line"><h2 id="markets-heading">Markets</h2><a href="/?source=technical">Service details</a></div>
+        <p v-if="!benchmarks && !failed" role="status">Loading market prices…</p>
+        <div class="market-grid">
+          <article v-for="item in benchmarks" :key="item.name">
+            <h3>{{ item.name }}</h3>
+            <div class="reading">
+              <strong>{{ item.price == null ? 'Unavailable' : item.unit === 'points' ? points.format(item.price) : money(item.price) }}</strong>
+              <span v-if="item.price != null && item.previous" :class="tone(change(item))">{{ dayChange(change(item)) }}</span>
+            </div>
+            <small>{{ item.unit }}<template v-if="item.observed_at"> · {{ observed(item) }}</template></small>
+            <small><a v-if="item.series" :href="'https://fred.stlouisfed.org/series/' + item.series">{{ item.source }}</a>
+              <template v-else>{{ item.source }} · last trade</template></small>
+          </article>
         </div>
-        <div class="actions"><a class="primary" href="/?source=live">Open live chart →</a>
-          <a href="/?source=live&feed=paper">Open PaperTrade chart</a>
+        <small>Changes compare each reading with its previous close or daily observation. Daily releases can lag.</small>
+      </section>
+      <section class="panel holdings" aria-labelledby="holdings-heading">
+        <div class="line"><h2 id="holdings-heading">Holdings across all paper portfolios</h2>
+          <a href="/?source=live">Open live chart →</a></div>
+        <p v-if="!holdings">Loading holdings…</p>
+        <p v-else-if="!holdings.length">No open positions.</p>
+        <div v-for="item in holdings" :key="item.symbol" class="line holding">
+          <a :href="'/?source=live&symbol=' + encodeURIComponent(item.symbol)">{{ item.symbol }}</a>
+          <span>{{ item.shares }} {{ item.shares === 1 ? 'share' : 'shares' }}</span>
+          <strong>{{ money(item.price) }}</strong><small>Webull · {{ time(item.observed_at) }}</small>
+        </div>
+        <div class="actions"><a href="/?source=live&feed=paper">Open PaperTrade chart</a>
           <a href="/?source=replay">{{ resume ? 'Return to replay' : 'Open replay' }}</a></div>
       </section>
       <div class="line"><h2>Paper portfolios</h2><a class="primary-link" href="/?source=paper">Manage paper portfolios</a></div>
@@ -154,8 +174,8 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
             <strong :class="tone(book.day_change)">{{ signed(book.day_change) }}
               <template v-if="book.day_change_percent != null"> ({{ dayChange(book.day_change_percent) }})</template>
             </strong>
-            <small v-if="book.shares && !market?.price">Estimated at cost · Market price unavailable</small>
-            <div class="line"><span>{{ money(book.cash) }} cash</span><span>{{ book.shares }} AAPL shares</span></div>
+            <small v-if="book.estimated">Estimated at cost · Market price unavailable</small>
+            <div class="line"><span>{{ money(book.cash) }} cash</span><span>{{ book.positions.map(p => p.shares + ' ' + p.symbol + ' shares').join(', ') || 'No open positions' }}</span></div>
           </a>
         </div>
       </template>
@@ -165,7 +185,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
 
 <style scoped>
 .overview { max-width: 1040px; margin: auto; }
-.heading, .line, .quote, dl div { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; }
+.heading, .line, dl div { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; }
 .heading { margin-bottom:22px; }
 .clock { text-align:right; }
 i { display:inline-block; width:9px; height:9px; background:#829188; border-radius:50%; margin-right:8px; }
@@ -173,13 +193,21 @@ i.open { background:#108354; }
 .panel { padding:24px; margin-bottom:22px; }
 h2 { font-size:19px; overflow-wrap:anywhere; }
 h2 span { color:#62756b; font-weight:400; margin-left:8px; }
-.quote { border-top:4px solid #285940; }
+.markets { border-top:4px solid #285940; }
+.market-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:20px; margin:20px 0; }
+.market-grid article, .holding { border-top:1px solid #dbe5dd; padding-top:14px; }
+.market-grid h3 { margin:0; font-size:16px; }
+.reading { display:flex; align-items:baseline; flex-wrap:wrap; gap:8px; margin-top:8px; }
+.reading strong { font-size:25px; font-weight:500; }
+.holding { margin-top:14px; }
+@media(max-width:820px) { .market-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+@media(max-width:480px) { .market-grid { grid-template-columns:1fr; } }
 .price { font-size:clamp(26px,4vw,36px); letter-spacing:-1px; margin:12px 0 4px; }
 small, p, a, dt, dd { font-size:14px; line-height:1.5; }
 small { display:block; margin-top:5px; color:#54695e; }
 p { color:#52665b; }
 p.eyebrow { font-size:11px; text-transform:uppercase; }
-.actions { display:grid; gap:15px; text-align:center; }
+.actions { display:flex; flex-wrap:wrap; gap:15px; margin-top:18px; }
 .primary { padding:12px 20px; background:#245640; color:white; text-decoration:none; border-radius:8px; font-weight:600; }
 .books { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr)); gap:16px; }
 .book { text-decoration:none; color:inherit; margin:0; }

@@ -19,9 +19,9 @@ const addedCash = ref('')
 const fundingNotice = ref('')
 let fundingRequest
 const saving = ref(false)
-const orderBusy = ref(false)
+
 const error = ref('')
-const locked = computed(() => saving.value || orderBusy.value)
+const locked = computed(() => saving.value)
 const choices = computed(() => symbol.value in symbols || !symbol.value ? symbols : { ...symbols, [symbol.value]: 'Current symbol' })
 
 function resetForm(create = false) {
@@ -126,10 +126,10 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
       </section>
       <section v-if="!editingNew" aria-labelledby="portfolio-positions">
         <h3 id="portfolio-positions">Positions</h3>
-        <p v-if="!portfolio.shares" class="muted">No open positions.</p>
+        <p v-if="!portfolio.positions.length" class="muted">No open positions.</p>
         <table v-else aria-labelledby="portfolio-positions" aria-label="Positions">
           <thead><tr><th scope="col">Symbol</th><th scope="col">Shares</th></tr></thead>
-          <tbody><tr><th scope="row">{{ portfolio.ticker }}</th><td>{{ portfolio.shares }}</td></tr></tbody>
+          <tbody><tr v-for="item in portfolio.positions" :key="item.symbol"><th scope="row">{{ item.symbol }}</th><td>{{ item.shares }}</td></tr></tbody>
         </table>
       </section>
       <form class="account-form" @submit.prevent="save">
@@ -150,7 +150,6 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
       <p v-if="error" role="alert">{{ error }}</p>
     </section>
     <PaperAccount v-if="!editingNew" :key="portfolio.id" :book="portfolio.id" :symbol="portfolio.ticker" :live="true"
-                  :show-replay-history="portfolio.id === 'live'" :locked="saving"
-                  @busy="orderBusy = $event" @ordered="emit('ordered')" />
+                  :show-replay-history="portfolio.id === 'live'" history-only />
   </div>
 </template>

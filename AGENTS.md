@@ -42,3 +42,5 @@ Do not add dependencies that are not needed for the current task.
 ## Handoffs
 
 Before ending a setup or implementation session, follow `handoffs/create-handoff.md` and update `handoffs/current.md`. When resuming, verify the recorded state against the files and rerun the listed checks before relying on it.
+
+Use `handoffs/current.md` for changing facts such as branch roles, service entitlements, and publication status. Keep this file focused on standing project instructions.

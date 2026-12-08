@@ -1,3 +1,26 @@
+import { postJson } from './api.js'
+
+export async function freezeChart(selection, take, signal) {
+  const snapshot = await postJson('/api/decision-snapshots', selection, signal)
+  const image_url = await take(snapshot)
+  return { snapshot, attachment: { snapshot_id: snapshot.id, image_url } }
+}
+
+export async function askChartAgent(question, selection, take, signal, conversation) {
+  let frozen = null
+  let captureError = ''
+  if (selection) {
+    try {
+      frozen = await freezeChart(selection, take, signal)
+    } catch (error) {
+      if (signal?.aborted) throw error
+      captureError = error.message
+    }
+  }
+  const result = await postJson('/api/chart-agent', { ...conversation, question, chart: frozen?.attachment ?? null }, signal)
+  return { ...result, frozen, captureError }
+}
+
 function crc32(bytes) {
   let crc = 0xffffffff
   for (const byte of bytes) {

@@ -129,6 +129,25 @@ def _historical_account(connection, symbol, book, cutoff, through_id, at_id):
                ORDER BY f.executed_at DESC, f.order_id DESC LIMIT 1""",
             (book, symbol, cutoff, live, through_id, cutoff, at_id),
         ).fetchone()
+        if live and account:
+            # Cash is shared across tickers. Shares above belong only to the requested ticker.
+            latest = connection.execute("""
+                SELECT p.cash, f.executed_at FROM paper_fills f JOIN paper_orders o ON o.id=f.order_id
+                JOIN paper_pnl p ON p.account_id=o.account_id AND p.event='Fill' AND p.event_key=CAST(o.id AS TEXT)
+                WHERE o.account_id=? AND f.executed_at<=? ORDER BY f.executed_at DESC, o.id DESC LIMIT 1
+            """, (book, cutoff)).fetchone()
+            cash = latest[0] if latest else STARTING_CASH
+            if connection.execute("SELECT 1 FROM sqlite_master WHERE name='portfolio_contributions'").fetchone():
+                if not latest:
+                    initial = connection.execute("SELECT starting_cash FROM paper_portfolios WHERE id=?", (book,)).fetchone()
+                    if initial:
+                        cash = initial[0]
+                for amount, in connection.execute(
+                    "SELECT amount FROM portfolio_contributions WHERE portfolio_id=? AND added_at>? AND added_at<=?",
+                    (book, latest[1] if latest else "", cutoff),
+                ):
+                    cash = str(Decimal(cash) + Decimal(amount))
+            return {"book": book, "cash": cash, "shares": fill[1] if fill else 0}
         if fill:
             return {"book": book, "cash": fill[0], "shares": fill[1]} if fill[0] is not None else None
         if not account and book != LIVE_BOOK:
@@ -394,6 +413,15 @@ def _call_role(role, ask, snapshot, image, context=None):
                 refused.append(name)
             elif answer.get("type") == "choice" and choice in [item["value"] for item in question["choices"]]:
                 role["answers"][name] = choice
+                probabilities = answer.get("probabilities")
+                if isinstance(probabilities, list):
+                    for entry in probabilities:
+                        if not isinstance(entry, dict) or entry.get("value") != choice:
+                            continue
+                        probability = entry.get("probability")
+                        if type(probability) in (int, float) and 0 <= probability <= 1:
+                            role.setdefault("probabilities", {})[name] = probability
+                            break
             else:
                 errors.append(name)
         if refused:
@@ -447,6 +475,7 @@ def _review_result(result, snapshot, image_url, ask):
         return
     action = analyst["answers"]["action" if image_url else QUESTION_NAME]
     result["proposal"] = action
+    result["probability"] = analyst.get("probabilities", {}).get("action" if image_url else QUESTION_NAME)
     quantity, reason = _validate(action, facts)
     if action == "buy":
         cost = facts["order_size"] * Decimal(str(facts["close"]))

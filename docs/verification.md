@@ -1,5 +1,106 @@
 # Verification log
 
+## Prompt 43 · Chart controls and paper orders · 2026-12-08
+
+### Inspector, analysis and chat
+
+From the project root, run `C:\Python314\python.exe -B -m scripts.smoke_test --workstation`. Both Edge runs passed with disposable services, controlled responses and SQLite. The expanded run checked collapse and restore, visible analysis with retry, focused New chat, prior conversation isolation, and switching the order ticker from MSFT to AAPL and back. Existing portfolio and automation checks passed. No live OpenAI call or user portfolio order was made.
+
+### Portfolio accounting
+
+`C:\Python314\python.exe -B -m scripts.check_portfolios` initially failed the existing flat portfolio daily return expectation. Restored zero when fully flat. The rerun passed, including a pending MSFT fill alongside AAPL, shared cash, aggregate value, account isolation and closing MSFT independently. Live non-AAPL Webull fills remain unverified.
+
+### Build and running services
+
+`npm.cmd --prefix frontend run build` passed with 55 modules. After confirming zero active automation runs, restarted Uvicorn on 8001. The first proxied health request returned HTTP 502 during startup. Retrying through Vite on 5175 returned ok, workspace exposed positions and the live paper account query for MSFT returned MSFT. Initial local editing commands had quoting and encoding errors, corrected before the build.
+
+## Prompt 42 · Chart chat history and follow-up comparisons · 2026-12-08
+
+`$env:INVEST_CHAT_SCREENSHOTS = 'docs/screenshots/chart-chat-history'` followed by `C:\Python314\python.exe -B -m scripts.smoke_test --workstation` exercised the production Vue UI, FastAPI, SDK tool loop, and SQLite in disposable Edge and services. The model routing and Decisions replies were controlled.
+
+| Browser step | Observed result |
+| --- | --- |
+| What does WAIT mean in this app? | `read_decision_rules` returned the flat-account rule. The Decisions call count stayed the same. [Screenshot](screenshots/chart-chat-history/01-wait-rule.png) |
+| Run the decision on the chart I'm looking at. What do you recommend? | `assess_current_chart` returned SMOKE `hold` with 64.0% at the November 9, 2026 14:40 UTC cutoff. Chat and Chart analysis showed the same choice, probability, cutoff, and saved decision. [Screenshot](screenshots/chart-chat-history/02-first-assessment.png) |
+| Refresh the tab, move to a later candle, and run a new decision and comparison | The transcript and conversation ID survived refresh. `assess_current_chart` returned a new SMOKE `wait` with 82.0% at the 14:42 UTC cutoff. The comparison identified the actual earlier decision and both cutoffs, and showed the choice change and 18.0 percentage point difference. Chart analysis showed the new decision. There were no mismatches between the response, saved tool results, and chart display. [Screenshot](screenshots/chart-chat-history/03-comparison.png) |
+| New chat and repeat comparison | The transcript cleared, the conversation ID changed, and the fresh `wait` assessment said there was no earlier assessment for the current scope. [Screenshot](screenshots/chart-chat-history/04-new-chat.png) |
+
+`C:\Python314\python.exe -B -m scripts.check_chart_agent` passed. The scripted model received the prior result ID, and changing ticker, mode, source, or conversation excluded that result. Failed assessments did not replace the saved comparison baseline. Paper ledger rows were unchanged by chat. The Vite build passed with 55 modules. Screenshots were recaptured to improve framing. No dependencies changed. Browser refresh was exercised, and backend restart persistence relies on reopening the same SQLite database. A live OpenAI comparison was outside this controlled run.
+
+## Prompt 41 · Chart agent chat panel · 2026-12-08
+
+- `C:\Python314\python.exe -B -m scripts.smoke_test --workstation` passed in disposable Edge, FastAPI, Vite, and SQLite with scripted SDK replies and controlled Decisions responses. A WAIT question used only the rule tool. “Should I wait?” offered two choices without calling either tool. Choosing assessment showed `wait` and the returned probability of `82.0%`. Chat, the expanded tool JSON, and Chart analysis agreed on ticker, UTC cutoff, choice, probability, and the decision and snapshot IDs. The visible preview's SHA-256 matched the saved capture. A controlled HTTP 503 stayed visible in the tool result and chart analysis. An assessment returned after a candle change stayed in chat with its original chart context. No chat message added an order or fill. The full workstation run exited 0 and closed its disposable services.
+- AutoLoop took two correction cycles. The first run timed out on a combined choice and probability text assertion. The second matched the decision and image but exposed different whitespace in the two summaries. Used shared display formatting and compared the rendered values independently of whitespace. The third run passed.
+- `npm.cmd --prefix frontend run build` passed with 55 modules. The scoped `git diff --check` passed. Existing dependencies were reused. Live OpenAI replies were outside the controlled browser check. Reload a running backend to use the updated agent instructions and probability handling.
+
+## Prompt 40 · Chart agent tool registration · 2026-12-08
+
+- `C:\Python314\python.exe -B -m scripts.check_chart_agent` passed with a scripted SDK model, the real runner and FastAPI route, controlled Decisions replies, and disposable SQLite. Verified the two strict empty tool schemas, descriptions, rules and clarification paths without a Decisions request, invalid request and origin handling, absent and mismatched captures, the same tagged image for analyst and reviewer, repeat-call suppression, actual saved result and provider failure, and unchanged paper account, order, and fill rows. The sandbox hung in Windows asyncio socket-pair creation. Two host attempts caught fixture defects in ASGI state setup and parsing SDK messages. The corrected host run passed.
+- A Node `--input-type=module` check with controlled fetch and capture verified that the browser helper submits the snapshot ID returned by the backend with its tagged PNG, and sends no chart for a rule request. `npm.cmd --prefix frontend run build` passed with 52 modules.
+- `C:\Python314\python.exe -B -m scripts.smoke_test --workstation` first timed out at sandboxed localhost health. The host rerun passed in Edge, including the existing Ask about chart capture, rate-limit display, retry of the same image, and saved results. SQLite matched three simulated fills, $1,025 ending cash, and $25 realized. The browser check exercised the existing analysis UI. The new agent endpoint was exercised by the SDK check.
+- No dependency changes. Live OpenAI tool selection, clarification, and an analyst/reviewer response through the agent remain pending. Restart a running backend to serve the new route. The smoke runner stopped its disposable services.
+
+## Prompt 39 · Agents SDK dependency preflight · 2026-12-08
+
+- The documented backend launch uses `python -m uvicorn backend.main:app --host 127.0.0.1 --port 8001`. `Get-Command python` and `sys.executable` resolved to `C:\Python314\python.exe`. Python reported 3.14.8 x64 on Windows build 26300, with `sys.prefix` equal to `sys.base_prefix` and global packages under `C:\Python314\Lib\site-packages`. Node reported 24.21.0 and npm 11.19.0. No backend listener was observed in the process checks. CIM process inspection was denied in the sandbox.
+- `C:\Python314\python.exe -m pip --version` returned 26.2.1. `-m pip show openai openai-agents fastapi uvicorn pydantic` reported both OpenAI packages absent. `-m pip list --format=freeze` showed `websockets==17.4`. Baseline `-m pip check` reported `No broken requirements found.`
+- The sandboxed pip dry run found no matching distribution. A host run of `C:\Python314\python.exe -m pip --disable-pip-version-check install --dry-run --no-cache-dir --only-binary=:all: --index-url https://pypi.org/simple --retries 0 --timeout 12 -r backend/requirements.txt openai-agents==0.24.0 openai==3.52.0` resolved both pins and the existing manifest, including Windows Python 3.14 wheels. The plan replaces `websockets` 17.4 with 16.1.1 to satisfy the SDK's `>=15,<17` constraint. Installed yfinance accepts `websockets>=13`. Pip planned no other installed version changes.
+- The student selected `openai-agents==0.26.0` and approved proceeding with `openai==3.52.0`. A repeated baseline `pip check` passed. The host run captured installed versions with `C:\Python314\python.exe -m pip list --format=freeze` in a temporary constraints file. It ran the following command first with `--dry-run`, then installed after the resolver reported only new packages. The temporary constraints file was removed after the run.
+
+  ```powershell
+  & C:\Python314\python.exe -m pip --disable-pip-version-check install --no-user --no-cache-dir --only-binary=:all: --index-url https://pypi.org/simple -r backend/requirements.txt -c $constraintPath openai-agents==0.26.0 openai==3.52.0
+  ```
+
+- Installation exited 0 and added the two requested distributions and 18 required dependencies. Added both pins to `backend/requirements.txt`. The backend interpreter passed the following verification:
+
+  ```powershell
+  & C:\Python314\python.exe -c 'from openai import AsyncOpenAI; from agents import Agent, Runner, function_tool; from importlib.metadata import version; import sys; print(sys.executable); print("Imports OK:", AsyncOpenAI.__name__, Agent.__name__, Runner.__name__, function_tool.__name__); print(*(f"{name}=={version(name)}" for name in ("openai", "openai-agents", "websockets")), sep="\n"); assert version("openai") == "3.52.0" and version("openai-agents") == "0.26.0"'
+  & C:\Python314\python.exe -m pip check
+  ```
+
+  All four imports passed. The printed versions were `openai==3.52.0`, `openai-agents==0.26.0`, and `websockets==17.4`. The post-install `pip check` matched the baseline with `No broken requirements found.` No restart is needed for dependency setup. Ask about chart already exists. The student reports funding OpenAI, and a live chart response after funding remains unverified by these package checks.
+
+## Prompt 38 · Session indicators and Ask about chart
+
+- `python -m scripts.smoke_test --workstation` passed in disposable Edge. It verified session selection, the overnight symbol, visible status, hidden live table, Replay controls and SQLite outcomes. The manual chart flow retried a controlled 429 with the same PNG and completed both controlled roles.
+- `python -m scripts.check_decisions` passed cutoff isolation, ledger preservation, malformed answers, timeout, invalid captures, mismatched signals, unaffordable proposals and reviewer rejection. The Webull checks, frontend build and whitespace check passed.
+- The real provider test called `request_decision` on a disposable copy of the latest saved AAPL snapshot and PNG. OpenAI reported quota, credit or spending limits. The analyst returned no proposal and the reviewer did not run. Successful live generation remains pending.
+- After confirming automation was idle and reloading FastAPI, the proxy health check passed. The VST daily socket reported premarket and the prior regular minute independently of the displayed daily interval.
+
+## Prompt 37 · Chart controls
+
+`python -m scripts.smoke_test --workstation` passed in disposable Edge. The browser used Enter to submit ticker queries, checked the missing submit button, switched sessions and verified the corresponding candles. It measured the dropdown beside the input and the arrow beside the inspector symbol, with each pair centered within two pixels. The arrow retained its accessible name. Replay and SQLite checks passed.
+
+`npm.cmd --prefix frontend run build` passed with 52 modules. `git diff --check` passed with line-ending notices. The running Vite proxy returned healthy backend status.
+
+## Prompt 36 · Stock search and inspector
+
+- Run `python -m scripts.smoke_test --workstation`. Both disposable Edge runs passed with controlled listings and quotes. The final run checked that typing Google preserved the input, both Alphabet classes ranked above a similarly named fund, and the first suggestion was clickable over the chart. Choosing Microsoft showed its name and a $50 increase of 25%. The long-chart test verified live inspector paging was absent and the expanded table could still change pages. Replay and ledger regressions passed.
+- `npm.cmd --prefix frontend run build`, `node --test frontend/src/chartData.test.js` and `python -m scripts.check_webull` passed with installed dependencies. An edit helper initially failed to match Unicode text and succeeded with explicit UTF-8.
+- SEC directory access returned 403. Nasdaq Trader supplied the listing directory. The first running API search ranked a Google-themed fund first and its logo was unavailable. After correcting alias priority and reloading the idle backend, Google returned GOOG and GOOGL first. The running API returned company names, Webull prices and previous closes, and PNG logos for both Alphabet classes, Apple and Anthropic. The in-app browser session expired during visual inspection. Placement and hit testing were verified in disposable Edge.
+
+## Prompt 35 · Live chart orders and dashboard
+
+- Run `python -m scripts.smoke_test --workstation`. Disposable Edge and SQLite passed. The browser checked the portfolio page had no order form, submitted a two-share simulated buy from Live chart, saw the pending status and fill, found the holding on Dashboard and checked the portfolio position. It also checked empty holdings and market source labels using controlled prices. Replay and ticker switching passed.
+- `npm.cmd --prefix frontend run build`, `python -m scripts.check_dashboard`, `python -m scripts.check_portfolios` and whitespace checks passed. Existing dependencies were reused. An initial PowerShell inspection failed on brace expansion and succeeded with explicit paths.
+- After checking zero active automation runs and reloading FastAPI, the Vite-proxied health route returned ok. The actual benchmarks route returned six prices. Webull supplied Bitcoin and Ether. FRED supplied S&P 500 and Dow readings dated December 7, Nasdaq Composite dated December 4 and WTI spot dated December 1. The running workspace returned zero open holdings. The browser's simulated order used a disposable database.
+
+## Frontend and backend restart · December 7, 2026
+
+Restarted the identified Uvicorn and Vite processes on ports 8001 and 5175. The dashboard, direct health, proxied health and proxied MSFT history routes returned HTTP 200. The MSFT cache was empty before subscribing. A Node WebSocket client subscribed through Vite and received 1,200 real MSFT regular-session candles. The check used the running app and Webull.
+
+## Prompt 34 · More tickers
+
+- Run `python -m scripts.smoke_test --workstation`. The sandboxed run could not reach its loopback health endpoint. The approved host rerun opened disposable Edge and passed. It entered lowercase MSFT, requested controlled Webull candles for that ticker, rendered and reloaded the $250 candle, rejected a multi-symbol entry, cleared the chart for a symbol with no candles, and restored AAPL. The history API returned the isolated MSFT candle from SQLite and rejected an invalid query. Existing chart, replay and ledger checks passed.
+- `npm.cmd --prefix frontend run build`, `node --test frontend/src/chartData.test.js`, `python -m scripts.check_webull`, and `python -m pip check` passed using Windows 10.0.26300, Python 3.14.8, Node 24.21.0, npm 11.19.0 and installed packages. No dependency files changed.
+- A direct read-only `stock_minutes("MSFT", "RTH", count=5)` request returned five real Webull candles. The browser suite used controlled provider data.
+
+## Prompt 33 · Part 4.3 app assessment
+
+`python -m scripts.check_automation` passed with controlled replies. It verified a single simulated fill at $7, $993 cash, one share, veto and restart behavior, late replies, stopping queued orders, missing captures, expiry and constructed-data isolation. `python -m scripts.check_voice` passed the read-only summary, filled and vetoed outcomes, SDP contract and missing-key handling. The assessment used existing browser and clean-source evidence for the remaining checks. No live generation, physical audio or fresh clean-checkout test was run.
+
+Local HEAD was `66df0dd`, four commits ahead of the local tracking ref `11f7e01`. The remote probe failed to resolve GitHub and the Canvas overview was inaccessible. The assessment used the rubric pasted in chat.
+
 ## Prompt 32 · Paper portfolio funding
 
 The Vite build, dashboard and portfolio checks passed. Run `python -m scripts.smoke_test --workstation` for the browser and SQLite check. The browser created a $1,200 portfolio, simulated a $50 gain, added $100 and verified $1,300 total contributed, $1,350 value and $50 gain. The daily percentage stayed at 4.17%. SQLite confirmed the starting funds and contribution.

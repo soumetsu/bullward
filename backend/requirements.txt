@@ -1,3 +1,5 @@
 fastapi==0.162.4
 uvicorn==0.54.0
 yfinance==1.8.0
+openai-agents==0.26.0
+openai==3.52.0

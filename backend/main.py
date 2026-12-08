@@ -2,6 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager, closing, suppress
 import sqlite3
 from datetime import UTC, datetime
+import re
 import logging
 import os
 from pathlib import Path
@@ -14,6 +15,9 @@ from pydantic import BaseModel, Field
 
 from .candles import load_observed_minutes
 from .backtest import BacktestRequest, run_backtest
+from .benchmarks import benchmarks
+from . import stocks
+from .chart_agent import ChartAgentRequest, run_chart_agent
 from .chat import ChatError, Question, ask as ask_chat
 from .decisions import (
     DecisionRequest, SnapshotRequest, create_snapshot, get_capture, get_decision, get_snapshot, request_decision,
@@ -24,11 +28,11 @@ from .indicators import (
 )
 from .live_feed import LiveFeed, SYMBOL
 from .market_bars import Session, merge_minutes
-from .overview import coverage
+from .overview import coverage, market_session
 from .webull import check_paper
 from .paper import fill_paused_order
 from .observations import DEFAULT_DB_PATH, initialize_database
-from .paper import LIVE_BOOK, advance_replay_account, execute_action, paper_state, process_live_account, replay_account_cursor
+from .paper import initialize_paper, watched_symbols, LIVE_BOOK, advance_replay_account, execute_action, paper_state, process_live_account, replay_account_cursor
 from .paper_automation import (
     AutomationAnalysis, AutomationStart, analyze_candle, automation_state, claim_candle,
     start_automation, stop_automation, stop_previous_runs,
@@ -42,7 +46,7 @@ from .workspace import (
 )
 
 Interval = Literal["1m", "5m", "15m", "1h", "1d"]
-Symbol = Literal["AAPL"]
+Symbol = Annotated[str, Query(pattern=r"^[A-Za-z][A-Za-z0-9.\-]{0,15}$")]
 
 
 class PaperOrderRequest(BaseModel):
@@ -53,6 +57,31 @@ class PaperOrderRequest(BaseModel):
     book: UUID | Literal["live"] = LIVE_BOOK
     symbol: Annotated[str, Field(min_length=1, max_length=64, pattern=r"^\S+$")] = SYMBOL
     cursor: Annotated[int | None, Field(ge=1, le=2**63 - 1)] = None
+
+
+async def poll_order_quotes(application):
+    state = application.state
+    workers = {}
+    state.quote_feeds = {}
+    try:
+        while True:
+            wanted = await asyncio.to_thread(watched_symbols, state.feed.db_path)
+            wanted.update(symbol for symbol, paper in state.chart_feeds if not paper)
+            wanted.discard(SYMBOL)
+            for symbol in workers.keys() - wanted:
+                state.quote_feeds.pop(symbol, None)
+                task = workers.pop(symbol)
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            for symbol in wanted - workers.keys():
+                feed = chart_feed(application, symbol, False)
+                state.quote_feeds[symbol] = feed
+                workers[symbol] = asyncio.create_task(feed.run())
+            await asyncio.sleep(3)
+    finally:
+        for task in workers.values():
+            task.cancel()
+        await asyncio.gather(*workers.values(), return_exceptions=True)
 
 
 async def watch_paper_account(database):
@@ -72,12 +101,16 @@ async def lifespan(app):
     await asyncio.to_thread(initialize_database, app.state.paper_feed.db_path)
     tasks = []
     enabled = os.environ.get("INVEST_LIVE_FEED", "1") != "0"
+    app.state.live_enabled = enabled
+    app.state.chart_feeds = {}
     if enabled or not database.exists():
         await asyncio.to_thread(initialize_database, database)
+    await asyncio.to_thread(initialize_paper, database)
     await asyncio.to_thread(stop_previous_runs, database)
     if enabled:
         tasks = [
             asyncio.create_task(app.state.feed.run()),
+            asyncio.create_task(poll_order_quotes(app)),
             asyncio.create_task(app.state.feed.run_bars()),
             asyncio.create_task(app.state.paper_feed.run_bars(paper=True)),
             asyncio.create_task(watch_paper_account(database)),
@@ -101,17 +134,46 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-def market_history(db_path, symbol, interval, session="RTH"):
+@app.get("/api/benchmarks")
+def dashboard_benchmarks():
+    return benchmarks()
+
+
+@app.get("/api/stocks/search")
+def search_stocks(q: Annotated[str, Query(min_length=1, max_length=100)]):
+    return stocks.search(q)
+
+
+@app.get("/api/stocks/details")
+def stock_details(symbol: Symbol, paper: bool = False):
+    return stocks.details(symbol.upper(), paper)
+
+
+@app.get("/api/stocks/logo")
+def stock_logo(symbol: Symbol):
+    image = stocks.logo(symbol.upper())
+    if image is None:
+        raise HTTPException(404, "Logo unavailable")
+    return Response(image, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
+
+
+def chart_minutes(db_path, symbol, session):
     as_of = datetime.now(UTC)
     with closing(sqlite3.connect(db_path)) as db:
         minutes, source_time = load_observed_minutes(db_path, symbol, as_of=as_of, connection=db)
         minutes = merge_minutes(db, symbol, minutes, session, as_of, as_of)
+    return minutes, source_time, as_of
+
+
+def market_history(db_path, symbol, interval, session="RTH"):
+    minutes, source_time, as_of = chart_minutes(db_path, symbol, session)
     return aggregate_candles(minutes, interval, as_of), source_time
 
 
 @app.get("/api/history")
 def chart_history(symbol: Symbol = SYMBOL, interval: Interval = "1m", session: Session = "RTH", paper: bool = False):
-    feed = app.state.paper_feed if paper else app.state.feed
+    symbol = symbol.upper()
+    feed = chart_feed(app, symbol, paper)
     rows, source_time = market_history(feed.db_path, symbol, interval, session)
     return {
         "symbol": symbol, "interval": interval, "source": "Webull PaperTrade" if paper else app.state.source_label,
@@ -121,12 +183,25 @@ def chart_history(symbol: Symbol = SYMBOL, interval: Interval = "1m", session: S
 
 
 @app.post("/api/history/refresh", status_code=202)
-async def refresh_history(request: Request, paper: bool = False):
+async def refresh_history(request: Request, paper: bool = False, symbol: Symbol = SYMBOL):
     require_local_dashboard(request)
-    feed = app.state.paper_feed if paper else app.state.feed
+    feed = chart_feed(app, symbol.upper(), paper)
     feed.refresh.set()
     feed.retry_quote.set()
     return {"requested": True}
+
+
+def chart_feed(application, symbol, paper):
+    state = application.state
+    default = state.paper_feed if paper else state.feed
+    if symbol == SYMBOL:
+        return default
+    active = state.chart_feeds.get((symbol, paper))
+    if active:
+        return active[0]
+    if not paper and symbol in getattr(state, "quote_feeds", {}):
+        return state.quote_feeds[symbol]
+    return LiveFeed(default.db_path, symbol)
 
 
 @app.get("/api/replay/symbols")
@@ -266,13 +341,15 @@ def edit_portfolio(profile_id: UUID, book: UUID | Literal["live"], settings: Por
 
 @app.get("/api/paper")
 def paper_account(book: UUID | Literal["live"] = LIVE_BOOK, symbol: str = SYMBOL):
-    return paper_state(app.state.feed.db_path, str(book), SYMBOL if book == LIVE_BOOK else symbol.upper())
+    return paper_state(app.state.feed.db_path, str(book), symbol.upper())
 
 
 @app.post("/api/paper/orders")
 def submit_paper_order(order: PaperOrderRequest):
-    if order.book == LIVE_BOOK and (order.symbol.upper() != SYMBOL or order.cursor is not None):
-        raise HTTPException(status_code=422, detail="The live paper account uses AAPL observations.")
+    if order.cursor is None and not re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,15}", order.symbol.upper()):
+        raise HTTPException(status_code=422, detail="Enter one US stock ticker.")
+    if order.book == LIVE_BOOK and order.cursor is not None:
+        raise HTTPException(status_code=422, detail="Live orders cannot use replay observations.")
     try:
         return execute_action(app.state.feed.db_path, str(order.book), order.symbol.upper(),
                               order.action, str(order.request_id), order.quantity, order.cursor, order.quote_id)
@@ -407,6 +484,13 @@ def paper_access(request: Request, response: Response):
     return check_paper()
 
 
+@app.post("/api/chart-agent")
+async def ask_chart_agent(question: ChartAgentRequest, request: Request, response: Response):
+    require_local_dashboard(request)
+    response.headers["Cache-Control"] = "no-store"
+    return await run_chart_agent(app.state.feed.db_path, question)
+
+
 @app.post("/api/decisions/{decision_id}/chat")
 def discuss(decision_id: UUID, question: Question, request: Request, response: Response):
     require_local_dashboard(request)
@@ -433,7 +517,13 @@ def start_voice_session(offer: VoiceRequest, request: Request, response: Respons
 async def live_candles(socket: WebSocket, symbol: Symbol = SYMBOL, interval: Interval = "1m", session: Session = "RTH",
                        paper: bool = False):
     await socket.accept()
-    feed = socket.app.state.paper_feed if paper else socket.app.state.feed
+    symbol = symbol.upper()
+    feed = chart_feed(socket.app, symbol, paper)
+    state = socket.app.state
+    key = (symbol, paper)
+    if symbol != SYMBOL and key not in state.chart_feeds:
+        task = asyncio.create_task(feed.run_bars(paper=paper)) if state.live_enabled else None
+        state.chart_feeds[key] = (feed, task)
     feed.viewers += 1
     feed.viewed.set()
     previous = None
@@ -444,12 +534,15 @@ async def live_candles(socket: WebSocket, symbol: Symbol = SYMBOL, interval: Int
             # Rebuild only on writes or a minute boundary. A session can contain thousands of bars.
             version = (feed.db_path.stat().st_mtime_ns, int(datetime.now(UTC).timestamp()) // 60)
             if version != revision:
-                rows, source_time = await asyncio.to_thread(market_history, feed.db_path, symbol, interval, session)
+                minutes, source_time, as_of = await asyncio.to_thread(chart_minutes, feed.db_path, symbol, session)
+                latest_minute = minutes[-1]["candle"]["timestamp"] if minutes else None
+                scheduled = market_session(as_of)
+                rows = await asyncio.to_thread(aggregate_candles, minutes, interval, as_of)
                 current = {row["candle"]["timestamp"]: row for row in rows}
                 revision = version
             else:
                 current = previous
-            metadata = (feed.status, source_time, tuple(feed.bars.items()))
+            metadata = (feed.status, source_time, tuple(feed.bars.items()), latest_minute, scheduled)
             initial = previous is None
             updated = rows if initial else [row for key, row in current.items() if previous.get(key) != row]
             removed = [] if initial else sorted(previous.keys() - current.keys())
@@ -458,6 +551,7 @@ async def live_candles(socket: WebSocket, symbol: Symbol = SYMBOL, interval: Int
                     "type": "snapshot" if initial else "update",
                     "symbol": symbol, "interval": interval, "source": "Webull PaperTrade" if paper else socket.app.state.source_label,
                     "feed_status": metadata[0], "latest_source_ms": metadata[1],
+                    "latest_minute": latest_minute, "scheduled_session": scheduled,
                     "session": session, "bars_status": feed.bars,
                     "candles": updated, "removed": removed,
                 })
@@ -472,3 +566,9 @@ async def live_candles(socket: WebSocket, symbol: Symbol = SYMBOL, interval: Int
         pass
     finally:
         feed.viewers -= 1
+        if symbol != SYMBOL and not feed.viewers:
+            _, task = state.chart_feeds.pop(key)
+            if task is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task

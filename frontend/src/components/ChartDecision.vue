@@ -1,8 +1,10 @@
 <script setup>
 import { computed, shallowRef, ref, nextTick, onBeforeUnmount } from 'vue'
 import { postJson } from '../api'
+import { freezeChart } from '../chartCapture'
 import { voiceLink } from '../voiceConnection'
 import FrozenChartCapture from './FrozenChartCapture.vue'
+import ChartAssessment from './ChartAssessment.vue'
 
 const emit = defineEmits(['busy'])
 const snapshot = shallowRef(null)
@@ -14,6 +16,7 @@ const busy = ref(false)
 const heading = ref(null)
 const now = ref(Date.now())
 let retryTimer
+const fromChat = ref(false)
 const providerIssue = computed(() => decision.value?.analyst.provider_issue ?? decision.value?.reviewer.provider_issue)
 const retrySeconds = computed(() => providerIssue.value?.retry_at
   ? Math.max(0, Math.ceil((Date.parse(providerIssue.value.retry_at) - now.value) / 1000))
@@ -25,12 +28,24 @@ const failureTitle = computed(() => ({
 })[providerIssue.value?.kind])
 const utc = (value) => value.replace('T', ' ').replace(/(?:\.0+)?(?:Z|\+00:00)$/, ' UTC')
 
+function updateRetryClock() {
+  clearInterval(retryTimer)
+  now.value = Date.now()
+  if (retrySeconds.value && !fromChat.value) {
+    retryTimer = setInterval(() => {
+      now.value = Date.now()
+      if (!retrySeconds.value) clearInterval(retryTimer)
+    }, 250)
+  }
+}
+
 async function run(selection) {
-  if (busy.value || retrySeconds.value) {
+  if (busy.value || (!fromChat.value && retrySeconds.value)) {
     heading.value?.focus()
     return
   }
   busy.value = true
+  fromChat.value = false
   emit('busy', true)
   clearInterval(retryTimer)
   error.value = ''
@@ -43,17 +58,12 @@ async function run(selection) {
   heading.value?.focus()
   try {
     if (selection) {
-      snapshot.value = await postJson('/api/decision-snapshots', selection)
-      capture.value = await exporter.value.take(snapshot.value)
+      const frozen = await freezeChart(selection, exporter.value.take)
+      snapshot.value = frozen.snapshot
+      capture.value = frozen.attachment.image_url
     }
     decision.value = await postJson('/api/decisions', { snapshot_id: snapshot.value.id, image_url: capture.value })
-    now.value = Date.now()
-    if (retrySeconds.value) {
-      retryTimer = setInterval(() => {
-        now.value = Date.now()
-        if (!retrySeconds.value) clearInterval(retryTimer)
-      }, 250)
-    }
+    updateRetryClock()
   } catch (cause) {
     error.value = cause.message
   } finally {
@@ -62,8 +72,28 @@ async function run(selection) {
   }
 }
 
+function showChatAssessment(frozen, result) {
+  if (busy.value) return false
+  snapshot.value = frozen.snapshot
+  capture.value = frozen.attachment.image_url
+  decision.value = result
+  error.value = ''
+  fromChat.value = true
+  updateRetryClock()
+  return true
+}
+
+function clearChatAssessment() {
+  if (!fromChat.value) return
+  clearInterval(retryTimer)
+  fromChat.value = false
+  snapshot.value = null
+  capture.value = ''
+  decision.value = null
+}
+
 onBeforeUnmount(() => clearInterval(retryTimer))
-defineExpose({ ask: run })
+defineExpose({ ask: run, showChatAssessment, clearChatAssessment })
 </script>
 
 <template>
@@ -77,10 +107,11 @@ defineExpose({ ask: run })
       <figcaption>{{ snapshot.facts.symbol }} · {{ snapshot.facts.interval }} · cutoff {{ utc(snapshot.facts.decision_time) }}</figcaption>
     </figure>
     <template v-if="decision">
+      <ChartAssessment :decision="decision" />
       <div v-if="providerIssue" role="alert">
         <p><strong>{{ failureTitle }}</strong></p>
         <p v-if="providerIssue.kind === 'quota'">Review <a href="https://platform.openai.com/usage" target="_blank" rel="noopener noreferrer">API usage</a> and <a href="https://platform.openai.com/settings/organization/billing/overview" target="_blank" rel="noopener noreferrer">billing</a> for the project attached to your key before retrying.</p>
-        <button :disabled="busy || retrySeconds > 0" @click="run()">
+        <button v-if="!fromChat" :disabled="busy || retrySeconds > 0" @click="run()">
           {{ retrySeconds ? `Retry available in ${retrySeconds}s` : 'Retry analysis of this chart' }}
         </button>
       </div>

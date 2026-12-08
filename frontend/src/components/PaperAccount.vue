@@ -9,6 +9,9 @@ const props = defineProps({
   replayPrice: [Number, String],
   finished: Boolean,
   live: Boolean,
+  historyOnly: Boolean,
+  ordersOnly: Boolean,
+  portfolioName: String,
   showReplayHistory: Boolean,
   locked: Boolean,
 })
@@ -119,7 +122,8 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="panel tool-panel" aria-labelledby="paper-heading">
-    <h2 id="paper-heading">{{ archived ? 'Replay trading history' : live ? 'Portfolio trading and history' : 'Replay paper trading' }}</h2>
+    <h2 id="paper-heading">{{ archived ? 'Replay trading history' : historyOnly ? 'Portfolio history' : live ? 'Paper order · ' + symbol + ' · ' + portfolioName : 'Replay paper trading' }}</h2>
+    <slot />
     <label v-if="showReplayHistory && state?.replays?.length" class="book-picker">Trading history
       <select v-model="historyBook" :disabled="submitting || !!retry">
         <option :value="book">Current portfolio</option>
@@ -128,14 +132,14 @@ onBeforeUnmount(() => {
         </option>
       </select>
     </label>
-    <p v-if="!archived" class="muted">Simulated market orders assume full liquidity at the recorded trade price, zero fees and no spread or slippage.</p>
+    <p v-if="!archived && !historyOnly" class="muted">Simulated market orders assume full liquidity at the recorded trade price, zero fees and no spread or slippage.</p>
     <template v-if="state">
       <dl class="paper-balances">
         <div><dt>Cash</dt><dd data-testid="paper-cash">{{ money(state.account.cash) }}</dd></div>
         <div><dt>{{ state.account.symbol }} shares</dt><dd data-testid="paper-shares">{{ state.account.shares }}</dd></div>
         <div><dt>Total P&amp;L</dt><dd>{{ state.pnl.length ? money(state.pnl[0].total) : state.account.shares ? 'Valuation unavailable' : money(0) }}</dd></div>
       </dl>
-      <form v-if="!archived" class="tool-form" @submit.prevent novalidate>
+      <form v-if="!archived && !historyOnly" class="tool-form" @submit.prevent novalidate>
         <label>Execution
           <select :value="useQuote ? 'now' : 'next'" :disabled="submitting || locked || !!retry || finished"
                   @change="immediate = $event.target.value === 'now'">
@@ -150,8 +154,8 @@ onBeforeUnmount(() => {
         </button>
         <button v-if="retry" type="button" :disabled="submitting" @click="order(retry.action)">Retry same request</button>
       </form>
-      <p v-if="live && !archived && quote">Last recorded trade · {{ utc(new Date(quote.source_time_ms).toISOString()) }}. This price may be stale.</p>
-      <p v-if="live && !archived && !quote">No recorded Webull trade yet. Orders can wait for the next trade.</p>
+      <p v-if="live && !historyOnly && !archived && quote">Last recorded trade · {{ utc(new Date(quote.source_time_ms).toISOString()) }}. This price may be stale.</p>
+      <p v-if="live && !historyOnly && !archived && !quote">No recorded Webull trade yet. Orders can wait for the next trade.</p>
       <p v-if="!live && !archived && useQuote">Manual orders fill at the displayed replay trade while paused, including the final frame.</p>
       <template v-if="!live && !archived && quote">
         <button v-for="item in state.orders.filter(row => row.manual)" :key="item.id"
@@ -161,6 +165,8 @@ onBeforeUnmount(() => {
       </template>
       <p v-if="notice" role="status">{{ notice }}</p>
       <p v-if="error" role="alert">{{ error }}</p>
+      <a v-if="ordersOnly" href="/?source=paper">View order and P&amp;L history</a>
+      <template v-else>
       <h3>Order history</h3>
       <p v-if="!state.orders.length" class="muted">No paper orders yet.</p>
       <div v-else class="table-scroll">
@@ -190,6 +196,7 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
       </div>
+      </template>
     </template>
     <p v-else-if="error" role="alert">{{ error }}</p>
   </section>

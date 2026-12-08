@@ -17,8 +17,9 @@ async def fetch_snapshot(symbol):
 
 
 class LiveFeed:
-    def __init__(self, db_path):
+    def __init__(self, db_path, symbol=SYMBOL):
         self.db_path = db_path
+        self.symbol = symbol
         self.status = "disabled"
         self.bars = {name: "disabled" for name in SESSIONS}
         self.refresh = asyncio.Event()
@@ -36,9 +37,9 @@ class LiveFeed:
             for session in SESSIONS:
                 self.bars[session] = "connecting"
                 try:
-                    rows = await asyncio.to_thread(stock_minutes, SYMBOL, session, paper=paper)
+                    rows = await asyncio.to_thread(stock_minutes, self.symbol, session, paper=paper)
                     origin = "Webull PaperTrade" if paper else "Webull OpenAPI"
-                    await asyncio.to_thread(store_bars, self.db_path, SYMBOL, rows, origin, session)
+                    await asyncio.to_thread(store_bars, self.db_path, self.symbol, rows, origin, session)
                     self.bars[session] = "updated"
                 except WebullError as error:
                     self.bars[session] = error.status
@@ -60,7 +61,7 @@ class LiveFeed:
         while True:
             self.retry_quote.clear()
             try:
-                message = await fetch(SYMBOL)
+                message = await fetch(self.symbol)
                 await asyncio.to_thread(record_observation, self.db_path, message, datetime.now(UTC))
                 self.status = "live"
                 await asyncio.sleep(delay)
