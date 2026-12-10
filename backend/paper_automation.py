@@ -49,7 +49,7 @@ SCHEMA = (
 
 
 class AutomationStart(BaseModel):
-    symbols: list[Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9.-]{0,15}$")]] = Field(default_factory=list, max_length=12)
+    symbols: list[Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9.-]{0,15}$")]] = Field(default_factory=list, max_length=30)
     mode: Literal["sma", "openai"] = "openai"
     scanner: bool = False
     symbol: Annotated[str, Field(min_length=1, max_length=64, pattern=r"^\S+$")] = SYMBOL

@@ -1,5 +1,29 @@
 # Verification log
 
+## Prompt 55 · December 10, 2026
+
+`python -B -m scripts.smoke_test --workstation` passed in disposable Edge, including the two ticker icons, two-decimal return display, order filters and portfolio deletion. `npm.cmd --prefix frontend run build` and Git whitespace checks passed. Report 3 relative evidence paths resolved. This run used the working checkout.
+
+The production build passed with 65 modules. The running logo endpoint returned HTTP 200 PNG images for AAPL, SPY, VST, QQQ and GOOG. A Node check of the shared formatter returned 0.00%, +1.24%, −2.00%, 0.00% and a dash for inputs −0.003, 1.236, −2, zero and null. Only display precision changed. The existing logo component falls back to ticker initials.
+
+## Prompt 54 · December 10, 2026
+
+`python -B -m scripts.smoke_test --workstation` passed in disposable Edge. The browser entered a mixed-case multiline list with a duplicate, observed two distinct symbols and both percentage fields, started and stopped simulated SMA automation, verified Today as the default, selected All and checked the Eastern timestamp. After an idle backend restart, the served API schema reported a 30-symbol maximum.
+
+The initial patch missed the long-window field. Reapplied against the current template. The production build (`npm.cmd --prefix frontend run build`) passed with 65 modules. Git whitespace checks passed with a line-ending notice. Python AutomationStart validation accepted 30 symbols and rejected 31. This checks the configuration limit only. Large runs share a processing queue and can encounter provider limits or stale decisions. No paid load test was run.
+
+## Prompt 53 · December 10, 2026
+
+Final result. `python -B -m scripts.smoke_test --workstation` passed in disposable Edge, including canceling and confirming deletion of an imported portfolio after stopping automation. The second attempt had timed out on “Since import” because the global CSS capitalized each word. Preserving sentence case fixed it. A separate temporary SQLite calculation verified +10% and −10% with a later $50 contribution excluded. `npm.cmd --prefix frontend run build` passed again with 65 modules. The next actual trading-day rollover and visual appearance across screen sizes remain unverified.
+
+### Imported portfolio diagnosis
+
+Read-only checks found 30 of 30 current Webull marks, zero estimated positions and only 3 of 30 stored regular-session marks before December 10. The previous calculation also excluded every same-day import. After reloading the idle backend, a restricted proxy check timed out. Retrying with local network access confirmed a numeric −2.5691% since import at that observation. Values move with quotes. The import baseline uses CSV market values plus starting cash, excluding later deposits from gains. Daily comparisons resume when prior marks exist. The dashboard labels overall gain separately when a daily baseline is missing.
+
+### Application checks
+
+The initial edit helper failed on Windows text decoding before writing. Explicit UTF-8 resolved it. Production build, git diff --check, scripts.check_portfolios and scripts.check_desk passed. The disposable deletion case verified active-run, built-in and wrong-profile protection, watchlist preservation, tag removal and foreign key integrity. No personal portfolio was deleted. The first workstation SmokeTest expected the old single-symbol count in portfolio history. Updated its assertions to inspect the Positions section instead.
+
 ## Prompt 52 · December 10, 2026
 
 ### Clean checkout and publication

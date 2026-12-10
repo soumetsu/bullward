@@ -23,7 +23,7 @@ See the verification log for live and controlled evidence. Chart chat includes G
 
 ## Watchlists and imports
 
-Profile watchlists accept typed symbols and CSV snapshots, with an optional portfolio tag. New portfolios can import opening positions, basis and cash. Portfolio history shows manual, SMA and OpenAI orders, prices and status. The Paper Trade automation page supports up to 12 tickers with shared simulated cash, in-app fill alerts and optional browser notifications.
+Profile watchlists accept typed symbols and CSV snapshots, with an optional portfolio tag. New portfolios can import opening positions, basis and cash. Portfolio history shows manual, SMA and OpenAI orders, prices and status. The Paper Trade automation page supports up to 30 tickers with shared simulated cash, in-app fill alerts and optional browser notifications.
 
 ## Removed from the running app
 

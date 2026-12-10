@@ -130,7 +130,12 @@ def _portfolio_balances(connection, portfolio, marks, day_start):
     imported_basis = sum((Decimal(r["basis"]) for r in opening.values()), Decimal(0))
     total_funded = starting + added + imported_basis
     change = delta = None
-    if day_start:
+    since_import = bool(opening and (not day_start or any(r["imported"] >= stamp(day_start) for r in opening.values())))
+    if since_import:
+        baseline = starting + sum(Decimal(r["value"]) for r in opening.values())
+        delta = value - baseline - added
+        change = delta / baseline * 100 if baseline else None
+    elif day_start:
         cutoff = stamp(day_start)
         funding = sum(Decimal(row["amount"]) for row in contributions if row["added_at"] >= cutoff)
         baseline = starting + added - funding
@@ -149,7 +154,7 @@ def _portfolio_balances(connection, portfolio, marks, day_start):
                     break
                 baseline += prior * quantity
         else:
-            if not estimated and all(r["imported"] < cutoff for r in opening.values()):
+            if not estimated:
                 delta = value - baseline - funding
                 change = delta / baseline * 100 if baseline else None
     elif not positions:
@@ -163,7 +168,7 @@ def _portfolio_balances(connection, portfolio, marks, day_start):
     result["estimated"] = estimated
     return {**result, "value": str(value), "extra_funds": str(added),
             "total_contributed": str(total_funded), "gain_loss": str(value - total_funded),
-            "day_change": str(delta) if delta is not None else None,
+            "since_import": since_import, "day_change": str(delta) if delta is not None else None,
             "day_change_percent": float(round(change, 4)) if change is not None else None}
 
 
@@ -250,6 +255,38 @@ def create_portfolio(db_path, profile_id, settings, *, starting_cash=STARTING_CA
             from .lists import opening
             opening(connection, created["id"], settings.holdings_csv)
         return created
+
+
+def delete_portfolio(db_path, profile_id, book):
+    initialize_workspace(db_path)
+    with transaction(db_path) as db:
+        books = [r[0] for r in db.execute("SELECT id FROM paper_portfolios WHERE profile_id=? ORDER BY rowid", (profile_id,))]
+        if book not in books:
+            raise LookupError("Portfolio not found.")
+        if book == LIVE_BOOK or len(books) == 1:
+            raise ValueError("Keep the built-in portfolio and at least one portfolio per profile.")
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "paper_automation_runs" in tables:
+            if db.execute("SELECT 1 FROM paper_automation_runs WHERE book=? AND enabled=1", (book,)).fetchone():
+                raise ValueError("Stop automation before deleting this portfolio.")
+            if "scanner_log" in tables:
+                db.execute("DELETE FROM scanner_log WHERE job IN (SELECT id FROM paper_automation_jobs WHERE book=?)", (book,))
+            for table, key in (("scanner_runs","id"), ("run_symbols","run")):
+                if table in tables:
+                    db.execute(f"DELETE FROM {table} WHERE {key} IN (SELECT id FROM paper_automation_runs WHERE book=?)", (book,))
+            db.execute("DELETE FROM paper_automation_jobs WHERE book=?", (book,))
+            db.execute("DELETE FROM paper_automation_runs WHERE book=?", (book,))
+        if "paper_risk" in tables:
+            db.execute("DELETE FROM paper_risk WHERE book=?", (book,))
+        db.execute("UPDATE watchlists SET tag=NULL WHERE tag=?", (book,))
+        db.execute("DELETE FROM paper_fills WHERE order_id IN (SELECT id FROM paper_orders WHERE account_id=?)", (book,))
+        for table in ("paper_pnl", "paper_orders", "paper_positions"):
+            db.execute(f"DELETE FROM {table} WHERE account_id=?", (book,))
+        db.execute("DELETE FROM opening_positions WHERE book=?", (book,))
+        db.execute("DELETE FROM portfolio_contributions WHERE portfolio_id=?", (book,))
+        db.execute("DELETE FROM paper_portfolios WHERE id=?", (book,))
+        db.execute("DELETE FROM paper_accounts WHERE id=?", (book,))
+        return {"selected": next(key for key in books if key != book)}
 
 
 def add_contribution(db_path, profile_id, book, contribution):

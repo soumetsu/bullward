@@ -4,6 +4,12 @@ Source: the project owner's messages typed directly in this chat. These are stat
 
 ## Product direction
 
+- December 10, 2026. Show company or fund logos beside automation tickers, round portfolio percentages to two decimal places and keep Report 3 brief.
+
+- December 10, 2026. Make order dates prominent and default order history to Today with an All option. Support bulk automation ticker entry and prominent daily and total percentages.
+
+- December 10, 2026. Allow deleting paper portfolios. Move the picker right, show meaningful imported performance, use readable red/green market lines, rank holdings by total value with Show more, and shorten unused chart space.
+
 - December 10, 2026. Let chart chat influence simulated AI automation risk through the backend. Leave dedicated risk controls out of the frontend for now. Show auto trading status on the live chart and automation page, plus color-coded daily and overall returns. Test Webull PaperTrade with one simulated SPY share if supported. Publish the reviewed application and report on the existing automation branch.
 
 - December 10, 2026. Show “Value in shares” in the automation portfolio summary and put positions in a separate side panel.

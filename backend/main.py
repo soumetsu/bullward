@@ -44,7 +44,7 @@ from .timeframes import aggregate_candles
 from .voice import VoiceConnectionError, VoiceRequest, decision_voice_summary, exchange_voice_offer
 from .workspace import (
     Contribution, PortfolioCreate, PortfolioSettings, ProfileSettings, add_contribution, create_portfolio,
-    create_profile, update_portfolio, update_profile, workspace,
+    create_profile, delete_portfolio, update_portfolio, update_profile, workspace,
 )
 
 Interval = Literal["1m", "5m", "15m", "1h", "1d"]
@@ -341,6 +341,17 @@ def fund_portfolio(profile_id: UUID, book: UUID | Literal["live"], contribution:
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return {"id": str(book)}
+
+
+@app.delete("/api/profiles/{profile_id}/portfolios/{book}")
+def remove_portfolio(profile_id: UUID, book: UUID | Literal["live"], request: Request):
+    require_local_dashboard(request)
+    try:
+        return delete_portfolio(app.state.feed.db_path, str(profile_id), str(book))
+    except LookupError as error:
+        raise HTTPException(404, str(error)) from error
+    except ValueError as error:
+        raise HTTPException(409, str(error)) from error
 
 
 @app.patch("/api/profiles/{profile_id}/portfolios/{book}")

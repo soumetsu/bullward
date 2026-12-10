@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { postJson, requestJson } from '../api'
+import { dayChange } from '../portfolioFormatting'
 
 const props = defineProps({
   book: { type: String, default: 'live' },
@@ -21,14 +22,12 @@ const returns = computed(() => {
   const p = props.portfolioSummary
   if (!p) return []
   return [
-    { label: 'Daily P&L', amount: p.day_change, percent: p.day_change_percent },
+    { label: p.since_import ? 'Since import' : 'Daily P&L', amount: p.day_change, percent: p.day_change_percent },
     { label: 'Total P&L', amount: p.gain_loss, percent: Number(p.total_contributed) > 0
       ? 100 * Number(p.gain_loss) / Number(p.total_contributed) : null },
   ]
 })
 const signedUSD = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', signDisplay: 'exceptZero' })
-const percentage = new Intl.NumberFormat('en-US', { style: 'percent', signDisplay: 'exceptZero',
-  minimumFractionDigits: 2, maximumFractionDigits: 4 })
 const state = ref(null)
 const historyBook = ref(props.book)
 const quantity = ref(1)
@@ -51,7 +50,14 @@ const notice = ref('')
 const trackedOrder = ref(null)
 const search = ref('')
 const statusFilter = ref('')
+const period = ref('today')
+const eastern = { timeZone: 'America/New_York' }
+const dateKey = new Intl.DateTimeFormat('en-CA', eastern)
+const submitted = new Intl.DateTimeFormat('en-US', { ...eastern, month:'short', day:'numeric', year:'numeric',
+  hour:'numeric', minute:'2-digit', second:'2-digit', timeZoneName:'short' })
+const today = ref(dateKey.format(new Date()))
 const visibleOrders = computed(() => (state.value?.orders ?? []).filter(o =>
+  (!props.live || archived.value || period.value === 'all' || dateKey.format(new Date(o.submitted_at)) === today.value) &&
   o.symbol.includes(search.value.trim().toUpperCase()) && (!statusFilter.value || o.status === statusFilter.value)))
 watch(state, current => {
   const item = current?.orders.find(row => row.id === trackedOrder.value)
@@ -69,6 +75,7 @@ const utc = (value) => value ? value.replace('T', ' ').replace(/(?:\.0+)?(?:Z|\+
 let polling, read
 
 async function refresh() {
+  today.value = dateKey.format(new Date())
   read?.abort()
   const pending = new AbortController()
   read = pending
@@ -206,10 +213,10 @@ onBeforeUnmount(() => {
         <div><dt>Cash</dt><dd data-testid="paper-cash">{{ money(portfolioSummary.cash) }}</dd></div>
         <div><dt style="text-transform:none">Value in shares</dt><dd>{{ money(Number(portfolioSummary.value) - Number(portfolioSummary.cash)) }}</dd></div>
         <div v-for="item in returns" :key="item.label">
-          <dt>{{ item.label }}</dt>
+          <dt style="text-transform:none">{{ item.label }}</dt>
           <dd :class="{ 'positive-change': Number(item.amount)>0, 'negative-change': Number(item.amount)<0 }">
             {{ item.amount == null ? 'Unavailable' : signedUSD.format(item.amount) }}
-            <small v-if="item.percent != null">({{ percentage.format(item.percent / 100) }})</small>
+            <span class="return-rate">{{ item.percent == null ? 'Percentage unavailable' : dayChange(item.percent) }}</span>
           </dd>
         </div>
       </dl>
@@ -274,14 +281,16 @@ onBeforeUnmount(() => {
       <template v-else>
       <h3>Order history · {{ portfolioName || 'Current account' }}</h3>
       <div v-if="state.orders.length" class="tool-form">
+        <label v-if="live && !archived">Submitted (ET)<select v-model="period"><option value="today">Today</option><option value="all">All</option></select></label>
         <label>Find ticker<input v-model="search" placeholder="All symbols"></label>
         <label>Status<select v-model="statusFilter"><option value="">All orders</option>
           <option v-for="s in ['pending','filled','cancelled','rejected']" :key="s">{{ s }}</option></select></label>
       </div>
-      <p v-if="state.orders.length && !visibleOrders.length">No matching orders.</p>
+      <p v-if="state.orders.length && !visibleOrders.length">{{ live && !archived && period==='today' ? 'No matching orders today. Choose All for earlier dates.' : 'No matching orders.' }}</p>
       <article v-for="o in visibleOrders" :key="o.id" class="order-line">
         <div><strong>{{ o.side.toUpperCase() }} {{ o.quantity ?? '—' }} {{ o.symbol }}</strong> · {{ o.order_type }} {{ o.trigger_price ? priceLabel(o.trigger_price) : '' }}
-          <small>#{{ o.id }} · {{ new Date(o.submitted_at).toLocaleString() }} · {{ o.origin }}</small></div>
+          <time :datetime="o.submitted_at">{{ submitted.format(new Date(o.submitted_at)) }}</time>
+          <small>#{{ o.id }} · {{ o.origin }}</small></div>
         <div><strong>{{ o.status }}</strong> {{ o.price ? 'at '+priceLabel(o.price) : '' }}
           <small>{{ o.price ? money(Number(o.price)*o.quantity)+' total' : o.reason }}</small></div>
       </article>
@@ -291,7 +300,7 @@ onBeforeUnmount(() => {
         <table aria-label="Paper orders">
           <thead><tr><th>ID</th><th>Submitted</th><th>Symbol</th><th>Action</th><th>Shares</th><th>Status</th><th>Fill price</th><th>Observation</th><th>Executed</th></tr></thead>
           <tbody>
-            <tr v-for="item in state.orders" :key="item.id">
+            <tr v-for="item in visibleOrders" :key="item.id">
               <td>{{ item.id }}</td><td>{{ utc(item.submitted_at) }}</td><td>{{ item.symbol }}</td>
               <td>{{ item.action }} · {{ item.order_type }} <strong v-if="item.trigger_price">{{ priceLabel(item.trigger_price) }}</strong></td>
               <td>{{ item.quantity ?? '—' }}</td><td>{{ item.status }}<br v-if="item.reason">{{ item.reason }}</td>
@@ -325,6 +334,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .order-line { display:flex; justify-content:space-between; gap:12px; padding:14px 0; border-bottom:1px solid #84958a55; }
 .order-line div:last-child { text-align:right; }
+.order-line time, .return-rate { display:block; margin-top:5px; font-size:16px; font-weight:650; font-variant-numeric:tabular-nums; color:inherit; }
 .order-line small { display:block; margin-top:5px; }
 details { margin:14px 0; }
 .pending-order { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; padding:8px 0; }

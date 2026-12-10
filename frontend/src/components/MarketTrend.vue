@@ -14,7 +14,7 @@ const trend = computed(() => {
   ])
   return {
     line: points.join(' '), end: points.at(-1)[1],
-    direction: last.price > first.price ? 'up' : last.price < first.price ? 'down' : '',
+    direction: last.price > first.price ? 'rising' : last.price < first.price ? 'falling' : '',
     label: `${props.name}, FRED daily. ${first.day}: ${first.price} to ${last.day}: ${last.price}.`,
   }
 })
@@ -24,7 +24,7 @@ const trend = computed(() => {
   <svg v-if="trend" viewBox="0 0 240 50" preserveAspectRatio="none" role="img"
        :aria-label="trend.label" :class="trend.direction">
     <title>{{ trend.label }}</title>
-    <polygon :points="'3,49 ' + trend.line + ' 237,49'" fill="currentColor" opacity=".09" />
+
     <polyline :points="trend.line" fill="none" stroke="currentColor" stroke-width="1.9"
               stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke" />
     <circle cx="237" :cy="trend.end" r="2.6" fill="currentColor" />
@@ -34,8 +34,8 @@ const trend = computed(() => {
 
 <style scoped>
 svg { display:block; width:100%; height:50px; margin:6px 0 10px; }
-.up { color:#148058; }
-.down { color:#c34442; }
-[data-theme=dark] .up { color:#67d7a8; }
-[data-theme=dark] .down { color:#ff9089; }
+.rising { color:#148058; }
+.falling { color:#c34442; }
+[data-theme=dark] .rising { color:#67d7a8; }
+[data-theme=dark] .falling { color:#ff9089; }
 </style>

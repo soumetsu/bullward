@@ -3,10 +3,18 @@ import { computed, ref, onMounted, onBeforeUnmount } from 'vue'
 import { postJson, requestJson } from '../api'
 import FrozenChartCapture from './FrozenChartCapture.vue'
 import PaperAccount from './PaperAccount.vue'
+import StockIcon from './StockIcon.vue'
 const props=defineProps({profile:Object,portfolio:Object,portfolios:Array})
 const emit=defineEmits(['select','changed'])
 const tickers=ref(new URLSearchParams(location.search).get('symbol') || 'SPY')
-const symbols=computed(()=>[...new Set(tickers.value.toUpperCase().split(/[\s,]+/).filter(Boolean))])
+const symbols=computed(()=>[...new Set(tickers.value.toUpperCase().split(/[\s,;]+/).filter(Boolean))])
+const invalid=computed(()=>symbols.value.filter(s=>!/^[A-Z][A-Z0-9.-]{0,15}$/.test(s)))
+function append(items) { tickers.value=[...new Set([...symbols.value,...items])].join(', ') }
+function addList(event) {
+  const list=lists.value.find(l=>l.id===event.target.value)
+  if(list) append(list.rows.map(r=>r.symbol))
+  event.target.value=''
+}
 const mode=ref('sma'), short=ref(2), long=ref(3), lists=ref([]), state=ref(null)
 const error=ref(''), busy=ref(false), renderer=ref(null), feeds=ref({})
 const active=computed(()=>!!state.value?.run.enabled)
@@ -112,17 +120,34 @@ onBeforeUnmount(()=>{window.removeEventListener('pagehide',leave);leave()})
     <fieldset :disabled="active || busy" class="tool-form">
       <label>Paper portfolio<select :value="portfolio.id" @change="state=null;$emit('select',$event.target.value)">
         <option v-for="p in portfolios" :key="p.id" :value="p.id">{{ p.name }}</option></select></label>
-      <label v-if="lists.length">Use watchlist<select @change="tickers=$event.target.value || tickers">
-        <option value="">Choose tickers</option><option v-for="l in lists" :key="l.id" :value="l.rows.map(r=>r.symbol).join(', ')">{{ l.name }}</option></select></label>
-      <label>Tickers (up to 12)<input v-model="tickers" placeholder="SPY, AAPL, NVDA"></label>
       <label>Strategy<select v-model="mode"><option value="sma">SMA only</option><option value="openai">OpenAI + SMA</option></select></label>
       <label>Short SMA<input type="number" min="1" v-model.number="short"></label>
       <label>Long SMA<input type="number" min="2" v-model.number="long"></label>
+      <div class="ticker-editor">
+        <label>Tickers · {{ symbols.length }} / 30
+          <textarea v-model="tickers" rows="2" spellcheck="false" placeholder="SPY, AAPL, NVDA" aria-describedby="ticker-help"></textarea>
+        </label>
+        <small id="ticker-help">Paste tickers separated by commas, spaces or new lines. Duplicates count once.</small>
+        <div class="ticker-actions">
+          <select v-if="lists.length" aria-label="Add watchlist" @change="addList">
+            <option value="">Add watchlist</option><option v-for="l in lists" :key="l.id" :value="l.id">{{ l.name }}</option>
+          </select>
+          <button v-if="portfolio.positions.length" @click="append(portfolio.positions.map(p=>p.symbol))">Add portfolio holdings</button>
+          <button :disabled="!symbols.length" @click="tickers=''">Clear all</button>
+        </div>
+        <div v-if="!active" class="ticker-actions">
+          <button v-for="s in symbols" :key="s" :aria-label="'Remove '+s" @click="tickers=symbols.filter(t=>t!==s).join(', ')">
+            <StockIcon v-if="!invalid.includes(s)" :symbol="s"/>{{ s }} ×
+          </button>
+        </div>
+        <p v-if="invalid.length" role="alert">Check these tickers — {{ invalid.join(', ') }}</p>
+        <p v-if="symbols.length>30" role="alert">Remove {{ symbols.length-30 }} to stay within 30 tickers.</p>
+      </div>
     </fieldset>
     <p v-if="mode==='sma'">Buy on an upward crossover and sell on a downward crossover when shares are held. No model calls.</p>
     <p v-else>OpenAI reviews the chart and account against the crossover rules. Up to two paid model calls per symbol per completed minute use your backend API key. Stop to end new requests.</p>
     <p>Default size is one share. Orders wait for a later eligible trade. Starting replaces any active run for this portfolio. Stopping cancels its pending automated orders.</p>
-    <button class="primary-action" :disabled="active || busy || !symbols.length || symbols.length>12 || short<1 || long<=short" @click="start">Start automation</button>
+    <button class="primary-action" :disabled="active || busy || !symbols.length || symbols.length>30 || invalid.length || short<1 || long<=short" @click="start">Start automation</button>
     <button :disabled="!active || busy" @click="stop">Stop automation</button>
     <p v-if="error" role="alert">{{ error }}</p>
     <p v-for="s in symbols" :key="s"><a target="_blank" rel="noopener" :href="'/?source=live&session=RTH&symbol='+encodeURIComponent(s)">{{ s }} ↗</a> {{ active ? feeds[s] : '' }}</p>
@@ -162,6 +187,11 @@ onBeforeUnmount(()=>{window.removeEventListener('pagehide',leave);leave()})
   </div>
 </template>
 <style scoped>
+.ticker-editor { flex:1 0 100%; min-width:0; }
+.ticker-editor textarea { box-sizing:border-box; width:100%; resize:vertical; font:inherit; color:inherit; background:transparent; border:1px solid #82988c; border-radius:6px; padding:10px; }
+.ticker-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
+.ticker-actions button { display:inline-flex; align-items:center; gap:7px; padding:6px 12px; overflow-wrap:anywhere; }
+.ticker-actions .stock-icon { width:23px; height:23px; border-radius:5px; font-size:10px; }
 fieldset { border:0; padding:0; margin:0; }
 input[type=number] { width:6rem; }
 section { margin-bottom:18px; }

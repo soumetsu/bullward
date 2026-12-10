@@ -1,5 +1,11 @@
 # Design pipeline and data flow
 
+## Import returns and portfolio deletion (Prompt 53)
+
+On the import trading date the comparison starts at CSV market value plus starting cash. Later deposits are subtracted from the change. This measures movement from the exported prices, which can predate upload. The label reads “Since import.” On later trading dates, the normal calculation uses stored regular-session marks. If a baseline is missing, the dashboard shows labeled overall P&L while the daily percentage stays blank.
+
+Deletion requires confirmation in Paper portfolios. A single database transaction checks profile ownership, protects the built-in book and the last book of each profile, and refuses deletion during an active run. It clears watchlist tags and removes that portfolio's positions, funding, automation records and order ledger. Independent chart evidence, chat history, market data and watchlists remain. There is no undo.
+
 ## Chat risk and portfolio status (Prompt 52)
 
 Only an explicit current text command changes the selected simulated portfolio's SQLite setting. The backend resolves the portfolio from the stored chart snapshot. It ignores history, voice, chart text and model replies for writes. No provider call is needed to set risk. This local workstation uses portfolio separation, without multi-user authentication.

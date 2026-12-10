@@ -51,6 +51,31 @@ def imports(db, data):
     print("PASS import, opening P/L, decision positions and no invented fills:", len(parsed["rows"]), "symbols")
 
 
+def deletion(db):
+    owner = w.DEFAULT_PROFILE_ID
+    w.initialize_workspace(db)
+    settings = w.PortfolioCreate(name="Temporary", holdings_csv="Symbol,Quantity,Price,Value $,Gain/Loss $\nSPY,2,50,100,10")
+    book = w.create_portfolio(db, owner, settings, starting_cash=0)["id"]
+    result = next(p for p in w.workspace(db)["portfolios"] if p["id"] == book)
+    assert result["since_import"] and result["day_change_percent"] == 0
+    with paper.transaction(db) as conn:
+        conn.execute("INSERT INTO watchlists VALUES (?,?,?,?,?)", ("test",owner,"Keep",book,"[]"))
+    run = bot.start_automation(db,bot.AutomationStart(book=book,mode="sma"))["run"]["id"]
+    for profile, target in [(owner,book), (owner,"live"), (str(uuid4()),book)]:
+        try:
+            w.delete_portfolio(db,profile,target)
+        except (ValueError,LookupError):
+            continue
+        raise AssertionError("Unsafe deletion accepted")
+    bot.stop_automation(db,run)
+    assert w.delete_portfolio(db,owner,book)["selected"] == "live"
+    with paper.transaction(db) as conn:
+        assert conn.execute("SELECT tag FROM watchlists WHERE id='test'").fetchone()[0] is None
+        assert not conn.execute("SELECT 1 FROM paper_accounts WHERE id=?", (book,)).fetchone()
+        assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+    print("PASS import baseline, protected deletion, watchlist retention and ledger integrity")
+
+
 def ownership(db):
     from types import SimpleNamespace
     from fastapi import HTTPException
@@ -216,6 +241,7 @@ def check_risk_chat(db):
 if __name__ == "__main__":
     with TemporaryDirectory() as folder, patch.dict(os.environ,INVEST_PAPER_TEST_MODE="1"):
         root=Path(folder)
+        deletion(root/"delete.sqlite")
         db=root/"imports.sqlite"
         w.initialize_workspace(db)
         imports(db,"Symbol,Quantity,Price,Value $,Gain/Loss $\nSPY,2,50,100,10")

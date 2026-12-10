@@ -9,6 +9,10 @@ const props = defineProps({
   sessions: Object, labels: Object, resume: Boolean,
 })
 defineEmits(['select'])
+const expanded = ref(false)
+const ranked = computed(() => (props.holdings ?? []).map(h => ({
+  ...h, total: h.price == null ? null : h.price * h.shares,
+})).sort((a,b) => (b.total ?? -1) - (a.total ?? -1) || a.symbol.localeCompare(b.symbol)))
 const now = ref(Date.now())
 const status = ref(null)
 const failed = ref(false)
@@ -157,11 +161,16 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
           <a href="/?source=live">Open live chart →</a></div>
         <p v-if="!holdings">Loading holdings…</p>
         <p v-else-if="!holdings.length">No open positions.</p>
-        <div v-for="item in holdings" :key="item.symbol" class="line holding">
-          <a :href="'/?source=live&symbol=' + encodeURIComponent(item.symbol)">{{ item.symbol }}</a>
-          <span>{{ item.shares }} {{ item.shares === 1 ? 'share' : 'shares' }}</span>
-          <strong>{{ money(item.price) }}</strong><small>Webull · {{ time(item.observed_at) }}</small>
+        <div v-if="ranked.length" class="table-scroll">
+          <table aria-label="Combined holdings"><thead><tr><th>Stock</th><th>Shares</th><th>Price</th><th>Total value ↓</th><th>Latest Webull price</th></tr></thead>
+          <tbody><tr v-for="item in expanded ? ranked : ranked.slice(0,5)" :key="item.symbol">
+          <td>
+          <a :href="'/?source=live&symbol=' + encodeURIComponent(item.symbol)">{{ item.symbol }}</a></td>
+          <td>{{ item.shares }} {{ item.shares === 1 ? 'share' : 'shares' }}</td>
+          <td>{{ money(item.price) }}</td><td><strong>{{ money(item.total) }}</strong></td><td><small>{{ time(item.observed_at) }}</small></td>
+          </tr></tbody></table>
         </div>
+        <button v-if="ranked.length > 5" :aria-expanded="expanded" @click="expanded=!expanded">{{ expanded ? 'Show less' : 'Show more (' + (ranked.length-5) + ')' }}</button>
         <div class="actions"><a href="/?source=live&feed=paper">Open PaperTrade chart</a>
           <a href="/?source=replay">{{ resume ? 'Return to replay' : 'Open replay' }}</a></div>
       </section>
@@ -172,11 +181,12 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
           <a v-for="book in portfolios" :key="book.id" class="panel book" href="/?source=paper" @click="$emit('select', book.id)">
             <h2>{{ book.symbol }} {{ book.name }} <span>↗</span></h2>
             <div class="price">{{ money(book.value) }}</div>
-            <strong :class="tone(book.day_change)">{{ signed(book.day_change) }}
+            <strong v-if="book.day_change != null" :class="tone(book.day_change)">{{ book.since_import ? 'Since import' : 'Daily' }} {{ signed(book.day_change) }}
               <template v-if="book.day_change_percent != null"> ({{ dayChange(book.day_change_percent) }})</template>
             </strong>
-            <small v-if="book.estimated">Estimated at cost · Market price unavailable</small>
-            <div class="line"><span>{{ money(book.cash) }} cash</span><span>{{ book.positions.map(p => p.shares + ' ' + p.symbol + ' shares').join(', ') || 'No open positions' }}</span></div>
+            <strong v-else :class="tone(book.gain_loss)">Overall {{ signed(book.gain_loss) }} · Daily baseline pending</strong>
+            <small v-if="book.estimated">Includes imported prices or cost estimates</small>
+            <div class="line"><span>{{ money(book.cash) }} cash</span><span>{{ book.positions.length > 3 ? book.positions.length + ' positions' : book.positions.map(p => p.shares + ' ' + p.symbol + ' shares').join(', ') || 'No open positions' }}</span></div>
           </a>
         </div>
       </template>

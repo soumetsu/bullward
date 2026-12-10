@@ -4,6 +4,6 @@ const percentage = new Intl.NumberFormat('en-US', {
 })
 
 export const money = (value) => value == null ? 'Unavailable' : usd.format(value)
-export const dayChange = (value) => percentage.format(Number(value ?? 0) / 100)
+export const dayChange = (value) => value == null ? '—' : percentage.format(value / 100)
 export const portfolioLabel = (portfolio) =>
-  `${portfolio.symbol} ${portfolio.name} · ${money(portfolio.value)} · ${dayChange(portfolio.day_change_percent)}`
+  `${portfolio.symbol} ${portfolio.name} · ${money(portfolio.value)} · ${dayChange(portfolio.day_change_percent)}${portfolio.since_import ? " since import" : ""}`

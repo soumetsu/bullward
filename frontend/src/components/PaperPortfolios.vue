@@ -1,6 +1,6 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
-import { patchJson, postJson } from '../api'
+import { requestJson, patchJson, postJson } from '../api'
 import { money, portfolioLabel, dayChange } from '../portfolioFormatting'
 import PaperAccount from './PaperAccount.vue'
 
@@ -28,6 +28,19 @@ const saving = ref(false)
 
 const error = ref('')
 const locked = computed(() => saving.value)
+const confirming = ref(false)
+watch([() => props.portfolio.id, editingNew], () => { confirming.value = false })
+async function removeBook() {
+  if (saving.value || !confirming.value) return
+  saving.value = true
+  error.value = ''
+  try {
+    const result = await requestJson(`/api/profiles/${props.profile.id}/portfolios/${props.portfolio.id}`, { method: 'DELETE' })
+    confirming.value = false
+    emit('changed', result.selected)
+  } catch (cause) { error.value = cause.message }
+  finally { saving.value = false }
+}
 const choices = computed(() => symbol.value in symbols || !symbol.value ? symbols : { ...symbols, [symbol.value]: 'Current symbol' })
 
 function resetForm(create = false) {
@@ -91,7 +104,7 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
       <h1>Paper portfolios</h1>
       <p class="intro">Simulated trading for <a href="/?source=profile">{{ profile.name }}</a>.</p>
     </div>
-    <div class="account-tools">
+    <div class="account-tools portfolio-tools">
       <label class="book-picker portfolio-picker">
         Paper portfolio
         <select :value="portfolio.id" :disabled="locked || editingNew" @change="emit('select', $event.target.value)">
@@ -114,7 +127,7 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
       <p v-if="editingNew" class="form-note">Adds a separate simulated balance and positions for {{ profile.name }}.</p>
       <dl v-if="!editingNew" class="paper-balances">
         <div><dt>Portfolio value</dt><dd>{{ money(portfolio.value) }}</dd></div>
-        <div><dt>Day change</dt><dd :class="{ 'positive-change': Number(portfolio.day_change_percent) > 0, 'negative-change': Number(portfolio.day_change_percent) < 0 }">{{ dayChange(portfolio.day_change_percent) }}</dd></div>
+        <div><dt>{{ portfolio.since_import ? 'Since import' : 'Day change' }}</dt><dd :class="{ 'positive-change': Number(portfolio.day_change_percent) > 0, 'negative-change': Number(portfolio.day_change_percent) < 0 }">{{ dayChange(portfolio.day_change_percent) }}</dd></div>
       </dl>
       <section v-if="!editingNew" aria-labelledby="portfolio-funding">
         <h3 id="portfolio-funding">Funding and performance</h3>
@@ -158,9 +171,18 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
           <button v-if="editingNew" type="button" :disabled="locked" @click="resetForm()">Cancel</button>
         </div>
       </form>
+      <div v-if="!editingNew && portfolio.id !== 'live' && portfolios.length > 1">
+        <button v-if="!confirming" class="negative-change" :disabled="locked" @click="confirming=true">Delete portfolio</button>
+        <template v-else>
+          <p role="alert">Permanently delete {{ portfolio.name }}, its simulated positions, pending orders and history? Watchlists stay and lose this tag. Saved chart analyses remain.</p>
+          <button class="negative-change" :disabled="locked" @click="removeBook">Confirm deletion</button>
+          <button :disabled="locked" @click="confirming=false">Cancel</button>
+        </template>
+      </div>
+      <small v-else-if="!editingNew">{{ portfolio.id === 'live' ? 'The built-in portfolio is protected.' : 'Create another portfolio before deleting this one.' }}</small>
       <p v-if="error" role="alert">{{ error }}</p>
     </section>
     <PaperAccount v-if="!editingNew" :key="portfolio.id" :book="portfolio.id" :symbol="portfolio.ticker" :live="true"
-                  :portfolio-name="portfolio.name" :show-replay-history="portfolio.id === 'live'" history-only />
+                  :portfolio-summary="portfolio" :portfolio-name="portfolio.name" :show-replay-history="portfolio.id === 'live'" history-only />
   </div>
 </template>
