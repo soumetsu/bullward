@@ -2,6 +2,14 @@
 
 Updated: 2026-12-10
 
+## Prompt 52 · Reviewed publication and clean checkout
+
+Bullward remains a simulated workstation in `C:\Users\henry\Desktop\IST 402\Project 4 Invest`. The student approved both commits on the existing `codex/ai-automation` branch. Local and GitHub application refs advanced from 3d53f7e to acd00be. Report 3 pins that published application. The following documentation commit carries the report, verification and this handoff. Use `git log -2 --oneline` and `git ls-remote origin refs/heads/codex/ai-automation` to compare the documentation tip.
+
+The application includes pending prompts 47–51 plus backend chart chat risk settings, workspace run symbols, daily realized returns after closing, status labels and signed portfolio returns. See README for /risk commands and docs/design-pipeline.md for scope. Balanced remains the default. No dedicated risk UI. A single authorized Webull sandbox purchase filled one SPY at $716.02. It is separate from local simulation. Do not resubmit it.
+
+The clean GitHub clone passed the production build, workstation SmokeTest, 15 Python checks and four chart tests with existing packages. See docs/verification.md for commands, initial network, whitespace and Git identity failures, and corrections. Local services answered on 8001 and 5175 after reloading the idle backend. No outstanding publication approval. Next demonstrate physical voice and desktop alerts and record the required videos.
+
 ## Prompt 51 · Automation positions
 
 The simulated workstation remains in the project root at `C:\Users\henry\Desktop\IST 402\Project 4 Invest`. AutomationDesk.vue and PaperAccount.vue now show the selected portfolio's invested value and a separate positions panel using the existing portfolio snapshot. Manual order screens retain ticker share counts. Prompt 51, preferences and verification notes are updated.

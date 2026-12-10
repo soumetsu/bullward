@@ -2,6 +2,15 @@
 
 ## Prompt 52 · December 10, 2026
 
+### Clean checkout and publication
+
+The student reviewed and approved both commits. The staged whitespace check initially flagged trailing blank lines in three new Python files. Removing them cleared the check. The first commit attempt lacked Git author configuration. Using the previous commits' GitHub no-reply identity for these commands resolved it without changing global settings. The application push advanced `codex/ai-automation` from 3d53f7e to [acd00be](https://github.com/soumetsu/bullward/commit/acd00be033482cea75cc08f56d01399f36623cd3).
+
+- Ran `git clone --depth 1 --single-branch --branch codex/ai-automation https://github.com/soumetsu/bullward.git` into a separate verification directory. HEAD matched the full application hash. The checkout had no project .env or local market database. Reused Python 3.14.8 and copied installed frontend dependencies. A fresh dependency installation remains untested.
+- In that clone, `npm.cmd --prefix frontend run build` built 65 modules. `python -B -m scripts.smoke_test --workstation` passed the browser and SQLite checks, including three replay fills ending at $1,025. Git status was clean before and after verification.
+- All 15 modules passed with `python -B -m scripts.MODULE` for check_desk, check_portfolios, check_automation, check_chart_agent, check_decisions, check_webull, check_dashboard, check_voice, check_replay, check_prompt9, check_backtest, check_indicators, check_timeframes, check_minute_candles and check_observation_storage. All four tests passed with `node --test frontend/src/chartData.test.js`.
+- Reloaded the idle local backend. The proxied health endpoint returned 200 and the workspace exposed automated symbols. One subsequent restricted proxy request timed out. Direct and proxied health checks both returned 200 on retry. Report 3's relative evidence paths exist. The report links to the tested application revision so its own documentation commit can follow.
+
 ### Webull PaperTrade connection and one simulated purchase
 
 The restricted network returned unavailable for both probes. With HTTPS access, `python -B -m backend.webull --paper-check` authenticated and returned five sandbox accounts and five AAPL bars. A separate signed sandbox request returned five SPY bars. The unique individual cash sandbox account had enough cash. [Preview](https://developer.webull.com/apis/docs/reference/common-order-preview/) estimated $715.99 with zero fee. After rechecking preview and cash, one regular-session DAY market buy was [submitted](https://developer.webull.com/apis/docs/reference/common-order-place/). [Order detail](https://developer.webull.com/apis/docs/reference/order-detail/) returned FILLED, BUY, SPY, quantity 1 at $716.02. This was a one-time sandbox action. Do not repeat it for verification. No live order, local ledger entry, credential, account ID or reusable submission script was added.
