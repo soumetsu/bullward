@@ -1,11 +1,27 @@
 <script setup>
-import { ref,onMounted,onBeforeUnmount } from 'vue'
+import { contractLabel } from '../contractLabel'
+import { ref,watch,onMounted,onBeforeUnmount } from 'vue'
 import { requestJson } from '../api'
 import { money } from '../portfolioFormatting'
-const props=defineProps({profile:String,desk:Boolean})
+const props=defineProps({profile:String,desk:Boolean,portfolios:Array})
 const messages=ref([]), enabled=ref(window.Notification?.permission==='granted')
 const key='bullward-fill-cursor:'+props.profile
 let timer,closed=false
+const seen=new Map()
+watch(()=>props.portfolios,books=>{
+  for(const book of books??[]){
+    const fills=(book.tickets??[]).filter(o=>o.status==='filled')
+    const previous=seen.get(book.id)
+    const ids=fills.map(o=>[book.id,o.submitted,o.code,o.side,o.qty].join('/'))
+    if(previous)fills.forEach((o,i)=>{
+      if(previous.has(ids[i]))return
+      const body=book.name+' · '+o.side+' '+o.qty+' '+contractLabel(o.code)+' at '+money(o.price)
+      messages.value.push({id:ids[i],body})
+      if(enabled.value)try{new Notification('Paper trade filled',{body,tag:ids[i]})}catch{enabled.value=false}
+    })
+    seen.set(book.id,new Set(ids))
+  }
+},{immediate:true})
 async function enable() {
   enabled.value=window.Notification && await Notification.requestPermission()==='granted'
 }

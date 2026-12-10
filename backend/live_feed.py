@@ -25,6 +25,7 @@ class LiveFeed:
         self.refresh = asyncio.Event()
         self.retry_quote = asyncio.Event()
         self.viewers = 0
+        self.refresh_rates = {}
         self.viewed = asyncio.Event()
 
     async def run_bars(self, *, paper=False):
@@ -64,7 +65,7 @@ class LiveFeed:
                 message = await fetch(self.symbol)
                 await asyncio.to_thread(record_observation, self.db_path, message, datetime.now(UTC))
                 self.status = "live"
-                await asyncio.sleep(delay)
+                await asyncio.sleep(min([delay, *self.refresh_rates.values()]))
             except WebullError as error:
                 if self.status != error.status:
                     logger.warning("%s", error)

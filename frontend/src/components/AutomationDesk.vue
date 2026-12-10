@@ -1,5 +1,6 @@
 <script setup>
-import { computed, ref, onMounted, onBeforeUnmount } from 'vue'
+import { contractLabel } from '../contractLabel'
+import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { postJson, requestJson, patchJson } from '../api'
 import FrozenChartCapture from './FrozenChartCapture.vue'
 import PaperAccount from './PaperAccount.vue'
@@ -25,6 +26,33 @@ const strategies = [
 const mode=ref('sma'), short=ref(2), long=ref(3), lists=ref([]), state=ref(null)
 const error=ref(''), busy=ref(false), renderer=ref(null), feeds=ref({})
 const active=computed(()=>!!state.value?.run.enabled)
+const options=ref(false), previous=ref(null)
+const holdings=computed(()=>{
+  const grouped=new Map()
+  for(const p of props.portfolio.positions){
+    const option=p.instrument==='OPTION'
+    const symbol=option?p.symbol.replace(/\s*\d{6}[CP]\d{8}$/,''):p.symbol
+    if(!grouped.has(symbol))grouped.set(symbol,[])
+    grouped.get(symbol).push(option?p.shares+' × '+contractLabel(p.symbol):p.shares+' shares')
+  }
+  return grouped
+})
+watch(()=>props.portfolio.id,async book=>{
+  previous.value=null
+  try {
+    const saved=await requestJson('/api/paper/automation/settings/'+encodeURIComponent(book))
+    if(book===props.portfolio.id)previous.value=saved
+  } catch(e){if(book===props.portfolio.id)error.value=e.message}
+},{immediate:true})
+function restore(){
+  const saved=previous.value
+  tickers.value=saved.symbols.join(', ')
+  mode.value=saved.mode
+  short.value=saved.short
+  long.value=saved.long
+  options.value=saved.mixed?'both':saved.options
+}
+watch(()=>props.portfolio.id,()=>{options.value=false;if(props.portfolio.webull)mode.value='openai'},{immediate:true})
 const savingRisk=ref(false)
 const riskHelp={
   conservative:'Buy one share only when this ticker has no open position.',
@@ -71,6 +99,7 @@ async function process(id,symbol,timestamp) {
       if(current(id)) await postJson(base+id+'/jobs/'+job.id+'/analyze',payload)
     }
     await refresh(id)
+    if(error.value.startsWith(symbol+' · '))error.value=''
   } catch(e) { if(current(id)) error.value=symbol+' · '+e.message }
 }
 function connect(id,symbol) {
@@ -78,6 +107,7 @@ function connect(id,symbol) {
   const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+
     '/api/candles/live?interval=1m&session=RTH&symbol='+encodeURIComponent(symbol))
   sockets.add(ws)
+  const queued=new Set()
   feeds.value[symbol]='Connecting'
   ws.onmessage=event=>{
     if(!current(id)) return
@@ -86,8 +116,10 @@ function connect(id,symbol) {
     feeds.value[symbol]=data.feed_status+' · '+(data.latest_minute || 'Waiting for data')
     for(const row of data.candles) {
       const time=row.candle.timestamp
-      if(row.ended && Date.parse(time)+60000>Date.parse(state.value.run.started_at))
+      if(row.ended && !queued.has(time) && Date.parse(time)+60000>Date.parse(state.value.run.started_at)){
+        queued.add(time)
         queue=queue.then(()=>process(id,symbol,time))
+      }
     }
   }
   ws.onclose=()=>{
@@ -103,7 +135,8 @@ async function start() {
   error.value=''
   try {
     const result=await postJson(base+'start',{symbol:symbols.value[0],symbols:symbols.value,
-      mode:mode.value,short:short.value,long:long.value,interval:'1m',book:props.portfolio.id})
+      webull_paper:!!props.portfolio.webull,options:mode.value==="openai"&&!!options.value,mixed:mode.value==="openai"&&options.value==="both",mode:mode.value,short:short.value,long:long.value,interval:'1m',book:props.portfolio.id})
+    previous.value={symbols:[...symbols.value],mode:mode.value,short:short.value,long:long.value,options:!!options.value,mixed:options.value==='both'}
     const id=result.run.id
     if(disposed) return await postJson(base+id+'/stop',{})
     state.value=result
@@ -112,6 +145,26 @@ async function start() {
     for(const symbol of symbols.value) connect(id,symbol)
     timer=setInterval(()=>refresh(id),2500)
   } catch(e) { error.value=e.message } finally { busy.value=false }
+}
+const more=ref(false), result=ref('')
+watch(()=>props.portfolio.id,()=>{result.value='';more.value=false})
+async function liquidate(){
+  const book=props.portfolio
+  const url='/api/paper/'+book.id+'/ai-close'
+  busy.value=true
+  result.value=''
+  try {
+    const orders=await requestJson(url)
+    if(book.id!==props.portfolio.id)return
+    if(!orders.length){result.value='No remaining local OpenAI purchases.';return}
+    const lines=orders.map(o=>o.qty+' × '+contractLabel(o.code))
+    if(!window.confirm(['Stop automation for '+book.name+' and sell these AI positions?',...lines,
+      'Pending automated orders will be cancelled. Stocks wait for the next eligible trade. Options use the available bid. Some sales may fail.'].join('\n')))return
+    result.value=(await postJson(url,{confirm:true,orders})).join(' · ')
+    if(active.value){state.value.run.enabled=false;closeFeeds()}
+    emit('changed')
+  }catch(e){result.value=e.message}
+  finally{busy.value=false}
 }
 async function stop() {
   busy.value=true
@@ -142,9 +195,9 @@ onBeforeUnmount(()=>{window.removeEventListener('pagehide',leave);leave()})
     </strong></div>
   <section class="panel tool-panel">
     <fieldset :disabled="active || busy || savingRisk" class="tool-form">
-      <label>Paper portfolio<select :value="portfolio.id" @change="state=null;$emit('select',$event.target.value)">
+      <label><span><img v-if="portfolio.webull" class="webull-logo" src="/webull.png" alt="Webull">Paper portfolio</span><select :value="portfolio.id" @change="state=null;$emit('select',$event.target.value)">
         <option v-for="p in portfolios" :key="p.id" :value="p.id">{{ p.name }}</option></select></label>
-      <label>Strategy<select v-model="mode" @change="short=mode==='ema'?9:2; long=mode==='ema'?21:3"><option v-for="s in strategies" :key="s.id" :value="s.id">{{ s.name }}</option></select></label>
+      <label>Strategy<select v-model="mode" @change="short=mode==='ema'?9:2; long=mode==='ema'?21:3"><option v-for="s in strategies" :key="s.id" :disabled="portfolio.webull&&s.id!=='openai'" :value="s.id">{{ s.name }}</option></select></label>
       <label v-if="!['rsi','macd'].includes(mode)">Short {{ mode==='ema' ? 'EMA' : 'SMA' }}<input type="number" min="1" v-model.number="short"></label>
       <label v-if="!['rsi','macd'].includes(mode)">Long {{ mode==='ema' ? 'EMA' : 'SMA' }}<input type="number" min="2" v-model.number="long"></label>
     </fieldset>
@@ -153,10 +206,16 @@ onBeforeUnmount(()=>{window.removeEventListener('pagehide',leave);leave()})
         <option value="conservative">Conservative</option><option value="balanced">Balanced</option>
         <option value="aggressive">Aggressive</option>
       </select></label>
-      <div>{{ riskHelp[portfolio.risk_level] }}
+      <label>Trade instrument<select v-model="options" :disabled="active||busy">
+        <option :value="false">Shares</option><option :value="true">Options</option><option value="both">Shares + options</option>
+      </select></label>
+      <div>{{ options===true ? ({conservative:'One contract per entry. The model favors waiting on mixed evidence.',balanced:'Use the configured contract count, normally one.',aggressive:'Triple the configured contract count. The model can accept mixed secondary evidence.'})[portfolio.risk_level] : riskHelp[portfolio.risk_level] }}
         <small>Saved for {{ portfolio.name }}. Applies to future decisions, including during a run. Existing orders stay unchanged. Crossover, review and balance checks still apply.</small>
       </div>
     </div>
+    <p v-if="mode==='openai'&&options==='both'">The AI compares shares and long options. It can submit one checked order per ticker per candle or skip. Risk sizing applies to both.</p>
+    <p v-if="mode==='openai'&&options">Long options only. An up cross can open a call and a down cross can open a put. An opposite signal exits first. The agent reviews a near-money contract beyond today. Each contract represents 100 shares. Aggressive triples the default contract count. Sandbox quotes may be delayed. Close local positions before expiry.</p>
+    <p v-if="portfolio.webull"><b>Webull PaperTrade</b> · Starting sends approved DAY limits to the sandbox. Stop leaves submitted orders at Webull. Manage them there. Last sync {{new Date(portfolio.synced).toLocaleString()}}.</p>
     <fieldset :disabled="active || busy || savingRisk" class="tool-form">
       <div class="ticker-editor">
         <label>Tickers · {{ symbols.length }} / 30
@@ -167,7 +226,7 @@ onBeforeUnmount(()=>{window.removeEventListener('pagehide',leave);leave()})
           <select v-if="lists.length" aria-label="Add watchlist" @change="addList">
             <option value="">Add watchlist</option><option v-for="l in lists" :key="l.id" :value="l.id">{{ l.name }}</option>
           </select>
-          <button v-if="portfolio.positions.length" @click="append(portfolio.positions.map(p=>p.symbol))">Add portfolio holdings</button>
+          <button v-if="portfolio.positions.length" @click="append([...holdings.keys()])">Add portfolio holdings</button>
           <button :disabled="!symbols.length" @click="tickers=''">Clear all</button>
         </div>
         <div v-if="!active" class="ticker-actions">
@@ -175,6 +234,7 @@ onBeforeUnmount(()=>{window.removeEventListener('pagehide',leave);leave()})
             <StockIcon v-if="!invalid.includes(s)" :symbol="s"/>{{ s }} ×
           </button>
         </div>
+        <small v-for="s in symbols.filter(t=>holdings.has(t))" :key="'held-'+s" style="display:block">{{s}} · {{holdings.get(s).join(' · ')}}</small>
         <p v-if="invalid.length" role="alert">Check these tickers — {{ invalid.join(', ') }}</p>
         <p v-if="symbols.length>30" role="alert">Remove {{ symbols.length-30 }} to stay within 30 tickers.</p>
       </div>
@@ -183,19 +243,29 @@ onBeforeUnmount(()=>{window.removeEventListener('pagehide',leave);leave()})
     <p>{{ strategies.find(s=>s.id===mode).help }}</p>
     <p v-if="mode==='openai'">Up to two paid model calls per symbol per completed minute use your backend API key. Stop to end new requests.</p>
     <p v-else>No model calls. Sell signals only apply to shares held in this portfolio.</p>
-    <p>Orders wait for a later eligible trade. Starting replaces any active run for this portfolio. Stopping cancels its pending automated orders.</p>
-    <button class="primary-action" :disabled="active || busy || savingRisk || !symbols.length || symbols.length>30 || invalid.length || short<1 || long<=short" @click="start">Start automation</button>
+    <p v-if="!portfolio.webull && !(mode==='openai' && options)">Orders wait for a later eligible trade. Starting replaces any active run for this portfolio. Stopping cancels its pending automated orders.</p>
+    <p v-if="mode==='openai'">On restart, the AI reviews the last outcome and available intervening candles for each ticker. Missed signals are never replayed.</p>
+    <button v-if="previous&&!active" :disabled="busy" @click="restore">Restore last settings</button>
+    <button class="primary-action" :disabled="active || busy || savingRisk || !symbols.length || symbols.length>30 || invalid.length || short<1 || long<=short" @click="start">{{portfolio.webull?'Start Webull paper automation':'Start automation'}}</button>
     <button :disabled="!active || busy" @click="stop">Stop automation</button>
+    <button v-if="!portfolio.webull" :disabled="busy" @click="liquidate">Liquidate AI positions…</button>
+    <small v-else>Close Webull positions individually. Broker history may omit manual trades.</small>
+    <p role="status" v-if="result">{{result}}</p>
     <p v-if="error" role="alert">{{ error }}</p>
     <p v-for="s in symbols" :key="s"><a target="_blank" rel="noopener" :href="'/?source=live&session=RTH&symbol='+encodeURIComponent(s)">{{ s }} ↗</a> {{ active ? feeds[s] : '' }}</p>
   </section>
-  <section v-if="state" class="panel tool-panel"><h2>Latest decisions · {{ state.run.strategy.split('-')[0].toUpperCase() }}</h2>
+  <section v-if="state" class="panel tool-panel"><details open><summary><strong>Latest decisions · {{ state.run.strategy.split('-')[0].toUpperCase() }}</strong></summary>
     <p>{{ portfolio.name }} · Available cash {{ Number(state.account.cash).toLocaleString('en-US',{style:'currency',currency:'USD'}) }}</p>
     <p v-if="!state.jobs.length">Waiting for a newly completed candle.</p>
     <div class="table-scroll"><table><thead><tr><th>Candle UTC</th><th>Stock</th><th>Signal</th><th>Decision</th><th>Outcome</th></tr></thead>
-      <tbody><tr v-for="j in state.jobs" :key="j.id"><td>{{ j.candle }}</td><td>{{ j.symbol }}</td><td>{{ j.crossover || '—' }}</td>
-        <td>{{ j.proposal || j.action || '—' }} {{ j.verdict }}<details v-if="j.explanation"><summary>Evidence</summary>{{ j.explanation }}</details></td>
+      <tbody><tr v-for="j in (more ? state.jobs : state.jobs.slice(0,5))" :key="j.id"><td>{{ j.candle }}</td><td>{{ j.symbol }}</td><td>{{ j.crossover || '—' }}</td>
+        <td>{{ j.proposal || j.action || '—' }} {{ j.verdict }}<details v-if="j.handoff"><summary>Restart handoff</summary>
+          Last cutoff {{j.handoff.last_cutoff}} · {{j.handoff.status}} · {{j.handoff.outcome}}
+          <p>{{j.handoff.observed_minutes}} recorded minutes across {{j.handoff.elapsed_minutes}} elapsed · {{j.handoff.crossover_count}} crossovers
+          <span v-if="j.handoff.change_percent!=null"> · {{j.handoff.change_percent}}%</span></p>{{j.handoff.coverage}}
+        </details><details v-if="j.explanation"><summary>Evidence</summary>{{ j.explanation }}</details></td>
         <td>{{ j.status }} · {{ j.fill_price || j.reason }}</td></tr></tbody></table></div>
+    <button v-if="state.jobs.length>5" :aria-expanded="more" @click="more=!more">{{more?'Show less':'Show more ('+(state.jobs.length-5)+')'}}</button></details>
   </section>
   <div class="portfolio-grid">
     <PaperAccount :key="portfolio.id" :portfolio-name="portfolio.name" :portfolio-summary="portfolio"
@@ -207,8 +277,8 @@ onBeforeUnmount(()=>{window.removeEventListener('pagehide',leave);leave()})
       <ul v-else>
         <li v-for="item in portfolio.position_details" :key="item.symbol">
           <div>
-            <a :href="'/?source=live&symbol='+encodeURIComponent(item.symbol)" target="_blank" rel="noopener">{{ item.symbol }} ↗</a>
-            <small>{{ item.shares.toLocaleString('en-US') }} {{ item.shares === 1 ? 'share' : 'shares' }}</small>
+            <strong v-if="item.instrument==='OPTION'" :title="item.symbol">{{contractLabel(item.symbol)}}</strong><a v-else :href="'/?source=live&symbol='+encodeURIComponent(item.symbol)" target="_blank" rel="noopener">{{ item.symbol }} ↗</a>
+            <small>{{ item.shares.toLocaleString('en-US') }} {{ item.instrument==='OPTION'?'contracts':item.shares === 1 ? 'share' : 'shares' }}</small>
           </div>
           <div class="valuation">
             <strong>{{ (Number(item.basis) + Number(item.gain)).toLocaleString('en-US', {style:'currency',currency:'USD'}) }}</strong>

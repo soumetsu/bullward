@@ -28,6 +28,7 @@ from backend.paper import LIVE_BOOK, process_live_account
 from backend.webull import WebullError
 from scripts.check_prompt9 import at, save
 from scripts.check_chart_agent import ScriptedModel
+from scripts.check_options import browser_chain
 
 SYMBOL = "SMOKE"
 EVENTS = [
@@ -180,6 +181,7 @@ def serve(port, database):
         }).encode())
 
     with (patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-only"}),
+          patch("backend.option_chain.chain", browser_chain),
           patch("backend.main.run_chart_agent", chart_agent_fixture),
           patch("backend.decisions.urlopen", transport),
           patch("backend.stocks.read_listings", return_value={

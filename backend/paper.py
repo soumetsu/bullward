@@ -240,6 +240,9 @@ def ensure_account(connection, book, symbol, cursor):
 def submit_order(connection, book, symbol, action, request_id, quantity, cursor, *,
                  order_type="market", trigger_price=None):
     """Record an order in the caller's SQLite transaction."""
+    from .venues import linked
+    if linked(connection,book):
+        raise ValueError("Use the Webull paper ticket for this portfolio.")
     live = is_live_book(connection, book)
     if live and cursor is not None:
         raise ValueError("A paper portfolio cannot use a replay cursor.")

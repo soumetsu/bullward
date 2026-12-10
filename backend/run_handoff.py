@@ -1,0 +1,64 @@
+"""Read-only continuity across live runs. Historical signals never authorize orders."""
+import json
+from datetime import datetime, timedelta
+from .venues import exists
+
+
+def settings(c,book):
+    if not exists(c,"run_symbols"):
+        return None
+    row=c.execute("""SELECT r.* FROM paper_automation_runs r WHERE book=? AND replay_start IS NULL
+        AND EXISTS(SELECT 1 FROM run_symbols WHERE run=r.id) ORDER BY r.rowid DESC LIMIT 1""",(book,)).fetchone()
+    if not row:
+        return None
+    run=row["id"]
+    members=c.execute("SELECT ticker,mode FROM run_symbols WHERE run=? ORDER BY rowid",(run,)).fetchall()
+    def has(table):
+        return exists(c,table) and bool(c.execute(f"SELECT 1 FROM {table} WHERE run=?",(run,)).fetchone())
+    return dict(symbols=[m[0] for m in members],mode=members[0][1],short=row["short_window"],
+                long=row["long_window"],options=has("option_runs"),mixed=has("mixed_runs"))
+
+
+def previous(c,run,symbol):
+    row=c.execute("""SELECT j.*,s.snapshot_json FROM paper_automation_jobs j
+        JOIN paper_automation_runs r ON r.id=j.run_id
+        LEFT JOIN decision_snapshots s ON s.id=j.snapshot_id
+        WHERE j.book=? AND j.symbol=? AND j.run_id<>? AND r.replay_start IS NULL AND j.cutoff<=?
+        ORDER BY j.cutoff DESC LIMIT 1""",(run["book"],symbol,run["id"],run["started_at"])).fetchone() if exists(c,"decision_snapshots") else None
+    if not row:
+        return None
+    facts=json.loads(row["snapshot_json"])["facts"] if row["snapshot_json"] else {}
+    prior={}
+    if row["decision_id"]:
+        saved=c.execute("SELECT decision_json FROM decisions WHERE id=?",(row["decision_id"],)).fetchone()
+        if saved:
+            prior=json.loads(saved[0])
+    account=facts.get("account") or {}
+    contracts=[dict(code=p["symbol"],quantity=p["shares"]) for p in account.get("positions",[])
+               if p.get("instrument")=="OPTION" and p["symbol"][:-15].strip()==symbol]
+    return dict(previous_shares=account.get("shares"),previous_contracts=contracts,last_cutoff=row["cutoff"],restart=run["started_at"],status=row["status"],
+                proposal=prior.get("proposal"),last_close=facts.get("close"),
+                last_cash=account.get("cash"),
+                outcome=(row["reason"] or prior.get("explanation") or "")[:350])
+
+
+def summarize(previous,candles,crossovers,interval):
+    start=datetime.fromisoformat(previous["last_cutoff"])
+    end=datetime.fromisoformat(previous["restart"])
+    if interval!="1m":
+        return dict(previous,coverage="Gap summary requires one-minute bars.")
+    def inside(row):
+        t=datetime.fromisoformat(row["timestamp"])
+        return start<=t and t+timedelta(minutes=1)<=end
+    bars=[b for b in candles if inside(b)]
+    signals=[s for s in crossovers if inside(s)]
+    result=dict(previous,elapsed_minutes=int((end-start).total_seconds()/60),observed_minutes=len(bars),
+                coverage="Recorded completed bars only. Closures and missing data can leave gaps.",
+                crossover_count=len(signals),recent_crossovers=signals[-3:])
+    if bars:
+        last=bars[-1]["close"]
+        base=previous["last_close"]
+        result.update(first=bars[0]["timestamp"],last=bars[-1]["timestamp"],last_price=last,
+                      high=max(b["high"] for b in bars),low=min(b["low"] for b in bars),
+                      change_percent=round(100*(float(last)/float(base)-1),4) if base else None)
+    return result

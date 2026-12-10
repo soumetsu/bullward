@@ -1,0 +1,1 @@
+Remove the candle inspector toggle, restart both services, show candle data age and allow refresh from real-time through 15 seconds beside candle interval. Continue the options chain into later expirations when scrolling. Verify the changes.

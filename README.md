@@ -1,5 +1,13 @@
 # Bullward · Project 4 Invest
 
+### Webull PaperTrade and options
+
+Use **Paper portfolios → Link Webull Paper** to connect the sandbox Individual Cash account once. Its logo, sync time and positions identify the linked portfolio. Selecting it routes orders to Webull PaperTrade. Unlinking removes the local connection and leaves the sandbox intact.
+
+In **Live chart → Paper order → Options chain**, pick an expiration and strike range. Choose an ask to buy or a bid to sell an owned contract. Check the limit and total before submitting. Vertical, straddle and strangle show two-leg premium previews only. Scroll to the bottom for the next expiration or use the next expiration button. IV lines build from observed quotes. Check the delay beside the chain.
+
+In **Paper Trade automation → OpenAI + SMA**, choose Shares or Options next to risk. Review the destination before starting. Webull uses DAY limits. Stop prevents new submissions. Manage already submitted orders in Webull. Local options require an immediately executable limit. Close them before expiry because the simulator has no settlement engine. See [permissions and limits](docs/webull.md) and [verification](docs/verification.md).
+
 ### Watchlists, imports and automated trades
 
 Open **Watchlists → New watchlist** under your local profile. Enter tickers or load a holdings CSV. Edit the list to add or remove symbols or associate an optional portfolio tag. A tag never places orders or changes the portfolio. Imported watchlist values are a snapshot.
@@ -8,7 +16,7 @@ For a simulated starting portfolio, use **Paper portfolios → New paper portfol
 
 Open **Paper Trade automation** from navigation or follow **Automate** on the chart. Select a portfolio, paste up to 30 distinct symbols (for example SPY, MSFT), or use a watchlist to populate the field. Trim longer lists before starting. ⭐ **SMA crossover** is the suggested starting point. **EMA** uses faster weighting of recent prices. Both buy on upward crossings and sell held shares on downward crossings. **RSI** buys on recovery above 30 and sells on a drop below 70. **MACD** trades crossings of its signal line. Only the ✦ option calls OpenAI. **OpenAI + SMA** uses the chart analyst and reviewer and can decline. Each completed regular-session minute can use two paid calls per symbol. There is no session token cap. The chart and Replay also have a single-symbol strategy selector.
 
-Keep the automation tab open. Only one run per portfolio is active. Starting another replaces it. Stop cancels its queued automatic orders. Decisions use the available data at the close. Fills require a later eligible observation, sufficient funds or shares and an unexpired decision. Open a ticker in another tab to view its chart. The activity table shows recent decisions. Portfolio order history supports symbol and status filters and retains fills and skips that produced an order.
+Keep the automation tab open. Only one run per portfolio is active. Starting another replaces it. For local shares, Stop cancels queued automatic orders. Decisions use the available data at the close. Local share fills require a later eligible observation, sufficient funds or shares and an unexpired decision. Open a ticker in another tab to view its chart. The activity table shows recent decisions. Portfolio order history supports symbol and status filters and retains fills and skips that produced an order.
 
 The open app displays a dismissible alert for each new portfolio fill. Enable desktop notifications on the automation page for browser alerts where permitted. These alerts follow the active local profile, share a browser cursor across tabs and exclude replay accounts.
 
@@ -35,7 +43,7 @@ The app saves transcript text in browser history and does not save audio. Provid
 
 For **Paper automation**, use Replay or a regular-session live chart in OpenAI mode. Enable **Screen for SMA crossovers first**, start automation and advance replay across a completed candle. Expand **Scanner evidence** in the activity table. With screening on, OpenAI receives up to three calls per candle (scanner, analyst and reviewer). No candidate skips chart review. A candidate can still receive WAIT or a veto. Inspect the order or skip, advance to a later eligible price for a fill, compare balances and press Stop. This version screens one symbol per run without watchlist ranking or a session spending limit.
 
-Bullward is a local stock workstation built with FastAPI, Vue, SQLite and Lightweight Charts. It displays recorded market activity, indicators, paper accounts and historical strategy results. **Every order and fill is simulated.** No brokerage execution API is connected.
+Bullward is a local stock workstation built with FastAPI, Vue, SQLite and Lightweight Charts. It displays recorded market activity, indicators, paper accounts and historical strategy results. **Every order and fill is simulated.** External orders are restricted to Webull’s sandbox.
 
 - [Webull setup and permissions](docs/webull.md). Open **Live chart** and use **Trading session** to view regular, premarket, after-hours, overnight or combined candles. Saved Webull history remains visible when direct refresh fails. The December 6 connector import is local to this machine. Existing Yahoo recordings remain available in Replay and Backtest.
 - [Historical SMA results and assumptions](docs/backtesting.md)
@@ -67,7 +75,7 @@ Build the frontend from `frontend/` with `npm run build`. The exact checks and o
 
 ## Dashboard and Technical
 
-Both Webull charts start on **All sessions** and retain history outside regular hours. Use [PaperTrade chart](http://127.0.0.1:5175/?source=live&feed=paper) for automatically refreshed sandbox candles. **Technical → Check PaperTrade** tests read access. Sandbox prices can be delayed or synthetic and stay isolated from trading. For local automation choose **Regular** on the production chart.
+Both Webull charts start on **All sessions** and retain history outside regular hours. Use [PaperTrade chart](http://127.0.0.1:5175/?source=live&feed=paper) for automatically refreshed sandbox candles. **Technical → Check PaperTrade** tests read access. Sandbox chart bars stay separate. Option quotes may use delayed sandbox data. For local automation choose **Regular** on the production chart.
 
 Home shows the active profile’s simulated portfolios, the Eastern market clock and the last known AAPL price with its comparison time. Select a portfolio to open its ledger. **Live chart** and **Replay** open their respective charts. **Technical** reports local archive coverage and recent Webull access results.
 
@@ -77,7 +85,7 @@ Crossover history and candle data start collapsed. Use **Show more crossovers** 
 
 The header switches between light and dark mode. A warm tint indicates a live feed or playing replay. The live chart opens at 1D. Its summary aggregates available candles over the selected preset ending at the latest candle. Expand or collapse individual candle details below it.
 
-Use **Hide candle inspector** to widen the chart. **Ask about chart** opens analysis on the right and uses the latest completed candle when the selected one is forming. The round button at bottom right opens chat on every page. Open Live chart or Replay for a chart assessment. Choose a suggested question to edit before sending. Reopen conversations under **Recent chats**, or use **Chats** on narrow screens. **New chat** starts a separate conversation in the side panel. Close either panel with its Close button or Escape while focused inside.
+The inspector stays visible. **Refresh** beside Candle interval sets the chart update target independently of candle duration. The default is five seconds. Real-time requests approximately one-second polling. Last trade shows observation age, including quiet periods. Completed PaperTrade bars still refresh about once a minute. **Ask about chart** opens analysis on the right and uses the latest completed candle when the selected one is forming. The round button at bottom right opens chat on every page. Open Live chart or Replay for a chart assessment. Choose a suggested question to edit before sending. Reopen conversations under **Recent chats**, or use **Chats** on narrow screens. **New chat** starts a separate conversation in the side panel. Close either panel with its Close button or Escape while focused inside.
 
 In **Paper order**, select a portfolio, enter a ticker and press Enter to select it for orders. **Show in chart** displays that stock. The ticket shows its last recorded trade and time. Changing stocks through chart search also updates the ticket. Stocks share portfolio cash and have separate positions. Webull snapshots are polled for the displayed production ticker and additional stocks with open positions or pending orders. A pending order needs an eligible trade. Use the regular session for automated orders.
 

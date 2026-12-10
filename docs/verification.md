@@ -1,5 +1,9 @@
 # Verification log
 
+## Local service restart · December 10, 2026
+
+Restarted FastAPI on 8001 and Vite on 5175. Direct backend health, the Vite page, and Vite-proxied backend health each returned HTTP 200. The workstation `POST /api/backtest` for the pinned December 3 AAPL Yahoo archive returned 119 candles, 42 crossovers, 42 orders and fills, $999.8276 ending equity and −$0.1724 P&L. `git diff --check` initially found trailing whitespace in the changed Report 3 text; removed that trailing space, then reran the check successfully (line-ending notices only). Services remain running; paper automation remains stopped.
+
 ## Prompt 57 · December 10, 2026
 
 `npm.cmd --prefix frontend run build` passed with 65 modules. `python -B -m scripts.smoke_test --workstation` passed in disposable Edge. It measured the dashboard launcher near the bottom-right corner, opened and closed chat there, and checked chart conversations, history and controlled voice. Placement was not individually measured on every route. Git whitespace checks passed with a line-ending notice.
@@ -939,3 +943,51 @@ Gemini Live returned speech for cash and SPY. The first image check failed on in
 ### Local service
 
 The student approved interrupting one run. After restarting FastAPI on 8001, the health endpoint through Vite on 5175 returned HTTP 200 and SQLite showed zero enabled runs. No run was restarted.
+
+## December 10, 2026 · Prompt 59
+
+### Webull account and market data
+
+Read-only discovery returned five sandbox accounts. Linked the unique Individual Cash account to the default profile. The running workspace returned its existing SPY position, one historical fill and zero open orders. No new order was placed. The backend was reloaded while idle and health returned HTTP 200 through port 5175.
+
+Initial contract requests returned 400 with incorrect filter names. The official SDK uses underlying_symbols and category, and matching start and end dates returned the requested expiry. An initial production probe without the configured access token returned 401. The signed request with the token returned 403 for US_OPTION. Sandbox snapshots succeeded with a reported 15-minute delay. Through the running app, AAPL returned 20 contracts and SPY returned 80 for 40 strikes. A repeat SPY request grew observed IV history from one sample to two.
+
+The first equity preview returned 417. Using the CORE session field fixed it. The actual payload builder produced successful Webull sandbox previews for a one-share SPY limit and a single SPY call limit. Both returned estimated cost and fees. Submission, broker fills and real option position synchronization remain unverified. No paid AI automation was started.
+
+### Isolated checks
+
+- `python -B -m scripts.check_options` passed after correcting the fixture to accept the strike-count keyword. It exercises a controlled analyst and reviewer, entry and reversal selection, premium accounting, oversell rejection, duplicate candle suppression and both sandbox instrument routes. A simulated lost submission response blocked a second attempt until order detail confirmed the fill.
+- A disposable ASGI test of POST /api/paper/tickets rejected a foreign origin, a noncrossing limit, duplicate ID and oversell. Buying at 2 and selling at 1.90 left 990 of 1,000 and two receipts.
+- `python -B -m scripts.check_desk`, `python -B -m scripts.check_chart_agent` and `python -B -m scripts.check_assistant` passed. `npm.cmd --prefix frontend run build` passed with 68 modules.
+- `python -B -m scripts.smoke_test --workstation` passed the first chain and instrument checks. A later run failed and a diagnostic rerun identified the exact positions assertion. The UI now distinguishes shares from contracts. Updated the expected text from 2 to 2 shares.
+- The full Edge workstation rerun passed after the assertion update, including the mirrored chain, IV graphics, premium selection, options toggle and SQLite checks. The final workspace check showed one linked position, one existing order, zero open orders and no active automation.
+
+## December 10, 2026 · Prompt 60
+
+The first restricted Windows process lookup failed. With host access both project listeners were identified and restarted. The proxied health endpoint returned HTTP 200. The initial AAPL trades were 7.2 and 5.5 seconds old. The next socket messages arrived after 2.3 seconds at the one-second target and 15.6 seconds at the 15-second target. These are individual observations. The shared feed retains a five-second baseline for order processing and speeds up for faster viewers. Slower charts check for changes at their chosen interval.
+
+`npm.cmd --prefix frontend run build` passed. `python -B -m scripts.smoke_test --workstation` passed in Edge with isolated services. It checked refresh selection and storage, the visible inspector and two expiry groups via the next expiration button. The scroll trigger uses the same append handler and was not separately exercised.
+
+## Prompt 61 · December 10, 2026
+
+### Daily returns and liquidation
+
+`python -B -m scripts.check_options` passed local and mocked sandbox cases. Initially the fixture assumed a positional expiry. After correcting it, the daily assertion exposed a missing reference day without AAPL observations. The latest option fill now supplies a fallback. Checks cover premium P&L, saved and missing overnight marks, closed positions, automatic attribution, empty confirmation rejection and a confirmed temporary option exit.
+
+### Workstation
+
+Frontend `npm.cmd run build`, Node Eastern date label assertion, `git diff --check` and `python -B -m scripts.smoke_test --workstation` passed. The general browser suite does not exercise the new confirmation dialog. A direct workspace probe needed a Path instead of a string. Restricted localhost stop timed out. Retrying with host access stopped the approved run. After reload, health returned 200, Default showed -20.590 USD and -0.0404 percent, the latest ticket was automatic and preview returned 12 entries. No user liquidation or external submission was tested.
+
+## Prompt 62 · December 10, 2026
+
+### TSM error
+
+The stored 17:51 UTC TSM job on December 10 had a snapshot, no crossover, a generic analysis failure and no decision or order. Later candles processed. The original exception was discarded. A Node fetch stub returning plain HTTP 500 verified that requestJson now reports the HTTP status. New analysis failures retain exception class and location without raw provider text.
+
+### Mixed orders and restart
+
+Expected one route per decision and no historical execution. `python -B -m scripts.check_options` passed mixed share and contract paths, three observed gap bars, rejection of a historical claim, saved settings, handoff evidence, local accounting and mocked sandbox checks. No live model request or account order was used. A read-only local check recovered two TSM shares and three calls from the previous snapshot.
+
+### Workstation
+
+Frontend `npm.cmd run build` and `python -B -m scripts.smoke_test --workstation` passed including the mixed selector. After approved stop and reload, health returned 200 and saved settings returned eight tickers through Vite. The full diff check flagged unrelated trailing whitespace in report3.md, left untouched.

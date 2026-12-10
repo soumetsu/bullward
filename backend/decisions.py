@@ -10,6 +10,7 @@ import os
 import sqlite3
 from typing import Annotated, Literal
 from urllib.error import HTTPError, URLError
+from http.client import HTTPException as TransportError
 from urllib.request import Request, urlopen
 from uuid import UUID, uuid4
 
@@ -206,7 +207,7 @@ def _read_evidence(db_path, request, cutoff, symbol):
     return minutes, account, test_data is not None, provider
 
 
-def create_snapshot(db_path, request, source, *, risk=None, strategy="sma"):
+def create_snapshot(db_path, request, source, *, risk=None, strategy="sma", automation_account=None, options=False, mixed=False, previous=None):
     start = request.timestamp.astimezone(UTC)
     if request.chart_session:
         if request.replay:
@@ -227,6 +228,14 @@ def create_snapshot(db_path, request, source, *, risk=None, strategy="sma"):
         raise ValueError("The chart range must include the selected candle. Reset the view and recapture.")
     symbol = request.symbol.upper()
     minutes, account, test_data, provider = _read_evidence(db_path, request, cutoff, symbol)
+    if request.chart_session and not request.replay and automation_account is None:
+        from . import venues, option_strategy
+        with closing(sqlite3.connect(db_path)) as reader:
+            special=venues.exists(reader,"tickets") and reader.execute(
+                "SELECT 1 FROM tickets WHERE book=? UNION SELECT 1 FROM sandbox_book WHERE book=?",
+                (str(request.book),str(request.book))).fetchone()
+        if special:
+            automation_account=option_strategy.account(db_path,str(request.book),symbol)
     if provider != SOURCE:
         source = SOURCE_LABELS[provider]
     ended = [row for row in aggregate_candles(minutes, request.interval, cutoff) if row["ended"]]
@@ -242,6 +251,8 @@ def create_snapshot(db_path, request, source, *, risk=None, strategy="sma"):
         next((point["value"] for point in item["points"] if point["timestamp"] == timestamp), None)
         for item in indicator_result["series"][:2]
     ]
+    if automation_account is not None:
+        account=automation_account
     crossover = next((item["direction"] for item in indicator_result["crossovers"] if
                       item["timestamp"] == timestamp), None)
     missing = []
@@ -270,6 +281,17 @@ def create_snapshot(db_path, request, source, *, risk=None, strategy="sma"):
     if risk is not None:
         from .risk import apply_policy
         apply_policy(facts, risk)
+    if previous:
+        from .run_handoff import summarize
+        facts["handoff"]=summarize(previous,candles,indicator_result["crossovers"],request.interval)
+    if mixed:
+        facts["mixed"]=True
+    if options:
+        from .option_strategy import candidate
+        try:
+            facts["option_plan"]=candidate(db_path,facts)
+        except Exception:
+            facts["option_plan"]={"reason":"Option data unavailable. Skip this candle."}
     if request.range_start:
         candles = [candle for candle in candles if datetime.fromisoformat(candle["timestamp"]) >= request.range_start]
     chart_times = {candle["timestamp"] for candle in candles}
@@ -395,7 +417,7 @@ def ask_openai(snapshot, questions, image=None, context=None):
             raise ProviderFailure(status, f"OpenAI returned HTTP {error.code}.") from None
         finally:
             error.close()
-    except (TimeoutError, URLError, OSError) as error:
+    except (TimeoutError, URLError, OSError, TransportError) as error:
         timeout = isinstance(error, TimeoutError) or isinstance(getattr(error, "reason", None), TimeoutError)
         raise ProviderFailure("timeout" if timeout else "provider_error",
                               "The OpenAI request timed out." if timeout else "Could not reach OpenAI.") from None
@@ -453,6 +475,13 @@ def _call_role(role, ask, snapshot, image, context=None):
 
 def _validate(action, facts):
     account = facts["account"]
+    if "option_plan" in facts:
+        plan=facts["option_plan"]
+        if action=="wait":
+            return None,None
+        if action!=plan.get("action"):
+            return None,"Only the checked option candidate or wait is allowed."
+        return plan["quantity"],None
     shares, size = account["shares"], facts["order_size"]
     sell_size = facts.get("sell_size", size)
     if action == "buy" and shares and facts.get("risk_level") == "conservative":
@@ -489,10 +518,22 @@ def _review_result(result, snapshot, image_url, ask):
         result.update(status=analyst["status"], explanation=f"{evidence} {analyst['explanation']}")
         return
     action = analyst["answers"]["action" if image_url else QUESTION_NAME]
+    if facts.get("mixed"):
+        facts=dict(facts)
+        result["facts"]=facts
+        if action=="option":
+            action=facts["option_plan"]["action"]
+            evidence+=" Selected option."
+        else:
+            facts.pop("option_plan")
+            evidence+=" Selected share rules."
     result["proposal"] = action
     result["probability"] = analyst.get("probabilities", {}).get("action" if image_url else QUESTION_NAME)
     quantity, reason = _validate(action, facts)
-    if action == "buy":
+    if "option_plan" in facts:
+        plan=facts["option_plan"]
+        evidence+=" "+(f"{plan['action']} {plan['quantity']} {plan['code']} at limit {plan['limit']}." if plan.get("action") else plan["reason"])
+    elif action == "buy":
         cost = facts["order_size"] * Decimal(str(facts["close"]))
         evidence += f" The proposed {facts['order_size']} share(s) cost {cost} at the snapshot close."
     visual_status = None
@@ -543,6 +584,26 @@ def request_decision(db_path, snapshot_id, ask=ask_openai, *, provider="OpenAI",
         )]),
         "capture": None, "visual_comparison": None,
     }
+    if snapshot and "option_plan" in snapshot["facts"]:
+        from .option_strategy import RULES
+        result["analyst"]["questions"][0]=_question("action" if image_url else QUESTION_NAME,RULES,
+            {"buy":"Open the proposed long contract.","sell":"Exit the proposed holding.","wait":"No order."})
+        result["reviewer"]["questions"]=[_question("verdict",RULES,VERDICTS)]
+    if snapshot and snapshot["facts"].get("mixed"):
+        plan=snapshot["facts"]["option_plan"]
+        choices=dict(CHOICES)
+        if plan.get("action"):
+            choices["option"]="Use the exact checked option_plan instead of shares."
+        rules=("Choose at most one instrument. Compare existing shares, long contracts, cash and risk. "
+               "For shares: "+STRATEGY+" For option only: approve the supplied premium, direction and size "
+               "or abstain. Up opens a call, down opens a put, opposite holdings exit first. "
+               "Never write contracts. Reject conflicting exposure or unsupported trades.")
+        result["analyst"]["questions"][0]=_question("action" if image_url else QUESTION_NAME,rules,choices)
+        result["reviewer"]["questions"]=[_question("verdict",rules,VERDICTS)]
+    if snapshot and snapshot["facts"].get("handoff"):
+        for role in ("analyst","reviewer"):
+            question=result[role]["questions"][0]
+            question["instructions"]+=" Compare the previous outcome and intervening bars with current exposure. Treat missing bars as unknown. Only the current crossover can authorize a new order."
     png = None
     if image_url is not None:
         try:

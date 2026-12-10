@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from .candles import load_observed_minutes
 from .backtest import BacktestRequest, run_backtest
 from .benchmarks import benchmarks
-from . import stocks
+from . import stocks, venues, option_routes
 from .chart_agent import ChartAgentRequest, run_chart_agent
 from .chat import ChatError, Question, ask as ask_chat
 from .decisions import (
@@ -117,6 +117,7 @@ async def lifespan(app):
     await asyncio.to_thread(stop_previous_runs, database)
     if enabled:
         tasks = [
+            asyncio.create_task(venues.monitor(database)),
             asyncio.create_task(app.state.feed.run()),
             asyncio.create_task(poll_order_quotes(app)),
             asyncio.create_task(app.state.feed.run_bars()),
@@ -138,6 +139,7 @@ app.state.source_label = os.environ.get("INVEST_SOURCE_LABEL", "Webull")
 
 
 app.include_router(lists_router)
+app.include_router(option_routes.router)
 
 @app.get("/api/health")
 async def health() -> dict[str, str]:
@@ -450,6 +452,13 @@ def start_paper_automation(settings: AutomationStart):
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 
+@app.get("/api/paper/automation/settings/{book}")
+def previous_settings(book: str):
+    from . import paper_automation, run_handoff
+    with paper_automation._reader(app.state.feed.db_path) as reader:
+        return run_handoff.settings(reader,book)
+
+
 @app.get("/api/paper/automation/{run_id}")
 def read_paper_automation(run_id: UUID):
     try:
@@ -583,7 +592,7 @@ def start_voice_session(offer: VoiceRequest, request: Request, response: Respons
 
 @app.websocket("/api/candles/live")
 async def live_candles(socket: WebSocket, symbol: Symbol = SYMBOL, interval: Interval = "1m", session: Session = "RTH",
-                       paper: bool = False):
+                       paper: bool = False, refresh: int = Query(0, ge=0, le=15)):
     await socket.accept()
     symbol = symbol.upper()
     feed = chart_feed(socket.app, symbol, paper)
@@ -592,6 +601,9 @@ async def live_candles(socket: WebSocket, symbol: Symbol = SYMBOL, interval: Int
     if symbol != SYMBOL and key not in state.chart_feeds:
         task = asyncio.create_task(feed.run_bars(paper=paper)) if state.live_enabled else None
         state.chart_feeds[key] = (feed, task)
+    if refresh and not paper:
+        feed.refresh_rates[id(socket)] = refresh
+    refresh = refresh or 1
     feed.viewers += 1
     feed.viewed.set()
     previous = None
@@ -625,7 +637,7 @@ async def live_candles(socket: WebSocket, symbol: Symbol = SYMBOL, interval: Int
                 })
             previous, last_status = current, metadata
             try:
-                incoming = await asyncio.wait_for(socket.receive(), timeout=1)
+                incoming = await asyncio.wait_for(socket.receive(), timeout=refresh)
             except TimeoutError:
                 continue
             if incoming["type"] == "websocket.disconnect":
@@ -633,6 +645,7 @@ async def live_candles(socket: WebSocket, symbol: Symbol = SYMBOL, interval: Int
     except WebSocketDisconnect:
         pass
     finally:
+        feed.refresh_rates.pop(id(socket), None)
         feed.viewers -= 1
         if symbol != SYMBOL and not feed.viewers:
             _, task = state.chart_feeds.pop(key)

@@ -34,7 +34,7 @@ onMounted(load)
   <form v-if="draft" class="panel tool-panel" @submit.prevent="save">
     <div class="tool-form">
       <label>Name<input required maxlength="48" v-model="draft.name"></label>
-      <label>Portfolio tag<select v-model="draft.tag"><option :value="null">No tag</option>
+      <label><span><img v-if="portfolios.find(p=>p.id===draft.tag)?.webull" class="webull-logo" src="/webull.png" alt="Webull">Portfolio tag</span><select v-model="draft.tag"><option :value="null">No tag</option>
         <option v-for="p in portfolios" :key="p.id" :value="p.id">{{ p.name }}</option></select></label>
       <label>Tickers, separated by commas<input v-model="draft.text" placeholder="SPY, NVDA, VOO"></label>
     </div>
@@ -45,7 +45,7 @@ onMounted(load)
   </form>
   <p v-if="!lists.length && !draft">Create a list with tickers or import your holdings.</p>
   <section class="panel tool-panel" v-for="list in lists" :key="list.id">
-    <div class="page-heading"><div><h2>{{ list.name }}</h2>{{ list.rows.length }} symbols · {{ portfolios.find(p=>p.id===list.tag)?.name || 'No portfolio tag' }}</div>
+    <div class="page-heading"><div><h2>{{ list.name }}</h2><img v-if="portfolios.find(p=>p.id===list.tag)?.webull" class="webull-logo" src="/webull.png" alt="Webull">{{ list.rows.length }} symbols · {{ portfolios.find(p=>p.id===list.tag)?.name || 'No portfolio tag' }}</div>
       <button :disabled="!!draft" @click="edit(list)">Edit watchlist</button></div>
     <small>Prices and P&amp;L reflect the CSV snapshot. Select a ticker for its live chart.</small>
     <div class="table-scroll"><table><thead><tr><th>Ticker</th><th>Shares</th><th>Price</th><th>Value</th><th>Gain / loss</th></tr></thead>

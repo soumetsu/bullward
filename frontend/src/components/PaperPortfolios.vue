@@ -30,6 +30,15 @@ const error = ref('')
 const locked = computed(() => saving.value)
 const confirming = ref(false)
 watch([() => props.portfolio.id, editingNew], () => { confirming.value = false })
+async function linkPaper(){
+  saving.value=true
+  error.value=''
+  try {
+    const result=await postJson('/api/profiles/'+props.profile.id+'/webull-paper',{})
+    emit('changed',result.id)
+  } catch(e){error.value=e.message}
+  finally{saving.value=false}
+}
 async function removeBook() {
   if (saving.value || !confirming.value) return
   saving.value = true
@@ -106,11 +115,12 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
     </div>
     <div class="account-tools portfolio-tools">
       <label class="book-picker portfolio-picker">
-        Paper portfolio
+        <span><img v-if="portfolio.webull" class="webull-logo" src="/webull.png" alt="Webull"> Paper portfolio</span>
         <select :value="portfolio.id" :disabled="locked || editingNew" @change="emit('select', $event.target.value)">
           <option v-for="item in portfolios" :key="item.id" :value="item.id">{{ portfolioLabel(item) }}</option>
         </select>
       </label>
+      <button v-if="!portfolios.some(p=>p.webull)" :disabled="locked||editingNew" @click="linkPaper"><img class="webull-logo" src="/webull.png" alt="">Link Webull Paper</button>
       <button class="primary-action" type="button" :disabled="locked || editingNew" @click="resetForm(true)">
         New paper portfolio
       </button>
@@ -121,7 +131,7 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
       <div class="account-tools">
         <h2 id="portfolio-details">
           <template v-if="editingNew">Create a paper portfolio</template>
-          <template v-else><span aria-hidden="true">{{ portfolio.symbol }}</span> {{ portfolio.name }}</template>
+          <template v-else><img v-if="portfolio.webull" class="webull-logo" src="/webull.png" alt="Webull"><span v-else aria-hidden="true">{{ portfolio.symbol }}</span> {{ portfolio.name }}</template>
         </h2>
       </div>
       <p v-if="editingNew" class="form-note">Adds a separate simulated balance and positions for {{ profile.name }}.</p>
@@ -129,7 +139,8 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
         <div><dt>Portfolio value</dt><dd>{{ money(portfolio.value) }}</dd></div>
         <div><dt>{{ portfolio.since_import ? 'Since import' : 'Day change' }}</dt><dd :class="{ 'positive-change': Number(portfolio.day_change_percent) > 0, 'negative-change': Number(portfolio.day_change_percent) < 0 }">{{ dayChange(portfolio.day_change_percent) }}</dd></div>
       </dl>
-      <section v-if="!editingNew" aria-labelledby="portfolio-funding">
+      <p v-if="!editingNew && portfolio.webull">Webull sandbox · Last sync {{new Date(portfolio.synced).toLocaleString()}} · {{portfolio.open_orders}} open orders. Manage pending orders in Webull PaperTrade.</p>
+      <section v-if="!editingNew && !portfolio.webull" aria-labelledby="portfolio-funding">
         <h3 id="portfolio-funding">Funding and performance</h3>
         <dl class="paper-balances">
           <div><dt>Starting funds</dt><dd>{{ money(portfolio.starting_cash) }}</dd></div>
@@ -151,11 +162,11 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
         <h3 id="portfolio-positions">Positions</h3>
         <p v-if="!portfolio.positions.length" class="muted">No open positions.</p>
         <table v-else aria-labelledby="portfolio-positions" aria-label="Positions">
-          <thead><tr><th scope="col">Symbol</th><th scope="col">Shares</th><th>Cost</th><th>Open P&amp;L</th></tr></thead>
-          <tbody><tr v-for="item in portfolio.position_details" :key="item.symbol"><th scope="row">{{ item.symbol }}</th><td>{{ item.shares }}</td><td>{{ money(item.basis) }}</td><td>{{ item.gain == null ? "—" : money(item.gain) }}</td></tr></tbody>
+          <thead><tr><th scope="col">Symbol</th><th scope="col">Units</th><th>Cost</th><th>Open P&amp;L</th></tr></thead>
+          <tbody><tr v-for="item in portfolio.position_details" :key="item.symbol"><th scope="row">{{ item.symbol }}</th><td>{{ item.shares }} {{item.instrument==='OPTION'?'contracts':'shares'}}</td><td>{{ money(item.basis) }}</td><td>{{ item.gain == null ? "—" : money(item.gain) }}</td></tr></tbody>
         </table>
       </section>
-      <form class="account-form" @submit.prevent="save">
+      <form v-if="editingNew || !portfolio.webull" class="account-form" @submit.prevent="save">
         <label>Portfolio name <input v-model="name" maxlength="48" required :disabled="locked"></label>
         <label>Portfolio symbol
           <select v-model="symbol" :disabled="locked">
@@ -174,7 +185,7 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
       <div v-if="!editingNew && portfolio.id !== 'live' && portfolios.length > 1">
         <button v-if="!confirming" class="negative-change" :disabled="locked" @click="confirming=true">Delete portfolio</button>
         <template v-else>
-          <p role="alert">Permanently delete {{ portfolio.name }}, its simulated positions, pending orders and history? Watchlists stay and lose this tag. Saved chart analyses remain.</p>
+          <p role="alert"><template v-if="portfolio.webull">Remove the local link only? Webull positions and open orders remain.</template><template v-else>Permanently delete {{ portfolio.name }}, its simulated positions, pending orders and history? Watchlists stay and lose this tag. Saved chart analyses remain.</template></p>
           <button class="negative-change" :disabled="locked" @click="removeBook">Confirm deletion</button>
           <button :disabled="locked" @click="confirming=false">Cancel</button>
         </template>

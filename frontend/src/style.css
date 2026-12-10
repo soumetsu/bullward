@@ -99,6 +99,7 @@ tr.selected { background: #edf6f0; }
 .portfolio-shortcut { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; border-left:4px solid #487b5c; }
 .portfolio-shortcut p, .form-note { margin:6px 0 0; color:#536a5e; font-size:14px; }
 .portfolio-picker { min-width: min(100%, 265px); }
+.webull-logo { width:24px; height:24px; object-fit:contain; vertical-align:middle; margin-right:5px; border-radius:5px; background:white; }
 .portfolio-picker select { font-variant-numeric: tabular-nums; }
 .portfolio-layout { display: grid; grid-template-columns: minmax(300px, 360px) minmax(0, 1fr); align-items: start; gap: 20px; }
 .portfolio-summary .paper-balances { gap: 14px 22px; margin-bottom: 22px; }

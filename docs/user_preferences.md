@@ -4,6 +4,10 @@ Source: the project owner's messages typed directly in this chat. These are stat
 
 ## Product direction
 
+- December 10, 2026. Remove the inspector toggle, show data age and put a refresh selector beside candle interval. Continue into later option expirations when scrolling.
+
+- December 10, 2026. Link the existing Webull paper portfolio, identify it by logo and let AI automation use its size and submit sandbox orders. Add an options choice beside risk for both portfolio types. Use Webull for the manual chain, with calls left, puts right, IV lines, volume and open interest bars, strategies and adjustable strike counts. Discuss other providers only in chat.
+
 - December 10, 2026. Show the existing risk setting on Paper Trade automation, superseding the earlier backend-only preference. Let text chat and Gemini voice read paper portfolios, look up Webull tickers and inspect charts. Use Stop in the manual order menu and require a price for Stop and Limit.
 
 - December 10, 2026. Expand automation strategy choices beyond SMA to include RSI, EMA and other indicators. Mark recommendations with a yellow star and distinguish OpenAI strategies with a separate AI symbol.
@@ -160,3 +164,7 @@ The owner has not yet specified the final AI provider mix, alert thresholds or c
 - After each prompt, explain what it did and keep that reporting instruction in `AGENTS.md`.
 
 - 2026-11-19: Provide pop-out windows for major workstation panels, including chart, inspector and quotes; support option-chain panels when implemented.
+
+- 2026-12-10. Show compact option names and days remaining, flag automatic orders, allow collapsing and expanding decisions, and confirm before liquidating AI positions.
+
+- 2026-12-10. Include shares and option holdings when adding portfolio tickers. Offer both instruments together. Give restarted AI automation the prior context and an analysis of the time away. Explain observed failures in chat.

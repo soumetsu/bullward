@@ -2,7 +2,35 @@
 
 Updated: 2026-12-10
 
-## Prompt 58 · December 10, 2026
+## Local service restart · December 10, 2026
+
+Restarted FastAPI on 8001 and Vite on 5175; direct health, frontend root and proxied health returned HTTP 200. The app API reproduced the pinned AAPL archive result: 119 completed candles, 42 crossovers/orders/fills, $999.8276 ending equity and −$0.1724 P&L. `git diff --check` passes after trimming trailing whitespace in the changed Report 3 text (line-ending notices only). Automation remains stopped. Pending project changes are still uncommitted. The student requested a commit; show the complete pending change set for review first, as required by AGENTS.md. Next: student review, then commit all approved pending changes.
+
+## Prompt 62 · December 10, 2026
+
+Bullward remains local on codex/ai-automation. The approved run stopped. The backend on 8001 was reloaded and Vite on 5175 returned the last eight tickers. Leave the run stopped until the user starts it. No publication requested.
+
+run_handoff.py, decisions, paper_automation and main implement previous settings, gap evidence, mixed selection and diagnostic errors. AutomationDesk and api.js expose these changes. See Prompt 62 in docs/verification.md for commands, results and the unrelated report whitespace warning. Next inspect Restart handoff on the next user-started run. Original TSM exception unavailable. Preserve concurrent report edits.
+
+## Prompt 61 · December 10, 2026
+
+Local changes remain unpublished. The approved run was stopped and the backend reloaded on 8001. Vite on 5175 returned daily P&L and a preview of 12 positions. No user positions were liquidated. Workspace and venues now account for options. Liquidation and option routes handle confirmed local exits. AutomationDesk, PaperAccount, FillAlerts and contractLabel cover the annotations. See Prompt 61 in docs/verification.md for commands and results. Next check the confirmation dialog visually and review before committing. Leave automation stopped until the user starts it.
+
+## Prompt 60 · December 10, 2026
+
+The local workstation remains on codex/ai-automation with unpublished changes. App.vue removes the inspector toggle and adds refresh and trade age. main.py and live_feed.py coordinate chart delivery and shared quote polling. OptionChain.vue appends expirations. Both services restarted on 5175 and 8001 after the initial restricted process lookup failed. Build, workstation browser checks and live timing observations are recorded in docs/verification.md. Next review the pending changes before publication.
+
+## Prompt 59 · December 10, 2026
+
+Bullward is a simulated workstation in `C:\Users\henry\Desktop\IST 402\Project 4 Invest`. Local HEAD and the remote codex/ai-automation branch were both 16c63a5 before publication of these changes. Prompt 59 is local and uncommitted. Report 3 identifies published application 2d343b6 as the earlier baseline. Obtain student review before committing new work.
+
+The default profile now links Webull Individual Cash in the ignored local database. The backend on 8001 was reloaded while idle. The workspace through Vite on 5175 showed the existing SPY position and historical fill. Zero automation runs were enabled. No new external order was submitted. Production US_OPTION returned 403. Sandbox SPY quotes were 15 minutes delayed.
+
+New backend modules option_chain, option_routes, option_strategy and venues handle data, local contracts and sandbox routing. Changes also cover account summaries, chat context, decisions, automation, manual entry, portfolio branding, history and alerts. The chain component and Webull icon live under frontend. Prompt 59, preferences, README, design notes, Webull notes, Report 3 and verification were updated.
+
+Run `python -B -m scripts.check_options` for isolated routing, `python -B -m scripts.smoke_test --workstation` for browser checks and `npm.cmd --prefix frontend run build` for the build. See docs/verification.md for results, failures and fixes. Webull accepted both preview payloads. Actual sandbox placement, option fills and subsequent option position sync remain unverified. No automatic local exercise or multi-leg execution. Next review the changes and delayed-data limitations with the student before any publication or separate sandbox execution test.
+
+## Historical handoff · Prompt 58 · December 10, 2026
 
 Bullward is a simulated workstation in `C:\Users\henry\Desktop\IST 402\Project 4 Invest`. The student approved publication. Local and remote codex/ai-automation matched at published application commit 2d343b6 after a1fca95 published prompts 56 and 57. The following documentation commit updates report3.md to link to 2d343b6. Check git status and git ls-remote for the latest documentation revision.
 

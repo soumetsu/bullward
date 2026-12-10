@@ -23,6 +23,9 @@ def portfolios(db, profile, book, query):
     result.update({k:p[k] for k in ("name","cash","value","gain_loss","day_change","day_change_percent",
                                    "since_import","estimated","automated_symbols","risk_level")})
     result["positions"] = p["position_details"]
+    result["option_or_sandbox_orders"]=p.get("tickets",[])[:10]
+    if p.get("webull"):
+        result.update(venue="Webull sandbox",synced=p["synced"],gain_loss_scope="open positions only")
     with closing(sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True)) as conn:
         conn.row_factory = sqlite3.Row
         result["recent_orders"] = [dict(row) for row in conn.execute("""

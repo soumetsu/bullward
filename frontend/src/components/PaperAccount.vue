@@ -1,6 +1,8 @@
 <script setup>
+import { contractLabel } from '../contractLabel'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { postJson, requestJson } from '../api'
+import OptionChain from './OptionChain.vue'
 import { dayChange } from '../portfolioFormatting'
 
 const props = defineProps({
@@ -13,17 +15,19 @@ const props = defineProps({
   historyOnly: Boolean,
   ordersOnly: Boolean,
   portfolioName: String,
-  portfolioSummary: Object,
+  portfolioSummary: Object, venue:Object,
   showReplayHistory: Boolean,
   locked: Boolean,
 })
 const emit = defineEmits(['ordered', 'busy'])
+const options=ref(false)
+const remote=computed(()=>!!(props.venue||props.portfolioSummary)?.webull)
 const returns = computed(() => {
   const p = props.portfolioSummary
   if (!p) return []
   return [
     { label: p.since_import ? 'Since import' : 'Daily P&L', amount: p.day_change, percent: p.day_change_percent },
-    { label: 'Total P&L', amount: p.gain_loss, percent: Number(p.total_contributed) > 0
+    { label: p.webull?'Open P&L':'Total P&L', amount: p.gain_loss, percent: Number(p.total_contributed) > 0
       ? 100 * Number(p.gain_loss) / Number(p.total_contributed) : null },
   ]
 })
@@ -190,8 +194,8 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="panel tool-panel" aria-labelledby="paper-heading">
-    <h2 id="paper-heading">{{ archived ? 'Replay trading history' : historyOnly ? 'Portfolio history' : live ? 'Paper order · ' + symbol + ' · ' + portfolioName : 'Replay paper trading' }}</h2>
-    <p v-if="!archived && !historyOnly && state?.account?.symbol === symbol && state.account.shares > 0" aria-live="polite">
+    <h2 id="paper-heading"><img v-if="remote" class="webull-logo" src="/webull.png" alt="Webull">{{ archived ? 'Replay trading history' : historyOnly ? 'Portfolio history' : live ? 'Paper order · ' + symbol + ' · ' + portfolioName : 'Replay paper trading' }}</h2>
+    <p v-if="!remote && !archived && !historyOnly && state?.account?.symbol === symbol && state.account.shares > 0" aria-live="polite">
       You own <strong>{{ Number(state.account.shares).toLocaleString('en-US') }} {{ Number(state.account.shares) === 1 ? 'share' : 'shares' }}</strong> of {{ symbol }} in this portfolio.
     </p>
     <div v-if="ordersOnly" class="order-quote">
@@ -200,6 +204,13 @@ onBeforeUnmount(() => {
       <small v-if="quote">{{ utc(new Date(quote.source_time_ms).toISOString()) }} · May be stale</small>
     </div>
     <slot />
+    <div v-if="ordersOnly&&live" class="tool-form" style="margin:14px 0">
+      <button :class="{'primary-action':!options}" :aria-pressed="!options" @click="options=false">Shares</button>
+      <button :class="{'primary-action':options}" :aria-pressed="options" @click="options=true">Options chain</button>
+    </div>
+    <OptionChain v-if="ordersOnly&&live&&(options||remote)" :book="book" :symbol="symbol" :option="options" :positions="venue?.position_details" :remote="remote" :locked="locked" @ordered="emit('ordered')"/>
+    <p v-if="venue&&remote">Webull paper cash {{money(venue.cash)}} · Last sync {{new Date(venue.synced).toLocaleString()}}</p>
+    <a v-if="ordersOnly&&(options||remote)" href="/?source=paper">View portfolio and orders</a>
     <label v-if="showReplayHistory && state?.replays?.length" class="book-picker">Trading history
       <select v-model="historyBook" :disabled="submitting || !!retry">
         <option :value="book">Current portfolio</option>
@@ -208,11 +219,11 @@ onBeforeUnmount(() => {
         </option>
       </select>
     </label>
-    <p v-if="!archived && !historyOnly" class="muted">Simulated orders use recorded trades, full fills and zero fees.</p>
-    <template v-if="state">
+    <p v-if="!archived && !historyOnly && !options && !remote" class="muted">Simulated orders use recorded trades, full fills and zero fees.</p>
+    <template v-if="state && !(ordersOnly&&(options||remote))">
       <dl v-if="portfolioSummary" class="paper-balances">
         <div><dt>Cash</dt><dd data-testid="paper-cash">{{ money(portfolioSummary.cash) }}</dd></div>
-        <div><dt style="text-transform:none">Value in shares</dt><dd>{{ money(Number(portfolioSummary.value) - Number(portfolioSummary.cash)) }}</dd></div>
+        <div><dt style="text-transform:none">{{portfolioSummary.webull||portfolioSummary.tickets?.length?"Position value":"Value in shares"}}</dt><dd>{{ money(Number(portfolioSummary.value) - Number(portfolioSummary.cash)) }}</dd></div>
         <div v-for="item in returns" :key="item.label">
           <dt style="text-transform:none">{{ item.label }}</dt>
           <dd :class="{ 'positive-change': Number(item.amount)>0, 'negative-change': Number(item.amount)<0 }">
@@ -281,6 +292,12 @@ onBeforeUnmount(() => {
       <a v-if="ordersOnly" href="/?source=paper">View order and P&amp;L history</a>
       <template v-else>
       <h3>Order history · {{ portfolioName || 'Current account' }}</h3>
+      <section v-if="portfolioSummary?.tickets?.length"><h4>{{remote?'Recent Webull paper orders':'Option orders'}}</h4>
+        <article v-for="(o,i) in portfolioSummary.tickets" :key="i" class="order-line">
+          <div><b :title="o.code">{{o.side}} {{o.qty}} {{contractLabel(o.code)}}</b> <strong v-if="o.automated">⚙ Auto</strong><br>{{new Date(o.submitted).toLocaleString()}}</div>
+          <div>{{o.status}} {{o.price?'· $'+o.price:''}}</div>
+        </article>
+      </section>
       <div v-if="state.orders.length" class="tool-form">
         <label v-if="live && !archived">Submitted (ET)<select v-model="period"><option value="today">Today</option><option value="all">All</option></select></label>
         <label>Find ticker<input v-model="search" placeholder="All symbols"></label>
@@ -291,7 +308,7 @@ onBeforeUnmount(() => {
       <article v-for="o in visibleOrders" :key="o.id" class="order-line">
         <div><strong>{{ o.side.toUpperCase() }} {{ o.quantity ?? '—' }} {{ o.symbol }}</strong> · {{ o.order_type }} {{ o.trigger_price ? priceLabel(o.trigger_price) : '' }}
           <time :datetime="o.submitted_at">{{ submitted.format(new Date(o.submitted_at)) }}</time>
-          <small>#{{ o.id }} · {{ o.origin }}</small></div>
+          <small>#{{ o.id }} · <strong v-if="o.origin && o.origin!=='Manual'">⚙ Auto · </strong>{{ o.origin }}</small></div>
         <div><strong>{{ o.status }}</strong> {{ o.price ? 'at '+priceLabel(o.price) : '' }}
           <small>{{ o.price ? money(Number(o.price)*o.quantity)+' total' : o.reason }}</small></div>
       </article>
@@ -302,7 +319,7 @@ onBeforeUnmount(() => {
           <thead><tr><th>ID</th><th>Submitted</th><th>Symbol</th><th>Action</th><th>Shares</th><th>Status</th><th>Fill price</th><th>Observation</th><th>Executed</th></tr></thead>
           <tbody>
             <tr v-for="item in visibleOrders" :key="item.id">
-              <td>{{ item.id }}</td><td>{{ utc(item.submitted_at) }}</td><td>{{ item.symbol }}</td>
+              <td>{{ item.id }} <strong v-if="item.origin && item.origin!=='Manual'">⚙ Auto</strong></td><td>{{ utc(item.submitted_at) }}</td><td>{{ item.symbol }}</td>
               <td>{{ item.action }} · {{ item.order_type }} <strong v-if="item.trigger_price">{{ priceLabel(item.trigger_price) }}</strong></td>
               <td>{{ item.quantity ?? '—' }}</td><td>{{ item.status }}<br v-if="item.reason">{{ item.reason }}</td>
               <td>{{ item.price ? money(item.price) : '—' }}</td>

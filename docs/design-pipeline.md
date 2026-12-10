@@ -1,5 +1,11 @@
 # Design pipeline and data flow
 
+## Linked portfolio and options (Prompt 59)
+
+The linked portfolio uses Webull balances, positions and order status. A separate ticket ledger keeps sandbox submissions out of the local stock fill loop. Each attempt previews against the fixed sandbox host, checks the current account and records a unique client ID before submission. A timeout stays unconfirmed. Polling reconciles by ID. A stop cannot recall an order already sent.
+
+Options replace shares for that OpenAI run. The candidate uses a nearby standard contract beyond today, with a positive bid and ask. An up cross can open a call, a down cross a put. An opposite holding exits first. The analyst sees the portfolio, quote delay and premium and can abstain. The reviewer and chart agreement checks remain mandatory. Risk changes entry quantity and the venue checks available cash or holdings. Local fills use the quoted side within the limit and update cash and basis atomically. Webull controls its own fills.
+
 ## Assistant access and risk controls (Prompt 58)
 
 The automation selector and explicit chat commands share one risk setting per paper portfolio. Only the OpenAI strategy uses it. The selector checks local origin and portfolio ownership. Profiles remain local organizational boundaries.
@@ -232,3 +238,11 @@ The Vue workspace has a Yahoo Finance dashboard, recorded-session replay, config
 ## Chart detail rendering (Prompt 17)
 
 App.vue uses separate expansion state and v-if for crossover history and candle tables, avoiding their DOM/VNode loops while collapsed. Expanded lists scroll within bounded heights. A separate marker visibility prop is applied only to the main chart, default off there; CandleChart defaults it on for existing frozen capture callers. Hiding markers does not alter SMA lines, indicator calculations, numbered capture labels or execution logic.
+
+Local bulk exit counts remaining OpenAI purchases per instrument, charging subsequent sales against those purchases first to preserve manual quantities. Confirmation rechecks the preview, stops the run and queues stock sales or attempts individual option exits at available bids. Results may be partial. Linked accounts lack guaranteed complete purchase attribution and require individual exits.
+
+## Restart context and instrument selection
+
+Restore last settings copies a portfolio's most recent live configuration without starting it. Risk remains a portfolio setting. Each new OpenAI snapshot includes available evidence since the previous run's last processed cutoff for the same portfolio and ticker. The cutoff approximates the start of the gap. Only completed recorded minutes through restart count. Missing history and closed sessions can reduce coverage. Both model roles receive the handoff. Old signals cannot trigger catch-up trades.
+
+The holdings picker groups contracts by underlying. Mixed mode offers the analyst one checked contract candidate alongside share actions. Python validates the selected instrument, quantity, chart and reviewer verdict before routing a single paper action. A missing contract candidate leaves share actions available.

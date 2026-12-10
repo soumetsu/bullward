@@ -76,7 +76,11 @@ const defaultSymbol = 'AAPL'
 const stockSymbolPattern = /^[A-Z][A-Z0-9.\-]{0,15}$/
 const initialSymbol = new URLSearchParams(location.search).get('symbol')?.trim().toUpperCase()
 const symbol = ref(stockSymbolPattern.test(initialSymbol ?? '') ? initialSymbol : defaultSymbol)
-const inspectorOpen = ref(true)
+const cadence=ref(Number(localStorage.getItem('chart-refresh'))||5)
+function changeCadence(){
+  localStorage.setItem('chart-refresh',String(cadence.value))
+  connect()
+}
 const side = ref('')
 const orderSymbol = ref(symbol.value)
 const draft = ref(symbol.value)
@@ -286,6 +290,7 @@ function connect(clearHistory = false) {
   const url = new URL('/api/candles/live', location.href)
   url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
   url.search = new URLSearchParams({ symbol: symbol.value, interval: interval.value, session: session.value })
+  url.searchParams.set('refresh',String(cadence.value))
   if (sandbox) url.searchParams.set('paper', 'true')
   const connection = new WebSocket(url)
   socket = connection
@@ -548,7 +553,7 @@ onBeforeUnmount(() => {
       </div>
     </nav>
   </header>
-  <FillAlerts v-if="profile && !popout" :key="profile.id" :profile="profile.id" :desk="desk"/>
+  <FillAlerts v-if="profile && !popout" :key="profile.id" :profile="profile.id" :portfolios="portfolios" :desk="desk"/>
   <main v-if="desk || listsPage">
     <p v-if="workspaceError" role="alert">{{ workspaceError }}</p>
     <Watchlists v-if="listsPage && profile" :key="profile.id" :profile="profile" :portfolios="portfolios"/>
@@ -579,7 +584,7 @@ onBeforeUnmount(() => {
         </span>
       </div>
       <label v-if="!sandbox && !replay && !popout && portfolio" class="book-picker portfolio-picker">
-        Paper portfolio
+        <span><img v-if="portfolio.webull" class="webull-logo" src="/webull.png" alt="Webull"> Paper portfolio</span>
         <select :value="portfolio.id" :disabled="portfolioLocked" @change="selectPortfolio($event.target.value)">
           <option v-for="item in portfolios" :key="item.id" :value="item.id">{{ portfolioLabel(item) }}</option>
         </select>
@@ -623,7 +628,7 @@ onBeforeUnmount(() => {
     <section v-else-if="error" class="notice error" role="alert"><h2>Unable to load history</h2><p>{{ error }}</p><button @click="loadHistory">Retry</button></section>
     <section v-else-if="!rows.length && !replay" class="notice" role="status"><h2>No candles available for {{ symbol }}</h2><p>{{ historyStatus }}. Saved candles appear here when available.</p><button @click="loadHistory">Reload history</button></section>
     <template v-else-if="rows.length">
-      <div class="analysis-grid" :class="{ expanded: !inspectorOpen }">
+      <div class="analysis-grid">
         <section v-if="!popout || popout === 'chart'" class="panel chart-panel" aria-label="Price chart">
           <div class="panel-heading">
             <StockSearch v-if="!replay" :symbol="symbol" :disabled="portfolioLocked"
@@ -635,7 +640,6 @@ onBeforeUnmount(() => {
             <p v-else-if="replay">▶︎ Replay</p>
             <p v-else-if="sandbox">Webull PaperTrade · Sandbox prices may be delayed or synthetic</p>
             <div class="chart-actions">
-              <button v-if="!popout" :aria-expanded="inspectorOpen" aria-controls="candle-inspector" @click="inspectorOpen = !inspectorOpen">{{ inspectorOpen ? 'Hide' : 'Show' }} candle inspector</button>
               <button v-if="!sandbox && !popout" @click="openSide('chat')">Chart chat</button>
               <span class="interval">{{ intervals[interval] }} · UTC</span><button class="quiet" aria-label="Pop out chart" title="Pop out chart" @click="openPanel('chart')">↗</button><button class="quiet" @click="chart?.resetView()">Reset view</button></div>
           </div>
@@ -655,6 +659,16 @@ onBeforeUnmount(() => {
               </div>
               <p>Add indicators in the Indicators panel to enable their chart toggles.</p>
             </details>
+            <span v-if="!replay" title="Age of the latest recorded trade or start of the latest available minute. Quiet markets and closed sessions can increase this age.">
+              <template v-if="sourceTime">Last trade {{sourceAge}}</template>
+              <template v-else-if="latestMinute">Latest minute started {{Math.max(0,Math.floor((now-Date.parse(latestMinute))/1000))}}s ago</template>
+              <template v-else>Data age unknown</template>
+            </span>
+            <label v-if="!replay" class="chart-interval" title="Target chart refresh. Real-time polls about once per second. Provider delays and completed bars can be slower.">Refresh
+              <select v-model.number="cadence" @change="changeCadence">
+                <option v-for="s in [1,2,3,5,10,15]" :key="s" :value="s">{{s===1?'Real-time (~1s)':s+' seconds'}}</option>
+              </select>
+            </label>
           </ChartTimeControls>
           <CandleChart ref="chart" :rows="chartRows" :selected="selectionPinned ? selectedTime : ''" :indicators="chartIndicators"
                        :conflate="true" :has-older="chartStartIndex > 0" @older="loadOlder"
@@ -682,7 +696,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </section>
-        <aside id="candle-inspector" v-show="inspectorOpen" v-if="selected && (!popout || popout === 'inspector')" class="panel inspector" aria-labelledby="inspector-title">
+        <aside id="candle-inspector" v-if="selected && (!popout || popout === 'inspector')" class="panel inspector" aria-labelledby="inspector-title">
           <StockSummary v-if="!replay" :key="symbol" :symbol="symbol" :paper="sandbox">
             <button class="quiet" aria-label="Pop out inspector" title="Pop out inspector" @click="openPanel('inspector')">↗</button>
           </StockSummary>
@@ -733,7 +747,7 @@ onBeforeUnmount(() => {
     <div v-if="replay && !popout" id="replay-ledger"></div>
     <PaperAccount v-if="!replay && !sandbox && !popout && portfolio"
                   id="manual-order" :key="portfolio.id + orderSymbol" :locked="targetTicker !== orderSymbol" live orders-only :book="portfolio.id"
-                  :portfolio-name="portfolio.name" :symbol="orderSymbol" @busy="orderBusy = $event"
+                  :venue="portfolio" :portfolio-name="portfolio.name" :symbol="orderSymbol" @busy="orderBusy = $event"
                   @ordered="refreshWorkspace()">
       <form class="tool-form" @submit.prevent="chooseOrderStock">
         <label>Paper account
@@ -746,7 +760,7 @@ onBeforeUnmount(() => {
         <small>{{ targetTicker !== orderSymbol ? 'Press Enter to select this order ticker.' : 'Orders use ' + orderSymbol + '.' }}</small>
       </form>
     </PaperAccount>
-    <PaperAutomation ref="paperPanel" v-if="!sandbox && !popout && (replay || (portfolio && session === 'RTH'))" :key="replay ? 'replay' : portfolio.id"
+    <PaperAutomation ref="paperPanel" v-if="!sandbox && !popout && (replay || (portfolio && !portfolio.webull && session === 'RTH'))" :key="replay ? 'replay' : portfolio.id"
                      :rows="rows" :symbol="replayContext?.symbol ?? symbol" :interval="interval"
                      :book="portfolio?.id" :portfolio-name="portfolio?.name"
                      :windows="smaWindows" :replay="replay" :replay-context="replayContext"

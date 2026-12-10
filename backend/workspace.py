@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field, StringConstraints
 
+from . import venues
 from .live_feed import SYMBOL
 from .observations import initialize_database
 from .overview import latest_mark, market_session
@@ -134,6 +135,15 @@ def _portfolio_balances(connection, portfolio, marks, day_start):
     added = sum((Decimal(row["amount"]) for row in contributions), Decimal(0))
     imported_basis = sum((Decimal(r["basis"]) for r in opening.values()), Decimal(0))
     total_funded = starting + added + imported_basis
+    book=portfolio["id"]
+    options=venues.exists(connection,"contracts") and not venues.linked(connection,book)
+    if options:
+        latest=connection.execute("SELECT max(submitted) FROM tickets WHERE book=? AND status='filled'",(book,)).fetchone()[0]
+        if latest:
+            trade_day=datetime.fromisoformat(latest).astimezone(EASTERN).date()
+            start=datetime.combine(trade_day,time.min,EASTERN).astimezone(UTC)
+            day_start=max(day_start or start,start)
+        value+=sum(Decimal(r["mark"])*100*r["qty"] for r in connection.execute("SELECT mark,qty FROM contracts WHERE book=?",(book,)))
     change = delta = None
     since_import = bool(opening and (not day_start or any(r["imported"] >= stamp(day_start) for r in opening.values())))
     if since_import:
@@ -143,7 +153,8 @@ def _portfolio_balances(connection, portfolio, marks, day_start):
     elif day_start:
         cutoff = stamp(day_start)
         funding = sum(Decimal(row["amount"]) for row in contributions if row["added_at"] >= cutoff)
-        baseline = starting + added - funding
+        prior_options=venues.option_baseline(connection,book,cutoff) if options else 0
+        baseline = starting + added - funding + (prior_options or 0)
         previous = {s: r["shares"] for s, r in opening.items()}
         for row in connection.execute("""
             SELECT o.symbol, p.shares, f.price, o.side, o.quantity FROM paper_orders o
@@ -159,10 +170,10 @@ def _portfolio_balances(connection, portfolio, marks, day_start):
                     break
                 baseline += prior * quantity
         else:
-            if not estimated:
+            if not estimated and prior_options is not None:
                 delta = value - baseline - funding
                 change = delta / baseline * 100 if baseline else None
-    elif not positions:
+    elif not positions and not (options and connection.execute("SELECT 1 FROM tickets WHERE book=?",(book,)).fetchone()):
         change = delta = Decimal(0)
     result = dict(portfolio)
     del result["cost_basis"]
@@ -220,7 +231,10 @@ def workspace(db_path):
         for book in summaries:
             book["automated_symbols"] = running.get(book["id"], [])
             book["risk_level"] = risks.get(book["id"], "balanced")
+            venues.decorate(reader,book)
             for item in book["positions"]:
+                if item["instrument"]=="OPTION":
+                    continue
                 ticker = item["symbol"]
                 mark, when = marks(ticker)
                 holdings.setdefault(ticker, dict(symbol=ticker, shares=0, price=float(mark) if mark else None,
@@ -285,6 +299,12 @@ def delete_portfolio(db_path, profile_id, book):
                     db.execute(f"DELETE FROM {table} WHERE {key} IN (SELECT id FROM paper_automation_runs WHERE book=?)", (book,))
             db.execute("DELETE FROM paper_automation_jobs WHERE book=?", (book,))
             db.execute("DELETE FROM paper_automation_runs WHERE book=?", (book,))
+        if "tickets" in tables:
+            if db.execute("SELECT 1 FROM tickets WHERE book=? AND status NOT IN ('filled','cancelled','canceled','rejected','expired','failed')",(book,)).fetchone():
+                raise ValueError("Resolve pending Webull submissions before unlinking.")
+            db.execute("DELETE FROM tickets WHERE book=?",(book,))
+            db.execute("DELETE FROM contracts WHERE book=?",(book,))
+            db.execute("DELETE FROM sandbox_book WHERE book=?",(book,))
         if "paper_risk" in tables:
             db.execute("DELETE FROM paper_risk WHERE book=?", (book,))
         db.execute("UPDATE watchlists SET tag=NULL WHERE tag=?", (book,))
@@ -301,6 +321,8 @@ def delete_portfolio(db_path, profile_id, book):
 def add_contribution(db_path, profile_id, book, contribution):
     initialize_workspace(db_path)
     with transaction(db_path) as connection:
+        if venues.linked(connection,book):
+            raise ValueError("Webull manages sandbox funding.")
         portfolio = connection.execute(
             """SELECT a.cash FROM paper_portfolios p JOIN paper_accounts a ON a.id = p.id
                WHERE p.id = ? AND p.profile_id = ?""", (book, profile_id),

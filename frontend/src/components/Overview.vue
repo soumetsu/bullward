@@ -131,7 +131,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
             <div><dt><a href="/?source=replay">Replay</a> and <a href="/?source=backtest">backtests</a></dt>
               <dd>{{ Object.keys(status.recordings).length ? 'Local recordings available' : 'No recorded observations' }}</dd></div>
             <div><dt>Paper portfolios</dt><dd>{{ profile ? 'Local simulator available' : 'Waiting for workspace' }}</dd></div>
-            <div><dt>Order execution</dt><dd>Local simulation only · No broker orders</dd></div>
+            <div><dt>Order execution</dt><dd>Local simulation or linked Webull PaperTrade sandbox</dd></div>
             <div><dt>AI decisions, vision, chat and voice</dt><dd>Live access untested here<small>This check makes no model or microphone requests.</small></dd></div>
           </dl>
         </section>
@@ -162,7 +162,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
         <p v-if="!holdings">Loading holdings…</p>
         <p v-else-if="!holdings.length">No open positions.</p>
         <div v-if="ranked.length" class="table-scroll">
-          <table aria-label="Combined holdings"><thead><tr><th>Stock</th><th>Shares</th><th>Price</th><th>Total value ↓</th><th>Latest Webull price</th></tr></thead>
+          <table aria-label="Combined holdings"><thead><tr><th>Stock only</th><th>Shares</th><th>Price</th><th>Total value ↓</th><th>Latest Webull price</th></tr></thead>
           <tbody><tr v-for="item in expanded ? ranked : ranked.slice(0,5)" :key="item.symbol">
           <td>
           <a :href="'/?source=live&symbol=' + encodeURIComponent(item.symbol)">{{ item.symbol }}</a></td>
@@ -179,14 +179,14 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
       <template v-else>
         <div class="books">
           <a v-for="book in portfolios" :key="book.id" class="panel book" href="/?source=paper" @click="$emit('select', book.id)">
-            <h2>{{ book.symbol }} {{ book.name }} <span>↗</span></h2>
+            <h2><img v-if="book.webull" class="webull-logo" src="/webull.png" alt="Webull"><template v-else>{{ book.symbol }}</template> {{ book.name }} <span>↗</span></h2>
             <div class="price">{{ money(book.value) }}</div>
             <strong v-if="book.day_change != null" :class="tone(book.day_change)">{{ book.since_import ? 'Since import' : 'Daily' }} {{ signed(book.day_change) }}
               <template v-if="book.day_change_percent != null"> ({{ dayChange(book.day_change_percent) }})</template>
             </strong>
-            <strong v-else :class="tone(book.gain_loss)">Overall {{ signed(book.gain_loss) }} · Daily baseline pending</strong>
+            <strong v-else :class="tone(book.gain_loss)">Overall {{ signed(book.gain_loss) }} · {{book.tickets?.length?'Daily return unavailable for options':'Daily baseline pending'}}</strong>
             <small v-if="book.estimated">Includes imported prices or cost estimates</small>
-            <div class="line"><span>{{ money(book.cash) }} cash</span><span>{{ book.positions.length > 3 ? book.positions.length + ' positions' : book.positions.map(p => p.shares + ' ' + p.symbol + ' shares').join(', ') || 'No open positions' }}</span></div>
+            <div class="line"><span>{{ money(book.cash) }} cash</span><span>{{ book.positions.length > 3 ? book.positions.length + ' positions' : book.positions.map(p => p.shares + ' ' + p.symbol + (p.instrument==='OPTION'?' contracts':' shares')).join(', ') || 'No open positions' }}</span></div>
           </a>
         </div>
       </template>

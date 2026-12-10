@@ -4,6 +4,7 @@ import asyncio
 from contextlib import closing
 from .decisions import get_snapshot
 from .scanner import screen
+from . import venues, option_strategy, run_handoff
 from .risk import risk_level
 from datetime import UTC, datetime
 import json
@@ -25,6 +26,7 @@ from .paper import (
 
 STRATEGY_ID = "sma-crossover-v1"
 SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS mixed_runs(run TEXT PRIMARY KEY)",
     "CREATE TABLE IF NOT EXISTS run_symbols (run TEXT, ticker TEXT, mode TEXT, PRIMARY KEY(run,ticker))",
     "CREATE TABLE IF NOT EXISTS scanner_runs (id TEXT PRIMARY KEY)",
     "CREATE TABLE IF NOT EXISTS scanner_log (job TEXT PRIMARY KEY, evidence TEXT NOT NULL)",
@@ -51,6 +53,9 @@ SCHEMA = (
 class AutomationStart(BaseModel):
     symbols: list[Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9.-]{0,15}$")]] = Field(default_factory=list, max_length=30)
     mode: Literal["sma", "ema", "rsi", "macd", "openai"] = "openai"
+    webull_paper: bool = False
+    options: bool = False
+    mixed: bool = False
     scanner: bool = False
     symbol: Annotated[str, Field(min_length=1, max_length=64, pattern=r"^\S+$")] = SYMBOL
     interval: Interval = "1m"
@@ -141,11 +146,22 @@ def start_automation(db_path, settings):
         book = str(replay.book) if replay else str(settings.book)
         if bool(replay) == is_live_book(connection, book):
             raise ValueError("Choose a paper portfolio for live automation or start a separate replay.")
+        venues.schema(connection)
+        if settings.webull_paper != bool(venues.linked(connection,book)):
+            raise ValueError("Confirm the selected paper destination in Paper Trade automation.")
+        if settings.mixed and not settings.options:
+            raise ValueError("Mixed trading requires options enabled.")
+        if (settings.options or settings.webull_paper) and (replay or settings.mode!="openai"):
+            raise ValueError("Options and Webull paper automation require live OpenAI + SMA.")
         ensure_account(connection, book, symbol, replay.cursor if replay else None)
         active = connection.execute("SELECT id FROM paper_automation_runs WHERE book = ? AND enabled = 1", (book,)).fetchone()
         if active:
             _stop(connection, active["id"], "A new automation run replaced this run.")
         run_id = str(uuid4())
+        if settings.mixed:
+            connection.execute("INSERT INTO mixed_runs VALUES (?)",(run_id,))
+        if settings.options:
+            connection.execute("INSERT INTO option_runs VALUES (?)",(run_id,))
         connection.executemany("INSERT INTO run_symbols VALUES (?,?,?)",
                                [(run_id, ticker, settings.mode) for ticker in symbols])
         if settings.scanner:
@@ -224,9 +240,16 @@ def claim_candle(db_path, run_id, request, source):
         mode = connection.execute("SELECT mode FROM run_symbols WHERE run=? AND ticker=?",
                                   (run_id, request.symbol.upper())).fetchone()[0]
         risk = risk_level(connection, run["book"]) if mode == "openai" and not request.replay else None
+        remote=bool(venues.linked(connection,run["book"]))
+        options=venues.exists(connection,"option_runs") and bool(connection.execute("SELECT 1 FROM option_runs WHERE run=?",(run_id,)).fetchone())
+        mixed=bool(connection.execute("SELECT 1 FROM mixed_runs WHERE run=?",(run_id,)).fetchone())
+        previous=run_handoff.previous(connection,run,request.symbol.upper()) if risk is not None else None
+        has_contracts=venues.exists(connection,"tickets") and connection.execute("SELECT 1 FROM tickets WHERE book=?",(run["book"],)).fetchone()
     try:
-        snapshot = create_snapshot(db_path, request, source, risk=risk, strategy="sma" if mode == "openai" else mode)
-    except (ValueError, sqlite3.Error):
+        account=option_strategy.account(db_path,run["book"],request.symbol.upper(),remote) if remote or options or (has_contracts and not request.replay) else None
+        snapshot = create_snapshot(db_path, request, source, risk=risk, strategy="sma" if mode == "openai" else mode,
+                                   automation_account=account,options=options,mixed=mixed,previous=previous)
+    except Exception:
         with transaction(db_path) as connection:
             connection.execute(
                 """UPDATE paper_automation_jobs SET status = 'skipped', reason = ?
@@ -273,7 +296,12 @@ def _skip(connection, job_id, reason, status="skipped"):
 
 
 def apply_saved_decision(db_path, run_id, job_id, decision_id):
-    """Link the saved result and, if approved, its pending simulator order atomically."""
+    routed=_apply_saved(db_path,run_id,job_id,decision_id)
+    if routed:
+        option_strategy.route(db_path,job_id,*routed)
+
+
+def _apply_saved(db_path,run_id,job_id,decision_id):
     with transaction(db_path) as connection:
         run = _run(connection, run_id)
         job = _job(connection, run_id, job_id)
@@ -317,6 +345,14 @@ def apply_saved_decision(db_path, run_id, job_id, decision_id):
         elif datetime.now(UTC) - datetime.fromisoformat(job["cutoff"]) > MAX_DECISION_AGE:
             _skip(connection, job_id, "The decision expired before the order could be submitted.")
             return
+        option_run=venues.exists(connection,"option_runs") and bool(connection.execute("SELECT 1 FROM option_runs WHERE run=?",(run_id,)).fetchone())
+        mixed=bool(connection.execute("SELECT 1 FROM mixed_runs WHERE run=?",(run_id,)).fetchone())
+        if mixed != bool(facts.get("mixed")) or (not mixed and option_run != ("option_plan" in facts)):
+            _skip(connection,job_id,"Instrument does not match this run.")
+            return
+        if "option_plan" in facts or venues.linked(connection,job["book"]):
+            connection.execute("UPDATE paper_automation_jobs SET status='routing' WHERE id=?",(job_id,))
+            return facts,action,decision["quantity"]
         order = submit_order(connection, job["book"], job["symbol"], action, decision_id,
                              decision["quantity"], job["cursor"])
         connection.execute("UPDATE paper_automation_jobs SET order_id = ?, status = ?, reason = ? WHERE id = ?",
@@ -353,11 +389,14 @@ def analyze_candle(db_path, run_id, job_id, request, decide):
                     return dict(_job(connection, run_id, job_id))
         decision = decide(db_path, job["snapshot_id"], image_url=request.image_url)
         apply_saved_decision(db_path, run_id, job_id, decision["id"])
-    except Exception:
+    except Exception as exc:
+        import traceback
+        frame=traceback.extract_tb(exc.__traceback__)[-1]
+        detail=f"Analysis interrupted ({type(exc).__name__} in {frame.name}, line {frame.lineno}). Check order history."
         with transaction(db_path) as connection:
             if _job(connection, run_id, job_id)["status"] == "analyzing":
-                _skip(connection, job_id, "Analysis failed before a paper order could be submitted.")
-        raise
+                _skip(connection, job_id, detail)
+        raise ValueError(detail) from None
     with _reader(db_path) as connection:
         return dict(_job(connection, run_id, job_id))
 
@@ -392,6 +431,7 @@ def automation_state(db_path, run_id):
             if has_decisions and job["decision_id"]:
                 data, = connection.execute("SELECT decision_json FROM decisions WHERE id = ?", (job["decision_id"],)).fetchone()
                 decision = json.loads(data)
+                job["handoff"]=(decision.get("facts") or {}).get("handoff")
                 decision_calls = {
                     role: decision_role["called_at"]
                     for role in ("analyst", "reviewer")

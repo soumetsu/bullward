@@ -1,0 +1,102 @@
+"""Standard US contracts, with observed IV samples only."""
+from datetime import datetime, UTC, date, timedelta
+from decimal import Decimal
+import re
+import time
+from . import webull
+from .paper import transaction
+from .timeframes import EASTERN
+
+CONTRACTS = "/trading/instruments/options/contracts/list"
+QUOTES = "/market-data/options/snapshots/list"
+_cache = {}
+
+
+def today():
+    return datetime.now(EASTERN).date()
+
+
+def contract(code):
+    m = re.fullmatch(r"([A-Z.]{1,6})(\d{6})([CP])(\d{8})", code)
+    if not m:
+        raise ValueError("Choose a standard US contract.")
+    root, expiry, side, strike = m.groups()
+    return dict(symbol=code, underlying=root, expiry=datetime.strptime(expiry,"%y%m%d").date().isoformat(),
+                kind="CALL" if side=="C" else "PUT", strike=float(Decimal(strike)/1000))
+
+
+def listed(symbol, **filters):
+    params = dict(category="US_OPTION", underlying_symbols=symbol, **filters)
+    key = tuple(sorted(params.items()))
+    if key in _cache and time.monotonic()-_cache[key][0] < 300:
+        return _cache[key][1]
+    rows = []
+    for _ in range(6):
+        page = webull._market_request(CONTRACTS,params,paper=True)
+        for item in page.get("data",[]):
+            if (item.get("root_symbol")==symbol and item.get("def_type")=="STANDARD"
+                    and Decimal(item["multiplier"])==100 and item.get("status")=="LISTING"):
+                rows.append(contract(item["symbol"]))
+        if not page.get("pagination_key"):
+            break
+        params["pagination_key"]=page["pagination_key"]
+    if len(_cache)>100:
+        _cache.clear()
+    _cache[key]=(time.monotonic(),rows)
+    return rows
+
+
+def quotes(db, codes):
+    rows = {}
+    for start in range(0,len(codes),20):
+        group=codes[start:start+20]
+        params=dict(category="US_OPTION",symbols=",".join(group))
+        try:
+            data=webull._market_request(QUOTES,params)
+            source="Webull"
+        except webull.WebullError:
+            data=webull._market_request(QUOTES,params,paper=True)
+            source="Webull sandbox"
+        with transaction(db) as c:
+            c.execute("CREATE TABLE IF NOT EXISTS option_iv(code TEXT,t INTEGER,iv REAL,PRIMARY KEY(code,t))")
+            for q in data:
+                code=q["symbol"]
+                if code not in group:
+                    continue
+                t=int(q.get("quote_time") or 0)
+                if t and q.get("imp_vol") is not None:
+                    c.execute("INSERT OR REPLACE INTO option_iv VALUES (?,?,?)",(code,t,float(q["imp_vol"])))
+                    c.execute("DELETE FROM option_iv WHERE code=? AND t NOT IN (SELECT t FROM option_iv WHERE code=? ORDER BY t DESC LIMIT 48)",(code,code))
+                history=[r[0] for r in c.execute("SELECT iv FROM option_iv WHERE code=? ORDER BY t",(code,))]
+                rows[code]=dict(contract(code),source=source,history=history,time=t,delay=q.get("delay_minutes"),
+                    **{k:q.get(k) for k in ("ask","bid","price","change","delta","volume","open_interest","imp_vol")})
+    return rows
+
+
+def chain(db,symbol,expiry=None,count=10,center=None):
+    spot=webull.snapshot(symbol)["price"]
+    width=max(5,spot*.025)
+    near=listed(symbol,strike_price_gte=str(max(0,int(spot-width))),strike_price_lte=str(int(spot+width)),
+                start_date=today().isoformat(),end_date=(today()+timedelta(days=90)).isoformat())
+    dates=sorted({r["expiry"] for r in near if r["expiry"]>=today().isoformat()})
+    expiry=expiry or next((d for d in dates if d>today().isoformat()),next(iter(dates),None))
+    if not expiry:
+        raise ValueError("No nearby expirations. Choose an exact expiry date.")
+    rows=listed(symbol,start_date=expiry,end_date=expiry)
+    strikes=sorted({r["strike"] for r in rows if r["expiry"]==expiry},key=lambda v:abs(v-(center or spot)))[:count]
+    selected=[r for r in rows if r["expiry"]==expiry and r["strike"] in strikes]
+    data=quotes(db,[r["symbol"] for r in selected])
+    return dict(spot=spot,dates=dates,expiry=expiry,contracts=[data.get(r["symbol"],r) for r in selected])
+
+
+def executable(q,side):
+    now=datetime.now(EASTERN)
+    if q["expiry"]<now.date().isoformat() or (q["expiry"]==now.date().isoformat() and now.hour>=16):
+        raise ValueError("Expired contract.")
+    age=time.time()-q.get("time",0)/1000
+    if not -30<=age<=180+60*int(q.get("delay") or 0):
+        raise ValueError("Missing or stale option quote.")
+    price=Decimal(str(q.get("ask" if side=="BUY" else "bid") or 0))
+    if not price.is_finite() or price<=0:
+        raise ValueError("No executable option price.")
+    return price

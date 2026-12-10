@@ -1,5 +1,15 @@
 # Webull market data
 
+## Linked paper account and option permissions
+
+The [account API](https://developer.webull.com/apis/docs/trade-api/account/) returned several sandbox accounts. The app selects only a unique Individual Cash account and checks its fingerprint before routing. The local profile is an organizational boundary on this single-user workstation. Keep the service on localhost. The [Webull icon](https://www.webull.com/favicon.ico) is stored locally for identification.
+
+Balances, positions and recent orders refresh roughly every 30 seconds. Check the last successful sync time. A failed read keeps the last snapshot. The app checks the account again before submission. Only long USD equities and standard US options are supported. A full 100-position response stops sync to avoid using a partial account. The recent history window is limited. Resolve outstanding orders in Webull. An ambiguous submission blocks another until Webull confirms the outcome.
+
+The chain uses [contract listings](https://developer.webull.com/apis/docs/reference/option-contract-list/) and [snapshots](https://developer.webull.com/apis/docs/reference/option-snapshot/). Production US_OPTION access was denied on December 10. Sandbox SPY snapshots reported a 15-minute delay. Enabling the production OpenAPI options entitlement would allow production snapshots. Underlying stock prices and option quotes can have different timestamps. The expiration menu samples nearby strikes over 90 days with bounded pagination. Use an exact date for another expiry. IV history is the last 48 observed samples per contract. Missing data stays blank. Rate limits or inactive contracts can leave gaps.
+
+[Webull option orders](https://developer.webull.com/apis/docs/trade-api/options/) use one standard 100-share leg. No short writing, multi-leg execution or local exercise and assignment. Local marks use the last available bid and can become stale. Daily return includes option premiums and marked contracts. Overnight holdings need a saved pre-session mark. Missing history can leave daily returns unavailable. Overall value includes marked contracts. Webull supplies its own daily change and open P&L.
+
 ## Chart history and live access
 
 Both charts default to **All sessions**. They retain completed candles across closures and restarts. Use **Trading session** to isolate premarket, regular, after-hours or overnight. The displayed time identifies the latest available bar. A quiet or closed market can leave it unchanged.
@@ -29,14 +39,14 @@ WEBULL_API_SECRET=production_secret_here
 # Only when token verification is required
 WEBULL_ACCESS_TOKEN=verified_production_token_here
 
-# Separate read-only PaperTrade checks and chart
+# Separate PaperTrade credentials for sandbox reads and simulated orders
 WEBULL_PAPER_API_KEY=paper_key_here
 WEBULL_PAPER_API_SECRET=paper_secret_here
 # Only if required by the sandbox
 WEBULL_PAPER_ACCESS_TOKEN=verified_paper_token_here
 ```
 
-The local simulator needs no PaperTrade key. A future integration could compare local fills against Webull's separate sandbox ledger. Sandbox prices can be delayed or synthetic. The second pair does not grant production quote permissions. See [Webull environments](https://developer.webull.com/apis/docs/authentication/IndividualApplicationAPI/).
+Local stock simulation needs no PaperTrade key. The chain uses sandbox contract listings. Sandbox prices can be delayed or synthetic. The second pair does not grant production quote permissions. See [Webull environments](https://developer.webull.com/apis/docs/authentication/IndividualApplicationAPI/).
 
 Bullward polls the [US stock snapshot endpoint](https://developer.webull.com/apis/docs/reference/snapshot/) for AAPL about every five seconds. It has no brokerage order route. The backend uses the [Webull signature format](https://developer.webull.com/apis/docs/authentication/signature/) over HTTPS. No SDK installation is needed.
 
