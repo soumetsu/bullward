@@ -2,6 +2,16 @@
 
 Updated: 2026-12-10
 
+## Prompt 58 · December 10, 2026
+
+Bullward is a simulated workstation in `C:\Users\henry\Desktop\IST 402\Project 4 Invest`. The student approved publication. Local and remote codex/ai-automation matched at published application commit 2d343b6 after a1fca95 published prompts 56 and 57. The following documentation commit updates report3.md to link to 2d343b6. Check git status and git ls-remote for the latest documentation revision.
+
+The automation risk selector shares the chat setting. Manual Stop and Limit require separate price entry. See backend/assistant_prompt.md, assistant_data.py, chart_agent.py and gemini_voice.py for read-only lookups. README and docs/design-pipeline.md describe provider context. Prompt 58 and preferences record the change.
+
+The workstation SmokeTest, build, desk, chart agent and assistant checks passed. See docs/verification.md for commands and the initial Gemini image failure fixed by a separate vision call. FastAPI restarted with approval and zero runs enabled. Next refresh localhost on port 5175, try a physical microphone and explicitly start any desired paper run. No outstanding publication approval.
+
+## Earlier handoffs · Historical state
+
 ## Prompt 57 · Global chat
 
 The simulated workstation remains on codex/ai-automation. Prompts 56 and 57 are local pending review. App.vue now hosts one bottom-right launcher outside the page branches. ChartAgentChat uses workspace context on pages without a supported chart. FillAlerts leaves clearance above the launcher. Updated README, preferences, the browser check and prompt archive. See docs/verification.md for results. Next review the local changes before publication.

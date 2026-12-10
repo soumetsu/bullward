@@ -921,3 +921,21 @@ Restarted the local frontend and backend on ports 5175 and 8001. Dashboard, back
 - `python -m scripts.check_portfolios` passed. It verified the original live ledger survived profile initialization. It also covered profile and portfolio edits, ownership, independent fills, replay separation, the selected account in frozen chart evidence, and portfolio return calculations. The new check runs in the push workflow.
 - `python -m scripts.smoke_test --workstation` passed with disposable FastAPI, Vite and Edge instances. The browser added and edited a profile and a portfolio, retained the active choices across reloads, and verified an isolated two-share fill. A mark at $150 produced $1,050 equity and +5.00% for the new portfolio. The Default ledger stayed flat. SQLite confirmed the ownership, edits and fill. The existing replay ended with three fills and $1,025.
 - The production frontend build, chart adapter tests, earlier SMA and account tests, replay checks, decision regression and paper-automation checks passed. The local backend restarted with paper automation off. The dashboard proxy returned one Default profile and one Default AAPL portfolio with $1,000 equity and 0% day change.
+
+## December 10, 2026 · Prompt 58
+
+### Controlled checks
+
+- `python -B -m scripts.smoke_test --workstation` passed twice with disposable services and Edge. The final run changed OpenAI risk to aggressive and back to balanced, exercised a browser chart JPEG request, restored voice history and checked microphone denial and release. Browser audio and provider replies were controlled.
+- `python -B -m scripts.check_desk`, `python -B -m scripts.check_chart_agent` and `python -B -m scripts.check_assistant` passed. Checks covered both sides of limit and stop orders, risk sizing, tool schemas, isolation, unavailable charts and invalid requests. Local portfolio lookups also resolved every existing book without sending those results externally.
+- `npm.cmd --prefix frontend run build` passed with 65 modules.
+
+### Live providers
+
+`python -B -m scripts.check_assistant --live` uses paid providers, an isolated $1,000 portfolio and synthesized Windows speech. OpenAI read cash and a timestamped Webull SPY quote with minute bars. A separate OpenAI chart check returned the fixture close of 19 and identified that the blank PNG had no visible chart.
+
+Gemini Live returned speech for cash and SPY. The first image check failed on inspection despite receiving audio. A video frame sent during the tool call did not yield the image number. The relay now waits for a Gemini vision reading and the test checks the digits. The repeat passed all three turns, including 4729 from the image alone. Physical microphone and speaker quality remain untested.
+
+### Local service
+
+The student approved interrupting one run. After restarting FastAPI on 8001, the health endpoint through Vite on 5175 returned HTTP 200 and SQLite showed zero enabled runs. No run was restarted.
