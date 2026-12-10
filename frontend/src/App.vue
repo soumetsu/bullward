@@ -55,6 +55,7 @@ const replayControls = ref(null)
 const replayReady = ref(false)
 const replayBusy = ref(false)
 const automationActive = ref(false)
+const paperPanel = ref(null)
 const automationBusy = ref(false)
 const smaWindows = ref({ short: 2, long: 3 })
 const mode = new URLSearchParams(location.search).get('source')
@@ -431,6 +432,18 @@ function currentChatChart() {
   return { selection, revision: chartRevision, view: JSON.stringify(chart.value?.visibleRange() ?? null) }
 }
 
+function voiceChart() {
+  const candle = chatCandle.value
+  if (!candle) return null
+  const { timestamp, open, high, low, close, volume } = candle
+  return {
+    interval: interval.value, timestamp, open, high, low, close, volume,
+    indicators: indicators.value.series.slice(0, 8).map(({ name, points }) => ({
+      name, point: points.find(point => point.timestamp === timestamp) ?? null,
+    })),
+  }
+}
+
 function applyChatAssessment(request, frozen, result) {
   const current = currentChatChart()
   const { snapshot } = frozen
@@ -696,7 +709,7 @@ onBeforeUnmount(() => {
         <small>{{ targetTicker !== orderSymbol ? 'Press Enter to select this order ticker.' : 'Orders use ' + orderSymbol + '.' }}</small>
       </form>
     </PaperAccount>
-    <PaperAutomation v-if="!sandbox && !popout && (replay || (!chartResearchOnly && portfolio && session === 'RTH'))" :key="replay ? 'replay' : portfolio.id"
+    <PaperAutomation ref="paperPanel" v-if="!sandbox && !popout && (replay || (!chartResearchOnly && portfolio && session === 'RTH'))" :key="replay ? 'replay' : portfolio.id"
                      :rows="rows" :symbol="replayContext?.symbol ?? symbol" :interval="interval"
                      :book="portfolio?.id" :portfolio-name="portfolio?.name"
                      :windows="smaWindows" :replay="replay" :replay-context="replayContext"
@@ -720,6 +733,7 @@ onBeforeUnmount(() => {
       </button>
       <div v-show="side === 'chat'" class="side-open chat-window" @keydown.esc="closeSide">
         <ChartAgentChat v-if="profile" :key="profileId" :profile="profileId" :ticker="replay ? replayContext?.symbol : symbol"
+                        :visible="side === 'chat'" :paper="paperPanel?.state" :mode="replay ? 'Replay' : 'Live'" :voice-chart="voiceChart"
                         :can-assess="!!chatCandle && !chartResearchOnly" :current-chart="currentChatChart"
                         :apply-assessment="applyChatAssessment" @close="closeSide"
                         @new-chat="chartDecision?.clearChatAssessment(); openSide('chat')" />

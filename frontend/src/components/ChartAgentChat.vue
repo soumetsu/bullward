@@ -1,10 +1,14 @@
 <script setup>
-import { nextTick, onBeforeUnmount, ref } from 'vue'
+import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { startVoice } from '../geminiVoice'
 import { askChartAgent } from '../chartCapture'
 import ChartAssessment from './ChartAssessment.vue'
 import FrozenChartCapture from './FrozenChartCapture.vue'
 
-const props = defineProps({ profile: String, ticker: String, canAssess: Boolean, currentChart: Function, applyAssessment: Function })
+const props = defineProps({
+  profile: String, ticker: String, visible: Boolean, mode: String, paper: Object,
+  canAssess: Boolean, currentChart: Function, applyAssessment: Function, voiceChart: Function,
+})
 const emit = defineEmits(['new-chat', 'close'])
 const storageKey = 'invest-chart-chat-v1'
 const transcriptLimit = 30
@@ -37,13 +41,64 @@ const exporter = ref(null)
 const transcript = ref(null)
 let pending
 const toolLabels = { read_decision_rules: 'Decision rules', assess_current_chart: 'Chart assessment' }
-onBeforeUnmount(() => pending?.abort())
+const speaking = ref(false)
+const voiceStatus = ref('')
+let endVoice, turn
+function disconnect() { endVoice?.() }
+watch(() => [props.visible, props.ticker, props.mode, props.paper?.run.id], disconnect)
+window.addEventListener('pagehide', disconnect)
+onBeforeUnmount(() => {
+  pending?.abort()
+  disconnect()
+  window.removeEventListener('pagehide', disconnect)
+})
+
+function recordSpeech(event) {
+  const heard = event.inputTranscription?.text || ''
+  const reply = event.outputTranscription?.text || ''
+  if (heard || reply) {
+    if (!turn) {
+      messages.value = [...messages.value, { question: '', answer: '', voice: true }].slice(-transcriptLimit)
+      turn = messages.value.at(-1)
+    }
+    turn.question += heard
+    turn.answer += reply
+    save()
+    nextTick(() => { if (transcript.value) transcript.value.scrollTop = transcript.value.scrollHeight })
+  }
+  if (event.interrupted || event.turnComplete) turn = null
+}
+
+function toggleVoice() {
+  if (speaking.value) return disconnect()
+  const paper = props.paper
+  const context = {
+    ticker: props.ticker, mode: props.mode, chart: props.voiceChart(),
+    recent: messages.value.slice(-6).map(m => ({
+      question: m.question.slice(0, 600), answer: m.answer?.slice(0, 900),
+      assessment: m.assessment?.explanation?.slice(0, 500),
+    })),
+    paper: paper && {
+      symbol: paper.run.symbol, enabled: paper.run.enabled, account: paper.account,
+      outcomes: paper.jobs.slice(0, 4).map(({ candle, scanner, proposal, verdict, status, reason, fill_price, quantity }) =>
+        ({ candle, scanner, proposal, verdict, status, reason, fill_price, quantity })),
+    },
+  }
+  speaking.value = true
+  voiceStatus.value = 'Connecting microphone to Gemini…'
+  endVoice = startVoice(context, (active, message) => {
+    speaking.value = active
+    voiceStatus.value = message
+    if (!active) turn = null
+  }, recordSpeech)
+}
 
 function save() {
   if (messages.value.length) {
     const existing = chats.value.find(item => item.id === conversationId.value)
     const entry = { id: conversationId.value, messages: messages.value, ticker: props.ticker,
-      title: existing?.title || messages.value[0].question, updated: Date.now() }
+      title: messages.value[0].voice ? messages.value[0].question.trim().slice(0, 100) || 'Voice conversation'
+        : existing?.title || messages.value[0].question, updated: Date.now() }
     const stored = load('localStorage', archiveKey)
     const recent = Array.isArray(stored) && !warning.value ? stored : chats.value
     const others = recent.filter(item => item.id !== entry.id)
@@ -60,6 +115,7 @@ if (legacy?.messages && restored === legacy) save()
 
 async function selectChat(item) {
   if (busy.value) return
+  disconnect()
   conversationId.value = item.id
   messages.value = item.messages
   question.value = ''
@@ -72,10 +128,10 @@ async function selectChat(item) {
 
 async function send(text = question.value) {
   const message = text.trim()
-  if (!message || busy.value) return
+  if (!message || busy.value || speaking.value) return
   const chart = props.currentChart()
   const history = messages.value.flatMap(entry => [
-    { role: 'user', content: entry.question },
+    ...(entry.question.trim() ? [{ role: 'user', content: entry.question.slice(0, 2400) }] : []),
     ...(entry.answer && !entry.assessment ? [{ role: 'assistant', content: entry.answer.slice(0, 2400) }] : []),
   ]).slice(-replyContextLimit)
   const controller = new AbortController()
@@ -138,8 +194,8 @@ async function send(text = question.value) {
         <small v-if="!canAssess">For an assessment, select a completed AAPL live candle or open Replay.</small>
       </div>
       <article v-for="(message, index) in messages" :key="index">
-        <p><strong>You</strong> · {{ message.question }}</p>
-        <p v-if="message.answer"><strong>Assistant</strong> · {{ message.answer }}</p>
+        <p v-if="message.question"><strong>You</strong> · {{ message.question }}</p>
+        <p v-if="message.answer"><strong>{{ message.voice ? 'Gemini voice' : 'Assistant' }}</strong> · {{ message.answer }}</p>
         <p v-if="message.error" role="alert">{{ message.error }}</p>
         <ChartAssessment v-if="message.assessment" :decision="message.assessment" />
         <p v-if="message.priorChart" class="muted">This result is for the earlier chart.</p>
@@ -158,10 +214,15 @@ async function send(text = question.value) {
       </article>
     </div>
     <p v-if="busy" role="status">Waiting for the chart assistant…</p>
+    <div class="voice-bar">
+      <button :disabled="busy" :aria-pressed="speaking" @click="toggleVoice">{{ speaking ? 'End voice' : 'Start Gemini voice' }}</button>
+      <small role="status">{{ voiceStatus }}</small>
+      <small>Gemini receives audio plus chart data, recent chat and paper activity from session start. Transcripts stay in chat history. Voice cannot place orders.</small>
+    </div>
     <form class="composer" @submit.prevent="send()">
 
       <input ref="composer" aria-label="Message chart assistant" id="chart-agent-question" v-model="question" maxlength="1200" placeholder="Ask about the chart or strategy…" required>
-      <button class="primary" :disabled="busy || !question.trim()">Send</button>
+      <button class="primary" :disabled="busy || speaking || !question.trim()">Send</button>
     </form>
     </div>
   </section>
@@ -183,6 +244,9 @@ input { width: min(29rem, 100%); min-width: 0; flex: 1 1 14rem; }
 .saved-chat small, h2 small { color: #506b64; font-weight: 400; font-size: .78rem; }
 .saved-chat:hover, .saved-chat[aria-current] { background: #dcece4; }
 .conversation { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.voice-bar { padding: .5rem .85rem; display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
+.voice-bar small:last-child { flex-basis: 100%; line-height: 1.35; }
+.voice-bar button[aria-pressed="true"] { background: #a12836; color: white; }
 .chart-chat-heading { padding: 16px 20px; border-bottom: 1px solid #e3ebe6; }
 h2 { margin: 0; font-size: 1.15rem; }
 h2 small { margin-left: 8px; }

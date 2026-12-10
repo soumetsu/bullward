@@ -18,6 +18,8 @@ const props = defineProps({
 })
 const emit = defineEmits(['active', 'busy', 'account-ready'])
 const state = shallowRef(null)
+const scanner = ref(false)
+defineExpose({ state })
 const exporter = ref(null)
 const busy = ref(false)
 const stopping = ref(false)
@@ -56,7 +58,7 @@ async function start() {
   handled = new Set(completed())
   try {
     viewVersion++
-    state.value = await postJson('/api/paper/automation/start', selection())
+    state.value = await postJson('/api/paper/automation/start', { ...selection(), scanner: scanner.value })
     sessionStorage.setItem(key, state.value.run.id)
     if (props.replay) emit('account-ready')
   } catch (cause) {
@@ -128,7 +130,10 @@ function stopOnLeave() {
   }
 }
 
-watch(active, (value) => emit('active', value), { flush: 'sync' })
+watch(active, (value) => {
+  if (value) scanner.value = !!state.value.run.scanner
+  emit('active', value)
+}, { flush: 'sync' })
 watch(busy, (value) => emit('busy', value), { flush: 'sync' })
 watch([() => props.rows, () => props.replayContext], processCompleted, { flush: 'post' })
 onMounted(async () => {
@@ -159,6 +164,9 @@ onBeforeUnmount(() => {
     <h2 id="automation-heading">Paper automation</h2>
     <p class="muted">When enabled, each new completed candle can send chart imagery, SMA values and simulated balances to OpenAI for two paid model calls. Only checked decisions can queue simulated orders.</p>
     <p class="muted">{{ symbol }} · {{ interval }} · SMA {{ windows.short }}/{{ windows.long }} · Simulated orders<span v-if="!replay"> · {{ portfolioName }}</span></p>
+    <label><input type="checkbox" v-model="scanner" :disabled="active || busy"> Screen for SMA crossovers first</label>
+    <p class="muted">The scanner checks this symbol with one additional paid OpenAI call per completed candle.
+      Only confirmed crossovers go to the analyst and reviewer. Stop automation to change modes.</p>
     <div class="automation-controls">
       <button :disabled="active || busy || stopping || (replay && !replayReady)" @click="start"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Start paper automation</button>
       <button :disabled="!active || stopping" @click="stop">Stop paper automation</button>
@@ -180,6 +188,7 @@ onBeforeUnmount(() => {
               <td>{{ job.verdict ?? '—' }}</td>
               <td><strong>{{ job.status }}</strong><br v-if="job.fill_price || job.reason">
                 {{ job.fill_price ? `${job.quantity} share(s) at ${money(job.fill_price)} · Order #${job.order_id}` : job.reason }}
+                <details v-if="job.scanner"><summary>Scanner evidence</summary>{{ job.scanner }} · Snapshot {{ job.snapshot_id }}</details>
                 <details v-if="job.explanation"><summary>Why this outcome?</summary>{{ job.explanation }}</details>
               </td>
               <td>

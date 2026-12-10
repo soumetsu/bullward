@@ -1,5 +1,12 @@
 # Verification log
 
+## Prompt 46 · December 9, 2026
+
+- Git showed a clean working tree at c49e1d8, one commit ahead of the cached tracking branch. The existing branch push failed DNS resolution. Automatic review rejected the host retry over destination trust and branch scope. No publication confirmed. Local branch creation initially lacked Git metadata access, then succeeded with approval.
+- Read both course archives and project records. Windows Python 3.14 has websockets 17.4 and openai-agents 0.26.0. Reused existing packages. No manifest change. Confirmed the Gemini setting name only.
+- Expected a production bundle from `npm.cmd --prefix frontend run build`. Both builds succeeded with 56 modules. Python built-in compile in memory succeeded for main, paper_automation, scanner and gemini_voice. Initial `git diff --check` passed with a line-ending notice.
+- No runtime tests or provider calls in this implementation session. Pending checks include scanner selection, rejection, late Stop, fills, Gemini microphone denial, interruption, disconnect, transcript restoration and real two-way speech. Existing controlled voice evidence covers the earlier path. The workstation SmokeTest command is `python -m scripts.smoke_test --workstation`. A fresh checkout and recorded Part 4.3 demonstration remain outstanding.
+
 ## Prompt 45 · December 8, 2026
 
 ### Build and workstation

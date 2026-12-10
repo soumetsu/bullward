@@ -4,6 +4,8 @@ Source: the project owner's messages typed directly in this chat. These are stat
 
 ## Product direction
 
+- December 9, 2026 chat decision. Prioritize the core Activity 5 agent connection to simulated trading and use Gemini for voice in the existing chat with conversation history. The full classroom exercise is outside this request.
+
 - Build an investing and trading application for the owner and other people interested in trading, including people with trading knowledge who want AI assistance.
 - Support options trading as well as general market research.
 - Provide an automated trading bot and a general, clean interface for charts, indicators, and option chains.

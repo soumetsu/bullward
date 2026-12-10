@@ -1,5 +1,7 @@
 # Bullward feature inventory
 
+December 9 additions pending runtime verification. Chart chat includes Gemini Live speech with transcripts in Recent chats. Paper automation can screen the active symbol with an OpenAI scanner before analyst and reviewer calls. See the README for setup and scope.
+
 | Area | Current features |
 | --- | --- |
 | Webull PaperTrade | Read-only account and bar check on Technical. Separate chart with indicators, all sessions, automatic minute refresh and persistent local history. Sandbox data stays outside simulated execution. |

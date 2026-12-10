@@ -484,6 +484,19 @@ def require_local_dashboard(request: Request):
             raise HTTPException(status_code=403, detail="Use the local dashboard.")
 
 
+@app.websocket("/api/chat/voice")
+async def chart_voice(socket: WebSocket):
+    from .gemini_voice import relay
+    try:
+        if not socket.headers.get("origin"):
+            raise HTTPException(403)
+        require_local_dashboard(socket)
+    except HTTPException:
+        await socket.close(1008)
+        return
+    await relay(socket)
+
+
 @app.post("/api/status/webull-paper")
 def paper_access(request: Request, response: Response):
     require_local_dashboard(request)

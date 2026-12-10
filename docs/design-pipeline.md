@@ -122,6 +122,12 @@ The dashboard submits the selected candle, interval, active SMA windows, and vis
 
 One call per role uses the same saved facts. The chart analyst receives the image in the same message as those facts and returns three named choices. The reviewer receives the same image plus the parsed analyst answers and observed evidence. Each role has a 20-second transport timeout. Results retain each role's questions, named answers, provider, model, status, and response ID. The prototype strategy requires an upward SMA crossover for buy and a downward crossover for sell and close. Python checks strategy, account rules, visual agreement, evidence legibility, and reviewer acceptance before indicating eligibility. It records the result and PNG without placing orders. [OpenAI Decisions request format](https://developers.openai.com/api/reference/resources/decisions/methods/create)
 
+## Scanner and Gemini voice (Prompt 46)
+
+The optional SDK scanner runs after the existing SQLite candle claim. Python compares its symbol, snapshot ID and direction with the frozen facts. Only a matching up or down signal proceeds to the existing image analyst and reviewer. The scanner log links to the job and its snapshot. An empty selection, mismatch, stopped run or scanner failure cannot authorize execution. The existing paper ledger remains the execution authority. This adapts Activity 5 to one active symbol and the workstation SMA rules.
+
+Chart chat uses a local WebSocket relay. FastAPI authenticates upstream and accepts only microphone bytes after the initial context. An AudioWorklet sends 16 kHz PCM. The browser queues 24 kHz replies, clears playback on interruption and merges transcript fragments into the current local conversation. Voice has no execution tools. Its context reflects session start and can include prior discussion of other charts.
+
 ## Paper automation (Prompt 12)
 
 Vue identifies newly completed candles while a run is enabled. The manual and automatic chart paths share the frozen-chart renderer and PNG export. The automatic path claims the account, strategy, symbol, interval, and candle in SQLite before creating a snapshot or making a provider call. The claim survives stop and restart. The run freezes the timeframe and SMA windows and scopes replay to the chosen account and recorded observation range.

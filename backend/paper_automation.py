@@ -1,6 +1,9 @@
 """Schedule reviewed chart decisions and submit them to the local paper ledger."""
 
+import asyncio
 from contextlib import closing
+from .decisions import get_snapshot
+from .scanner import screen
 from datetime import UTC, datetime
 import json
 import os
@@ -21,6 +24,8 @@ from .paper import (
 
 STRATEGY_ID = "sma-crossover-v1"
 SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS scanner_runs (id TEXT PRIMARY KEY)",
+    "CREATE TABLE IF NOT EXISTS scanner_log (job TEXT PRIMARY KEY, evidence TEXT NOT NULL)",
     """CREATE TABLE IF NOT EXISTS paper_automation_runs (
            id TEXT PRIMARY KEY, book TEXT NOT NULL REFERENCES paper_accounts(id),
            symbol TEXT NOT NULL, interval TEXT NOT NULL, strategy TEXT NOT NULL,
@@ -42,6 +47,7 @@ SCHEMA = (
 
 
 class AutomationStart(BaseModel):
+    scanner: bool = False
     symbol: Annotated[str, Field(min_length=1, max_length=64, pattern=r"^\S+$")] = SYMBOL
     interval: Interval = "1m"
     short: Window = 2
@@ -130,6 +136,8 @@ def start_automation(db_path, settings):
         if active:
             _stop(connection, active["id"], "A new automation run replaced this run.")
         run_id = str(uuid4())
+        if settings.scanner:
+            connection.execute("INSERT INTO scanner_runs VALUES (?)", (run_id,))
         connection.execute(
             """INSERT INTO paper_automation_runs
                (id, book, symbol, interval, strategy, short_window, long_window, started_at,
@@ -284,7 +292,23 @@ def analyze_candle(db_path, run_id, job_id, request, decide):
             _skip(connection, job_id, request.capture_error or "The chart PNG was unavailable.")
             return dict(_job(connection, run_id, job_id))
         connection.execute("UPDATE paper_automation_jobs SET status = 'analyzing' WHERE id = ?", (job_id,))
+        scan = _uses_scanner(connection, run_id)
     try:
+        if scan:
+            try:
+                selected, evidence = asyncio.run(screen(get_snapshot(db_path, job["snapshot_id"])))
+            except Exception:
+                selected, evidence = False, "Scanner unavailable or invalid reply. No chart review."
+            with transaction(db_path) as connection:
+                current = _job(connection, run_id, job_id)
+                stopped = not _run(connection, run_id)["enabled"] or current["status"] != "analyzing"
+                connection.execute("INSERT INTO scanner_log VALUES (?, ?)",
+                                   (job_id, ("Late result after stop. " if stopped else "") + evidence))
+                if stopped:
+                    return dict(current)
+                if not selected:
+                    _skip(connection, job_id, evidence)
+                    return dict(_job(connection, run_id, job_id))
         decision = decide(db_path, job["snapshot_id"], image_url=request.image_url)
         apply_saved_decision(db_path, run_id, job_id, decision["id"])
     except Exception:
@@ -296,12 +320,19 @@ def analyze_candle(db_path, run_id, job_id, request, decide):
         return dict(_job(connection, run_id, job_id))
 
 
+def _uses_scanner(connection, run_id):
+    # Historical runs can be opened before the first new run creates scanner tables.
+    return bool(connection.execute("SELECT 1 FROM sqlite_master WHERE name='scanner_runs'").fetchone()
+                and connection.execute("SELECT 1 FROM scanner_runs WHERE id=?", (run_id,)).fetchone())
+
+
 def automation_state(db_path, run_id):
     with _reader(db_path) as connection, connection:
         connection.execute("BEGIN")
         run = _run(connection, run_id)
         account = _account(connection, run["book"])
         jobs = []
+        scanner = _uses_scanner(connection, run_id)
         has_decisions = connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decisions'"
         ).fetchone()
@@ -313,6 +344,9 @@ def automation_state(db_path, run_id):
         ).fetchall()
         for row in rows:
             job = dict(row)
+            if scanner:
+                entry = connection.execute("SELECT evidence FROM scanner_log WHERE job=?", (job["id"],)).fetchone()
+                job["scanner"] = entry[0] if entry else None
             if has_decisions and job["decision_id"]:
                 data, = connection.execute("SELECT decision_json FROM decisions WHERE id = ?", (job["decision_id"],)).fetchone()
                 decision = json.loads(data)
@@ -326,4 +360,4 @@ def automation_state(db_path, run_id):
                            analysis_status=decision["status"], explanation=decision["explanation"],
                            capture=decision["capture"], provider=decision["provider"], decision_calls=decision_calls)
             jobs.append(job)
-    return {"run": dict(run), "account": {"cash": account["cash"], "shares": account["shares"]}, "jobs": jobs}
+    return {"run": dict(run, scanner=scanner), "account": {"cash": account["cash"], "shares": account["shares"]}, "jobs": jobs}

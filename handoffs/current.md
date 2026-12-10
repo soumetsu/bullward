@@ -1,6 +1,14 @@
 # Current project state
 
-Updated: 2026-12-08
+Updated: 2026-12-09
+
+## Resume here · December 9, 2026
+
+Bullward remains a local simulated workstation in the project root below. Local codex/ai-automation starts at c49e1d8, also the tip of codex/more-tickers-and-more-features. Its cached origin feature ref is 57a2fbf. Publication of c49e1d8 is blocked pending explicit destination approval after automatic review rejected the push. No remote refresh. Report 2 still references the previously published bef3373.
+
+Prompt 46 is uncommitted for student review. Backend scanner and automation coordinate one symbol. The Gemini relay, browser audio worklet, Vue chat and paper controls add speech, history and optional screening. Updated README, project docs and prompt archive. No dependency changes. Frontend builds and Python compilation succeeded. See verification for failures and outstanding checks. Restart FastAPI and refresh Vue before use. Next exercise a disposable replay and real Gemini conversation, including failure cleanup. No live result claimed.
+
+## Historical handoff · December 8, 2026
 
 ## Current handoff
 

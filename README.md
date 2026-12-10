@@ -1,5 +1,13 @@
 # Bullward · Project 4 Invest
 
+### Gemini voice and coordinated paper decisions
+
+Restart FastAPI after updating and refresh the dashboard. Open **Chart chat → Start Gemini voice** on localhost and allow microphone access. Ask what happened on the latest paper decision, then ask a follow-up. End voice to type again. Reopen the conversation in Recent chats to see transcribed turns. Closing the drawer or changing chats ends capture.
+
+FastAPI reads `GEMINI_API_KEY` from the environment or ignored root environment file. The optional `GEMINI_LIVE_MODEL` defaults to `gemini-3.1-flash-live-preview`. Gemini receives microphone audio and a snapshot at connection time containing the completed candle, available indicators, excerpts from six recent exchanges and up to four recent automation outcomes when available. Restart voice for refreshed context. The app saves transcript text in browser history and does not save audio. Provider usage can incur charges. The separate saved-decision voice page still uses OpenAI.
+
+For **Paper automation**, use Replay or the regular AAPL live chart. Enable **Screen for SMA crossovers first**, start automation and advance replay across a completed candle. Expand **Scanner evidence** in the activity table. With screening on, OpenAI receives up to three calls per candle (scanner, analyst and reviewer). No candidate skips chart review. A candidate can still receive WAIT or a veto. Inspect the order or skip, advance to a later eligible price for a fill, compare balances and press Stop. This version screens one symbol per run without watchlist ranking or a session spending limit.
+
 Bullward is a local stock workstation built with FastAPI, Vue, SQLite and Lightweight Charts. It displays recorded market activity, indicators, paper accounts and historical strategy results. **Every order and fill is simulated.** No brokerage execution API is connected.
 
 - [Webull setup and permissions](docs/webull.md). Open **Live chart** and use **Trading session** to view regular, premarket, after-hours, overnight or combined candles. Saved Webull history remains visible when direct refresh fails. The December 6 connector import is local to this machine. Existing Yahoo recordings remain available in Replay and Backtest.
