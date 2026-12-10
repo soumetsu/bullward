@@ -308,6 +308,22 @@ def read_workspace():
     return workspace(app.state.feed.db_path)
 
 
+class RiskChange(BaseModel):
+    level: Literal["conservative", "balanced", "aggressive"]
+
+
+@app.patch("/api/profiles/{profile_id}/portfolios/{book}/risk")
+def change_risk(profile_id: UUID, book: UUID | Literal["live"], change: RiskChange, request: Request):
+    from .paper import transaction
+    from .risk import risk_level
+    require_local_dashboard(request)
+    with transaction(app.state.feed.db_path) as db:
+        if not db.execute("SELECT 1 FROM paper_portfolios WHERE profile_id=? AND id=?",
+                          (str(profile_id),str(book))).fetchone():
+            raise HTTPException(404,"Portfolio not found.")
+        return {"level":risk_level(db,str(book),change.level)}
+
+
 @app.post("/api/profiles", status_code=201)
 def add_profile(settings: ProfileSettings):
     return create_profile(app.state.feed.db_path, settings)
@@ -526,7 +542,7 @@ async def chart_voice(socket: WebSocket):
     except HTTPException:
         await socket.close(1008)
         return
-    await relay(socket)
+    await relay(socket, app.state.feed.db_path)
 
 
 @app.post("/api/status/webull-paper")

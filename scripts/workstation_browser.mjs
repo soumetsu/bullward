@@ -719,7 +719,13 @@ async function checkVoiceHistory() {
         if (!url.endsWith('/api/chat/voice')) return new Native(url,...args)
         const peer = { readyState:1, bufferedAmount:0, close(){this.readyState=3},
           send(data) {
-            if(typeof data==='string') this.onmessage({data:'{"ready":true}'})
+            if(typeof data==='string') {
+              const packet=JSON.parse(data)
+              if(packet.profile_id && packet.book) {
+                this.onmessage({data:'{"ready":true}'})
+                this.onmessage({data:'{"requestChart":true}'})
+              } else window.fixtureFrame=packet
+            }
             else if(!this.done) {
               this.done=true
               this.onmessage({data:new Int16Array(2400).buffer})
@@ -744,6 +750,7 @@ async function checkVoiceHistory() {
   })
   await button('Start Gemini voice')
   await text('#chart-agent-chat','Fixture spoken reply')
+  assert.ok(await evaluate(()=>window.fixtureFrame?.chart?.symbol==='AAPL' && window.fixtureFrame.jpeg?.startsWith('/9j/')))
   await button('End voice')
   assert.equal(await evaluate(()=>window.fixtureTrack.readyState),'ended')
   await evaluate(()=>{navigator.mediaDevices.getUserMedia=async()=>{throw new DOMException('Denied','NotAllowedError')}})
@@ -795,6 +802,10 @@ async function checkListsAndDesk() {
   await text('main','MACD crosses')
   await labeledField('Strategy','openai')
   await text('main','paid model calls')
+  await labeledField('OpenAI risk','aggressive')
+  await text('.risk-settings','Triple the configured')
+  await labeledField('OpenAI risk','balanced')
+  await text('.risk-settings','Use the configured')
   await labeledField('Strategy','sma')
   await text('.paper-balances .positive-change','%')
   await field('textarea[placeholder="SPY, AAPL, NVDA"]','SPY, msft\nSPY')

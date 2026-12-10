@@ -6,6 +6,7 @@ import ChartAssessment from './ChartAssessment.vue'
 import FrozenChartCapture from './FrozenChartCapture.vue'
 
 const props = defineProps({
+  book: String, portfolioName: String, voiceFrame: Function,
   profile: String, ticker: String, visible: Boolean, mode: String, paper: Object,
   canAssess: Boolean, currentChart: Function, applyAssessment: Function, voiceChart: Function,
 })
@@ -40,12 +41,12 @@ const busy = ref(false)
 const exporter = ref(null)
 const transcript = ref(null)
 let pending
-const toolLabels = { read_decision_rules: 'Decision rules', assess_current_chart: 'Chart assessment' }
+const toolLabels = { read_decision_rules: 'Decision rules', assess_current_chart: 'Chart assessment', read_workstation: 'Workstation data' }
 const speaking = ref(false)
 const voiceStatus = ref('')
 let endVoice, turn
 function disconnect() { endVoice?.() }
-watch(() => [props.visible, props.ticker, props.mode, props.paper?.run.id], disconnect)
+watch([() => props.visible, () => props.ticker, () => props.mode, () => props.paper?.run.id, () => props.book], disconnect)
 window.addEventListener('pagehide', disconnect)
 onBeforeUnmount(() => {
   pending?.abort()
@@ -54,6 +55,7 @@ onBeforeUnmount(() => {
 })
 
 function recordSpeech(event) {
+  if (event.lookup) voiceStatus.value = 'Microphone on · ' + event.lookup + (event.failed ? ' unavailable' : ' checked')
   const heard = event.inputTranscription?.text || ''
   const reply = event.outputTranscription?.text || ''
   if (heard || reply) {
@@ -73,6 +75,7 @@ function toggleVoice() {
   if (speaking.value) return disconnect()
   const paper = props.paper
   const context = {
+    profile_id: props.profile, book: props.book,
     ticker: props.ticker, mode: props.mode, chart: props.voiceChart(),
     recent: messages.value.slice(-6).map(m => ({
       question: m.question.slice(0, 600), answer: m.answer?.slice(0, 900),
@@ -90,7 +93,7 @@ function toggleVoice() {
     speaking.value = active
     voiceStatus.value = message
     if (!active) turn = null
-  }, recordSpeech)
+  }, recordSpeech, props.voiceFrame)
 }
 
 function save() {
@@ -142,7 +145,7 @@ async function send(text = question.value) {
   const index = messages.value.length - 1
   try {
     const reply = await askChartAgent(message, chart.selection, exporter.value.take, controller.signal, {
-      conversation_id: conversationId.value, history,
+      conversation_id: conversationId.value, history, profile_id:props.profile, book:props.book, ticker:props.ticker || '',
     })
     if (controller.signal.aborted) return
     const assessment = reply.tools?.assess_current_chart
@@ -217,8 +220,10 @@ async function send(text = question.value) {
     <div class="voice-bar">
       <button :disabled="busy" :aria-pressed="speaking" @click="toggleVoice">{{ speaking ? 'End voice' : 'Start Gemini voice' }}</button>
       <small role="status">{{ voiceStatus }}</small>
-      <small v-if="mode==='Workspace'">Gemini receives audio and recent messages. Open Live chart or Replay for chart context.</small>
-      <small v-else>Gemini receives audio plus chart data, recent chat and paper activity from session start. Transcripts stay in chat history. Voice cannot place orders.</small>
+      <small>Text and voice can read paper portfolios (selected · {{ portfolioName }}), Webull quotes and minute bars.
+        Live chart and Replay can share chart images and readings. Gemini receives audio and recent chat.
+        Voice chart inspection uses an additional Gemini vision call. Provider charges may apply.
+        Transcripts stay in history. Neither assistant can place orders.</small>
     </div>
     <form class="composer" @submit.prevent="send()">
 

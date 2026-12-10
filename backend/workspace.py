@@ -109,7 +109,9 @@ def _portfolio_balances(connection, portfolio, marks, day_start):
     for item in positions:
         mark, when = marks(item["symbol"])
         original = opening.get(item["symbol"])
+        source = "recorded" if mark is not None else "unpriced"
         if original and (not when or when < datetime.fromisoformat(original["imported"])):
+            source = "import"
             mark = Decimal(original["value"]) / original["shares"]
             estimated = True
         basis = Decimal(item["cost_basis"])
@@ -118,6 +120,9 @@ def _portfolio_balances(connection, portfolio, marks, day_start):
                 not when or when < datetime.fromisoformat(original["imported"])):
             marked = Decimal(original["value"])
         details.append(dict(symbol=item["symbol"], shares=item["shares"], basis=str(basis),
+                            price=str(mark) if mark is not None else None, source=source,
+                            observed_at=original["imported"] if source == "import" else when.isoformat() if when else None,
+                            value=str(marked) if marked is not None else None,
                             gain=str(marked - basis) if marked is not None else None))
         estimated |= marked is None
         value += marked if marked is not None else basis
@@ -202,6 +207,9 @@ def workspace(db_path):
             return cache[ticker]
 
         summaries = [_portfolio_balances(reader, row, marks, day_start) for row in portfolios]
+        risks = {}
+        if reader.execute("SELECT 1 FROM sqlite_master WHERE name='paper_risk'").fetchone():
+            risks = dict(reader.execute("SELECT book,level FROM paper_risk"))
         running = {}
         if reader.execute("SELECT 1 FROM sqlite_master WHERE name='run_symbols'").fetchone():
             for row in reader.execute("""SELECT r.book, s.ticker FROM paper_automation_runs r
@@ -211,6 +219,7 @@ def workspace(db_path):
         holdings = {}
         for book in summaries:
             book["automated_symbols"] = running.get(book["id"], [])
+            book["risk_level"] = risks.get(book["id"], "balanced")
             for item in book["positions"]:
                 ticker = item["symbol"]
                 mark, when = marks(ticker)

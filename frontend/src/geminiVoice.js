@@ -1,4 +1,4 @@
-export function startVoice(context, status, update) {
+export function startVoice(context, status, update, capture) {
   let audio, stream, socket, input, closed = false, next = 0
   const playing = new Set()
   function silence() {
@@ -50,6 +50,10 @@ export function startVoice(context, status, update) {
           return
         }
         const event = JSON.parse(data)
+        if (event.requestChart) {
+          socket.send(JSON.stringify(capture?.() ?? {}))
+          return
+        }
         if (event.ready) {
           clearTimeout(timer)
           input.port.onmessage = ({ data }) => {

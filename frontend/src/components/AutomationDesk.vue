@@ -1,6 +1,6 @@
 <script setup>
 import { computed, ref, onMounted, onBeforeUnmount } from 'vue'
-import { postJson, requestJson } from '../api'
+import { postJson, requestJson, patchJson } from '../api'
 import FrozenChartCapture from './FrozenChartCapture.vue'
 import PaperAccount from './PaperAccount.vue'
 import StockIcon from './StockIcon.vue'
@@ -25,6 +25,23 @@ const strategies = [
 const mode=ref('sma'), short=ref(2), long=ref(3), lists=ref([]), state=ref(null)
 const error=ref(''), busy=ref(false), renderer=ref(null), feeds=ref({})
 const active=computed(()=>!!state.value?.run.enabled)
+const savingRisk=ref(false)
+const riskHelp={
+  conservative:'Buy one share only when this ticker has no open position.',
+  balanced:'Use the configured order sizes, normally one share.',
+  aggressive:'Triple the configured buy and sell sizes. The model can favor a crossover with mixed secondary indicators.',
+}
+async function setRisk(event) {
+  const level=event.target.value
+  event.target.value=props.portfolio.risk_level
+  savingRisk.value=true
+  error.value=''
+  try {
+    await patchJson(`/api/profiles/${props.profile.id}/portfolios/${props.portfolio.id}/risk`,{level})
+    emit('changed')
+  } catch(e) { error.value=e.message }
+  finally { savingRisk.value=false }
+}
 const base='/api/paper/automation/'
 const sockets=new Set()
 let timer, queue=Promise.resolve(), disposed=false
@@ -124,12 +141,23 @@ onBeforeUnmount(()=>{window.removeEventListener('pagehide',leave);leave()})
       (AUTO TRADING) · {{ active ? 'Running' : portfolio.automated_symbols?.length ? 'Running in another view' : 'Stopped' }}
     </strong></div>
   <section class="panel tool-panel">
-    <fieldset :disabled="active || busy" class="tool-form">
+    <fieldset :disabled="active || busy || savingRisk" class="tool-form">
       <label>Paper portfolio<select :value="portfolio.id" @change="state=null;$emit('select',$event.target.value)">
         <option v-for="p in portfolios" :key="p.id" :value="p.id">{{ p.name }}</option></select></label>
       <label>Strategy<select v-model="mode" @change="short=mode==='ema'?9:2; long=mode==='ema'?21:3"><option v-for="s in strategies" :key="s.id" :value="s.id">{{ s.name }}</option></select></label>
       <label v-if="!['rsi','macd'].includes(mode)">Short {{ mode==='ema' ? 'EMA' : 'SMA' }}<input type="number" min="1" v-model.number="short"></label>
       <label v-if="!['rsi','macd'].includes(mode)">Long {{ mode==='ema' ? 'EMA' : 'SMA' }}<input type="number" min="2" v-model.number="long"></label>
+    </fieldset>
+    <div v-if="mode==='openai'" class="risk-settings">
+      <label>OpenAI risk<select :value="portfolio.risk_level" :disabled="savingRisk || busy" @change="setRisk">
+        <option value="conservative">Conservative</option><option value="balanced">Balanced</option>
+        <option value="aggressive">Aggressive</option>
+      </select></label>
+      <div>{{ riskHelp[portfolio.risk_level] }}
+        <small>Saved for {{ portfolio.name }}. Applies to future decisions, including during a run. Existing orders stay unchanged. Crossover, review and balance checks still apply.</small>
+      </div>
+    </div>
+    <fieldset :disabled="active || busy || savingRisk" class="tool-form">
       <div class="ticker-editor">
         <label>Tickers · {{ symbols.length }} / 30
           <textarea v-model="tickers" rows="2" spellcheck="false" placeholder="SPY, AAPL, NVDA" aria-describedby="ticker-help"></textarea>
@@ -155,8 +183,8 @@ onBeforeUnmount(()=>{window.removeEventListener('pagehide',leave);leave()})
     <p>{{ strategies.find(s=>s.id===mode).help }}</p>
     <p v-if="mode==='openai'">Up to two paid model calls per symbol per completed minute use your backend API key. Stop to end new requests.</p>
     <p v-else>No model calls. Sell signals only apply to shares held in this portfolio.</p>
-    <p>Default size is one share. Orders wait for a later eligible trade. Starting replaces any active run for this portfolio. Stopping cancels its pending automated orders.</p>
-    <button class="primary-action" :disabled="active || busy || !symbols.length || symbols.length>30 || invalid.length || short<1 || long<=short" @click="start">Start automation</button>
+    <p>Orders wait for a later eligible trade. Starting replaces any active run for this portfolio. Stopping cancels its pending automated orders.</p>
+    <button class="primary-action" :disabled="active || busy || savingRisk || !symbols.length || symbols.length>30 || invalid.length || short<1 || long<=short" @click="start">Start automation</button>
     <button :disabled="!active || busy" @click="stop">Stop automation</button>
     <p v-if="error" role="alert">{{ error }}</p>
     <p v-for="s in symbols" :key="s"><a target="_blank" rel="noopener" :href="'/?source=live&session=RTH&symbol='+encodeURIComponent(s)">{{ s }} ↗</a> {{ active ? feeds[s] : '' }}</p>
@@ -197,6 +225,11 @@ onBeforeUnmount(()=>{window.removeEventListener('pagehide',leave);leave()})
 </template>
 <style scoped>
 .ticker-editor { flex:1 0 100%; min-width:0; }
+.risk-settings { display:flex; flex-wrap:wrap; align-items:center; gap:16px; padding:14px; background:#65897615; border-radius:8px; }
+.risk-settings label { display:grid; gap:5px; }
+.risk-settings div { flex:1 1 260px; }
+.risk-settings small { display:block; margin-top:5px; }
+fieldset + fieldset, .risk-settings { margin-block:14px; }
 .ticker-editor textarea { box-sizing:border-box; width:100%; resize:vertical; font:inherit; color:inherit; background:transparent; border:1px solid #82988c; border-radius:6px; padding:10px; }
 .ticker-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
 .ticker-actions button { display:inline-flex; align-items:center; gap:7px; padding:6px 12px; overflow-wrap:anywhere; }

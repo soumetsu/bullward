@@ -14,12 +14,12 @@ The open app displays a dismissible alert for each new portfolio fill. Enable de
 
 ### Manual limit and stop orders
 
-In **Paper order** or paused Replay, select Market, Limit or Stop market. Enter the price for a limit or stop, choose whole shares and press Buy or Sell. Close position uses the sell rule for the full position. Market orders retain the displayed or next-trade choice.
+In **Paper order** or paused Replay, select Market, Limit or Stop. Enter the price for a limit or stop, choose whole shares and press Buy or Sell. Close position uses the sell rule for the full position. Market orders retain the displayed or next-trade choice.
 
 | Order | Buy | Sell or close |
 | --- | --- | --- |
 | Limit | At or below the limit | At or above the limit |
-| Stop market | At or above the stop | At or below the stop |
+| Stop | At or above the stop | At or below the stop |
 
 Only trades observed after submission qualify. Advance replay to process orders. The first matching recorded trade supplies the entire fill price, so a stop can fill past its trigger. Candle highs and lows alone do not trigger orders. There is no automatic expiry, cash reservation, partial fill or linked cancellation. Cash and shares are checked again at execution. Cancel an unfilled order under **Pending manual orders**. History shows the requested price and actual fill separately.
 
@@ -27,7 +27,11 @@ Only trades observed after submission qualify. Advance replay to process orders.
 
 Restart FastAPI after updating and refresh the dashboard. Open **Chart chat → Start Gemini voice** on localhost and allow microphone access. Ask what happened on the latest paper decision, then ask a follow-up. End voice to type again. Reopen the conversation in Recent chats to see transcribed turns. Closing the drawer or changing chats ends capture.
 
-FastAPI reads `GEMINI_API_KEY` from the environment or ignored root environment file. The optional `GEMINI_LIVE_MODEL` defaults to `gemini-3.1-flash-live-preview`. Gemini receives microphone audio and a snapshot at connection time containing the completed candle, available indicators, excerpts from six recent exchanges and up to four recent automation outcomes when available. Restart voice for refreshed context. The app saves transcript text in browser history and does not save audio. Provider usage can incur charges. The separate saved-decision voice page still uses OpenAI.
+FastAPI reads `GEMINI_API_KEY` from the environment or ignored root environment file. The optional `GEMINI_LIVE_MODEL` defaults to `gemini-3.1-flash-live-preview`. Gemini receives microphone audio and a snapshot at connection time containing the completed candle, available indicators, excerpts from six recent exchanges and up to four recent automation outcomes when available. Both text and voice can refresh data on request. Try “List my paper portfolios”, “What do I own in Default?”, or “Look up SPY on Webull”. The assistant can search tickers, request a timestamped quote and read up to 60 regular-session minute bars. Portfolio marks can be older than quotes.
+
+On Live chart or Replay, ask “What does this chart show?” Text can receive a frozen chart with each question. Voice requests a chart image on demand and uses an additional Gemini vision call. The [shared instructions](backend/assistant_prompt.md) load at server startup. Lookups share requested data with the provider and cannot place orders.
+
+The app saves transcript text in browser history and does not save audio. Provider usage can incur charges. The separate saved-decision voice page still uses OpenAI.
 
 For **Paper automation**, use Replay or a regular-session live chart in OpenAI mode. Enable **Screen for SMA crossovers first**, start automation and advance replay across a completed candle. Expand **Scanner evidence** in the activity table. With screening on, OpenAI receives up to three calls per candle (scanner, analyst and reviewer). No candidate skips chart review. A candidate can still receive WAIT or a veto. Inspect the order or skip, advance to a later eligible price for a fill, compare balances and press Stop. This version screens one symbol per run without watchlist ranking or a session spending limit.
 
@@ -129,7 +133,9 @@ Use **Profile** in the header to change your display name, avatar or optional bi
 
 The live chart selector shows the symbol, name, equity and daily percentage change for each portfolio in your active profile. Equity is cash plus shares at the latest recorded price. Daily change compares equity with the balance at the start of the latest recorded Eastern market date, using the last regular price before that date for overnight positions. Closing the last position preserves that day's realized result. The automation page also shows overall return on contributed capital, a positions sidebar and order history. The auto trading label follows the selected portfolio and, on a live chart, its ticker.
 
-### Set simulated AI risk in chart chat
+### Set simulated AI risk
+
+In **Paper Trade automation**, select a portfolio and **OpenAI + SMA**. Choose **OpenAI risk** below the strategy. Changes save immediately for that portfolio, including during an active run. Chart chat uses the same setting.
 
 Select a paper portfolio and a completed live candle. Send `/risk` to read its setting. Send `/risk conservative` to buy one share only when flat, `/risk balanced` to restore normal sizes, or `/risk aggressive` to triple configured buy and sell sizes. “Set risk to aggressive” also works. The setting persists and affects future OpenAI automation snapshots. It does not start a run, change pending orders or affect SMA-only trading. The model still needs a matching crossover, a reviewer acceptance and an eligible paper account. See the [design notes](docs/design-pipeline.md).
 

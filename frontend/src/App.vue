@@ -458,6 +458,18 @@ function voiceChart() {
   }
 }
 
+function voiceFrame() {
+  const data = voiceChart()
+  if (!data) return {}
+  const frame = { chart: { ...data, symbol: replay ? replayContext.value?.symbol : symbol.value,
+    mode: replay ? 'Replay' : 'Live', captured: new Date().toISOString() } }
+  try {
+    const jpeg = chart.value.screenshot().toDataURL('image/jpeg', .78).split(',')[1]
+    if (jpeg.length < 1800000) frame.jpeg = jpeg
+  } catch { /* Candle and indicator readings are still available. */ }
+  return frame
+}
+
 function applyChatAssessment(request, frozen, result) {
   const current = currentChatChart()
   const { snapshot } = frozen
@@ -762,7 +774,7 @@ onBeforeUnmount(() => {
     </svg>
   </button>
   <div v-show="side === 'chat'" class="side-open chat-window" @keydown.esc="closeSide">
-    <ChartAgentChat v-if="profile" :key="profileId" :profile="profileId" :ticker="!chatHasChart ? '' : replay ? replayContext?.symbol : symbol"
+    <ChartAgentChat v-if="profile" :key="profileId" :profile="profileId" :book="portfolio?.id" :portfolio-name="portfolio?.name" :voice-frame="voiceFrame" :ticker="!chatHasChart ? '' : replay ? replayContext?.symbol : symbol"
                     :visible="side === 'chat'" :paper="paperPanel?.state" :mode="!chatHasChart ? 'Workspace' : replay ? 'Replay' : 'Live'" :voice-chart="voiceChart"
                     :can-assess="chatHasChart && !!chatCandle" :current-chart="currentChatChart"
                     :apply-assessment="applyChatAssessment" @close="closeSide"

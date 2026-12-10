@@ -31,7 +31,7 @@ class ScriptedModel(Model):
     async def get_response(self, system_instructions, input, model_settings, tools, output_schema,
                            handoffs, tracing, **kwargs):
         assert tracing.is_disabled() and model_settings.store is False
-        assert not handoffs and [tool.name for tool in tools] == ["read_decision_rules", "assess_current_chart"]
+        assert not handoffs and [tool.name for tool in tools] == ["read_decision_rules", "assess_current_chart", "read_workstation"]
         assert not tools[0].params_json_schema["properties"]
         assert set(tools[1].params_json_schema["properties"]) == {"compare_with_previous"}
         assert all(tool.params_json_schema["additionalProperties"] is False for tool in tools)

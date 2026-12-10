@@ -4,6 +4,8 @@ Source: the project owner's messages typed directly in this chat. These are stat
 
 ## Product direction
 
+- December 10, 2026. Show the existing risk setting on Paper Trade automation, superseding the earlier backend-only preference. Let text chat and Gemini voice read paper portfolios, look up Webull tickers and inspect charts. Use Stop in the manual order menu and require a price for Stop and Limit.
+
 - December 10, 2026. Expand automation strategy choices beyond SMA to include RSI, EMA and other indicators. Mark recommendations with a yellow star and distinguish OpenAI strategies with a separate AI symbol.
 
 - December 10, 2026. Show company or fund logos beside automation tickers, round portfolio percentages to two decimal places and keep Report 3 brief.

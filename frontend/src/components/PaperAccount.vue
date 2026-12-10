@@ -33,6 +33,7 @@ const historyBook = ref(props.book)
 const quantity = ref(1)
 const orderType = ref('market')
 const target = ref('')
+watch(orderType, () => { target.value = '' })
 const conditional = computed(() => orderType.value !== 'market')
 const validTarget = computed(() => Number(target.value) > 0 && Number(target.value) <= 999999999)
 const pendingOrders = computed(() => (state.value?.orders ?? []).filter(item =>
@@ -230,7 +231,7 @@ onBeforeUnmount(() => {
           <select v-model="orderType" :disabled="submitting || locked || !!retry">
             <option value="market">Market</option>
             <option value="limit">Limit</option>
-            <option value="stop">Stop market</option>
+            <option value="stop">Stop</option>
           </select>
         </label>
         <label v-if="conditional">{{ orderType === 'limit' ? 'Limit' : 'Stop' }} price (USD)

@@ -14,7 +14,8 @@ from agents.run_config import ToolExecutionConfig
 from openai import AsyncOpenAI, OpenAIError
 from pydantic import BaseModel, Field
 
-from .chart_capture import MAX_DATA_URL
+from .chart_capture import MAX_DATA_URL, decode_capture
+from .assistant_data import PROMPT, lookup
 from .decisions import CHOICES, CROSSOVER_CHOICES, EVIDENCE_CHOICES, STRATEGY, VERDICTS, get_snapshot, request_decision
 from .paper import transaction
 from .risk import POLICIES, risk_level
@@ -32,6 +33,9 @@ class ChatTurn(BaseModel, extra="forbid"):
 
 
 class ChartAgentRequest(BaseModel, extra="forbid"):
+    profile_id: UUID | None = None
+    book: UUID | Literal["live"] | None = None
+    ticker: str = ""
     question: Annotated[str, Field(min_length=1, max_length=1200, pattern=r"\S")]
     chart: ChartAttachment | None = None
     conversation_id: UUID | None = None
@@ -46,6 +50,8 @@ class ChartAgentContext:
     results: dict = field(default_factory=dict)
     previous: dict | None = None
     comparison_requested: bool = False
+    profile: str = ""
+    book: str = ""
 
 
 def _assessment_summary(result):
@@ -154,9 +160,28 @@ async def assess_current_chart(context: RunContextWrapper[ChartAgentContext], co
     return json.dumps(summary)
 
 
+@function_tool
+async def read_workstation(context: RunContextWrapper[ChartAgentContext],
+                           kind: Literal["portfolios","market","search","chart"], query: str = "") -> str:
+    """Read fresh data. Query is empty for selected portfolio or chart, exact portfolio name for another,
+    ticker for market, or company name for search."""
+    state = context.context
+    try:
+        chart = None
+        if kind == "chart" and state.chart:
+            snapshot = await asyncio.to_thread(get_snapshot,state.database,str(state.chart.snapshot_id))
+            if snapshot:
+                chart = {"facts":snapshot["facts"],"candles":snapshot["candles"][-60:]}
+        result = await asyncio.to_thread(lookup,state.database,state.profile,state.book,kind,query,chart)
+    except Exception:
+        result = {"error":"Workstation lookup failed. Try again."}
+    state.results.setdefault("read_workstation",[]).append(result)
+    return json.dumps(result)
+
+
 chart_agent = Agent[ChartAgentContext](
     name="Bullward chart assistant",
-    instructions=(
+    instructions=PROMPT + "\n" + (
         "Explain the workstation's simulated chart decisions. For a rule question call read_decision_rules only. "
         "For an explicit request to assess or reassess the current chart call assess_current_chart once. "
         "If unclear, for example 'Should I wait?', ask whether they want the meaning of WAIT or an assessment "
@@ -164,11 +189,11 @@ chart_agent = Agent[ChartAgentContext](
         "For a new decision and comparison, call assess_current_chart with compare_with_previous=true. Use only its "
         "earlier assessment, compare both UTC chart times, and say if none is available. Treat chat history as "
         "conversation context and never as assessment evidence. "
-        "Only the user can change paper risk by sending /risk conservative, /risk balanced or /risk aggressive "
+        "The user can change paper risk in Paper Trade automation or by sending /risk conservative, /risk balanced or /risk aggressive "
         "with a live chart selected. /risk reads the setting. Never claim to change settings or execute trades. "
         "Report the actual tool result and any error. Never invent a chart result or give investment advice."
     ),
-    tools=[read_decision_rules, assess_current_chart],
+    tools=[read_decision_rules, assess_current_chart, read_workstation],
     model_settings=ModelSettings(parallel_tool_calls=False, store=False, max_tokens=450),
 )
 
@@ -201,14 +226,25 @@ async def run_chart_agent(database: Path, request: ChartAgentRequest, *, model=N
     command = await asyncio.to_thread(risk_command, database, request)
     if command is not None:
         return command
-    context = ChartAgentContext(database, request.chart, request.conversation_id)
+    context = ChartAgentContext(database, request.chart, request.conversation_id,
+                                profile=str(request.profile_id or ""),book=str(request.book or ""))
 
     async def run(resolved_model):
         config = RunConfig(tracing_disabled=True, tool_execution=ToolExecutionConfig(max_function_tool_concurrency=1))
         messages = [turn.model_dump() for turn in request.history]
-        messages.append({"role": "user", "content": request.question})
+        content = [{"type":"input_text","text":request.question}]
+        if request.ticker:
+            content.append({"type":"input_text","text":"Selected chart ticker: "+request.ticker})
+        if request.chart:
+            try:
+                _, tag = decode_capture(request.chart.image_url)
+                if tag == str(request.chart.snapshot_id):
+                    content.append({"type":"input_image","image_url":request.chart.image_url,"detail":"auto"})
+            except ValueError:
+                pass
+        messages.append({"role": "user", "content": content})
         result = await Runner.run(chart_agent.clone(model=resolved_model), messages, context=context,
-                                  max_turns=3, run_config=config)
+                                  max_turns=6, run_config=config)
         assessment = context.results.get("assess_current_chart")
         answer = result.final_output if assessment is None else assessment["explanation"]
         comparison = None

@@ -1,5 +1,11 @@
 # Design pipeline and data flow
 
+## Assistant access and risk controls (Prompt 58)
+
+The automation selector and explicit chat commands share one risk setting per paper portfolio. Only the OpenAI strategy uses it. The selector checks local origin and portfolio ownership. Profiles remain local organizational boundaries.
+
+Text and voice share a server prompt and read-only lookups. The app supplies the profile and book. A model may name another portfolio within that profile. Results distinguish recorded and imported marks from fresh Webull queries. Text receives a frozen chart when available. Gemini Live requests the current chart canvas and readings. A separate Gemini vision request returns image evidence before Live answers. The browser retains recent transcripts. No model tool writes orders or settings.
+
 ## Automation strategy selection (Prompt 56)
 
 The automation desk recommends SMA as an easy rule to inspect. The star makes no performance claim. EMA uses adjustable fast and slow windows, initially 9 and 21. RSI uses Wilder's 14-period calculation and signals on reentry above 30 or below 70. MACD compares its 12/26 line to its 9-period signal. The chart and automation share the indicator calculations.
