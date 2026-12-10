@@ -1,0 +1,176 @@
+"""Local watchlists and opening balances from holdings exports."""
+import csv
+import io
+import json
+import re
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
+from uuid import uuid4, UUID
+
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from .paper import transaction, stamp
+from .workspace import Name, initialize_workspace
+
+router = APIRouter()
+TICKER = re.compile(r"[A-Z][A-Z0-9.-]{0,15}")
+
+
+def number(value):
+    raw = (value or "").strip().replace("$", "").replace(",", "")
+    if raw in ("", "--", "N/A"):
+        return None
+    try:
+        amount = Decimal("-" + raw[1:-1] if raw.startswith("(") and raw.endswith(")") else raw)
+        if not amount.is_finite() or abs(amount) > 10**12 or amount.as_tuple().exponent < -10:
+            raise ValueError()
+        return amount
+    except (InvalidOperation, ValueError):
+        raise ValueError("Invalid numeric field.") from None
+
+
+def parse_csv(data, portfolio=False):
+    reader = csv.reader(io.StringIO(data.lstrip("\ufeff")), strict=True)
+    header = [v.strip().lower() for v in next(reader, [])]
+    if "symbol" not in header or len(set(header)) != len(header):
+        raise ValueError("Use a CSV with a Symbol column and unique headings.")
+    positions, cash = {}, Decimal(0)
+    for line, fields in enumerate(reader, 2):
+        if not any(f.strip() for f in fields):
+            continue
+        # The expanded broker export omits one field before the cost columns on equity rows.
+        if len(fields) == len(header)-1 and "bofa rating" in header and "product class" in header:
+            fields.insert(header.index("bofa rating"), "")
+        if len(fields) != len(header):
+            raise ValueError(f"Row {line} has an unexpected column count.")
+        row = dict(zip(header, fields))
+        symbol = row["symbol"].strip().upper()
+        if not symbol and not row.get("quantity", "").strip():
+            continue
+        try:
+            value = number(row.get("value $"))
+            if row.get("product class", "").lower() == "cash" or symbol in ("990156937", "CASH"):
+                if value is None or value < 0:
+                    raise ValueError("Missing or negative cash.")
+                cash += value
+                continue
+            if not TICKER.fullmatch(symbol) or symbol in positions:
+                raise ValueError("Invalid or duplicate ticker.")
+            qty, price = number(row.get("quantity")), number(row.get("price"))
+            gain, basis = number(row.get("gain/loss $")), number(row.get("cost basis"))
+            unit = number(row.get("unit cost"))
+            if value is None and qty and price is not None:
+                value = qty * price
+            if basis is None and value is not None and gain is not None:
+                basis = value - gain
+            if basis is None and qty and unit is not None:
+                basis = qty * unit
+            if gain is None and value is not None and basis is not None:
+                gain = value - basis
+            if portfolio and (not qty or qty <= 0 or qty != int(qty) or value is None or value < 0
+                              or basis is None or basis < 0):
+                raise ValueError("Portfolio imports need positive whole shares, value and cost or gain/loss.")
+            # Broker columns can refresh at different times. Preserve the displayed P/L.
+            if value is not None and gain is not None:
+                basis = value - gain
+                if portfolio and basis < 0:
+                    raise ValueError("Reported gain exceeds value.")
+            positions[symbol] = dict(symbol=symbol, shares=qty, price=price, value=value, basis=basis, gain=gain)
+        except ValueError as exc:
+            raise ValueError(f"Row {line}: {exc}") from None
+    if not positions or len(positions) > 500:
+        raise ValueError("Include 1 to 500 distinct stocks.")
+    return dict(rows=list(positions.values()), cash=cash)
+
+
+def opening(db, book, data):
+    parsed = parse_csv(data, True)
+    now = stamp(datetime.now(UTC))
+    cash = db.execute("SELECT cash FROM paper_accounts WHERE id=?", (book,)).fetchone()[0]
+    gain = str(sum(row["gain"] for row in parsed["rows"]))
+    for row in parsed["rows"]:
+        symbol, qty, basis = row["symbol"], int(row["shares"]), str(row["basis"])
+        db.execute("INSERT INTO opening_positions VALUES (?,?,?,?,?,?)",
+                   (book, symbol, qty, basis, str(row["value"]), now))
+        db.execute("""INSERT INTO paper_pnl
+            (account_id,symbol,event,event_key,event_time,price_time,price,cash,shares,realized,unrealized,total)
+            VALUES (?,?,'Opening balance',?,?,?,?,?,?,'0',?,?)""",
+            (book,symbol,symbol,now,now,str(row["value"]/qty),cash,qty,gain,gain))
+        if db.execute("SELECT symbol FROM paper_accounts WHERE id=?", (book,)).fetchone()[0] == symbol:
+            db.execute("UPDATE paper_accounts SET shares=?,cost_basis=? WHERE id=?", (qty, basis, book))
+        else:
+            db.execute("INSERT INTO paper_positions VALUES (?,?,?,?)", (book, symbol, qty, basis))
+
+
+class Upload(BaseModel):
+    data: str = Field(max_length=2_000_000)
+    portfolio: bool = False
+
+
+@router.post("/api/import-preview")
+def preview(upload: Upload):
+    try:
+        return parse_csv(upload.data, upload.portfolio)
+    except (ValueError, csv.Error) as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+class ListEdit(BaseModel):
+    name: Name
+    tag: str | None = None
+    symbols: list[str] = Field(max_length=500)
+    data: str = Field(default="", max_length=2_000_000)
+    id: UUID | None = None
+
+
+@router.get("/api/profiles/{profile}/fills")
+def fills(profile: UUID, request: Request, after: int = -1):
+    path = request.app.state.feed.db_path
+    initialize_workspace(path)
+    with transaction(path) as db:
+        if after < 0:
+            return {"cursor": db.execute("SELECT coalesce(max(id),0) FROM paper_pnl").fetchone()[0], "fills": []}
+        rows = [dict(r) for r in db.execute("""
+            SELECT p.id, b.name, o.side, o.quantity, o.symbol, f.price, f.executed_at
+            FROM paper_pnl p JOIN paper_portfolios b ON b.id=p.account_id
+            JOIN paper_orders o ON o.id=CAST(p.event_key AS INTEGER) AND o.account_id=b.id
+            JOIN paper_fills f ON f.order_id=o.id
+            WHERE b.profile_id=? AND p.event='Fill' AND p.id>? ORDER BY p.id LIMIT 100""", (str(profile), after))]
+        return {"cursor": rows[-1]["id"] if rows else after, "fills": rows}
+
+
+@router.get("/api/profiles/{profile}/watchlists")
+def lists(profile: UUID, request: Request):
+    path = request.app.state.feed.db_path
+    initialize_workspace(path)
+    with transaction(path) as db:
+        return [dict(id=r["id"], name=r["name"], tag=r["tag"], rows=json.loads(r["items"]))
+                for r in db.execute("SELECT * FROM watchlists WHERE owner=? ORDER BY name", (str(profile),))]
+
+
+@router.post("/api/profiles/{profile}/watchlists")
+def save(profile: UUID, item: ListEdit, request: Request):
+    path = request.app.state.feed.db_path
+    initialize_workspace(path)
+    owner, key = str(profile), str(item.id or uuid4())
+    with transaction(path) as db:
+        if not db.execute("SELECT 1 FROM workstation_profiles WHERE id=?", (owner,)).fetchone():
+            raise HTTPException(404, "Unknown profile.")
+        if item.tag and not db.execute("SELECT 1 FROM paper_portfolios WHERE id=? AND profile_id=?",
+                                       (item.tag, owner)).fetchone():
+            raise HTTPException(409, "Choose a portfolio belonging to this profile.")
+        previous = db.execute("SELECT items FROM watchlists WHERE id=? AND owner=?", (key, owner)).fetchone()
+        if item.id and not previous:
+            raise HTTPException(404, "Unknown watchlist.")
+        old = {r["symbol"]: r for r in json.loads(previous[0])} if previous else {}
+        rows = {s: old.get(s, dict(symbol=s)) for s in item.symbols}
+        if item.data:
+            for row in preview(Upload(data=item.data))["rows"]:
+                rows[row["symbol"]] = row
+        if not rows or len(rows) > 500 or not all(TICKER.fullmatch(s) for s in rows):
+            raise HTTPException(422, "Enter 1 to 500 valid tickers.")
+        db.execute("INSERT INTO watchlists VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                   "name=excluded.name,tag=excluded.tag,items=excluded.items",
+                   (key, owner, item.name, item.tag, json.dumps(list(rows.values()), default=str)))
+    return {"id": key}

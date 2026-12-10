@@ -1,0 +1,43 @@
+<script setup>
+import { ref,onMounted,onBeforeUnmount } from 'vue'
+import { requestJson } from '../api'
+import { money } from '../portfolioFormatting'
+const props=defineProps({profile:String,desk:Boolean})
+const messages=ref([]), enabled=ref(window.Notification?.permission==='granted')
+const key='bullward-fill-cursor:'+props.profile
+let timer,closed=false
+async function enable() {
+  enabled.value=window.Notification && await Notification.requestPermission()==='granted'
+}
+async function poll() {
+  try {
+    const cursor=localStorage.getItem(key) ?? '-1'
+    const data=await requestJson('/api/profiles/'+props.profile+'/fills?after='+cursor)
+    if(closed || (localStorage.getItem(key) ?? '-1')!==cursor) return
+    localStorage.setItem(key,String(data.cursor))
+    for(const f of data.fills) {
+      const body=f.name+' · '+(f.side==='buy'?'Bought':'Sold')+' '+f.quantity+' '+f.symbol+' at '+money(f.price)
+      messages.value.push({id:f.id,body})
+      if(enabled.value) {
+        try { new Notification('Paper trade filled',{body,tag:key+f.id}) } catch { enabled.value=false }
+      }
+    }
+  } catch { /* Retry when the workstation reconnects. */ }
+  finally { if(!closed) timer=setTimeout(poll,3000) }
+}
+onMounted(poll)
+onBeforeUnmount(()=>{closed=true;clearTimeout(timer)})
+</script>
+<template>
+  <aside class="alerts" aria-live="polite">
+    <button v-for="m in messages" :key="m.id" @click="messages=messages.filter(x=>x.id!==m.id)">Paper fill · {{ m.body }} ×</button>
+  </aside>
+  <div v-if="desk" class="notify">In-app fill alerts are on.
+    <button v-if="!enabled" @click="enable">Enable desktop notifications</button><span v-else> Desktop notifications allowed.</span>
+  </div>
+</template>
+<style scoped>
+.alerts { position:fixed; right:18px; bottom:18px; z-index:200; display:grid; gap:6px; max-height:50vh; overflow:auto; max-width:90vw; }
+.alerts button { background:#174e3b; color:white; padding:14px; }
+.notify { max-width:1380px; margin:14px auto 0; padding-inline:24px; }
+</style>

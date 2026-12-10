@@ -33,6 +33,7 @@ class PortfolioSettings(BaseModel):
 
 
 class PortfolioCreate(PortfolioSettings):
+    holdings_csv: str = Field(default="", max_length=2_000_000)
     starting_cash: Annotated[Decimal, Field(ge=0, le=1_000_000_000, decimal_places=2)] = Decimal(STARTING_CASH)
 
 
@@ -57,7 +58,7 @@ def _add_portfolio(connection, profile_id, settings, book, starting_cash=STARTIN
 def initialize_workspace(db_path):
     if db_path.exists():
         with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
-            if reader.execute("SELECT 1 FROM sqlite_master WHERE name = 'portfolio_contributions'").fetchone():
+            if reader.execute("SELECT 1 FROM sqlite_master WHERE name = 'watchlists'").fetchone():
                 return
     initialize_database(db_path)
     initialize_paper(db_path)
@@ -87,6 +88,12 @@ def initialize_workspace(db_path):
             "INSERT OR IGNORE INTO workstation_profiles VALUES (?, ?, ?, ?)",
             (DEFAULT_PROFILE_ID, "Default", "●", ""),
         )
+        connection.execute("""CREATE TABLE IF NOT EXISTS opening_positions (
+            book TEXT REFERENCES paper_portfolios(id), symbol TEXT, shares INTEGER, basis TEXT,
+            value TEXT, imported TEXT, PRIMARY KEY(book,symbol))""")
+        connection.execute("""CREATE TABLE IF NOT EXISTS watchlists (
+            id TEXT PRIMARY KEY, owner TEXT REFERENCES workstation_profiles(id), name TEXT,
+            tag TEXT REFERENCES paper_portfolios(id), items TEXT)""")
         if not connection.execute("SELECT 1 FROM paper_portfolios WHERE id = ?", (LIVE_BOOK,)).fetchone():
             _add_portfolio(connection, DEFAULT_PROFILE_ID, PortfolioSettings(name="Default"), LIVE_BOOK)
 
@@ -96,23 +103,38 @@ def _portfolio_balances(connection, portfolio, marks, day_start):
     cash = Decimal(portfolio["cash"])
     value = cash
     estimated = False
+    opening = {r["symbol"]: r for r in connection.execute(
+        "SELECT * FROM opening_positions WHERE book=?", (portfolio["id"],))}
+    details = []
     for item in positions:
-        mark = marks(item["symbol"])[0]
-        estimated |= mark is None
-        value += mark * item["shares"] if mark else Decimal(item["cost_basis"])
+        mark, when = marks(item["symbol"])
+        original = opening.get(item["symbol"])
+        if original and (not when or when < datetime.fromisoformat(original["imported"])):
+            mark = Decimal(original["value"]) / original["shares"]
+            estimated = True
+        basis = Decimal(item["cost_basis"])
+        marked = mark * item["shares"] if mark is not None else None
+        if original and item["shares"] == original["shares"] and (
+                not when or when < datetime.fromisoformat(original["imported"])):
+            marked = Decimal(original["value"])
+        details.append(dict(symbol=item["symbol"], shares=item["shares"], basis=str(basis),
+                            gain=str(marked - basis) if marked is not None else None))
+        estimated |= marked is None
+        value += marked if marked is not None else basis
     starting = Decimal(portfolio["starting_cash"])
     contributions = connection.execute(
         "SELECT amount, added_at FROM portfolio_contributions WHERE portfolio_id = ?",
         (portfolio["id"],),
     ).fetchall()
     added = sum((Decimal(row["amount"]) for row in contributions), Decimal(0))
-    total_funded = starting + added
+    imported_basis = sum((Decimal(r["basis"]) for r in opening.values()), Decimal(0))
+    total_funded = starting + added + imported_basis
     change = delta = None
-    if positions and day_start:
+    if day_start:
         cutoff = stamp(day_start)
         funding = sum(Decimal(row["amount"]) for row in contributions if row["added_at"] >= cutoff)
-        baseline = total_funded - funding
-        previous = {}
+        baseline = starting + added - funding
+        previous = {s: r["shares"] for s, r in opening.items()}
         for row in connection.execute("""
             SELECT o.symbol, p.shares, f.price, o.side, o.quantity FROM paper_orders o
             JOIN paper_fills f ON f.order_id=o.id
@@ -127,7 +149,7 @@ def _portfolio_balances(connection, portfolio, marks, day_start):
                     break
                 baseline += prior * quantity
         else:
-            if not estimated:
+            if not estimated and all(r["imported"] < cutoff for r in opening.values()):
                 delta = value - baseline - funding
                 change = delta / baseline * 100 if baseline else None
     elif not positions:
@@ -135,6 +157,9 @@ def _portfolio_balances(connection, portfolio, marks, day_start):
     result = dict(portfolio)
     del result["cost_basis"]
     result["positions"] = [dict(symbol=p["symbol"], shares=p["shares"]) for p in positions]
+    result["position_details"] = details
+    result["opening_basis"] = str(imported_basis)
+    result["opening_gain"] = str(sum((Decimal(r["value"]) - Decimal(r["basis"]) for r in opening.values()), Decimal(0)))
     result["estimated"] = estimated
     return {**result, "value": str(value), "extra_funds": str(added),
             "total_contributed": str(total_funded), "gain_loss": str(value - total_funded),
@@ -172,8 +197,15 @@ def workspace(db_path):
             return cache[ticker]
 
         summaries = [_portfolio_balances(reader, row, marks, day_start) for row in portfolios]
+        running = {}
+        if reader.execute("SELECT 1 FROM sqlite_master WHERE name='run_symbols'").fetchone():
+            for row in reader.execute("""SELECT r.book, s.ticker FROM paper_automation_runs r
+                    JOIN run_symbols s ON s.run=r.id WHERE r.enabled=1 AND r.replay_start IS NULL
+                    ORDER BY s.ticker"""):
+                running.setdefault(row["book"], []).append(row["ticker"])
         holdings = {}
         for book in summaries:
+            book["automated_symbols"] = running.get(book["id"], [])
             for item in book["positions"]:
                 ticker = item["symbol"]
                 mark, when = marks(ticker)
@@ -213,7 +245,11 @@ def create_portfolio(db_path, profile_id, settings, *, starting_cash=STARTING_CA
     with transaction(db_path) as connection:
         if not connection.execute("SELECT 1 FROM workstation_profiles WHERE id = ?", (profile_id,)).fetchone():
             raise LookupError("Profile not found.")
-        return _add_portfolio(connection, profile_id, settings, str(uuid4()), starting_cash)
+        created = _add_portfolio(connection, profile_id, settings, str(uuid4()), starting_cash)
+        if getattr(settings, "holdings_csv", ""):
+            from .lists import opening
+            opening(connection, created["id"], settings.holdings_csv)
+        return created
 
 
 def add_contribution(db_path, profile_id, book, contribution):

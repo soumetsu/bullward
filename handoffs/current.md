@@ -1,6 +1,34 @@
 # Current project state
 
-Updated: 2026-12-09
+Updated: 2026-12-10
+
+## Prompt 51 · Automation positions
+
+The simulated workstation remains in the project root at `C:\Users\henry\Desktop\IST 402\Project 4 Invest`. AutomationDesk.vue and PaperAccount.vue now show the selected portfolio's invested value and a separate positions panel using the existing portfolio snapshot. Manual order screens retain ticker share counts. Prompt 51, preferences and verification notes are updated.
+
+`npm.cmd --prefix frontend run build` and `git diff --check` passed. The open desktop page showed matching values and side-by-side panels. Automation displayed Stopped. No services were restarted or run controls used. Next check narrow layouts and multiple holdings during review. Changes remain local pending student review.
+
+## Prompt 50 · Automation, watchlists and verification
+
+Bullward remains a simulated workstation on codex/ai-automation. The previously verified published application is 3d53f7e. Report 3 labels it as the earlier revision. Prompts 47–50 and their changes are local pending review. Update the report link after publication.
+
+New Vue pages provide multi-symbol SMA or OpenAI paper automation and profile watchlists. Backend lists, workspace, decisions, paper and automation support both CSV layouts, opening balances, notifications and order history. The browser suite and new desk and Gemini checks are documented in docs/verification.md, including failures and live versus controlled results. No dependency changes. Both real exports were read only for disposable verification. The running backend and frontend are on ports 8001 and 5175. No user automation was started.
+
+Next review the changes, demonstrate physical voice and desktop delivery, and verify the submitted checkout. Keep the automation tab open during a run. Imported watchlists show snapshot P/L. The portfolio import creates opening positions and uses newer market marks when available.
+
+## Prompt 49 · Manual limit and stop orders
+
+On codex/ai-automation, paper.py, main.py and PaperAccount.vue now support manual limit and stop market orders, cancellation and history. Existing orders default to market. SQLite keeps its original terminal status constraint, with cancelled_at distinguishing user cancellations from rejections in API responses. Live matching remembers the last scanned receipt. Replay checks each subsequent trade. See README, preferences, inventory, Prompt 49 and verification. Reloaded the idle backend and confirmed both health routes. Next verify conditional fills and cancellation in disposable live and replay accounts. Changes await review alongside Prompts 47–48.
+
+## Prompt 48 · Dashboard and order details
+
+On codex/ai-automation, updated benchmarks.py and the Vue dashboard, header, chart controls and paper ticket. MarketTrend draws daily FRED history separately from live quotes. Prompt and preferences recorded. The build passed and all six histories reached Vite after the idle backend restart. See verification. Next inspect the toolbar and ownership message in the browser. Changes await review alongside the earlier Report 3 work. Published refs below are unchanged by this session.
+
+## Resume here · December 10, 2026
+
+The student approved publication. Local and remote tips now follow main (a036d25), codex/more-tickers-and-more-features (c49e1d8), then codex/ai-automation (3d53f7e). Work on AI automation. GitHub still defaults to main. Report 3 links to the published application revision 3d53f7e. The publication block below is resolved.
+
+Started the backend on 8001 and frontend on 5175. See verification for HTTP results and the initial CIM failure. Report 3, Prompt 47 and the documentation updates await review before commit. Next verify Gemini speech and scanner behavior, then complete the checkout and recording evidence.
 
 ## Resume here · December 9, 2026
 

@@ -35,6 +35,7 @@ function send(method, params = {}, attached = true) {
 async function evaluate(fn, ...args) {
   const { result, exceptionDetails } = await send('Runtime.evaluate', {
     expression: '(' + fn.toString() + ')(...' + JSON.stringify(args) + ')',
+    userGesture: true,
     returnByValue: true,
     awaitPromise: true,
   })
@@ -398,6 +399,8 @@ async function checkProfilesAndPortfolios() {
   assert.ok(Number.isSafeInteger((await fixture('portfolio-price/fill', 'POST')).row_id))
   await text('[data-testid="paper-shares"]', '2', true)
   await text('[data-testid="paper-cash"]', '$950.00', true)
+  await text('#manual-order', 'You own 2 shares')
+  await text('.alerts', 'Bought 2 AAPL')
   await link('Dashboard')
   await text('.holdings', 'AAPL')
   await text('.holdings', '2 shares')
@@ -517,6 +520,7 @@ async function checkPlaybackAndBacktest() {
   await text('.markets', 'FRED')
   await text('.markets', 'Webull')
   await text('.markets', '$200.00')
+  assert.equal(await evaluate(()=>document.querySelectorAll('.markets svg[role=img]').length),6)
   await text('.holdings', 'No open positions')
   await wait('dashboard without chart', () => !document.querySelector('.chart-panel, .replay-controls'))
   await link('Technical')
@@ -694,6 +698,111 @@ async function checkWorkstation() {
   await checkWebullChart()
   await checkLongChart()
   await checkTickerSelection()
+  await checkVoiceHistory()
+  await checkListsAndDesk()
+}
+
+async function checkVoiceHistory() {
+  await button('Toggle chart chat')
+  await button('New chat')
+  await evaluate(() => {
+    const Native = window.WebSocket
+    window.WebSocket = class extends Native {
+      constructor(url,...args) {
+        if (!url.endsWith('/api/chat/voice')) return new Native(url,...args)
+        const peer = { readyState:1, bufferedAmount:0, close(){this.readyState=3},
+          send(data) {
+            if(typeof data==='string') this.onmessage({data:'{"ready":true}'})
+            else if(!this.done) {
+              this.done=true
+              this.onmessage({data:new Int16Array(2400).buffer})
+              this.onmessage({data:JSON.stringify({inputTranscription:{text:'Fixture question'},
+                outputTranscription:{text:'Fixture spoken reply'},turnComplete:true})})
+            }
+          }}
+        setTimeout(()=>peer.onopen(),10)
+        return peer
+      }
+    }
+    navigator.mediaDevices.getUserMedia=async()=>{
+      const context=new AudioContext()
+      const stream=context.createMediaStreamDestination()
+      const oscillator=context.createOscillator()
+      oscillator.connect(stream)
+      oscillator.start()
+      await context.resume()
+      window.fixtureTrack=stream.stream.getAudioTracks()[0]
+      return stream.stream
+    }
+  })
+  await button('Start Gemini voice')
+  await text('#chart-agent-chat','Fixture spoken reply')
+  await button('End voice')
+  assert.equal(await evaluate(()=>window.fixtureTrack.readyState),'ended')
+  await evaluate(()=>{navigator.mediaDevices.getUserMedia=async()=>{throw new DOMException('Denied','NotAllowedError')}})
+  await button('Start Gemini voice')
+  await text('.voice-bar','Allow microphone access')
+  await send('Page.reload')
+  await wait('chat launcher after reload',()=>document.querySelector('.chat-launch')!=null)
+  await evaluate(()=>{const b=document.querySelector('.chat-launch');if(b.getAttribute('aria-expanded')!=='true') b.click()})
+  await text('#chart-agent-chat','Fixture spoken reply')
+  console.log('Browser PASS: controlled Gemini PCM transport, track release and restored transcript.')
+}
+
+async function checkListsAndDesk() {
+  async function upload() {
+    await evaluate(() => {
+      const file = new File(['Symbol,Quantity,Price,Value $,Gain/Loss $\nSPY,2,50,100,10'], 'positions.csv')
+      const transfer = new DataTransfer()
+      transfer.items.add(file)
+      const field = document.querySelector('input[type=file]')
+      field.files = transfer.files
+      field.dispatchEvent(new Event('change',{bubbles:true}))
+    })
+    await text('main','Reported P&L $10.00')
+  }
+  await link('Watchlists')
+  await button('New watchlist')
+  await field('main input[maxlength="48"]','Desk list')
+  await upload()
+  await button('Save watchlist')
+  await text('main table','SPY')
+  await send('Page.reload')
+  await text('main table','$10.00')
+  await link('Paper portfolios')
+  await button('New paper portfolio')
+  await labeledField('Portfolio name','Imported desk')
+  await upload()
+  await button('Create paper portfolio')
+  await text('[aria-label="Positions"]','SPY')
+  await text('.portfolio-summary','$90.00')
+  await link('Paper Trade automation')
+  await text('main','Imported desk')
+  await text('.positions','SPY')
+  await text('.paper-balances','Daily P&L')
+  await text('.paper-balances .positive-change','%')
+  await field('input[placeholder="SPY, AAPL, NVDA"]','SPY, MSFT')
+  await button('Start automation')
+  await text('main [role=status]','(AUTO TRADING) · Running')
+  await button('Stop automation')
+  await text('main [role=status]','Stopped')
+  await link('Live chart')
+  await text('.auto-label','(AUTO TRADING) · Off')
+  await field('#manual-order input[maxlength="16"]','SPY')
+  await button('Show in chart')
+  await text('#manual-order','You own 2 shares')
+  for(const [kind,side] of [['limit','Buy'],['stop','Sell']]) {
+    await labeledField('Order type',kind)
+    await labeledField(kind==='limit'?'Limit price (USD)':'Stop price (USD)','45')
+    await button(side)
+    await text('.pending-order',kind)
+    await evaluate(()=>document.querySelector('.pending-order button').click())
+    await text('#manual-order [role=status]','cancelled')
+  }
+  await link('Paper portfolios')
+  await text('.order-line','cancelled')
+  await text('.order-line','SPY')
+  console.log('Browser PASS: fill alert, ownership, watchlist CSV persistence, imported basis and multi-symbol SMA controls.')
 }
 
 async function checkChartAgentChat() {

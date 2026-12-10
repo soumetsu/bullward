@@ -110,9 +110,9 @@ async function submit() {
 </template>
 
 <style scoped>
-.stock-search { position:relative; display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin-right:auto; max-width:100%; }
+.stock-search { position:relative; display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin-right:auto; max-width:100%; flex:1 1 255px; }
 select { width:auto; font-size:14px; }
-input { width:clamp(155px,18vw,245px); min-width:0; padding:9px 12px; border:1px solid #aabdb1; border-radius:7px; font:inherit; color:inherit; }
+input { flex:1 1 110px; max-width:245px; min-width:0; padding:9px 12px; border:1px solid #aabdb1; border-radius:7px; font:inherit; color:inherit; }
 .suggestions { position:absolute; z-index:100; top:calc(100% + 5px); left:0; width:min(370px,calc(100vw - 76px)); max-height:320px; overflow:auto; background:white; border:1px solid #c7d6cb; border-radius:10px; box-shadow:0 10px 28px #102f2226; }
 ul { list-style:none; padding:0; margin:0; }
 li { display:flex; align-items:center; gap:12px; padding:10px 14px; cursor:pointer; }

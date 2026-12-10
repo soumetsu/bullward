@@ -1,8 +1,9 @@
-"""Read-only tools for the workstation's current SMA decision workflow."""
+"""Chart analysis tools and explicit user commands for simulated risk settings."""
 
 import asyncio
 from dataclasses import dataclass, field
 import json
+import re
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID
@@ -16,6 +17,7 @@ from pydantic import BaseModel, Field
 from .chart_capture import MAX_DATA_URL
 from .decisions import CHOICES, CROSSOVER_CHOICES, EVIDENCE_CHOICES, STRATEGY, VERDICTS, get_snapshot, request_decision
 from .paper import transaction
+from .risk import POLICIES, risk_level
 from .settings import setting
 
 
@@ -162,6 +164,8 @@ chart_agent = Agent[ChartAgentContext](
         "For a new decision and comparison, call assess_current_chart with compare_with_previous=true. Use only its "
         "earlier assessment, compare both UTC chart times, and say if none is available. Treat chat history as "
         "conversation context and never as assessment evidence. "
+        "Only the user can change paper risk by sending /risk conservative, /risk balanced or /risk aggressive "
+        "with a live chart selected. /risk reads the setting. Never claim to change settings or execute trades. "
         "Report the actual tool result and any error. Never invent a chart result or give investment advice."
     ),
     tools=[read_decision_rules, assess_current_chart],
@@ -169,7 +173,34 @@ chart_agent = Agent[ChartAgentContext](
 )
 
 
+def risk_command(database, request):
+    # Only the current, complete user message can write. Never parse history or model output.
+    message = " ".join(request.question.lower().split()).rstrip(".")
+    match = re.fullmatch(r"(?:/risk|set (?:paper |automation )?risk(?: to)?)(?: (conservative|balanced|aggressive))?", message)
+    if not match:
+        if message.startswith(("/risk", "set risk", "set paper risk", "set automation risk")):
+            return {"error": "Use /risk, /risk conservative, /risk balanced or /risk aggressive."}
+        return None
+    snapshot = get_snapshot(database, str(request.chart.snapshot_id)) if request.chart else None
+    account = (snapshot or {}).get("facts", {}).get("account")
+    if not account or snapshot.get("replay"):
+        return {"error": "Select a completed live chart candle and paper portfolio before using /risk."}
+    book = account["book"]
+    with transaction(database) as connection:
+        row = connection.execute("SELECT name FROM paper_portfolios WHERE id=?", (book,)).fetchone()
+        if not row:
+            return {"error": "The selected paper portfolio is unavailable."}
+        level = risk_level(connection, book, match[1])
+    answer = (f"{row[0]} uses {level} risk for future OpenAI paper decisions. {POLICIES[level]} "
+              "Crossover, review and balance checks still apply. Existing orders and SMA-only runs are unchanged.")
+    return {"answer": answer, "tools": {"paper_risk": {"portfolio": row[0], "level": level}},
+            "comparison": None, "error": None}
+
+
 async def run_chart_agent(database: Path, request: ChartAgentRequest, *, model=None) -> dict:
+    command = await asyncio.to_thread(risk_command, database, request)
+    if command is not None:
+        return command
     context = ChartAgentContext(database, request.chart, request.conversation_id)
 
     async def run(resolved_model):

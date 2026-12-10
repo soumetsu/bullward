@@ -112,11 +112,9 @@ def _order_size(variable, fallback):
 
 def _historical_account(connection, symbol, book, cutoff, through_id, at_id):
     live = book is not None and is_live_book(connection, book)
-    if live and symbol != SYMBOL:
-        return None
     if _has_accounts(connection) and book:
         account = connection.execute("SELECT symbol FROM paper_accounts WHERE id = ?", (book,)).fetchone()
-        if account and account[0] != symbol:
+        if not live and account and account[0] != symbol:
             return None
         fill = connection.execute(
             """SELECT p.cash, p.shares
@@ -147,7 +145,13 @@ def _historical_account(connection, symbol, book, cutoff, through_id, at_id):
                     (book, latest[1] if latest else "", cutoff),
                 ):
                     cash = str(Decimal(cash) + Decimal(amount))
-            return {"book": book, "cash": cash, "shares": fill[1] if fill else 0}
+            shares = fill[1] if fill else 0
+            if not fill and connection.execute("SELECT 1 FROM sqlite_master WHERE name='opening_positions'").fetchone():
+                initial = connection.execute("SELECT shares FROM opening_positions WHERE book=? AND symbol=? AND imported<=?",
+                                             (book, symbol, cutoff)).fetchone()
+                if initial:
+                    shares = initial[0]
+            return {"book": book, "cash": cash, "shares": shares}
         if fill:
             return {"book": book, "cash": fill[0], "shares": fill[1]} if fill[0] is not None else None
         if not account and book != LIVE_BOOK:
@@ -202,7 +206,7 @@ def _read_evidence(db_path, request, cutoff, symbol):
     return minutes, account, test_data is not None, provider
 
 
-def create_snapshot(db_path, request, source):
+def create_snapshot(db_path, request, source, *, risk=None):
     start = request.timestamp.astimezone(UTC)
     if request.chart_session:
         if request.replay:
@@ -257,6 +261,9 @@ def create_snapshot(db_path, request, source):
         "sell_size": _order_size("INVEST_PAPER_SELL_SIZE", order_size),
         "market_source": source, "market_data": "constructed" if test_data else "recorded",
     }
+    if risk is not None:
+        from .risk import apply_policy
+        apply_policy(facts, risk)
     if request.range_start:
         candles = [candle for candle in candles if datetime.fromisoformat(candle["timestamp"]) >= request.range_start]
     chart_times = {candle["timestamp"] for candle in candles}
@@ -442,6 +449,8 @@ def _validate(action, facts):
     account = facts["account"]
     shares, size = account["shares"], facts["order_size"]
     sell_size = facts.get("sell_size", size)
+    if action == "buy" and shares and facts.get("risk_level") == "conservative":
+        return None, "Conservative automation only buys when this position is flat."
     if action == "buy" and Decimal(account["cash"]) < size * Decimal(str(facts["close"])):
         return None, "Cash at the snapshot close does not cover the configured share quantity."
     if action == "sell" and shares < sell_size:

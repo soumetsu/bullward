@@ -1,12 +1,35 @@
 # Bullward · Project 4 Invest
 
+### Watchlists, imports and automated trades
+
+Open **Watchlists → New watchlist** under your local profile. Enter tickers or load a holdings CSV. Edit the list to add or remove symbols or associate an optional portfolio tag. A tag never places orders or changes the portfolio. Imported watchlist values are a snapshot.
+
+For a simulated starting portfolio, use **Paper portfolios → New paper portfolio → Import holdings CSV**. Check the preview and available cash before creating it. Import one export per portfolio. The compact and expanded files represent alternative snapshots. Whole shares, market value and reported gain determine opening cost. The cash sweep populates available cash. Adjust it if necessary. No historical orders are invented. Portfolio P&L changes as newer prices arrive. Imported holdings can cause Webull quote polling.
+
+Open **Paper Trade automation** from navigation or follow **Automate** on the chart. Select a portfolio, enter up to 12 distinct symbols (for example SPY, MSFT), or use a watchlist to populate the field. Trim longer lists before starting. Choose the two SMA windows. **SMA only** buys on an upward crossover and sells held shares on a downward crossover. **OpenAI + SMA** uses the chart analyst and reviewer and can decline. Each completed regular-session minute can use two paid calls per symbol. There is no session token cap. The chart and Replay also have a single-symbol strategy selector.
+
+Keep the automation tab open. Only one run per portfolio is active. Starting another replaces it. Stop cancels its queued automatic orders. Decisions use the available data at the close. Fills require a later eligible observation, sufficient funds or shares and an unexpired decision. Open a ticker in another tab to view its chart. The activity table shows recent decisions. Portfolio order history supports symbol and status filters and retains fills and skips that produced an order.
+
+The open app displays a dismissible alert for each new portfolio fill. Enable desktop notifications on the automation page for browser alerts where permitted. These alerts follow the active local profile, share a browser cursor across tabs and exclude replay accounts.
+
+### Manual limit and stop orders
+
+In **Paper order** or paused Replay, select Market, Limit or Stop market. Enter the price for a limit or stop, choose whole shares and press Buy or Sell. Close position uses the sell rule for the full position. Market orders retain the displayed or next-trade choice.
+
+| Order | Buy | Sell or close |
+| --- | --- | --- |
+| Limit | At or below the limit | At or above the limit |
+| Stop market | At or above the stop | At or below the stop |
+
+Only trades observed after submission qualify. Advance replay to process orders. The first matching recorded trade supplies the entire fill price, so a stop can fill past its trigger. Candle highs and lows alone do not trigger orders. There is no automatic expiry, cash reservation, partial fill or linked cancellation. Cash and shares are checked again at execution. Cancel an unfilled order under **Pending manual orders**. History shows the requested price and actual fill separately.
+
 ### Gemini voice and coordinated paper decisions
 
 Restart FastAPI after updating and refresh the dashboard. Open **Chart chat → Start Gemini voice** on localhost and allow microphone access. Ask what happened on the latest paper decision, then ask a follow-up. End voice to type again. Reopen the conversation in Recent chats to see transcribed turns. Closing the drawer or changing chats ends capture.
 
 FastAPI reads `GEMINI_API_KEY` from the environment or ignored root environment file. The optional `GEMINI_LIVE_MODEL` defaults to `gemini-3.1-flash-live-preview`. Gemini receives microphone audio and a snapshot at connection time containing the completed candle, available indicators, excerpts from six recent exchanges and up to four recent automation outcomes when available. Restart voice for refreshed context. The app saves transcript text in browser history and does not save audio. Provider usage can incur charges. The separate saved-decision voice page still uses OpenAI.
 
-For **Paper automation**, use Replay or the regular AAPL live chart. Enable **Screen for SMA crossovers first**, start automation and advance replay across a completed candle. Expand **Scanner evidence** in the activity table. With screening on, OpenAI receives up to three calls per candle (scanner, analyst and reviewer). No candidate skips chart review. A candidate can still receive WAIT or a veto. Inspect the order or skip, advance to a later eligible price for a fill, compare balances and press Stop. This version screens one symbol per run without watchlist ranking or a session spending limit.
+For **Paper automation**, use Replay or a regular-session live chart in OpenAI mode. Enable **Screen for SMA crossovers first**, start automation and advance replay across a completed candle. Expand **Scanner evidence** in the activity table. With screening on, OpenAI receives up to three calls per candle (scanner, analyst and reviewer). No candidate skips chart review. A candidate can still receive WAIT or a veto. Inspect the order or skip, advance to a later eligible price for a fill, compare balances and press Stop. This version screens one symbol per run without watchlist ranking or a session spending limit.
 
 Bullward is a local stock workstation built with FastAPI, Vue, SQLite and Lightweight Charts. It displays recorded market activity, indicators, paper accounts and historical strategy results. **Every order and fill is simulated.** No brokerage execution API is connected.
 
@@ -52,7 +75,7 @@ The header switches between light and dark mode. A warm tint indicates a live fe
 
 Use **Hide candle inspector** to widen the chart. **Ask about chart** opens analysis on the right and uses the latest completed candle when the selected one is forming. The round button at bottom left or **Chart chat** opens the current conversation. Choose a suggested question to edit before sending. Reopen conversations under **Recent chats**, or use **Chats** on narrow screens. **New chat** starts a separate conversation in the side panel. Close either panel with its Close button or Escape while focused inside.
 
-In **Paper order**, select a portfolio, enter a ticker and press Enter to select it for orders. **Show in chart** displays that stock. The ticket shows its last recorded trade and time. Changing stocks through chart search also updates the ticket. Stocks share portfolio cash and have separate positions. Webull snapshots are polled for the displayed production ticker and additional stocks with open positions or pending orders. A pending order needs an eligible trade. Live automation and AI assessments remain limited to AAPL.
+In **Paper order**, select a portfolio, enter a ticker and press Enter to select it for orders. **Show in chart** displays that stock. The ticket shows its last recorded trade and time. Changing stocks through chart search also updates the ticket. Stocks share portfolio cash and have separate positions. Webull snapshots are polled for the displayed production ticker and additional stocks with open positions or pending orders. A pending order needs an eligible trade. Use the regular session for automated orders.
 
 Open the dashboard to view AAPL at one minute by default. The timeframe selector also offers 5 minutes, 15 minutes, 1 hour, and Daily. Each switch receives a history snapshot and then updates for that interval on a new WebSocket. Hover the chart, use the candle-time selector, or select a table row to inspect OHLC and volume. The inspector shows whether the interval is forming and how many minutes have observations. The dashboard reports Webull feed status separately from its FastAPI socket and shows the UTC time and age of the newest source observation.
 
@@ -104,7 +127,11 @@ Open **Indicators** beside the upper Range controls to show or hide chart overla
 
 Use **Profile** in the header to change your display name, avatar or optional bio, or to create another local profile. The first visit selects a Default profile. Open **Paper portfolios** to create or rename portfolios, select a decorative symbol, see positions and place simulated orders. Every profile starts with one Default portfolio. The original live ledger belongs to the first Default portfolio.
 
-The live chart selector shows the symbol, name, equity and daily percentage change for each portfolio in your active profile. Equity is cash plus shares at the latest recorded price. Daily change compares equity with the balance at the start of the latest recorded Eastern market date, using the last price recorded before that date when carrying a position overnight. A flat account displays 0%. The selected portfolio scopes live chart analysis and paper automation. Replay retains separate books.
+The live chart selector shows the symbol, name, equity and daily percentage change for each portfolio in your active profile. Equity is cash plus shares at the latest recorded price. Daily change compares equity with the balance at the start of the latest recorded Eastern market date, using the last regular price before that date for overnight positions. Closing the last position preserves that day's realized result. The automation page also shows overall return on contributed capital, a positions sidebar and order history. The auto trading label follows the selected portfolio and, on a live chart, its ticker.
+
+### Set simulated AI risk in chart chat
+
+Select a paper portfolio and a completed live candle. Send `/risk` to read its setting. Send `/risk conservative` to buy one share only when flat, `/risk balanced` to restore normal sizes, or `/risk aggressive` to triple configured buy and sell sizes. “Set risk to aggressive” also works. The setting persists and affects future OpenAI automation snapshots. It does not start a run, change pending orders or affect SMA-only trading. The model still needs a matching crossover, a reviewer acceptance and an eligible paper account. See the [design notes](docs/design-pipeline.md).
 
 Use **Hide settings** inside the compact Indicators panel to collapse its editor while calculations continue. **Show settings** restores the form. Use **Apply SMA windows** to set the short and long windows. The chart draws both averages and marks confirmed crossovers. Under **Indicators**, choose EMA, MACD, RSI, session VWAP, SMA or rolling price range. The panel suggests candle intervals and shows warm-up requirements. Enter a name and choose **Add indicator** to save the configuration in SQLite. Select a completed candle to inspect its values. See the [indicator guide](docs/indicator-guide.md) for recommended intervals, examples and calculation details.
 
@@ -145,7 +172,7 @@ The OpenAI provider uses the backend's `OPENAI_API_KEY` environment variable. Th
 
 Select a completed candle and click **Ask about chart**. The app freezes the chart at that candle and displays the AI analyst and reviewer results, the crossover check and call timestamps. The manual action does not submit orders. Live AI calls require `OPENAI_API_KEY`. Run `python -m scripts.check_decisions` to test the backend with controlled replies.
 
-On Live chart or Replay, open **Chart chat** and ask “What does WAIT mean?” or “Assess the current chart.” Live assessments use the existing AAPL paper portfolio workflow. For “Should I wait?”, choose **Explain the rule** or **Assess current chart**. Expand a tool result to see what the backend returned. Chat and Chart analysis share the same decision, including the provider’s probability when supplied. If the chart changes during analysis, the reply stays in chat with its original ticker and time.
+On Live chart or Replay, open **Chart chat** and ask “What does WAIT mean?” or “Assess the current chart.” Live assessments use the selected ticker and paper portfolio. For “Should I wait?”, choose **Explain the rule** or **Assess current chart**. Expand a tool result to see what the backend returned. Chat and Chart analysis share the same decision, including the provider’s probability when supplied. If the chart changes during analysis, the reply stays in chat with its original ticker and time.
 
 After assessing a chart, move to a later candle and ask “Run a new decision for this chart and compare it with the earlier assessment.” The comparison uses the last completed assessment in this conversation with the same ticker, Live or Replay mode, and market data source. It reports both cutoffs and any returned probabilities. **New chat** starts with a fresh conversation ID and an empty transcript.
 

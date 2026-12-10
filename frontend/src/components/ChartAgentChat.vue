@@ -191,7 +191,7 @@ async function send(text = question.value) {
         <h3>What would you like to explore?</h3>
         <button v-for="[label, prompt] in suggestions.slice(0, canAssess ? 4 : 2)" :key="label"
                 @click="question = prompt; $refs.composer.focus()">{{ label }} <span aria-hidden="true">&#8599;</span></button>
-        <small v-if="!canAssess">For an assessment, select a completed AAPL live candle or open Replay.</small>
+        <small v-if="!canAssess">For an assessment, select a completed live candle or open Replay.</small>
       </div>
       <article v-for="(message, index) in messages" :key="index">
         <p v-if="message.question"><strong>You</strong> · {{ message.question }}</p>

@@ -12,20 +12,55 @@ const props = defineProps({
   historyOnly: Boolean,
   ordersOnly: Boolean,
   portfolioName: String,
+  portfolioSummary: Object,
   showReplayHistory: Boolean,
   locked: Boolean,
 })
 const emit = defineEmits(['ordered', 'busy'])
+const returns = computed(() => {
+  const p = props.portfolioSummary
+  if (!p) return []
+  return [
+    { label: 'Daily P&L', amount: p.day_change, percent: p.day_change_percent },
+    { label: 'Total P&L', amount: p.gain_loss, percent: Number(p.total_contributed) > 0
+      ? 100 * Number(p.gain_loss) / Number(p.total_contributed) : null },
+  ]
+})
+const signedUSD = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', signDisplay: 'exceptZero' })
+const percentage = new Intl.NumberFormat('en-US', { style: 'percent', signDisplay: 'exceptZero',
+  minimumFractionDigits: 2, maximumFractionDigits: 4 })
 const state = ref(null)
 const historyBook = ref(props.book)
 const quantity = ref(1)
+const orderType = ref('market')
+const target = ref('')
+const conditional = computed(() => orderType.value !== 'market')
+const validTarget = computed(() => Number(target.value) > 0 && Number(target.value) <= 999999999)
+const pendingOrders = computed(() => (state.value?.orders ?? []).filter(item =>
+  item.manual && item.status === 'pending' && (!props.ordersOnly || item.symbol === props.symbol)))
+const priceLabel = value => Number(value).toLocaleString('en-US', {
+  style: 'currency', currency: 'USD', maximumFractionDigits: 6,
+})
 const immediate = ref(!props.live)
 const quote = computed(() => props.live ? state.value?.last_trade
   : Number(props.replayPrice) > 0 ? { id: props.cursor, price: props.replayPrice } : null)
-const useQuote = computed(() => immediate.value || props.finished)
+const useQuote = computed(() => !conditional.value && (immediate.value || props.finished))
 const submitting = ref(false)
 const retry = ref(null)
 const notice = ref('')
+const trackedOrder = ref(null)
+const search = ref('')
+const statusFilter = ref('')
+const visibleOrders = computed(() => (state.value?.orders ?? []).filter(o =>
+  o.symbol.includes(search.value.trim().toUpperCase()) && (!statusFilter.value || o.status === statusFilter.value)))
+watch(state, current => {
+  const item = current?.orders.find(row => row.id === trackedOrder.value)
+  if (!item || item.status === 'pending') return
+  const detail = item.price ? ' at ' + priceLabel(item.price) : ''
+  notice.value = `Paper order #${item.id} ${item.status}${detail}.`
+  if (item.status === 'rejected') error.value = item.reason
+  trackedOrder.value = null
+})
 const error = ref('')
 const selectedBook = computed(() => props.showReplayHistory ? historyBook.value : props.book)
 const archived = computed(() => props.showReplayHistory && selectedBook.value !== props.book)
@@ -55,6 +90,8 @@ async function order(action) {
     symbol: props.symbol,
     cursor: props.cursor,
     quote_id: useQuote.value ? quote.value?.id : null,
+    order_type: orderType.value,
+    trigger_price: conditional.value ? String(target.value) : null,
     action,
     quantity: ['buy', 'sell'].includes(action) ? quantity.value : null,
   }
@@ -65,12 +102,15 @@ async function order(action) {
   notice.value = ''
   try {
     const result = await postJson('/api/paper/orders', payload)
+    trackedOrder.value = result?.status === 'pending' ? result.id : null
     retry.value = null
     if (result) {
       emit('ordered')
-      const label = result.status === 'pending' ? 'pending the next eligible price' : result.status
+      const label = result.status === 'pending'
+        ? (result.trigger_price ? 'waiting for its ' + result.order_type + ' price' : 'pending the next eligible price')
+        : result.status
       notice.value = `Paper order #${result.id} ${label}.`
-      if (result.reason) error.value = result.reason
+      if (result.status === 'rejected') error.value = result.reason
     } else {
       notice.value = payload.action === 'hold' ? 'Hold recorded as no action.' : 'Wait recorded as no action.'
     }
@@ -81,6 +121,23 @@ async function order(action) {
   } finally {
     submitting.value = false
     emit('busy', Boolean(retry.value))
+  }
+}
+
+async function cancel(id) {
+  if (submitting.value || retry.value || props.locked || archived.value) return
+  submitting.value = true
+  emit('busy', true)
+  error.value = notice.value = ''
+  try {
+    await postJson(`/api/paper/orders/${id}/cancel`, { book: selectedBook.value })
+    notice.value = `Paper order #${id} cancelled.`
+  } catch (cause) {
+    error.value = cause.message
+  } finally {
+    await refresh()
+    submitting.value = false
+    emit('busy', false)
   }
 }
 
@@ -106,6 +163,8 @@ async function fillHere(id) {
 
 watch([selectedBook, () => props.symbol, () => props.cursor], ([book, symbol], [previousBook, previousSymbol]) => {
   if (book !== previousBook || symbol !== previousSymbol) {
+    target.value = ''
+    trackedOrder.value = null
     state.value = null
     notice.value = ''
     error.value = ''
@@ -124,6 +183,9 @@ onBeforeUnmount(() => {
 <template>
   <section class="panel tool-panel" aria-labelledby="paper-heading">
     <h2 id="paper-heading">{{ archived ? 'Replay trading history' : historyOnly ? 'Portfolio history' : live ? 'Paper order · ' + symbol + ' · ' + portfolioName : 'Replay paper trading' }}</h2>
+    <p v-if="!archived && !historyOnly && state?.account?.symbol === symbol && state.account.shares > 0" aria-live="polite">
+      You own <strong>{{ Number(state.account.shares).toLocaleString('en-US') }} {{ Number(state.account.shares) === 1 ? 'share' : 'shares' }}</strong> of {{ symbol }} in this portfolio.
+    </p>
     <div v-if="ordersOnly" class="order-quote">
       <small>{{ symbol }} · Last recorded trade</small>
       <strong>{{ quote ? money(quote.price) : 'Quote unavailable' }}</strong>
@@ -138,15 +200,37 @@ onBeforeUnmount(() => {
         </option>
       </select>
     </label>
-    <p v-if="!archived && !historyOnly" class="muted">Simulated market orders assume full liquidity at the recorded trade price, zero fees and no spread or slippage.</p>
+    <p v-if="!archived && !historyOnly" class="muted">Simulated orders use recorded trades, full fills and zero fees.</p>
     <template v-if="state">
-      <dl class="paper-balances">
+      <dl v-if="portfolioSummary" class="paper-balances">
+        <div><dt>Cash</dt><dd data-testid="paper-cash">{{ money(portfolioSummary.cash) }}</dd></div>
+        <div><dt style="text-transform:none">Value in shares</dt><dd>{{ money(Number(portfolioSummary.value) - Number(portfolioSummary.cash)) }}</dd></div>
+        <div v-for="item in returns" :key="item.label">
+          <dt>{{ item.label }}</dt>
+          <dd :class="{ 'positive-change': Number(item.amount)>0, 'negative-change': Number(item.amount)<0 }">
+            {{ item.amount == null ? 'Unavailable' : signedUSD.format(item.amount) }}
+            <small v-if="item.percent != null">({{ percentage.format(item.percent / 100) }})</small>
+          </dd>
+        </div>
+      </dl>
+      <dl v-else class="paper-balances">
         <div><dt>Cash</dt><dd data-testid="paper-cash">{{ money(state.account.cash) }}</dd></div>
         <div><dt>{{ state.account.symbol }} shares</dt><dd data-testid="paper-shares">{{ state.account.shares }}</dd></div>
         <div><dt>Total P&amp;L</dt><dd>{{ state.pnl.length ? money(state.pnl[0].total) : state.account.shares ? 'Valuation unavailable' : money(0) }}</dd></div>
       </dl>
       <form v-if="!archived && !historyOnly" class="tool-form" @submit.prevent novalidate>
-        <label>Execution
+        <label>Order type
+          <select v-model="orderType" :disabled="submitting || locked || !!retry">
+            <option value="market">Market</option>
+            <option value="limit">Limit</option>
+            <option value="stop">Stop market</option>
+          </select>
+        </label>
+        <label v-if="conditional">{{ orderType === 'limit' ? 'Limit' : 'Stop' }} price (USD)
+          <input v-model="target" type="number" min="0.000001" max="999999999" step="0.01"
+                 placeholder="Enter price" :disabled="submitting || locked || !!retry" required>
+        </label>
+        <label v-else>Execution
           <select :value="useQuote ? 'now' : 'next'" :disabled="submitting || locked || !!retry || finished"
                   @change="immediate = $event.target.value === 'now'">
             <option value="now">{{ live ? 'Last recorded trade' : 'Current replay price' }}{{ quote ? ' · ' + money(quote.price) : ' unavailable' }}</option>
@@ -154,17 +238,32 @@ onBeforeUnmount(() => {
           </select>
         </label>
         <label>Shares <input v-model.number="quantity" type="number" min="1" step="1"></label>
-        <button v-for="action in ['buy', 'sell', 'close', 'hold', 'wait']" :key="action"
-                type="button" :disabled="submitting || locked || !!retry || (useQuote && !quote && !['hold', 'wait'].includes(action))" @click="order(action)">
+        <button v-for="action in conditional ? ['buy', 'sell', 'close'] : ['buy', 'sell', 'close', 'hold', 'wait']" :key="action"
+                type="button" :disabled="submitting || locked || !!retry || (conditional && (!validTarget || finished)) || (useQuote && !quote && !['hold', 'wait'].includes(action))" @click="order(action)">
           {{ action === 'close' ? 'Close position' : action[0].toUpperCase() + action.slice(1) }}
         </button>
         <button v-if="retry" type="button" :disabled="submitting" @click="order(retry.action)">Retry same request</button>
       </form>
+      <template v-if="conditional && !historyOnly && !archived">
+        <p v-if="finished">Replay has ended. Limit and stop orders need a later trade.</p>
+        <p v-else-if="orderType === 'limit'">Buy at or below the limit. Sell or close at or above it.</p>
+        <p v-else>Buy at or above the stop. Sell or close at or below it. A price gap can move the fill past your stop.</p>
+        <small>Only later trades count. Orders stay pending until matched or cancelled. Cash and shares are checked at the fill.</small>
+      </template>
+      <section v-if="!archived && pendingOrders.length" aria-label="Pending manual orders">
+        <h3>Pending manual orders</h3>
+        <div v-for="item in pendingOrders" :key="item.id" class="pending-order">
+          <span>#{{ item.id }} · {{ item.symbol }} · {{ item.action }} {{ item.quantity }} · {{ item.order_type }}
+            <strong v-if="item.trigger_price">{{ priceLabel(item.trigger_price) }}</strong>
+          </span>
+          <button type="button" :disabled="locked || submitting || !!retry" @click="cancel(item.id)">Cancel order #{{ item.id }}</button>
+        </div>
+      </section>
       <p v-if="live && !ordersOnly && !historyOnly && !archived && quote">Last recorded trade · {{ utc(new Date(quote.source_time_ms).toISOString()) }}. This price may be stale.</p>
       <p v-if="live && !historyOnly && !archived && !quote">No recorded Webull trade yet. Orders can wait for the next trade.</p>
       <p v-if="!live && !archived && useQuote">Manual orders fill at the displayed replay trade while paused, including the final frame.</p>
       <template v-if="!live && !archived && quote">
-        <button v-for="item in state.orders.filter(row => row.manual)" :key="item.id"
+        <button v-for="item in pendingOrders.filter(row => row.order_type === 'market')" :key="item.id"
                 :disabled="locked || submitting || !!retry" @click="fillHere(item.id)">
           Fill order #{{ item.id }} now at {{ money(quote.price) }}
         </button>
@@ -173,14 +272,28 @@ onBeforeUnmount(() => {
       <p v-if="error" role="alert">{{ error }}</p>
       <a v-if="ordersOnly" href="/?source=paper">View order and P&amp;L history</a>
       <template v-else>
-      <h3>Order history</h3>
+      <h3>Order history · {{ portfolioName || 'Current account' }}</h3>
+      <div v-if="state.orders.length" class="tool-form">
+        <label>Find ticker<input v-model="search" placeholder="All symbols"></label>
+        <label>Status<select v-model="statusFilter"><option value="">All orders</option>
+          <option v-for="s in ['pending','filled','cancelled','rejected']" :key="s">{{ s }}</option></select></label>
+      </div>
+      <p v-if="state.orders.length && !visibleOrders.length">No matching orders.</p>
+      <article v-for="o in visibleOrders" :key="o.id" class="order-line">
+        <div><strong>{{ o.side.toUpperCase() }} {{ o.quantity ?? '—' }} {{ o.symbol }}</strong> · {{ o.order_type }} {{ o.trigger_price ? priceLabel(o.trigger_price) : '' }}
+          <small>#{{ o.id }} · {{ new Date(o.submitted_at).toLocaleString() }} · {{ o.origin }}</small></div>
+        <div><strong>{{ o.status }}</strong> {{ o.price ? 'at '+priceLabel(o.price) : '' }}
+          <small>{{ o.price ? money(Number(o.price)*o.quantity)+' total' : o.reason }}</small></div>
+      </article>
+      <details><summary>Detailed order records</summary>
       <p v-if="!state.orders.length" class="muted">No paper orders yet.</p>
       <div v-else class="table-scroll">
         <table aria-label="Paper orders">
           <thead><tr><th>ID</th><th>Submitted</th><th>Symbol</th><th>Action</th><th>Shares</th><th>Status</th><th>Fill price</th><th>Observation</th><th>Executed</th></tr></thead>
           <tbody>
             <tr v-for="item in state.orders" :key="item.id">
-              <td>{{ item.id }}</td><td>{{ utc(item.submitted_at) }}</td><td>{{ item.symbol }}</td><td>{{ item.action }}</td>
+              <td>{{ item.id }}</td><td>{{ utc(item.submitted_at) }}</td><td>{{ item.symbol }}</td>
+              <td>{{ item.action }} · {{ item.order_type }} <strong v-if="item.trigger_price">{{ priceLabel(item.trigger_price) }}</strong></td>
               <td>{{ item.quantity ?? '—' }}</td><td>{{ item.status }}<br v-if="item.reason">{{ item.reason }}</td>
               <td>{{ item.price ? money(item.price) : '—' }}</td>
               <td>{{ item.observation_id ?? '—' }}</td><td>{{ utc(item.executed_at) }}</td>
@@ -188,6 +301,7 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
       </div>
+      </details>
       <h3>P&amp;L history</h3>
       <p v-if="!state.pnl.length" class="muted">No valuations yet.</p>
       <div v-else class="table-scroll">
@@ -207,3 +321,11 @@ onBeforeUnmount(() => {
     <p v-else-if="error" role="alert">{{ error }}</p>
   </section>
 </template>
+
+<style scoped>
+.order-line { display:flex; justify-content:space-between; gap:12px; padding:14px 0; border-bottom:1px solid #84958a55; }
+.order-line div:last-child { text-align:right; }
+.order-line small { display:block; margin-top:5px; }
+details { margin:14px 0; }
+.pending-order { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; padding:8px 0; }
+</style>

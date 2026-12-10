@@ -102,6 +102,10 @@ tr.selected { background: #edf6f0; }
 .portfolio-summary .account-form { border-top: 1px solid #e5ebe5; padding-top: 18px; }
 .positive-change { color: #206a52; }
 .negative-change { color: #9b3d32; }
+.auto-label { display:inline-block; padding:5px 10px; border:1px solid currentColor; border-radius:6px; font-size:12px; font-weight:650; }
+.auto-label.running { background:#18543e; color:white; }
+[data-theme=dark] #app .positive-change { color:#73dfb4; }
+[data-theme=dark] #app .negative-change { color:#ff9b91; }
 @media (max-width: 850px) { .portfolio-layout { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 680px) {
   .app-header { flex-wrap: wrap; height: auto; gap: 8px 16px; padding-block: 10px; }

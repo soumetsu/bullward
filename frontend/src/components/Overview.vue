@@ -1,4 +1,5 @@
 <script setup>
+import MarketTrend from './MarketTrend.vue'
 import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
 import { postJson, requestJson } from '../api'
 import { dayChange, money } from '../portfolioFormatting'
@@ -143,12 +144,13 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
               <strong>{{ item.price == null ? 'Unavailable' : item.unit === 'points' ? points.format(item.price) : money(item.price) }}</strong>
               <span v-if="item.price != null && item.previous" :class="tone(change(item))">{{ dayChange(change(item)) }}</span>
             </div>
+            <MarketTrend :name="item.name" :history="item.history" />
             <small>{{ item.unit }}<template v-if="item.observed_at"> · {{ observed(item) }}</template></small>
             <small><a v-if="item.series" :href="'https://fred.stlouisfed.org/series/' + item.series">{{ item.source }}</a>
               <template v-else>{{ item.source }} · last trade</template></small>
           </article>
         </div>
-        <small>Changes compare each reading with its previous close or daily observation. Daily releases can lag.</small>
+        <small>Charts show up to 30 daily FRED readings. Percentages compare the latest quote with its previous close or daily reading. Daily releases can lag.</small>
       </section>
       <section class="panel holdings" aria-labelledby="holdings-heading">
         <div class="line"><h2 id="holdings-heading">Holdings across all paper portfolios</h2>
@@ -166,7 +168,6 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
       <div class="line"><h2>Paper portfolios</h2><a class="primary-link" href="/?source=paper">Manage paper portfolios</a></div>
       <p v-if="!profile">Waiting for workspace…</p>
       <template v-else>
-        <p>{{ profile.name }} · Simulated balances in USD. Changes use the latest available trading day. Flat portfolios show zero.</p>
         <div class="books">
           <a v-for="book in portfolios" :key="book.id" class="panel book" href="/?source=paper" @click="$emit('select', book.id)">
             <h2>{{ book.symbol }} {{ book.name }} <span>↗</span></h2>

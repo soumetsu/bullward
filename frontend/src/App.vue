@@ -1,5 +1,8 @@
 <script setup>
 import { nextTick, computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import Watchlists from './components/Watchlists.vue'
+import AutomationDesk from './components/AutomationDesk.vue'
+import FillAlerts from './components/FillAlerts.vue'
 import StockSearch from './components/StockSearch.vue'
 import StockSummary from './components/StockSummary.vue'
 import CandleChart from './components/CandleChart.vue'
@@ -60,6 +63,8 @@ const automationBusy = ref(false)
 const smaWindows = ref({ short: 2, long: 3 })
 const mode = new URLSearchParams(location.search).get('source')
 const restored = savedReplay()
+const desk = mode === 'automation'
+const listsPage = mode === 'watchlists'
 const replay = mode === 'replay'
 const backtest = mode === 'backtest'
 const technical = mode === 'technical'
@@ -102,7 +107,7 @@ function closeSide() {
   side.value = ''
   opener?.focus({ preventScroll: true })
 }
-const chartResearchOnly = computed(() => !replay && symbol.value !== defaultSymbol)
+
 const sessions = { RTH: 'Regular', PRE: 'Premarket', ATH: 'After hours', OVN: 'Overnight', ALL: 'All sessions' }
 const sandbox = mode === 'live' && new URLSearchParams(location.search).get('feed') === 'paper'
 const initialSession = new URLSearchParams(location.search).get('session')
@@ -116,6 +121,12 @@ const portfolioId = ref(null)
 const profile = computed(() => workspace.value?.profiles.find(item => item.id === profileId.value))
 const portfolios = computed(() => workspace.value?.portfolios.filter(item => item.profile_id === profileId.value) ?? [])
 const portfolio = computed(() => portfolios.value.find(item => item.id === portfolioId.value))
+const chartAutomation = computed(() => {
+  if (automationActive.value) return 'On'
+  const symbols = portfolio.value?.automated_symbols
+  if (workspaceError.value || !symbols) return 'Unknown'
+  return symbols.includes(symbol.value) ? 'On' : 'Off'
+})
 const orderBusy = ref(false)
 const portfolioLocked = computed(() => orderBusy.value || automationActive.value || automationBusy.value || decisionBusy.value)
 let workspaceRead, workspacePolling
@@ -407,7 +418,7 @@ async function refreshWorkspace({ profile: nextProfile, portfolio: nextPortfolio
 }
 
 function chartSelection(timestamp) {
-  if (!timestamp || chartResearchOnly.value || (replay ? !replayContext.value : !portfolio.value)) return null
+  if (!timestamp || (replay ? !replayContext.value : !portfolio.value)) return null
   const { symbol: replaySymbol, start, cursor, through_id, book: replayBook } = replayContext.value ?? {}
   return {
     symbol: replaySymbol ?? symbol.value, interval: interval.value, timestamp,
@@ -482,7 +493,7 @@ onMounted(() => {
       return
     }
   }
-  if (dashboard || technical || replay || paper || voice || profilePage || backtest) {
+  if (desk || listsPage || dashboard || technical || replay || paper || voice || profilePage || backtest) {
     loading.value = false
     return
   }
@@ -502,10 +513,12 @@ onBeforeUnmount(() => {
 
 <template>
   <header class="app-header">
-    <a class="brand" href="/" aria-label="Project 4 Invest home"><span class="brand-mark">I↗</span> Project 4 <strong>Invest</strong></a>
+    <a class="brand" href="/" aria-label="Bullward home" title="Dashboard"><span class="brand-mark" aria-hidden="true">I↗</span></a>
     <nav aria-label="Workspace">
       <a href="/" :aria-current="dashboard ? 'page' : undefined">Dashboard</a>
       <a href="/?source=live" :aria-current="mode === 'live' ? 'page' : undefined">Live chart</a>
+      <a href="/?source=automation" :aria-current="desk ? 'page' : undefined">Paper Trade automation</a>
+      <a href="/?source=watchlists" :aria-current="listsPage ? 'page' : undefined">Watchlists</a>
       <a href="/?source=replay"  :aria-current="replay ? 'page' : undefined">Replay</a>
       <a href="/?source=backtest" :aria-current="backtest ? 'page' : undefined">Backtest</a>
       <a href="/?source=voice" :aria-current="voice ? 'page' : undefined">Chat &amp; voice</a>
@@ -520,7 +533,13 @@ onBeforeUnmount(() => {
       </div>
     </nav>
   </header>
-  <main v-if="dashboard || technical">
+  <FillAlerts v-if="profile && !popout" :key="profile.id" :profile="profile.id" :desk="desk"/>
+  <main v-if="desk || listsPage">
+    <p v-if="workspaceError" role="alert">{{ workspaceError }}</p>
+    <Watchlists v-if="listsPage && profile" :key="profile.id" :profile="profile" :portfolios="portfolios"/>
+    <AutomationDesk v-if="desk && portfolio" :key="profile.id" :profile="profile" :portfolio="portfolio" :portfolios="portfolios" @select="selectPortfolio" @changed="refreshWorkspace()"/>
+  </main>
+  <main v-else-if="dashboard || technical">
     <p v-if="workspaceError" role="alert">Workspace unavailable. {{ workspaceError }} <button @click="refreshWorkspace()">Retry</button></p>
     <Overview :holdings="workspace?.holdings" :technical="technical" :market="workspace?.market" :profile="profile" :portfolios="portfolios"
               :sessions="sessions" :labels="feedLabels" :resume="!!restored" @select="selectPortfolio" />
@@ -538,7 +557,12 @@ onBeforeUnmount(() => {
   </main>
   <main v-else :class="popout ? `popout popout-${popout}` : ''">
     <div class="page-heading">
-      <div><p class="eyebrow">MARKET RESEARCH</p><h1>{{ replay ? 'Replay' : sandbox ? 'PaperTrade chart' : 'Price & volume' }}</h1></div>
+      <div><p class="eyebrow">MARKET RESEARCH</p><h1>{{ replay ? 'Replay' : sandbox ? 'PaperTrade chart' : 'Price & volume' }}</h1>
+        <span v-if="!replay && !sandbox && portfolio" class="auto-label"
+              :class="{running: chartAutomation === 'On'}">
+          (AUTO TRADING) · {{ chartAutomation }}
+        </span>
+      </div>
       <label v-if="!sandbox && !replay && !popout && portfolio" class="book-picker portfolio-picker">
         Paper portfolio
         <select :value="portfolio.id" :disabled="portfolioLocked" @change="selectPortfolio($event.target.value)">
@@ -563,11 +587,11 @@ onBeforeUnmount(() => {
         · <span class="market-state" :class="chartStatus.state">{{ chartStatus.text }}</span>
         <span v-if="latest"> · Latest {{ utcDate(latest.timestamp) }} {{ utcTime(latest.timestamp) }} UTC</span>
         <small v-if="sandbox">{{ historyStatus }} · Completed minutes refresh about once a minute while open.</small>
-        <small v-else>{{ historyStatus }}<template v-if="!chartResearchOnly"> · {{ feedStatus === 'live' ? 'Snapshot polling active' : 'Live snapshots unavailable' }}
+        <small v-else>{{ historyStatus }}<template v-if="!sandbox"> · {{ feedStatus === 'live' ? 'Snapshot polling active' : 'Live snapshots unavailable' }}
           <template v-if="latest && feedStatus !== 'live'"> · Showing saved history</template></template>
         </small>
-        <small v-if="session !== 'RTH'">Daily bars are grouped by session. <a v-if="!sandbox && !chartResearchOnly" :href="chartLink({ regular: true })">Regular chart with paper automation</a></small>
-        <small v-if="chartResearchOnly && !sandbox">Live automation and AI decisions are available for AAPL.</small>
+        <small v-if="session !== 'RTH'">Daily bars are grouped by session. <a v-if="!sandbox" :href="chartLink({ regular: true })">Regular chart with paper automation</a></small>
+        <a v-if="!sandbox" :href="'/?source=automation&symbol='+symbol">Automate {{ symbol }} or multiple stocks</a>
       </div>
       <a v-if="!sandbox && !popout && portfolio" href="#manual-order">Paper order</a>
       <button :disabled="refreshing" @click="refreshHistory">Refresh Webull</button>
@@ -592,11 +616,9 @@ onBeforeUnmount(() => {
             <p v-if="replay && replayContext?.end" class="replay-range">
               <span aria-hidden="true">▶︎</span> Replay of <time :datetime="replayContext.start">{{ utcDate(replayContext.start) }}</time>
               – <time :datetime="replayContext.end">{{ utcDate(replayContext.end) }}</time> UTC
-              <span v-if="!latest.ended"> · Latest candle forming</span>
             </p>
             <p v-else-if="replay">▶︎ Replay</p>
             <p v-else-if="sandbox">Webull PaperTrade · Sandbox prices may be delayed or synthetic</p>
-            <p v-else-if="!latest.ended">Latest candle forming</p>
             <div class="chart-actions">
               <button v-if="!popout" :aria-expanded="inspectorOpen" aria-controls="candle-inspector" @click="inspectorOpen = !inspectorOpen">{{ inspectorOpen ? 'Hide' : 'Show' }} candle inspector</button>
               <button v-if="!sandbox && !popout" @click="openSide('chat')">Chart chat</button>
@@ -677,9 +699,9 @@ onBeforeUnmount(() => {
           <dl class="price-grid"><div v-for="field in ['open', 'high', 'low', 'close']" :key="field"><dt>{{ field }}</dt><dd :data-testid="`selected-${field}`">{{ price(selected[field]) }}</dd></div></dl>
           <div class="volume-detail"><span class="label">Candle volume</span><strong data-testid="selected-volume">{{ count(selected.volume) }} <small v-if="selected.volume !== null">shares</small></strong></div>
           <p class="inspector-note">{{ selected.ended ? 'Interval ended' : 'Forming' }} · {{ selected.observed_minutes }} of {{ selected.expected_minutes }} minutes observed</p>
-          <button v-if="!sandbox && !chartResearchOnly" :disabled="decisionBusy || !chatCandle || (replay ? !replayContext : !portfolio)"
+          <button v-if="!sandbox" :disabled="decisionBusy || !chatCandle || (replay ? !replayContext : !portfolio)"
                   aria-controls="chart-decision" @click="askAboutChart"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Ask about chart</button>
-          <small v-if="!sandbox && !chartResearchOnly && !selected.ended">Analysis uses the latest completed candle.</small>
+          <small v-if="!sandbox && !selected.ended">Analysis uses the latest completed candle.</small>
           <dl v-if="selectedIndicators.length" class="indicator-values">
             <div v-for="item in selectedIndicators" :key="item.id">
               <dt>{{ item.name }}</dt><dd>{{ item.point?.value == null ? 'Unavailable' : price(item.point.value) }}<small v-if="item.point?.partial"> · partial session</small></dd>
@@ -709,7 +731,7 @@ onBeforeUnmount(() => {
         <small>{{ targetTicker !== orderSymbol ? 'Press Enter to select this order ticker.' : 'Orders use ' + orderSymbol + '.' }}</small>
       </form>
     </PaperAccount>
-    <PaperAutomation ref="paperPanel" v-if="!sandbox && !popout && (replay || (!chartResearchOnly && portfolio && session === 'RTH'))" :key="replay ? 'replay' : portfolio.id"
+    <PaperAutomation ref="paperPanel" v-if="!sandbox && !popout && (replay || (portfolio && session === 'RTH'))" :key="replay ? 'replay' : portfolio.id"
                      :rows="rows" :symbol="replayContext?.symbol ?? symbol" :interval="interval"
                      :book="portfolio?.id" :portfolio-name="portfolio?.name"
                      :windows="smaWindows" :replay="replay" :replay-context="replayContext"
@@ -734,7 +756,7 @@ onBeforeUnmount(() => {
       <div v-show="side === 'chat'" class="side-open chat-window" @keydown.esc="closeSide">
         <ChartAgentChat v-if="profile" :key="profileId" :profile="profileId" :ticker="replay ? replayContext?.symbol : symbol"
                         :visible="side === 'chat'" :paper="paperPanel?.state" :mode="replay ? 'Replay' : 'Live'" :voice-chart="voiceChart"
-                        :can-assess="!!chatCandle && !chartResearchOnly" :current-chart="currentChatChart"
+                        :can-assess="!!chatCandle" :current-chart="currentChatChart"
                         :apply-assessment="applyChatAssessment" @close="closeSide"
                         @new-chat="chartDecision?.clearChatAssessment(); openSide('chat')" />
       </div>
@@ -755,7 +777,8 @@ onBeforeUnmount(() => {
 .market-state.delayed::before { background:#bb7200; }
 .market-state.stopped::before { background:#b63730; }
 .chart-panel:has(.stock-search) { overflow:visible; }
-.chart-panel .panel-heading { flex-wrap:wrap; }
+.chart-panel .panel-heading { flex-wrap:wrap; align-items:center; gap:8px; }
+.chart-panel .panel-heading .chart-actions { flex-flow:row wrap; gap:8px; }
 .market-session small { display:block; margin-top:4px; color:#486255; }
 .market-session button { margin-left:auto; }
 .chart-panel .panel-heading { justify-content: flex-end; padding-block: 10px; }

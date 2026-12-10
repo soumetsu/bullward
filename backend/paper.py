@@ -72,6 +72,15 @@ def initialize_paper(db_path):
     with closing(sqlite3.connect(db_path)) as connection, connection:
         if not _has_accounts(connection):
             connection.executescript(SCHEMA)
+        if not connection.in_transaction:
+            connection.execute("BEGIN IMMEDIATE")
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(paper_orders)")}
+        for name, declaration in (
+            ("order_type", "TEXT NOT NULL DEFAULT 'market'"),
+            ("trigger_price", "TEXT"), ("cancelled_at", "TEXT"), ("checked_id", "INTEGER"),
+        ):
+            if name not in columns:
+                connection.execute(f"ALTER TABLE paper_orders ADD COLUMN {name} {declaration}")
         if not has_positions(connection):
             connection.execute("""CREATE TABLE IF NOT EXISTS paper_positions (
                 account_id TEXT REFERENCES paper_accounts(id), symbol TEXT NOT NULL,
@@ -140,6 +149,8 @@ def _last_trade(connection, symbol):
 
 def fill_manual(connection, book, symbol, order, cursor, quote_id):
     """Use only the pinned receipt. Never convert an automation order into an instant fill."""
+    if order["order_type"] != "market" or order["symbol"] != symbol:
+        raise ValueError("Only a matching market order can use the displayed trade.")
     if order["status"] != "pending":
         return dict(order)
     account = position(connection, book, symbol)
@@ -162,15 +173,52 @@ def fill_paused_order(db_path, book, symbol, order_id, cursor):
         return fill_manual(connection, book, symbol, order, cursor, cursor)
 
 
-def execute_action(db_path, book, symbol, action, request_id, quantity=None, cursor=None, quote_id=None):
+def _public_order(row):
+    result = dict(row)
+    if result.get("cancelled_at"):
+        result["status"] = "cancelled"
+    return result
+
+
+def cancel_manual(db_path, book, order_id):
+    with transaction(db_path) as connection:
+        order = connection.execute("SELECT * FROM paper_orders WHERE id=? AND account_id=?",
+                                   (order_id, book)).fetchone()
+        if not order or _linked_job(connection, order_id):
+            raise ValueError("Choose a manual order in this portfolio.")
+        if order["cancelled_at"]:
+            return _public_order(order)
+        if order["status"] != "pending":
+            raise ValueError("This order is no longer pending.")
+        # Keep the original SQLite status constraint on existing ledgers.
+        connection.execute("UPDATE paper_orders SET status='rejected', reason='Cancelled by user', "
+                           "cancelled_at=? WHERE id=?", (stamp(datetime.now(UTC)), order_id))
+        return _public_order(connection.execute("SELECT * FROM paper_orders WHERE id=?", (order_id,)).fetchone())
+
+
+def execute_action(db_path, book, symbol, action, request_id, quantity=None, cursor=None, quote_id=None,
+                   order_type="market", trigger_price=None):
     """Manual orders can explicitly pin a price. Other orders wait for a later receipt."""
+    if order_type == "market":
+        if trigger_price is not None:
+            raise ValueError("Market orders do not take a trigger price.")
+    elif order_type in ("limit", "stop") and action in ("buy", "sell", "close"):
+        if quote_id is not None:
+            raise ValueError("Limit and stop orders require a later trade.")
+        price = _price(trigger_price)
+        if price is None or price > Decimal("999999999") or price.as_tuple().exponent < -6:
+            raise ValueError("Enter a positive price up to 999999999 with at most six decimal places.")
+        trigger_price = format(price.normalize(), "f")
+    else:
+        raise ValueError("Invalid order type or action.")
     if action in ("hold", "wait"):
         return None
     if action not in ("buy", "sell", "close"):
         raise ValueError("Unknown paper action.")
     initialize_paper(db_path)
     with transaction(db_path) as connection:
-        order = submit_order(connection, book, symbol, action, request_id, quantity, cursor)
+        order = submit_order(connection, book, symbol, action, request_id, quantity, cursor,
+                             order_type=order_type, trigger_price=trigger_price)
         if quote_id is not None:
             return fill_manual(connection, book, symbol, order, cursor, quote_id)
         return order
@@ -189,7 +237,8 @@ def ensure_account(connection, book, symbol, cursor):
     return account
 
 
-def submit_order(connection, book, symbol, action, request_id, quantity, cursor):
+def submit_order(connection, book, symbol, action, request_id, quantity, cursor, *,
+                 order_type="market", trigger_price=None):
     """Record an order in the caller's SQLite transaction."""
     live = is_live_book(connection, book)
     if live and cursor is not None:
@@ -199,9 +248,10 @@ def submit_order(connection, book, symbol, action, request_id, quantity, cursor)
         "SELECT * FROM paper_orders WHERE account_id = ? AND request_id = ?", (book, request_id)
     ).fetchone()
     if prior:
-        if (symbol, action, requested) != (prior["symbol"], prior["action"], prior["requested_quantity"]):
+        if (symbol, action, requested, order_type, trigger_price) != (
+                prior["symbol"], prior["action"], prior["requested_quantity"], prior["order_type"], prior["trigger_price"]):
             raise ValueError("That request ID belongs to a different order.")
-        return dict(prior)
+        return _public_order(prior)
 
     if live:
         submitted = stamp(datetime.now(UTC))
@@ -228,10 +278,10 @@ def submit_order(connection, book, symbol, action, request_id, quantity, cursor)
     order = connection.execute(
         """INSERT INTO paper_orders
            (account_id, request_id, symbol, action, side, requested_quantity, quantity,
-            submitted_at, after_id, status, reason)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *""",
+            submitted_at, after_id, status, reason, order_type, trigger_price)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *""",
         (book, request_id, symbol, action, side, requested, quantity,
-         submitted, fence, "rejected" if reason else "pending", reason),
+         submitted, fence, "rejected" if reason else "pending", reason, order_type, trigger_price),
     ).fetchone()
     return dict(order)
 
@@ -318,6 +368,14 @@ def trade_balances(account, side, quantity, price, *, close=False):
     else:
         raise ValueError("Unknown trade side.")
     return {"cash": str(cash), "shares": shares, "cost_basis": str(basis), "realized": str(realized)}
+
+
+def _matches(order, price):
+    if order["order_type"] == "market":
+        return True
+    target = Decimal(order["trigger_price"])
+    at_or_below = (order["side"] == "buy") == (order["order_type"] == "limit")
+    return price <= target if at_or_below else price >= target
 
 
 def _fill(connection, account, order, observation, price):
@@ -415,7 +473,8 @@ def advance_replay_account(db_path, book, symbol, previous_id, observation_id, c
             if skipping and orders:
                 raise ValueError("A new order needs the next receipt. Resume replay to process it.")
             for order in orders:
-                _fill(connection, _account(connection, book), order, observation, price)
+                if _matches(order, price):
+                    _fill(connection, _account(connection, book), order, observation, price)
         connection.execute("UPDATE paper_accounts SET cursor_id = ? WHERE id = ?", (observation_id, book))
 
 
@@ -430,16 +489,21 @@ def _live_fills(connection, book):
                       source_message_json ->> '$.kind' AS kind
                FROM observations WHERE source = ? AND ticker = ? AND id > ? AND received_at_utc > ?
                ORDER BY received_at_utc, id""",
-            (SOURCE, order["symbol"], order["after_id"], order["submitted_at"]),
+            (SOURCE, order["symbol"], order["checked_id"] or order["after_id"], order["submitted_at"]),
         )
+        checked = 0
         for row in rows:
+            checked = max(checked, row["id"])
             # The first snapshot after startup can still describe a much older trade.
             if (row["kind"] == "stock_snapshot" and
                     datetime.fromtimestamp(row["source_time_ms"] / 1000, UTC) < datetime.fromisoformat(order["submitted_at"])):
                 continue
-            if (price := _price(row["price"])) is not None:
+            if (price := _price(row["price"])) is not None and _matches(order, price):
                 matches.append((row["received_at_utc"], row["id"], order["id"], order, row, price))
                 break
+        else:
+            if checked:
+                connection.execute("UPDATE paper_orders SET checked_id=? WHERE id=?", (checked, order["id"]))
     return sorted(matches)
 
 
@@ -490,7 +554,7 @@ def paper_state(db_path, book, symbol):
             stored = position(connection, book, symbol)
             if stored:
                 account = dict(stored)
-                orders = [dict(row) for row in connection.execute(
+                orders = [_public_order(row) for row in connection.execute(
                     """SELECT o.*, f.price, f.observation_id, f.executed_at, m.source_time_ms
                        FROM paper_orders o LEFT JOIN paper_fills f ON f.order_id = o.id
                        LEFT JOIN observations m ON m.id = f.observation_id
@@ -505,8 +569,16 @@ def paper_state(db_path, book, symbol):
                    WHERE a.cursor_id IS NOT NULL GROUP BY a.id ORDER BY MIN(o.id) DESC"""
             )]
         quote = _last_trade(connection, symbol) if is_live_book(connection, book) else None
+        automated = {}
+        if has_automation(connection):
+            grouped = connection.execute("SELECT 1 FROM sqlite_master WHERE name='run_symbols'").fetchone()
+            mode = "s.mode" if grouped else "'openai'"
+            join = "LEFT JOIN run_symbols s ON s.run=j.run_id AND s.ticker=j.symbol" if grouped else ""
+            automated = dict(connection.execute(
+                f"SELECT j.order_id,{mode} FROM paper_automation_jobs j {join} WHERE j.book=? AND j.order_id IS NOT NULL", (book,)))
         for order in orders:
+            order["origin"] = ("SMA" if automated.get(order["id"]) == "sma" else "OpenAI") if order["id"] in automated else "Manual"
             if order["status"] == "pending":
-                order["manual"] = _linked_job(connection, order["id"]) is None
+                order["manual"] = order["id"] not in automated
     return {"account": account, "orders": orders, "pnl": pnl, "replays": books,
             "last_trade": dict(quote) if quote and _price(quote["price"]) else None}

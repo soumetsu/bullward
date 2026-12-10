@@ -191,7 +191,8 @@ def serve(port, database):
           patch("backend.stocks._market_request", return_value=[
               dict(symbol="MSFT", price="250", pre_close="200", last_trade_time=1794236400000),
           ]),
-          patch("backend.benchmarks.daily_price", return_value=dict(price=100, previous=99, observed_at="2026-11-09")),
+          patch("backend.benchmarks.daily_price", return_value=dict(price=100, previous=99, observed_at="2026-11-09",
+              history=[dict(day="2026-11-08",price=99),dict(day="2026-11-09",price=100)])),
           patch("backend.benchmarks.crypto_prices", return_value={
               "BTCUSD": dict(price=200, previous=205, observed_at="2026-11-09T15:00:00Z"),
           }),

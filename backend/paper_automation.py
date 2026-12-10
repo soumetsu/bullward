@@ -4,6 +4,7 @@ import asyncio
 from contextlib import closing
 from .decisions import get_snapshot
 from .scanner import screen
+from .risk import risk_level
 from datetime import UTC, datetime
 import json
 import os
@@ -19,11 +20,12 @@ from .live_feed import SYMBOL
 from .observations import DEFAULT_DB_PATH
 from .paper import (
     LIVE_BOOK, MAX_DECISION_AGE, _account, _observation, ensure_account,
-    has_automation, initialize_paper, is_live_book, stamp, submit_order, transaction,
+    has_automation, initialize_paper, is_live_book, position, stamp, submit_order, transaction,
 )
 
 STRATEGY_ID = "sma-crossover-v1"
 SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS run_symbols (run TEXT, ticker TEXT, mode TEXT, PRIMARY KEY(run,ticker))",
     "CREATE TABLE IF NOT EXISTS scanner_runs (id TEXT PRIMARY KEY)",
     "CREATE TABLE IF NOT EXISTS scanner_log (job TEXT PRIMARY KEY, evidence TEXT NOT NULL)",
     """CREATE TABLE IF NOT EXISTS paper_automation_runs (
@@ -47,6 +49,8 @@ SCHEMA = (
 
 
 class AutomationStart(BaseModel):
+    symbols: list[Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9.-]{0,15}$")]] = Field(default_factory=list, max_length=12)
+    mode: Literal["sma", "openai"] = "openai"
     scanner: bool = False
     symbol: Annotated[str, Field(min_length=1, max_length=64, pattern=r"^\S+$")] = SYMBOL
     interval: Interval = "1m"
@@ -120,8 +124,11 @@ def start_automation(db_path, settings):
         raise ValueError("The short SMA window must be smaller than the long window.")
     symbol = settings.symbol.upper()
     replay = settings.replay
-    if replay is None and symbol != SYMBOL:
-        raise ValueError("The live paper account uses AAPL observations.")
+    symbols = settings.symbols or [symbol]
+    if symbol != symbols[0] or len(set(symbols)) != len(symbols):
+        raise ValueError("Choose distinct symbols with the primary symbol first.")
+    if replay and settings.symbols:
+        raise ValueError("Replay uses its recorded symbol.")
     test_mode = os.environ.get("INVEST_PAPER_TEST_MODE") == "1" and db_path.resolve() != DEFAULT_DB_PATH.resolve()
     initialize_paper(db_path)
     with transaction(db_path) as connection:
@@ -136,6 +143,8 @@ def start_automation(db_path, settings):
         if active:
             _stop(connection, active["id"], "A new automation run replaced this run.")
         run_id = str(uuid4())
+        connection.executemany("INSERT INTO run_symbols VALUES (?,?,?)",
+                               [(run_id, ticker, settings.mode) for ticker in symbols])
         if settings.scanner:
             connection.execute("INSERT INTO scanner_runs VALUES (?)", (run_id,))
         connection.execute(
@@ -157,8 +166,10 @@ def stop_automation(db_path, run_id):
 
 
 def _scope_clock(connection, run, request):
-    if (request.symbol.upper(), request.interval, request.short, request.long) != (
-        run["symbol"], run["interval"], run["short_window"], run["long_window"],
+    member = connection.execute("SELECT mode FROM run_symbols WHERE run=? AND ticker=?",
+                                (run["id"], request.symbol.upper())).fetchone()
+    if not member or (request.interval, request.short, request.long) != (
+        run["interval"], run["short_window"], run["long_window"],
     ):
         raise ValueError("The candle must match the current automation symbol, interval, and SMA windows.")
     replay = request.replay
@@ -188,7 +199,7 @@ def claim_candle(db_path, run_id, request, source):
         existing = connection.execute(
             """SELECT 1 FROM paper_automation_jobs WHERE book = ? AND strategy = ? AND symbol = ?
                AND interval = ? AND candle = ?""",
-            (run["book"], run["strategy"], run["symbol"], run["interval"], candle),
+            (run["book"], run["strategy"], request.symbol.upper(), run["interval"], candle),
         ).fetchone()
         if existing:
             return {"status": "already_handled"}
@@ -199,7 +210,7 @@ def claim_candle(db_path, run_id, request, source):
             """INSERT INTO paper_automation_jobs
                (id, run_id, book, symbol, interval, strategy, candle, cutoff, cursor, status)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'preparing')""",
-            (job_id, run_id, run["book"], run["symbol"], run["interval"], run["strategy"], candle, cutoff,
+            (job_id, run_id, run["book"], request.symbol.upper(), run["interval"], run["strategy"], candle, cutoff,
              request.replay.cursor if request.replay else None),
         )
         if datetime.fromisoformat(clock) - datetime.fromisoformat(cutoff) > MAX_DECISION_AGE:
@@ -207,8 +218,11 @@ def claim_candle(db_path, run_id, request, source):
                                ("The candle was already too old for automation.", job_id))
             return {"id": job_id, "status": "skipped"}
 
+        mode = connection.execute("SELECT mode FROM run_symbols WHERE run=? AND ticker=?",
+                                  (run_id, request.symbol.upper())).fetchone()[0]
+        risk = risk_level(connection, run["book"]) if mode == "openai" and not request.replay else None
     try:
-        snapshot = create_snapshot(db_path, request, source)
+        snapshot = create_snapshot(db_path, request, source, risk=risk)
     except (ValueError, sqlite3.Error):
         with transaction(db_path) as connection:
             connection.execute(
@@ -222,7 +236,32 @@ def claim_candle(db_path, run_id, request, source):
             """UPDATE paper_automation_jobs SET snapshot_id = ?, status = 'awaiting_capture'
                WHERE id = ? AND status = 'preparing' RETURNING id""", (snapshot["id"], job_id),
         ).fetchone()
+        if row and mode == "sma":
+            return _apply_sma(connection, run_id, job_id, snapshot)
     return {"id": job_id, "status": "awaiting_capture", "snapshot": snapshot} if row else {"status": "stopped"}
+
+
+def _apply_sma(connection, run_id, job_id, snapshot):
+    run = _run(connection, run_id)
+    job = _job(connection, run_id, job_id)
+    facts = snapshot["facts"]
+    signal = facts["sma"]["crossover"]
+    if not run["enabled"] or snapshot["missing"] or (facts["market_data"] == "constructed" and not run["test_mode"]):
+        _skip(connection, job_id, "Stopped or insufficient eligible evidence.")
+    elif not run["replay_start"] and datetime.now(UTC) - datetime.fromisoformat(job["cutoff"]) > MAX_DECISION_AGE:
+        _skip(connection, job_id, "Expired signal.")
+    elif signal not in ("up", "down"):
+        _skip(connection, job_id, "No SMA crossover.", "no_order")
+    elif signal == "down" and not facts["account"]["shares"]:
+        _skip(connection, job_id, "Downward crossover while flat.", "no_order")
+    else:
+        side = "buy" if signal == "up" else "sell"
+        qty = facts["order_size"] if side == "buy" else min(facts["sell_size"], facts["account"]["shares"])
+        order = submit_order(connection, job["book"], job["symbol"], side, job_id, qty, job["cursor"])
+        connection.execute("UPDATE paper_automation_jobs SET order_id=?,status=?,reason=? WHERE id=?",
+                           (order["id"], "pending" if order["status"] == "pending" else "skipped",
+                            order["reason"] or f"SMA crossed {signal}.", job_id))
+    return dict(_job(connection, run_id, job_id))
 
 
 def _skip(connection, job_id, reason, status="skipped"):
@@ -330,7 +369,7 @@ def automation_state(db_path, run_id):
     with _reader(db_path) as connection, connection:
         connection.execute("BEGIN")
         run = _run(connection, run_id)
-        account = _account(connection, run["book"])
+        account = position(connection, run["book"], run["symbol"])
         jobs = []
         scanner = _uses_scanner(connection, run_id)
         has_decisions = connection.execute(
@@ -359,5 +398,10 @@ def automation_state(db_path, run_id):
                            crossover=(decision["facts"] or {}).get("sma", {}).get("crossover"),
                            analysis_status=decision["status"], explanation=decision["explanation"],
                            capture=decision["capture"], provider=decision["provider"], decision_calls=decision_calls)
+            if not job["decision_id"] and job["snapshot_id"]:
+                saved = connection.execute("SELECT snapshot_json FROM decision_snapshots WHERE id=?",
+                                           (job["snapshot_id"],)).fetchone()
+                if saved:
+                    job["crossover"] = json.loads(saved[0])["facts"]["sma"]["crossover"]
             jobs.append(job)
     return {"run": dict(run, scanner=scanner), "account": {"cash": account["cash"], "shares": account["shares"]}, "jobs": jobs}

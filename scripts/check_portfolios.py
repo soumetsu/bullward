@@ -129,7 +129,7 @@ def check(database):
         process_live_account(database)
         closed = portfolios(database)[book]
         assert (closed["shares"], Decimal(closed["cash"]), Decimal(closed["value"])) == (0, 1040, 1040)
-        assert float(closed["day_change_percent"]) == 0
+        assert float(closed["day_change_percent"]) == 4  # Sale preserves today's realized gain.
 
         execute_action(database, LIVE_BOOK, "MSFT", "buy", str(uuid4()), 2)
         receipt = at(10, "15:00:30")

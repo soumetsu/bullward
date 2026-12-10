@@ -1,5 +1,13 @@
 # Design pipeline and data flow
 
+## Chat risk and portfolio status (Prompt 52)
+
+Only an explicit current text command changes the selected simulated portfolio's SQLite setting. The backend resolves the portfolio from the stored chart snapshot. It ignores history, voice, chart text and model replies for writes. No provider call is needed to set risk. This local workstation uses portfolio separation, without multi-user authentication.
+
+At each new OpenAI automation candle the backend freezes the policy and sizes with the evidence sent to both roles. Balanced retains configured quantities. Conservative buys one share only when flat. Aggressive triples the configured buy and sell quantities and permits acting with mixed secondary indicators. For both custom levels a partial sale is capped at shares owned. Close still exits the position. None of these settings bypass the crossover, review, timing, cash or position checks. They persist across runs and leave already claimed candles, pending orders, replay and SMA-only trading unchanged.
+
+Workspace polling exposes enabled symbols by portfolio so another chart can display the relevant status. Enabled means a run exists and does not guarantee a healthy feed. Daily return compares with opening equity adjusted for contributions and retains realized results after the last sale. Overall return divides cumulative gain by contributed capital including imported basis. Unknown baselines have no percentage.
+
 ## Chart interaction performance (Prompt 30)
 
 The chart keeps hover updates to one per animation frame and suppresses inspector updates during drag or zoom. Clicks and picker choices can pin the crosshair. Candle lookup uses the sorted timestamps. A shared pager limits the inspector and expanded table to 100 candles per page.
@@ -121,6 +129,16 @@ The local Decisions API sends the frozen facts as JSON to the OpenAI Decisions A
 The dashboard submits the selected candle, interval, active SMA windows, and visible range start. Replay also submits its receipt cursor and account context. The server computes indicators using all eligible history and trims the exported chart to the frozen range through the selected candle. Vue draws that frozen data in a separate chart and uses Lightweight Charts' screenshot API to produce a chart-only PNG. A PNG text chunk carries the snapshot ID. Python checks PNG structure and image data and compares the tag to the saved snapshot before invoking a provider. The database stores the PNG bytes and the API exposes a readback URL. The snapshot tag binds the application's capture flow. The analyst's visual crossover is checked independently against Python's calculated signal. [Lightweight Charts screenshot API](https://tradingview.github.io/lightweight-charts/examples/data/screenshot)
 
 One call per role uses the same saved facts. The chart analyst receives the image in the same message as those facts and returns three named choices. The reviewer receives the same image plus the parsed analyst answers and observed evidence. Each role has a 20-second transport timeout. Results retain each role's questions, named answers, provider, model, status, and response ID. The prototype strategy requires an upward SMA crossover for buy and a downward crossover for sell and close. Python checks strategy, account rules, visual agreement, evidence legibility, and reviewer acceptance before indicating eligibility. It records the result and PNG without placing orders. [OpenAI Decisions request format](https://developers.openai.com/api/reference/resources/decisions/methods/create)
+
+## Portfolio imports and multi-symbol automation (Prompt 50)
+
+Watchlists use the local profile ID as owner. The optional tag must belong to that profile. Only normalized position fields persist. The expanded broker export omits one field before the cost columns on equity rows. The parser realigns those rows and handles the cash sweep separately. Opening cost is value minus reported gain when both are available, then explicit basis or unit cost times quantity. This preserves the displayed dollar gain when quote columns differ slightly. The two exports can have different prices. Use one per portfolio.
+
+Opening positions, initial cash and opening valuations are written together. Imported cost counts toward funding, so only the difference contributes to gain. Opening records establish the first valuation time and the historical share count before the first fill. Newer marks replace import prices. Imports require whole shares and do not reconstruct realized trades.
+
+The automation desk subscribes to regular-session minute streams and queues chart captures serially. The backend checks membership and deduplicates each account, strategy, symbol, interval and candle. SMA mode uses the frozen crossover without model requests. OpenAI mode uses the same snapshot, chart checks and reviewer as the existing single-chart path. Both queue simulated orders through the shared ledger. A new run replaces the prior run for that portfolio. Explicit Stop is preferable to relying on page exit delivery. A browser restart does not resume a run.
+
+Fill alerts poll the active profile's recorded fill events in ledger order. A browser cursor suppresses historical alerts on first use. Opening valuations and rejected orders are excluded. Desktop delivery requires browser permission. Profile selection is local organization, not authentication.
 
 ## Scanner and Gemini voice (Prompt 46)
 

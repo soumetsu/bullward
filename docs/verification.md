@@ -1,5 +1,65 @@
 # Verification log
 
+## Prompt 52 · December 10, 2026
+
+### Webull PaperTrade connection and one simulated purchase
+
+The restricted network returned unavailable for both probes. With HTTPS access, `python -B -m backend.webull --paper-check` authenticated and returned five sandbox accounts and five AAPL bars. A separate signed sandbox request returned five SPY bars. The unique individual cash sandbox account had enough cash. [Preview](https://developer.webull.com/apis/docs/reference/common-order-preview/) estimated $715.99 with zero fee. After rechecking preview and cash, one regular-session DAY market buy was [submitted](https://developer.webull.com/apis/docs/reference/common-order-place/). [Order detail](https://developer.webull.com/apis/docs/reference/order-detail/) returned FILLED, BUY, SPY, quantity 1 at $716.02. This was a one-time sandbox action. Do not repeat it for verification. No live order, local ledger entry, credential, account ID or reusable submission script was added.
+
+### Chat risk and portfolio calculations
+
+`python -B -m scripts.check_desk` passed. With controlled replies the aggressive setting bought three shares each of SPY and MSFT at $10 from $1,000, leaving $940. SMA-only bought one each, leaving $980. Invalid commands, missing chart, history isolation, independent settings, conservative entry and insufficient cash checks passed. No live provider performance inference is supported. `python -B -m scripts.check_portfolios` passed, including preservation of a 4% daily gain after selling the last position.
+
+### Browser and build
+
+`npm.cmd --prefix frontend run build` passed with 65 modules. `python -B -m scripts.smoke_test --workstation` passed in disposable Edge with isolated services and SQLite. Checks included the positions panel, a positive percentage, automation status transitions, the live chart off label, order controls, chat, simulated voice and replay fills. Cross-tab propagation was checked at the workspace data level. Initial restricted Git DNS and local process inspection failed. With appropriate access the remote tip was 3d53f7e and the port 8001 process was the expected project backend with zero enabled runs.
+
+## Prompt 51 · December 10, 2026
+
+- `npm.cmd --prefix frontend run build` passed. Vite compiled 65 modules. `git diff --check` passed with line-ending warnings on earlier files.
+- Inspected the open automation page without refreshing or changing any run controls. The history and positions panels aligned at the top with a 20 px gap. The single open position matched the summary at $350.01 with −$0.11 open P&L. The page showed Stopped. Adjusted the label to preserve sentence case after observing automatic capitalization.
+- Narrow screens, multiple holdings and the empty state were not exercised in this check. The full SmokeTest was not repeated.
+
+## Prompt 50 · December 10, 2026
+
+### Controlled application and browser checks
+
+- Repeat the full workstation SmokeTest with `python -B -m scripts.smoke_test --workstation`. Disposable Edge, FastAPI, Vite and SQLite passed. The test exercised six market mini-charts, chart controls, ownership, in-app fill alert, CSV preview, watchlist reload, imported basis, two-symbol Start/Stop, manual limit buy and stop sell cancellation, and filtered-capable portfolio history. The replay fixture ended with three fills, $1,025 cash, zero shares and $25 realized. Provider replies in this path were controlled.
+- The browser exercised Gemini PCM handling with a synthetic track and scripted socket, including restored transcript, track release and denied input. The separate `python -B -m scripts.smoke_test --voice-auto` passed controlled saved-decision chat, WebRTC, disconnect, failed signaling and microphone denial.
+- `python -B -m scripts.check_desk` passed account isolation, optional tags, invalid import rollback, buy/sell limits and stops, gaps, equality, retries, cancellation, invalid triggers, replay SMA buys and sales, duplicate suppression and a two-ticker simulation. SPY and MSFT each filled one share at $10, leaving $980 shared cash. This used a disposable clock and constructed prices.
+- Repeated check_desk with the two private CSV paths as positional arguments. Each independently imported 30 positions, recognized the cash sweep, preserved aggregate reported gain and historical share counts, and created no fictitious orders. No private data files were added to Git or the user's active portfolios.
+- Passed `python -B -m scripts.MODULE` for check_automation, check_portfolios, check_decisions, check_voice, check_chart_agent, check_dashboard, check_replay, check_prompt9, check_backtest, check_indicators, check_webull, check_timeframes, check_minute_candles and check_observation_storage. These include malformed responses, timeout, outage, veto and stopped-run handling. Four Node chart tests passed with `node --test frontend/src/chartData.test.js`.
+
+### Live provider observations
+
+- `python -B -m scripts.check_decisions --live` returned HOLD and an accepting review for constructed data. SQLite readback matched.
+- `python -B -m scripts.smoke_test --workstation --verify-live-chart` passed. The optional paid step sent a constructed browser chart to live OpenAI. The scanner selected the 14:35 UTC SMOKE upward crossover. The chart analyst returned buy, up and sufficient evidence. The reviewer accepted. The saved decision was valid and ineligible for ordinary execution because the evidence was constructed. The controlled replay fills above were separate.
+- `python -B -m scripts.check_gemini_live` used Windows synthesized speech through the running local relay. Actual Gemini returned transcriptions and 309,602 then 248,670 PCM bytes. It correctly identified two SPY shares and $700 remaining in the fictional account across two turns. This did not use physical audio devices.
+
+### Corrections and reproducibility
+
+- The first full CSV inspection exposed shifted columns. Most equity rows omit one field before cost basis. The first strict comparison then rejected differing broker cost and P/L columns. Realigned the known layout and preserved reported dollar gain using value less gain. Both files passed on rerun.
+- Initial Vue build failed on an inline conditional event expression. The corrected production build passed with 65 modules. An early replay assertion expected a sale on tied averages. The corrected fixture waits for the actual downward crossover and subsequent fill.
+- The first browser run failed. Reproduction showed the ownership message obscured the order status selector. Kept ownership announcements separate. The next failure was a synthetic upload containing a literal newline escape. Corrected the fixture and reran successfully. Expanded audio and order checks also passed.
+- A separate temporary source export included current project sources, including unpublished files, and reused installed dependencies. Without the private database or root environment file, `npm.cmd --prefix frontend run build`, check_desk and the final full workstation browser suite passed. This was not a fresh clone or dependency installation. Git whitespace checks passed with line-ending notices.
+- Reloaded FastAPI after checking idle automation. Dashboard proxy health, workspace, automation and watchlist pages returned 200. Profile watchlist and fill routes also returned 200. Outstanding evidence includes physical speech playback, OS notification delivery, extended live multi-symbol operation, a fresh checkout of the eventual submission and recordings.
+
+## Prompt 49 · December 10, 2026
+
+Both frontend builds (`npm.cmd --prefix frontend run build`) passed with 59 modules. Python compiled backend/main.py and backend/paper.py in memory. The whitespace check passed with existing line-ending notices. A read-only SQLite query found zero enabled automation runs before restart. After reloading FastAPI, PRAGMA table_info showed the new fields and all seven existing orders were classified as market orders. The initial proxied health query was delayed. Bounded requests to /api/health on 8001 and 5175 both returned HTTP 200.
+
+No orders submitted or runtime trading tests run. Still to verify with disposable accounts: both directions at equality and across gaps, unmatched receipts, cancellation, retry, restart, competing orders and replay progression. Existing workstation SmokeTest command is `python -m scripts.smoke_test --workstation`.
+
+## Prompt 48 · December 10, 2026
+
+The frontend production build (`npm.cmd --prefix frontend run build`) passed with 58 modules. `git diff --check` passed with line-ending notices. A read-only SQLite query found zero enabled automation runs. Reloaded the identified FastAPI process on 8001. `Invoke-RestMethod http://127.0.0.1:5175/api/benchmarks` returned the expected 30 daily readings for each of six markets. Browser alignment, themes and ownership display across portfolio changes remain visually unchecked. No orders placed.
+
+## Prompt 47 · December 10, 2026
+
+After explicit publication approval, the previous branch push advanced to c49e1d8. Committed the reviewed application as 3d53f7e and pushed with upstream tracking. Git ancestry confirmed main precedes the previous branch. The new commit follows c49e1d8 directly. Git ls-remote confirmed both published tips and main at a036d25 as remote HEAD.
+
+Sandbox listener inspection failed with CIM access denied. Host inspection found neither port listening. Started the README Uvicorn and Vite services on loopback. Invoke-WebRequest returned the expected HTTP 200 for the dashboard, direct and proxied /api/health and /voice-input.js. These availability checks did not exercise providers, audio or execution. Report 3 uses the published application revision and labels earlier controlled evidence.
+
 ## Prompt 46 · December 9, 2026
 
 - Git showed a clean working tree at c49e1d8, one commit ahead of the cached tracking branch. The existing branch push failed DNS resolution. Automatic review rejected the host retry over destination trust and branch scope. No publication confirmed. Local branch creation initially lacked Git metadata access, then succeeded with approval.

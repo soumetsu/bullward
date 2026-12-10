@@ -158,6 +158,7 @@ def main():
     mode.add_argument('--automation', action='store_true', help='Check paper automation with disposable replay and fixed replies.')
     mode.add_argument('--voice', action='store_true', help='Check decision voice using a local WebRTC peer and synthetic audio.')
     mode.add_argument('--voice-auto', action='store_true', help='Automate the controlled chat and WebRTC browser checks.')
+    args.add_argument('--verify-live-chart', action='store_true', help='With --workstation, use paid OpenAI calls on one constructed browser chart.')
     mode.add_argument('--workstation', action='store_true', help='Run the offline indicator, chart and automation browser checks.')
     options = args.parse_args()
     options.voice = options.voice or options.voice_auto
@@ -242,6 +243,9 @@ def main():
                     run_browser(node, frontend_url, Path(temp), log)
                     with urlopen(frontend_url + '/api/workstation-smoke/state', timeout=5) as response:
                         check(database, json.load(response)['calls'])
+                    if options.verify_live_chart:
+                        from scripts.check_desk import live_chart
+                        live_chart(database)
                     return 0
                 browser_url = frontend_url
                 if options.voice:

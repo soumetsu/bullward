@@ -1,4 +1,6 @@
 import asyncio
+import csv
+from .lists import router as lists_router
 from contextlib import asynccontextmanager, closing, suppress
 import sqlite3
 from datetime import UTC, datetime
@@ -30,7 +32,7 @@ from .live_feed import LiveFeed, SYMBOL
 from .market_bars import Session, merge_minutes
 from .overview import coverage, market_session
 from .webull import check_paper
-from .paper import fill_paused_order
+from .paper import cancel_manual, fill_paused_order
 from .observations import DEFAULT_DB_PATH, initialize_database
 from .paper import initialize_paper, watched_symbols, LIVE_BOOK, advance_replay_account, execute_action, paper_state, process_live_account, replay_account_cursor
 from .paper_automation import (
@@ -50,6 +52,8 @@ Symbol = Annotated[str, Query(pattern=r"^[A-Za-z][A-Za-z0-9.\-]{0,15}$")]
 
 
 class PaperOrderRequest(BaseModel):
+    order_type: Literal["market", "limit", "stop"] = "market"
+    trigger_price: str | int | float | None = None
     quote_id: Annotated[int | None, Field(ge=1, le=2**63 - 1)] = None
     request_id: UUID
     action: Literal["buy", "sell", "close", "hold", "wait"]
@@ -132,6 +136,8 @@ async def lifespan(app):
 app = FastAPI(title="Project 4 Invest API", lifespan=lifespan)
 app.state.source_label = os.environ.get("INVEST_SOURCE_LABEL", "Webull")
 
+
+app.include_router(lists_router)
 
 @app.get("/api/health")
 async def health() -> dict[str, str]:
@@ -319,6 +325,8 @@ def edit_profile(profile_id: UUID, settings: ProfileSettings):
 def add_portfolio(profile_id: UUID, settings: PortfolioCreate):
     try:
         return create_portfolio(app.state.feed.db_path, str(profile_id), settings, starting_cash=settings.starting_cash)
+    except (ValueError, csv.Error) as error:
+        raise HTTPException(422, str(error)) from error
     except LookupError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
 
@@ -359,7 +367,20 @@ def submit_paper_order(order: PaperOrderRequest):
         raise HTTPException(status_code=422, detail="Live orders cannot use replay observations.")
     try:
         return execute_action(app.state.feed.db_path, str(order.book), order.symbol.upper(),
-                              order.action, str(order.request_id), order.quantity, order.cursor, order.quote_id)
+                              order.action, str(order.request_id), order.quantity, order.cursor, order.quote_id,
+                              order.order_type, order.trigger_price)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+class CancelOrder(BaseModel):
+    book: UUID | Literal["live"]
+
+
+@app.post("/api/paper/orders/{order_id}/cancel")
+def cancel_paper_order(order_id: int, selection: CancelOrder):
+    try:
+        return cancel_manual(app.state.feed.db_path, str(selection.book), order_id)
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 

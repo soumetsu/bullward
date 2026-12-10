@@ -11,6 +11,12 @@ const props = defineProps({
 })
 const emit = defineEmits(['changed', 'select', 'ordered'])
 const symbols = { '●': 'Circle', '◆': 'Diamond', '★': 'Star', '▲': 'Triangle', '◈': 'Gem', '⚡': 'Bolt', '🌱': 'Seedling' }
+import HoldingsImport from './HoldingsImport.vue'
+const csv = ref(''), blocked = ref(false)
+function imported(data, preview) {
+  csv.value = data
+  startingCash.value = preview ? String(preview.cash) : '1000'
+}
 const editingNew = ref(false)
 const name = ref('')
 const symbol = ref('')
@@ -25,6 +31,8 @@ const locked = computed(() => saving.value)
 const choices = computed(() => symbol.value in symbols || !symbol.value ? symbols : { ...symbols, [symbol.value]: 'Current symbol' })
 
 function resetForm(create = false) {
+  csv.value = ''
+  blocked.value = false
   editingNew.value = create
   name.value = create ? '' : props.portfolio.name
   symbol.value = create ? '●' : props.portfolio.symbol
@@ -36,14 +44,14 @@ function resetForm(create = false) {
 }
 
 async function save() {
-  if (locked.value || !name.value.trim()) return
+  if (locked.value || blocked.value || !name.value.trim()) return
   saving.value = true
   error.value = ''
   const collection = `/api/profiles/${props.profile.id}/portfolios`
   const payload = { name: name.value.trim(), symbol: symbol.value }
   try {
     const portfolio = editingNew.value
-      ? await postJson(collection, { ...payload, starting_cash: startingCash.value })
+      ? await postJson(collection, { ...payload, starting_cash: startingCash.value, holdings_csv:csv.value })
       : await patchJson(`${collection}/${props.portfolio.id}`, payload)
     editingNew.value = false
     emit('changed', portfolio.id)
@@ -112,9 +120,11 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
         <h3 id="portfolio-funding">Funding and performance</h3>
         <dl class="paper-balances">
           <div><dt>Starting funds</dt><dd>{{ money(portfolio.starting_cash) }}</dd></div>
+          <div v-if="Number(portfolio.opening_basis)"><dt>Imported cost</dt><dd>{{ money(portfolio.opening_basis) }}</dd></div>
+          <div v-if="Number(portfolio.opening_basis)"><dt>P&amp;L at import</dt><dd>{{ money(portfolio.opening_gain) }}</dd></div>
           <div><dt>Funds added later</dt><dd>{{ money(portfolio.extra_funds) }}</dd></div>
           <div><dt>Total contributed</dt><dd>{{ money(portfolio.total_contributed) }}</dd></div>
-          <div><dt>Gain or loss since creation</dt><dd>{{ money(portfolio.gain_loss) }}</dd></div>
+          <div><dt>Total gain or loss</dt><dd>{{ money(portfolio.gain_loss) }}</dd></div>
         </dl>
         <form class="tool-form" @submit.prevent="fund">
           <label>Additional funds (USD)
@@ -128,8 +138,8 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
         <h3 id="portfolio-positions">Positions</h3>
         <p v-if="!portfolio.positions.length" class="muted">No open positions.</p>
         <table v-else aria-labelledby="portfolio-positions" aria-label="Positions">
-          <thead><tr><th scope="col">Symbol</th><th scope="col">Shares</th></tr></thead>
-          <tbody><tr v-for="item in portfolio.positions" :key="item.symbol"><th scope="row">{{ item.symbol }}</th><td>{{ item.shares }}</td></tr></tbody>
+          <thead><tr><th scope="col">Symbol</th><th scope="col">Shares</th><th>Cost</th><th>Open P&amp;L</th></tr></thead>
+          <tbody><tr v-for="item in portfolio.position_details" :key="item.symbol"><th scope="row">{{ item.symbol }}</th><td>{{ item.shares }}</td><td>{{ money(item.basis) }}</td><td>{{ item.gain == null ? "—" : money(item.gain) }}</td></tr></tbody>
         </table>
       </section>
       <form class="account-form" @submit.prevent="save">
@@ -139,17 +149,18 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
             <option v-for="(label, glyph) in choices" :key="glyph" :value="glyph">{{ glyph }} {{ label }}</option>
           </select>
         </label>
-        <label v-if="editingNew" class="wide-field">Starting funds (USD)
+        <HoldingsImport v-if="editingNew" portfolio @change="imported" @blocked="blocked=$event"/>
+        <label v-if="editingNew" class="wide-field">{{ csv ? 'Available cash (USD)' : 'Starting funds (USD)' }}
           <input v-model="startingCash" type="number" min="0" max="1000000000" step="0.01" required :disabled="locked">
         </label>
         <div class="account-tools">
-          <button class="primary-action" :disabled="locked || !name.trim()">{{ editingNew ? 'Create paper portfolio' : 'Save portfolio' }}</button>
+          <button class="primary-action" :disabled="locked || blocked || !name.trim()">{{ editingNew ? 'Create paper portfolio' : 'Save portfolio' }}</button>
           <button v-if="editingNew" type="button" :disabled="locked" @click="resetForm()">Cancel</button>
         </div>
       </form>
       <p v-if="error" role="alert">{{ error }}</p>
     </section>
     <PaperAccount v-if="!editingNew" :key="portfolio.id" :book="portfolio.id" :symbol="portfolio.ticker" :live="true"
-                  :show-replay-history="portfolio.id === 'live'" history-only />
+                  :portfolio-name="portfolio.name" :show-replay-history="portfolio.id === 'live'" history-only />
   </div>
 </template>

@@ -36,7 +36,8 @@ def daily_price(series):
         raise ValueError("Missing daily price")
     day, price = observations[-1]
     return dict(price=price, previous=observations[-2][1] if len(observations) > 1 else None,
-                observed_at=day.isoformat())
+                observed_at=day.isoformat(),
+                history=[dict(day=d.isoformat(), price=p) for d, p in observations[-30:]])
 
 
 def crypto_prices():
@@ -77,8 +78,10 @@ def benchmarks():
         items = [daily(*entry) for entry in DAILY]
         crypto = cached("crypto", 30, crypto_prices) or {}
         for symbol, name, fallback in CRYPTO:
+            history_quote = daily(fallback, name, "USD")
             if symbol in crypto:
-                items.append(dict(name=name, unit="USD", source="Webull", **crypto[symbol]))
+                items.append(dict(name=name, unit="USD", source="Webull", **crypto[symbol],
+                                  history=history_quote.get("history", [])))
             else:
-                items.append(daily(fallback, name, "USD"))
+                items.append(history_quote)
         return items

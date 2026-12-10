@@ -4,6 +4,18 @@ Source: the project owner's messages typed directly in this chat. These are stat
 
 ## Product direction
 
+- December 10, 2026. Let chart chat influence simulated AI automation risk through the backend. Leave dedicated risk controls out of the frontend for now. Show auto trading status on the live chart and automation page, plus color-coded daily and overall returns. Test Webull PaperTrade with one simulated SPY share if supported. Publish the reviewed application and report on the existing automation branch.
+
+- December 10, 2026. Show “Value in shares” in the automation portfolio summary and put positions in a separate side panel.
+
+- December 10, 2026. Add Paper Trade automation with SMA or OpenAI, single or multiple tickers, simulated buys and sales, fill alerts and readable portfolio history. Watchlists belong to the user account by default with optional portfolio tags. Support both holdings CSV layouts and preserve existing P/L when importing lists or creating portfolios.
+
+- December 10, 2026. Support simulated manual limit and stop orders for purchases and sales alongside market orders.
+
+- December 10, 2026 browser comments. Keep the header icon alone, show market mini-charts, remove the portfolio explanation and forming-candle notice, align chart controls and show owned shares in the order ticket.
+
+- December 10, 2026 chat decision. Keep the progression from main through the previous feature branch to AI automation, with AI automation serving as the primary working branch.
+
 - December 9, 2026 chat decision. Prioritize the core Activity 5 agent connection to simulated trading and use Gemini for voice in the existing chat with conversation history. The full classroom exercise is outside this request.
 
 - Build an investing and trading application for the owner and other people interested in trading, including people with trading knowledge who want AI assistance.

@@ -19,6 +19,7 @@ const props = defineProps({
 const emit = defineEmits(['active', 'busy', 'account-ready'])
 const state = shallowRef(null)
 const scanner = ref(false)
+const mode = ref('openai')
 defineExpose({ state })
 const exporter = ref(null)
 const busy = ref(false)
@@ -58,7 +59,7 @@ async function start() {
   handled = new Set(completed())
   try {
     viewVersion++
-    state.value = await postJson('/api/paper/automation/start', { ...selection(), scanner: scanner.value })
+    state.value = await postJson('/api/paper/automation/start', { ...selection(), mode:mode.value, scanner: mode.value === "openai" && scanner.value })
     sessionStorage.setItem(key, state.value.run.id)
     if (props.replay) emit('account-ready')
   } catch (cause) {
@@ -162,10 +163,12 @@ onBeforeUnmount(() => {
   <FrozenChartCapture ref="exporter" />
   <section class="panel tool-panel" aria-labelledby="automation-heading">
     <h2 id="automation-heading">Paper automation</h2>
-    <p class="muted">When enabled, each new completed candle can send chart imagery, SMA values and simulated balances to OpenAI for two paid model calls. Only checked decisions can queue simulated orders.</p>
+    <label>Strategy <select v-model="mode" :disabled="active || busy"><option value="sma">SMA only</option><option value="openai">OpenAI + SMA</option></select></label>
+    <p v-if="mode==='openai'" class="muted">Each completed candle can send chart imagery, SMA values and simulated balances to OpenAI for two paid model calls.</p>
+    <p v-else>Buy on upward crossovers and sell held shares on downward crossovers. No API tokens used.</p>
     <p class="muted">{{ symbol }} · {{ interval }} · SMA {{ windows.short }}/{{ windows.long }} · Simulated orders<span v-if="!replay"> · {{ portfolioName }}</span></p>
-    <label><input type="checkbox" v-model="scanner" :disabled="active || busy"> Screen for SMA crossovers first</label>
-    <p class="muted">The scanner checks this symbol with one additional paid OpenAI call per completed candle.
+    <label v-if="mode==='openai'"><input type="checkbox" v-model="scanner" :disabled="active || busy"> Screen for SMA crossovers first</label>
+    <p v-if="mode==='openai'" class="muted">The scanner checks this symbol with one additional paid OpenAI call per completed candle.
       Only confirmed crossovers go to the analyst and reviewer. Stop automation to change modes.</p>
     <div class="automation-controls">
       <button :disabled="active || busy || stopping || (replay && !replayReady)" @click="start"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Start paper automation</button>
@@ -184,7 +187,7 @@ onBeforeUnmount(() => {
           <thead><tr><th>Candle start</th><th>Crossover</th><th>Proposal</th><th>Review</th><th>Outcome</th><th>Decision</th></tr></thead>
           <tbody>
             <tr v-for="job in state.jobs" :key="job.id">
-              <td>{{ utc(job.candle) }}</td><td>{{ job.crossover ?? '—' }}</td><td>{{ job.proposal ?? '—' }}</td>
+              <td>{{ utc(job.candle) }}</td><td>{{ job.crossover ?? '—' }}</td><td>{{ job.proposal ?? job.action ?? '—' }}</td>
               <td>{{ job.verdict ?? '—' }}</td>
               <td><strong>{{ job.status }}</strong><br v-if="job.fill_price || job.reason">
                 {{ job.fill_price ? `${job.quantity} share(s) at ${money(job.fill_price)} · Order #${job.order_id}` : job.reason }}

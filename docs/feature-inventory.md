@@ -1,6 +1,6 @@
 # Bullward feature inventory
 
-December 9 additions pending runtime verification. Chart chat includes Gemini Live speech with transcripts in Recent chats. Paper automation can screen the active symbol with an OpenAI scanner before analyst and reviewer calls. See the README for setup and scope.
+See the verification log for live and controlled evidence. Chart chat includes Gemini Live speech with transcripts in Recent chats. Paper automation can screen the active symbol with an OpenAI scanner before analyst and reviewer calls. See the README for setup and scope.
 
 | Area | Current features |
 | --- | --- |
@@ -13,13 +13,17 @@ December 9 additions pending runtime verification. Chart chat includes Gemini Li
 | Candle inspection | Hover, click or select a timestamp. View open, high, low, close, volume, completion and indicator values. Expand the candle table and SMA crossover history on demand. |
 | Indicators | Short and long SMA with editable windows and crossover arrows. Compact hideable settings and saved named SMA, rolling price range, EMA, MACD, RSI and session VWAP. Separate MACD and RSI panes, overlay visibility controls, independent SMA markers, interval guidance, warm-up counts and partial-session VWAP notices. |
 | Recorded replay | Choose a recording and two inclusive UTC dates. Play by minute, pause or step one receipt. Replay restores its position in this tab. Yahoo archives remain separate. Inspect both source time and receipt time. Change chart intervals at the current observation. Replay accounts are separate from the live paper account. |
-| Manual paper trading | On the production Live chart, press Enter to select a paper order ticker and see its timestamped trade. Show in chart switches the chart. Select a portfolio to buy, sell, close, hold or wait. Choose a recorded trade or the next eligible observation. Paper portfolios shows positions, funding, order and P&L history. Replay has its own controls. |
+| Manual paper trading | Live and Replay support market, limit and stop market buys, sells and full closes. Cancel pending manual orders in the ticket. Market mode also offers hold and wait. Portfolio history shows requested prices, outcomes and P&L. |
 | Paper automation | Opt-in live and replay controls. Confirmed 1-minute SMA crossover strategy, frozen chart evidence, AI analyst and reviewer, backend validation, duplicate suppression, simulated order and fill tracking, and decision history with call times and saved captures. |
 | Manual AI chart analysis | Select a completed candle from live or recorded data. Ask about chart freezes the chart and shows analyst and reviewer answers, the independent crossover check and UTC call times. This action creates a saved analysis without placing an order. |
 | Backtest | Run historical SMA crossovers on a single recording, inspect orders, fills, skips and performance. See [execution rules and evidence](backtesting.md). |
 | Decision chat | Discuss a saved decision and linked simulated outcome with bounded follow-up history. No order tools. |
 | Chart chat | Ask about rules, assess the current chart, or compare with the preceding eligible assessment of the same ticker, mode, and market source in this chat. Expand tool results and inspect the current assessment in Chart analysis. The circular launcher opens a drawer with editable suggestions and a left history list stored in this browser by profile. New chat starts a separate conversation. |
 | Decision voice | Open a saved decision by ID or its voice link. Review the summary, start or end a microphone session, and discuss the decision with OpenAI over WebRTC. |
+
+## Watchlists and imports
+
+Profile watchlists accept typed symbols and CSV snapshots, with an optional portfolio tag. New portfolios can import opening positions, basis and cash. Portfolio history shows manual, SMA and OpenAI orders, prices and status. The Paper Trade automation page supports up to 12 tickers with shared simulated cash, in-app fill alerts and optional browser notifications.
 
 ## Removed from the running app
 
@@ -35,7 +39,7 @@ The dashboard reads Webull stock marks from the workstation and requests Bitcoin
 
 ## Chart ticker selection
 
-On **Live chart**, type a ticker and press Enter. For company searches, click a suggestion or select one with the arrow keys and Enter. Choose a session beside the search field. The arrow beside the inspector symbol opens a separate window. Direct ticker entry also works when search is unavailable. The URL retains the ticker on reload and in chart pop-outs. Production and PaperTrade use separate Webull prices. Live automation and AI assessments remain scoped to AAPL. Choose light or dark mode in the header. Active streaming adds a warm tint. The inspector shows range statistics above collapsible candle details. Hide or show the inspector from the chart toolbar. Ask about chart opens analysis at the side. Chart chat resumes the conversation and New chat opens a fresh one.
+On **Live chart**, type a ticker and press Enter. For company searches, click a suggestion or select one with the arrow keys and Enter. Choose a session beside the search field. The arrow beside the inspector symbol opens a separate window. Direct ticker entry also works when search is unavailable. The URL retains the ticker on reload and in chart pop-outs. Production and PaperTrade use separate Webull prices. The selected ticker supports assessment and regular-session automation. The automation page accepts multiple tickers. Choose light or dark mode in the header. Active streaming adds a warm tint. The inspector shows range statistics above collapsible candle details. Hide or show the inspector from the chart toolbar. Ask about chart opens analysis at the side. Chart chat resumes the conversation and New chat opens a fresh one.
 
 Names come from the Nasdaq Trader US listing directory, with Google and Facebook aliases. Financial Modeling Prep supplies logos. Missing logos fall back to ticker initials. The live inspector compares the latest Webull trade with the previous close, independent of the selected historical candle. Replay retains its candle table and paging controls.
 
