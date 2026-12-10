@@ -206,7 +206,7 @@ def _read_evidence(db_path, request, cutoff, symbol):
     return minutes, account, test_data is not None, provider
 
 
-def create_snapshot(db_path, request, source, *, risk=None):
+def create_snapshot(db_path, request, source, *, risk=None, strategy="sma"):
     start = request.timestamp.astimezone(UTC)
     if request.chart_session:
         if request.replay:
@@ -247,7 +247,7 @@ def create_snapshot(db_path, request, source, *, risk=None):
     missing = []
     if selected is None or selected["close"] <= 0:
         missing.append("completed candle closing price")
-    if None in indicator_values:
+    if strategy == "sma" and None in indicator_values:
         missing.append("both completed-candle SMAs")
     if account is None:
         missing.append("paper account at candle close")
@@ -261,6 +261,12 @@ def create_snapshot(db_path, request, source, *, risk=None):
         "sell_size": _order_size("INVEST_PAPER_SELL_SIZE", order_size),
         "market_source": source, "market_data": "constructed" if test_data else "recorded",
     }
+    if strategy != "sma":
+        from .indicators import trading_signal
+        closes = [float(c["close"]) for c in candles if c["timestamp"] <= timestamp]
+        facts["signal"] = trading_signal(strategy, closes, request.short, request.long)
+        if not facts["signal"]["ready"]:
+            missing.append(facts["signal"]["explanation"])
     if risk is not None:
         from .risk import apply_policy
         apply_policy(facts, risk)

@@ -160,6 +160,38 @@ def replay(db):
     print("PASS SMA crossover buy and sell, duplicate suppression, no provider calls")
 
 
+def indicator_run(db, mode):
+    from backend.indicators import trading_signal
+    assert not trading_signal(mode,[100],2,3)["ready"]
+    class Clock(datetime):
+        current = fixture.at("14:30:00")
+        @classmethod
+        def now(cls,tz=None):
+            return cls.current
+    w.initialize_workspace(db)
+    with patch.object(bot,"datetime",Clock), patch.object(paper,"datetime",Clock):
+        run = bot.start_automation(db,bot.AutomationStart(mode=mode))["run"]["id"]
+        start = Clock.current
+        for i,price in enumerate([100]*35+[99,120,50,50,50]):
+            candle = start + timedelta(minutes=i)
+            Clock.current = candle + timedelta(seconds=5)
+            record_observation(db,dict(id="AAPL",time=int(Clock.current.timestamp()*1000),price=price),Clock.current)
+            paper.process_live_account(db)
+            if i < 35:
+                continue
+            Clock.current = candle + timedelta(minutes=1,seconds=1)
+            req = SnapshotRequest(symbol="AAPL",timestamp=candle)
+            bot.claim_candle(db,run,req,"Fixture")
+            assert bot.claim_candle(db,run,req,"Fixture")["status"] == "already_handled"
+        orders = paper.paper_state(db,"live","AAPL")["orders"]
+        assert len(orders)==2 and all(o["origin"]==mode.upper() and o["status"]=="filled" for o in orders), orders
+        state = bot.automation_state(db,run)
+        assert state["account"]["shares"]==0
+        assert {j["crossover"] for j in state["jobs"] if j["status"]=="filled"}=={"up","down"}
+        assert all(j["explanation"] for j in state["jobs"])
+        print("PASS",mode,"warm-up, buy, sell, duplicate suppression, evidence and order source")
+
+
 def multi(db, ai=False):
     # Simulate the live clock and market only in this disposable database.
     class Clock(datetime):
@@ -242,6 +274,8 @@ if __name__ == "__main__":
     with TemporaryDirectory() as folder, patch.dict(os.environ,INVEST_PAPER_TEST_MODE="1"):
         root=Path(folder)
         deletion(root/"delete.sqlite")
+        for mode in ("ema","rsi","macd"):
+            indicator_run(root/(mode+".sqlite"),mode)
         db=root/"imports.sqlite"
         w.initialize_workspace(db)
         imports(db,"Symbol,Quantity,Price,Value $,Gain/Loss $\nSPY,2,50,100,10")

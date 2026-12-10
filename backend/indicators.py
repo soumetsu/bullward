@@ -211,6 +211,32 @@ def session_vwap(candles, interval):
         yield point
 
 
+def macd_values(closes):
+    line = [a - b if b is not None else None for a, b in zip(ema(closes, 12), ema(closes, 26))]
+    signal = list(ema(line, 9))
+    return line, signal, [a - b if b is not None else None for a, b in zip(line, signal)]
+
+
+def trading_signal(mode, closes, short, long):
+    if mode == "rsi":
+        values = list(rsi(closes, 14))
+        label, lower, upper = "RSI (14)", 30, 70
+    elif mode == "ema":
+        values = [a-b if b is not None else None for a,b in zip(ema(closes,short),ema(closes,long))]
+        label, lower, upper = f"EMA ({short}) minus EMA ({long})", 0, 0
+    elif mode == "macd":
+        values = macd_values(closes)[2]
+        label, lower, upper = "MACD histogram (12, 26, 9)", 0, 0
+    else:
+        raise ValueError("Unknown indicator strategy.")
+    if len(values) < 2 or None in values[-2:]:
+        return {"crossover": None, "ready": False, "explanation": f"Waiting for two completed {label} readings."}
+    before, now = values[-2:]
+    direction = "up" if before <= lower < now else "down" if before >= upper > now else None
+    return {"crossover": direction, "ready": True, "previous": before, "current": now,
+            "explanation": f"{label} moved from {before:.6g} to {now:.6g}. Buy above {lower} or sell below {upper} on a crossing."}
+
+
 def configured_series(item, candles, closes, interval):
     kind, name, key = item["type"], item["name"], item["id"]
     length = item["settings"].get("window")
@@ -218,9 +244,7 @@ def configured_series(item, candles, closes, interval):
     if kind == "vwap":
         return [{**base, "points": list(session_vwap(candles, interval))}]
     if kind == "macd":
-        line = [a - b if b is not None else None for a, b in zip(ema(closes, 12), ema(closes, 26))]
-        signal = list(ema(line, 9))
-        histogram = [a - b if b is not None else None for a, b in zip(line, signal)]
+        line, signal, histogram = macd_values(closes)
         return [
             {**base, "id": f"{key}-{part}", "name": f"{name} · {part}", "component": part, "values": data}
             for part, data in (("MACD", line), ("Signal", signal), ("Histogram", histogram))

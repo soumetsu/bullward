@@ -2,6 +2,14 @@
 
 Updated: 2026-12-10
 
+## Prompt 57 · Global chat
+
+The simulated workstation remains on codex/ai-automation. Prompts 56 and 57 are local pending review. App.vue now hosts one bottom-right launcher outside the page branches. ChartAgentChat uses workspace context on pages without a supported chart. FillAlerts leaves clearance above the launcher. Updated README, preferences, the browser check and prompt archive. See docs/verification.md for results. Next review the local changes before publication.
+
+## Prompt 56 · Indicator strategies
+
+Bullward remains a simulated workstation on codex/ai-automation. Local changes after e83dfaa await review. AutomationDesk offers SMA, EMA, RSI, MACD and OpenAI + SMA. Backend indicators, snapshots, automation and paper history share the selected rule and record evidence. The separate chart and replay controls retain their earlier choices. The backend on 8001 was reloaded while idle. See docs/verification.md for checks. Next review the local changes before publication.
+
 ## Prompt 55 · Publication
 
 The student reviewed and approved both commits. The local and remote codex/ai-automation application revision advanced from e7df6e3 to 64ac59d, including prompts 53–55. The following documentation commit shortens Report 3 and links to that published application hash. Earlier pending notes below are historical.

@@ -182,7 +182,7 @@ async function send(text = question.value) {
     <div class="conversation">
     <div class="chart-chat-heading">
       <button class="mobile-history" :aria-expanded="historyOpen" @click="historyOpen = !historyOpen">Chats</button>
-      <h2 id="chart-agent-title">Chart chat <small>{{ ticker }}</small></h2>
+      <h2 id="chart-agent-title">{{ mode === 'Workspace' ? 'Chat' : 'Chart chat' }} <small>{{ ticker }}</small></h2>
       <button aria-label="Close chat" title="Close chat" @click="emit('close')">&#215;</button>
     </div>
     <p v-if="warning" role="alert">{{ warning }}</p>
@@ -217,11 +217,12 @@ async function send(text = question.value) {
     <div class="voice-bar">
       <button :disabled="busy" :aria-pressed="speaking" @click="toggleVoice">{{ speaking ? 'End voice' : 'Start Gemini voice' }}</button>
       <small role="status">{{ voiceStatus }}</small>
-      <small>Gemini receives audio plus chart data, recent chat and paper activity from session start. Transcripts stay in chat history. Voice cannot place orders.</small>
+      <small v-if="mode==='Workspace'">Gemini receives audio and recent messages. Open Live chart or Replay for chart context.</small>
+      <small v-else>Gemini receives audio plus chart data, recent chat and paper activity from session start. Transcripts stay in chat history. Voice cannot place orders.</small>
     </div>
     <form class="composer" @submit.prevent="send()">
 
-      <input ref="composer" aria-label="Message chart assistant" id="chart-agent-question" v-model="question" maxlength="1200" placeholder="Ask about the chart or strategy…" required>
+      <input ref="composer" aria-label="Message chart assistant" id="chart-agent-question" v-model="question" maxlength="1200" :placeholder="mode==='Workspace' ? 'Ask about the workstation or strategy…' : 'Ask about the chart or strategy…'" required>
       <button class="primary" :disabled="busy || speaking || !question.trim()">Send</button>
     </form>
     </div>

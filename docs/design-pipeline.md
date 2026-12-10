@@ -1,5 +1,11 @@
 # Design pipeline and data flow
 
+## Automation strategy selection (Prompt 56)
+
+The automation desk recommends SMA as an easy rule to inspect. The star makes no performance claim. EMA uses adjustable fast and slow windows, initially 9 and 21. RSI uses Wilder's 14-period calculation and signals on reentry above 30 or below 70. MACD compares its 12/26 line to its 9-period signal. The chart and automation share the indicator calculations.
+
+Each new rule compares consecutive completed readings, waits for warm-up and acts only on a crossing. The frozen snapshot records the readings and explanation. Each rule has a distinct duplicate-check key. OpenAI remains paired with SMA and shares its duplicate protection. Only OpenAI uses the reviewer and chat risk settings. All strategies use simulated execution.
+
 ## Import returns and portfolio deletion (Prompt 53)
 
 On the import trading date the comparison starts at CSV market value plus starting cash. Later deposits are subtracted from the change. This measures movement from the exported prices, which can predate upload. The label reads “Since import.” On later trading dates, the normal calculation uses stored regular-session marks. If a baseline is missing, the dashboard shows labeled overall P&L while the daily percentage stays blank.

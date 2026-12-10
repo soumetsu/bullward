@@ -4,6 +4,8 @@ Source: the project owner's messages typed directly in this chat. These are stat
 
 ## Product direction
 
+- December 10, 2026. Expand automation strategy choices beyond SMA to include RSI, EMA and other indicators. Mark recommendations with a yellow star and distinguish OpenAI strategies with a separate AI symbol.
+
 - December 10, 2026. Show company or fund logos beside automation tickers, round portfolio percentages to two decimal places and keep Report 3 brief.
 
 - December 10, 2026. Make order dates prominent and default order history to Today with an All option. Support bulk automation ticker entry and prominent daily and total percentages.
@@ -36,9 +38,11 @@ Source: the project owner's messages typed directly in this chat. These are stat
 
 ## Interface and information priorities
 
+- December 10, 2026. Keep the floating chat launcher at bottom right on every page. This replaces the December 8 bottom-left placement.
+
 - December 8 chat decision. Enter selects the order ticker, Show in chart displays it, and the ticket needs a quote. Put range statistics above collapsible candle details and volume, defaulting to one day. Offer light and dark modes and a slight tan tint while candles stream.
 
-- December 8 chat decision. Remove the small introductory line, improve the suggested questions, add a circular AI chat launcher at bottom left and show earlier conversations on the left of the window.
+- December 8 chat decision. Remove the small introductory line, improve the suggested questions, add a circular AI chat launcher and show earlier conversations on the left of the window.
 
 - December 8 chat decision. Allow collapsing the candle inspector, choosing the simulated account and stock in Paper order, seeing the Ask about chart result immediately, and opening New chat at the side.
 

@@ -1,5 +1,15 @@
 # Verification log
 
+## Prompt 57 · December 10, 2026
+
+`npm.cmd --prefix frontend run build` passed with 65 modules. `python -B -m scripts.smoke_test --workstation` passed in disposable Edge. It measured the dashboard launcher near the bottom-right corner, opened and closed chat there, and checked chart conversations, history and controlled voice. Placement was not individually measured on every route. Git whitespace checks passed with a line-ending notice.
+
+## Prompt 56 · December 10, 2026
+
+`python -B -m scripts.smoke_test --workstation` passed in disposable Edge. The browser selected all five strategies, checked the explanations and exercised multi-symbol SMA start and stop. Git whitespace checks passed with a line-ending notice.
+
+Passed `python -B -m scripts.check_desk` with isolated clocks and constructed prices. EMA, RSI and MACD each bought and sold, finished flat, suppressed duplicate candles and retained signal evidence and order origin. Warm-up checks passed. `python -B -m scripts.check_indicators` passed six tests and `python -B -m scripts.check_automation` passed controlled replay, rejection and expiry checks. `npm.cmd --prefix frontend run build` built 65 modules. After checking for idle automation, the reloaded API listed all five modes and the dashboard health proxy returned 200. No live strategy performance or paid AI test was attempted.
+
 ## Prompt 55 · December 10, 2026
 
 `python -B -m scripts.smoke_test --workstation` passed in disposable Edge, including the two ticker icons, two-decimal return display, order filters and portfolio deletion. `npm.cmd --prefix frontend run build` and Git whitespace checks passed. Report 3 relative evidence paths resolved. This run used the working checkout.

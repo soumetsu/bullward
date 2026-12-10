@@ -15,6 +15,13 @@ function addList(event) {
   if(list) append(list.rows.map(r=>r.symbol))
   event.target.value=''
 }
+const strategies = [
+  {id:'sma', name:'⭐ SMA crossover', help:'Recommended starting point. Buy when the short average crosses above the long average. Sell on the reverse crossing.'},
+  {id:'ema', name:'EMA crossover', help:'Exponential averages weight recent closes more heavily. Buy when the short EMA crosses above the long EMA. Sell on the reverse crossing.'},
+  {id:'rsi', name:'RSI recovery', help:'Buy when 14-period RSI rises back above 30. Sell when it falls back below 70. Needs 16 completed candles.'},
+  {id:'macd', name:'MACD crossover', help:'Buy when MACD crosses above its signal line. Sell when it crosses below. Uses 12, 26 and 9 periods and needs 35 completed candles.'},
+  {id:'openai', name:'✦ OpenAI + SMA', help:'OpenAI reviews the chart and account against the SMA crossover rules.'},
+]
 const mode=ref('sma'), short=ref(2), long=ref(3), lists=ref([]), state=ref(null)
 const error=ref(''), busy=ref(false), renderer=ref(null), feeds=ref({})
 const active=computed(()=>!!state.value?.run.enabled)
@@ -120,9 +127,9 @@ onBeforeUnmount(()=>{window.removeEventListener('pagehide',leave);leave()})
     <fieldset :disabled="active || busy" class="tool-form">
       <label>Paper portfolio<select :value="portfolio.id" @change="state=null;$emit('select',$event.target.value)">
         <option v-for="p in portfolios" :key="p.id" :value="p.id">{{ p.name }}</option></select></label>
-      <label>Strategy<select v-model="mode"><option value="sma">SMA only</option><option value="openai">OpenAI + SMA</option></select></label>
-      <label>Short SMA<input type="number" min="1" v-model.number="short"></label>
-      <label>Long SMA<input type="number" min="2" v-model.number="long"></label>
+      <label>Strategy<select v-model="mode" @change="short=mode==='ema'?9:2; long=mode==='ema'?21:3"><option v-for="s in strategies" :key="s.id" :value="s.id">{{ s.name }}</option></select></label>
+      <label v-if="!['rsi','macd'].includes(mode)">Short {{ mode==='ema' ? 'EMA' : 'SMA' }}<input type="number" min="1" v-model.number="short"></label>
+      <label v-if="!['rsi','macd'].includes(mode)">Long {{ mode==='ema' ? 'EMA' : 'SMA' }}<input type="number" min="2" v-model.number="long"></label>
       <div class="ticker-editor">
         <label>Tickers · {{ symbols.length }} / 30
           <textarea v-model="tickers" rows="2" spellcheck="false" placeholder="SPY, AAPL, NVDA" aria-describedby="ticker-help"></textarea>
@@ -144,15 +151,17 @@ onBeforeUnmount(()=>{window.removeEventListener('pagehide',leave);leave()})
         <p v-if="symbols.length>30" role="alert">Remove {{ symbols.length-30 }} to stay within 30 tickers.</p>
       </div>
     </fieldset>
-    <p v-if="mode==='sma'">Buy on an upward crossover and sell on a downward crossover when shares are held. No model calls.</p>
-    <p v-else>OpenAI reviews the chart and account against the crossover rules. Up to two paid model calls per symbol per completed minute use your backend API key. Stop to end new requests.</p>
+    <small>⭐ Recommended for getting started · ✦ Uses OpenAI</small>
+    <p>{{ strategies.find(s=>s.id===mode).help }}</p>
+    <p v-if="mode==='openai'">Up to two paid model calls per symbol per completed minute use your backend API key. Stop to end new requests.</p>
+    <p v-else>No model calls. Sell signals only apply to shares held in this portfolio.</p>
     <p>Default size is one share. Orders wait for a later eligible trade. Starting replaces any active run for this portfolio. Stopping cancels its pending automated orders.</p>
     <button class="primary-action" :disabled="active || busy || !symbols.length || symbols.length>30 || invalid.length || short<1 || long<=short" @click="start">Start automation</button>
     <button :disabled="!active || busy" @click="stop">Stop automation</button>
     <p v-if="error" role="alert">{{ error }}</p>
     <p v-for="s in symbols" :key="s"><a target="_blank" rel="noopener" :href="'/?source=live&session=RTH&symbol='+encodeURIComponent(s)">{{ s }} ↗</a> {{ active ? feeds[s] : '' }}</p>
   </section>
-  <section v-if="state" class="panel tool-panel"><h2>Latest decisions</h2>
+  <section v-if="state" class="panel tool-panel"><h2>Latest decisions · {{ state.run.strategy.split('-')[0].toUpperCase() }}</h2>
     <p>{{ portfolio.name }} · Available cash {{ Number(state.account.cash).toLocaleString('en-US',{style:'currency',currency:'USD'}) }}</p>
     <p v-if="!state.jobs.length">Waiting for a newly completed candle.</p>
     <div class="table-scroll"><table><thead><tr><th>Candle UTC</th><th>Stock</th><th>Signal</th><th>Decision</th><th>Outcome</th></tr></thead>

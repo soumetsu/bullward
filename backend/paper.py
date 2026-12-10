@@ -577,7 +577,8 @@ def paper_state(db_path, book, symbol):
             automated = dict(connection.execute(
                 f"SELECT j.order_id,{mode} FROM paper_automation_jobs j {join} WHERE j.book=? AND j.order_id IS NOT NULL", (book,)))
         for order in orders:
-            order["origin"] = ("SMA" if automated.get(order["id"]) == "sma" else "OpenAI") if order["id"] in automated else "Manual"
+            mode = automated.get(order["id"], "manual")
+            order["origin"] = {"manual": "Manual", "openai": "OpenAI", None: "OpenAI"}.get(mode) or mode.upper()
             if order["status"] == "pending":
                 order["manual"] = order["id"] not in automated
     return {"account": account, "orders": orders, "pnl": pnl, "replays": books,

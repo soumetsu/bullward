@@ -37,7 +37,7 @@ onBeforeUnmount(()=>{closed=true;clearTimeout(timer)})
   </div>
 </template>
 <style scoped>
-.alerts { position:fixed; right:18px; bottom:18px; z-index:200; display:grid; gap:6px; max-height:50vh; overflow:auto; max-width:90vw; }
+.alerts { position:fixed; right:18px; bottom:calc(68px + max(22px, env(safe-area-inset-bottom))); z-index:97; display:grid; gap:6px; max-height:50vh; overflow:auto; max-width:90vw; }
 .alerts button { background:#174e3b; color:white; padding:14px; }
 .notify { max-width:1380px; margin:14px auto 0; padding-inline:24px; }
 </style>
