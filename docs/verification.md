@@ -1,5 +1,15 @@
 # Verification log
 
+## Prompt 65 · Git publication review and Orca IDE migration
+
+The student reviewed the snapshot and approved committing all changes and pushing the same revision to `main` and `beta-inclass`. Before committing, `git status -sb` showed the reviewed changes and `git worktree list` showed only the project checkout. The branch comparison remained `0 18` before the new commit.
+
+The staged whitespace check passed. The first commit attempt stopped because Git had no configured author identity. The retry uses the same GitHub noreply identity as the preceding project commits, scoped to that command.
+
+- `git diff HEAD --check` passed with Windows line-ending notices. Reviewed staged and unstaged changes and the two new appearance prompts. `git rev-list --left-right --count main...HEAD` returned `0 18`. `git ls-remote --symref origin HEAD refs/heads/main refs/heads/beta-inclass refs/heads/codex/ai-automation` initially failed to resolve GitHub in the sandbox. The network-enabled retry confirmed `main` at `a036d25`, `codex/ai-automation` at `a09863b`, and no `beta-inclass` branch. `git check-ignore` confirmed the root `.env` and local SQLite database are excluded.
+- `npm.cmd --prefix frontend run build` built 69 modules. `node --test frontend/src/chartData.test.js` passed all four tests. `python -m pip check` reported no broken requirements. Used the existing Python 3.14.8 and Node 24.21.0 with npm 11.19.0.
+- `python -B -m scripts.smoke_test --workstation` reached direct and proxied backend health with HTTP 200. Edge timed out on `Page.navigate` under sandbox restrictions. The first unrestricted retry hit a permission error reading Edge's `DevToolsActivePort`. The second unrestricted retry passed browser checks for simulated fills, replay, dashboard, portfolio isolation, indicators, chart chat and live chart navigation. It exited 1 at the existing Gemini voice fixture timeout waiting for `Fixture spoken reply`. The runner stopped its services. Live provider access and operation in Orca IDE remain unverified.
+
 ## Local service restart · December 10, 2026
 
 Restarted FastAPI on 8001 and Vite on 5175. Direct backend health, the Vite page, and Vite-proxied backend health each returned HTTP 200. The workstation `POST /api/backtest` for the pinned December 3 AAPL Yahoo archive returned 119 candles, 42 crossovers, 42 orders and fills, $999.8276 ending equity and −$0.1724 P&L. `git diff --check` initially found trailing whitespace in the changed Report 3 text; removed that trailing space, then reran the check successfully (line-ending notices only). Services remain running; paper automation remains stopped.
@@ -991,3 +1001,11 @@ Expected one route per decision and no historical execution. `python -B -m scrip
 ### Workstation
 
 Frontend `npm.cmd run build` and `python -B -m scripts.smoke_test --workstation` passed including the mixed selector. After approved stop and reload, health returned 200 and saved settings returned eight tickers through Vite. The full diff check flagged unrelated trailing whitespace in report3.md, left untouched.
+
+## Prompt 63 · Appearance
+
+The frontend production build passed. The focused workstation browser check on the automation page (check-appearance) passed both theme changes, both SVG icons and the 8px control gap. The full workstation SmokeTest exited unsuccessfully twice. The diagnostic rerun passed theme switching and later timed out waiting for the Gemini voice fixture reply. No voice code was changed.
+
+## Prompt 64 · Live chart background
+
+The frontend build passed with npm.cmd --prefix frontend run build. Git diff check passed with line ending notices. Source inspection confirmed that only replay playback activates the tint. No browser check was performed.

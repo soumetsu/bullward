@@ -245,11 +245,13 @@ onBeforeUnmount(()=>{window.removeEventListener('pagehide',leave);leave()})
     <p v-else>No model calls. Sell signals only apply to shares held in this portfolio.</p>
     <p v-if="!portfolio.webull && !(mode==='openai' && options)">Orders wait for a later eligible trade. Starting replaces any active run for this portfolio. Stopping cancels its pending automated orders.</p>
     <p v-if="mode==='openai'">On restart, the AI reviews the last outcome and available intervening candles for each ticker. Missed signals are never replayed.</p>
+    <div class="automation-actions">
     <button v-if="previous&&!active" :disabled="busy" @click="restore">Restore last settings</button>
     <button class="primary-action" :disabled="active || busy || savingRisk || !symbols.length || symbols.length>30 || invalid.length || short<1 || long<=short" @click="start">{{portfolio.webull?'Start Webull paper automation':'Start automation'}}</button>
     <button :disabled="!active || busy" @click="stop">Stop automation</button>
     <button v-if="!portfolio.webull" :disabled="busy" @click="liquidate">Liquidate AI positions…</button>
     <small v-else>Close Webull positions individually. Broker history may omit manual trades.</small>
+    </div>
     <p role="status" v-if="result">{{result}}</p>
     <p v-if="error" role="alert">{{ error }}</p>
     <p v-for="s in symbols" :key="s"><a target="_blank" rel="noopener" :href="'/?source=live&session=RTH&symbol='+encodeURIComponent(s)">{{ s }} ↗</a> {{ active ? feeds[s] : '' }}</p>

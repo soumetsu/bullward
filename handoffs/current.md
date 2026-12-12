@@ -1,6 +1,20 @@
 # Current project state
 
-Updated: 2026-12-10
+Updated: 2026-12-11
+
+## Prompt 65 · Git publication and Orca IDE migration
+
+Bullward is a simulated trading workstation in `C:\Users\henry\Desktop\IST 402\Project 4 Invest`. Local and remote `codex/ai-automation` were at `a09863b`, 18 commits ahead of local and remote `main` at `a036d25`. GitHub reports `main` as the default branch and has no `beta-inclass` ref. Report 3 still links to published baseline `2d343b6` and includes staged updates about options and the recording. Working changes include Prompts 63–64 and their browser checks, plus Prompt 65, preferences, verification and this handoff.
+
+The student reviewed and approved committing all changes and publishing this snapshot to `main` for development in Orca IDE and `beta-inclass` for archiving. This handoff is part of the publication commit. Verify both tips with `git ls-remote origin refs/heads/main refs/heads/beta-inclass`. See `docs/verification.md` for checks. The next step in Orca is to open a checkout of `main` and restore the local dependencies and service configuration. Preserve the ignored SQLite files and browser profile separately if continuing with existing data or saved chats.
+
+## Prompt 64 · Live chart background
+
+Live chart uses the standard light or dark background during streaming. The existing tint still follows replay playback. The change is local on codex/ai-automation. See docs/verification.md for checks.
+
+## Prompt 63 · Appearance
+
+Local edits on codex/ai-automation at a09863b. App.vue uses accessible moon and sun icons. AutomationDesk.vue and style.css space and wrap the action buttons. The browser driver includes focused checks. Build and focused browser verification passed. The full suite timed out in the unrelated voice fixture. See docs/verification.md. No commit requested. Existing staged Report 3 edits were preserved.
 
 ## Local service restart · December 10, 2026
 

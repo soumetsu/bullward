@@ -186,3 +186,6 @@ tr.selected { background: #edf6f0; }
 [data-theme=dark] #app :is(a,.gain,.up,.positive) { color: #87ddba; }
 [data-theme=dark] #app :is(.loss,.down,.negative,[role=alert]) { color: #ff968e; }
 [data-theme=dark] #app :is(button:hover:enabled,button[aria-pressed=true],button[aria-current=true],.primary,.primary-action,.chat-launch,.selected td,.selected th) { background: #215c50; color: white; }
+
+.theme-toggle { display: inline-grid; place-items: center; min-width: 38px; min-height: 38px; }
+.automation-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }

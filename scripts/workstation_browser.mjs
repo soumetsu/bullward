@@ -648,7 +648,18 @@ try {
   const attached = await send('Target.attachToTarget', { targetId, flatten: true }, false)
   sessionId = attached.sessionId
   await send('Page.enable')
-  if (new URL(base).searchParams.has('vetoed')) await checkDiscussion()
+  if (new URL(base).searchParams.has('check-appearance')) {
+    await send('Page.navigate',{url:base})
+    await wait('automation controls with gaps',()=>{
+      const row=document.querySelector('.automation-actions')
+      return row && row.querySelectorAll('button').length>=2 && getComputedStyle(row).gap==='8px'
+    })
+    await button('Dark mode')
+    await wait('dark theme and sun',()=>document.documentElement.dataset.theme==='dark' && !!document.querySelector('.theme-toggle circle'))
+    await button('Light mode')
+    await wait('light theme and moon',()=>document.documentElement.dataset.theme==='light' && !!document.querySelector('.theme-toggle svg > path'))
+    console.log('Browser PASS: theme controls and automation gaps.')
+  } else if (new URL(base).searchParams.has('vetoed')) await checkDiscussion()
   else if (new URL(base).searchParams.has('check-bars')) await checkWebullChart()
   else await checkWorkstation()
 } catch (error) {
@@ -813,6 +824,10 @@ async function checkListsAndDesk() {
   await text('main','paid model calls')
   await labeledField('Trade instrument','true')
   await text('main','Long options only')
+  await wait('automation action spacing', () => {
+    const style=getComputedStyle(document.querySelector('.automation-actions'))
+    return parseFloat(style.columnGap)>0 && style.flexWrap==='wrap'
+  })
   await labeledField('Trade instrument','both')
   await text('main','The AI compares shares and long options')
   await labeledField('Trade instrument','false')
@@ -1090,9 +1105,12 @@ async function checkTickerSelection() {
   await evaluate(() => document.querySelector('.candle-details summary').click())
   await wait('collapsed candle details', () => !document.querySelector('.candle-details').open)
   await evaluate(() => document.querySelector('.candle-details summary').click())
+  await wait('moon icon', () => !!document.querySelector('.theme-toggle svg > path'))
   await button('Dark mode')
   await wait('dark theme', () => document.documentElement.dataset.theme === 'dark')
+  await wait('sun icon', () => !!document.querySelector('.theme-toggle svg circle'))
   await button('Light mode')
+  await wait('light theme', () => document.documentElement.dataset.theme === 'light')
   await button('Show in chart')
   await text('.market-session', 'AAPL')
   await field('#manual-order input[maxlength="16"]', 'MSFT')

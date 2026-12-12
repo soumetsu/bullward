@@ -192,7 +192,7 @@ const chartStatus = computed(() => {
   if (!polling || !(age >= 0 && age <= 180000)) return { state: 'delayed', text: label + ' · Delayed or stopped' }
   return { state: 'live', text: label + ' · Live' }
 })
-watch(() => replay ? playing.value : chartStatus.value.state === 'live',
+watch(() => replay && playing.value,
   active => document.documentElement.classList.toggle('streaming', active), { immediate: true })
 const indicators = ref({ series: [], crossovers: [] })
 const availableIndicators = computed(() => new Set(indicators.value.series.map(item => item.type)))
@@ -545,7 +545,12 @@ onBeforeUnmount(() => {
       <a href="/?source=technical" :aria-current="technical ? 'page' : undefined">Technical</a>
       <div class="header-actions">
         <a class="paper-nav" href="/?source=paper" :aria-current="paper ? 'page' : undefined">Paper portfolios</a>
-        <button class="theme-toggle" @click="dark = !dark">{{ dark ? 'Light mode' : 'Dark mode' }}</button>
+        <button class="theme-toggle" :aria-label="dark ? 'Light mode' : 'Dark mode'" :title="dark ? 'Switch to light mode' : 'Switch to dark mode'" @click="dark = !dark">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <g v-if="dark"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M19 5l-1.5 1.5m-11 11L5 19"/></g>
+            <path v-else d="M20.5 14.1A8.8 8.8 0 0 1 9.9 3.5a8.8 8.8 0 1 0 10.6 10.6Z"/>
+          </svg>
+        </button>
         <a class="profile-button" href="/?source=profile" aria-label="User accounts"
            :title="profile?.name || 'User accounts'" :aria-current="profilePage ? 'page' : undefined">
           <span class="profile-avatar" aria-hidden="true">{{ profile?.avatar || '👤' }}</span>

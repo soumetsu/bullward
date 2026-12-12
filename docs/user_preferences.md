@@ -4,6 +4,8 @@ Source: the project owner's messages typed directly in this chat. These are stat
 
 ## Product direction
 
+- December 11, 2026. Use `main` for ongoing development, replacing `codex/ai-automation` as the primary working branch. Archive the same current snapshot on `beta-inclass` and leave that branch unused. Plan to move from Codex Desktop to Orca IDE using the GitHub repository.
+
 - December 10, 2026. Remove the inspector toggle, show data age and put a refresh selector beside candle interval. Continue into later option expirations when scrolling.
 
 - December 10, 2026. Link the existing Webull paper portfolio, identify it by logo and let AI automation use its size and submit sandbox orders. Add an options choice beside risk for both portfolio types. Use Webull for the manual chain, with calls left, puts right, IV lines, volume and open interest bars, strategies and adjustable strike counts. Discuss other providers only in chat.
@@ -168,3 +170,6 @@ The owner has not yet specified the final AI provider mix, alert thresholds or c
 - 2026-12-10. Show compact option names and days remaining, flag automatic orders, allow collapsing and expanding decisions, and confirm before liquidating AI positions.
 
 - 2026-12-10. Include shares and option holdings when adding portfolio tickers. Offer both instruments together. Give restarted AI automation the prior context and an analysis of the time away. Explain observed failures in chat.
+
+- December 10, 2026. Use moon and sun icons for theme switching and slight gaps between Restore last settings, Start, Stop and Liquidate AI positions.
+ - December 10, 2026. Remove the beige paper trading background from Live chart.
