@@ -51,6 +51,9 @@
 - **One Writer Per Worktree:** Never let two edit-capable agents modify the same working tree simultaneously. Use Orca child worktrees (`--worktree new-child`) for parallel writes and shard by clean module boundaries (`backend/` vs `frontend/`).
 - **Cross-Model Review:** Use Antigravity (Gemini) and OpenAI (Codex) together—e.g., one implements while the other performs a read-only adversarial review before merging to `main` (see `training/MULTI_MODEL_WORKFLOW.md`).
 
-## Handoffs
+## Handoffs and Context Limits
 
-Before ending a setup or implementation session, follow `handoffs/create-handoff.md` and update `handoffs/current.md`. On resume, verify recorded state against files and `git status` before relying on it.
+- Update `handoffs/current.md` (overwriting in place, keeping it under ~80 lines) at **each completed milestone** during long tasks—not only at session end—so progress survives sudden usage/quota limits or restarts.
+- Before ending a session, follow `handoffs/create-handoff.md` to record active branch/worktree, changed files, checks run, open blockers, and the next concrete step.
+- If a session grows long or hits repeated errors/rate limits, pause at a clean, verified stopping point, update `handoffs/current.md`, and recommend `/compact`, a fresh chat, or handing off to another agent (asking before spawning a new agent/worktree).
+- On resume, verify `handoffs/current.md` against `git status` and recent checks before relying on it.

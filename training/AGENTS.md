@@ -69,3 +69,12 @@ When splitting tasks across models (see [MULTI_MODEL_WORKFLOW.md](./MULTI_MODEL_
 - **Assign Models by Strength:**
   - **Antigravity (Gemini Pro / Flash):** Architecture & system design, multi-file full-stack Vue + FastAPI integration, UI/UX & interactive visuals, Gemini Live voice/multimodal flows, and broad codebase research (`research` subagent / `run_workflow` parallel fan-outs).
   - **OpenAI (Codex worker via Orca):** Surgical backend Python refactoring, SQLite WAL/OMS state-machine hardening, quantitative math/backtest verification, and adversarial code review ("second-opinion reviewer") before merging to `main`.
+
+---
+
+## 6. Handoffs and Context Limits
+
+- Update `handoffs/current.md` (overwriting in place, keeping it under ~80 lines) at **each completed milestone** during long tasks—not only at session end—so progress survives sudden usage/quota limits or restarts.
+- Before ending a session, follow `handoffs/create-handoff.md` to record active branch/worktree, changed files, checks run, open blockers, and the next concrete step.
+- If a session grows long or hits repeated errors/rate limits, pause at a clean, verified stopping point, update `handoffs/current.md`, and recommend `/compact`, a fresh chat, or handing off to another agent (asking before spawning a new agent/worktree).
+- On resume, verify `handoffs/current.md` against `git status` and recent checks before relying on it.

@@ -5,6 +5,7 @@
 - Fast-forwarded `soumetsu/Reflection` cleanly from `7039166` to `origin/main` (`28b72fe`) via `git merge --ff-only origin/main`.
 - Updated root `AGENTS.md`, created `docs/schwab.md`, updated `.gitignore` for `backend/data/schwab-token.json*`, updated `docs/design-pipeline.md`, `handoffs/current.md`, and added `training/` (`AGENTS.md`, `ISSUES_AND_SOLUTIONS.md`, `MULTI_MODEL_WORKFLOW.md`, and 4 standalone interactive HTML files in `training/visuals/`).
 - Verified `git diff --check` passes with zero whitespace errors, confirmed `AGENTS.md` size (`6,727` bytes, well under the `24,000`-byte rule cap), and confirmed no secrets or `.env` files are tracked (`git status -sb`).
+- Added milestone handoff and context-limit rules to `AGENTS.md` and `training/AGENTS.md`, re-verified `git diff --check`, and pushed to `origin/main`.
 
 ## Prompt 72 · Merge improved backend into main
 
