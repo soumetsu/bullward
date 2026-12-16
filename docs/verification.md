@@ -1174,3 +1174,9 @@ The frontend build passed with npm.cmd --prefix frontend run build. Git diff che
 - `node --test --test-isolation=none frontend/src/*.test.js`: 37 pass, 0 fail. `vite build`: succeeded.
 - SmokeTest `python -B -m scripts.smoke_test --workstation`: first run FAILED (strategy help text for `ema` was replaced by the backend description). Fixed by preferring built-in help in `AutomationDesk.vue`. Second run FAILED (`delete_portfolio` hit a FOREIGN KEY error on the new `automation_*` tables). Fixed in `backend/workspace.py`. Third run PASSED (3 fills, $1,025 cash, $25 realized, 7 automation captures).
 - Not verified: real Massive news in the UI, live Webull quote fields, 0DTE flatten against a real clock. Entries still rely on browser-posted candles; only exits run server-side.
+
+## Server-side entry engine (2026-12-16)
+
+- `backend/automation_engine.py` claims completed run candles on the backend (started in the `main.py` lifespan next to `run_exit_engine`); `AutomationDesk.vue` no longer relays candles or captures charts.
+- Re-verified by the coordinator on `main` with the worker's files overlaid: 144 backend unittests OK, 37 frontend node tests pass, `--workstation` SmokeTest exit 0.
+- Not covered: engine claims against a live feed (the SmokeTest does not enable `INVEST_LIVE_FEED`). OpenAI runs send structured facts only (no server-side chart renderer), and `_apply_saved` now accepts decisions without a capture.

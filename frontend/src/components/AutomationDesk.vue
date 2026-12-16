@@ -3,7 +3,6 @@ import { contractLabel } from '../contractLabel'
 import { dayChange } from '../portfolioFormatting'
 import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { postJson, requestJson, patchJson } from '../api'
-import FrozenChartCapture from './FrozenChartCapture.vue'
 import PaperAccount from './PaperAccount.vue'
 import StockIcon from './StockIcon.vue'
 import AutomationAdvanced from './AutomationAdvanced.vue'
@@ -53,7 +52,7 @@ async function loadEngineOptions(){
     if(combined.value&&!next.combined.some(s=>s.name===combined.value))choice.value='sma'
   } catch(e) { optionsError.value='Engine options unavailable. Combined strategies and advanced thresholds are hidden. '+e.message }
 }
-const error=ref(''), busy=ref(false), renderer=ref(null), feeds=ref({})
+const error=ref(''), busy=ref(false)
 const active=computed(()=>!!state.value?.run.enabled)
 const options=ref(false), previous=ref(null)
 const holdings=computed(()=>{
@@ -104,66 +103,36 @@ async function setRisk(event) {
   } catch(e) { error.value=e.message }
   finally { savingRisk.value=false }
 }
+// The backend entry engine claims and analyzes each completed candle. This page only starts, stops and polls.
 const base='/api/paper/automation/'
-const sockets=new Set()
-let timer, queue=Promise.resolve(), disposed=false
-function current(id) { return !disposed && active.value && state.value.run.id===id }
-function closeFeeds() {
-  clearInterval(timer)
-  for (const socket of sockets) socket.close()
-  sockets.clear()
-}
+let timer, disposed=false
+function current(id) { return !disposed && state.value?.run.id===id }
+function stopPolling() { clearInterval(timer); timer=undefined }
 async function refresh(id) {
   try {
     const next=await requestJson(base+id)
     if (!current(id)) return
+    const wasRunning=active.value
     state.value=next
-    if (!next.run.enabled) closeFeeds()
+    if (!next.run.enabled) { stopPolling(); if(wasRunning) emit('changed') }
   } catch(e) { if(current(id)) error.value=e.message }
 }
-async function process(id,symbol,timestamp) {
-  if(!current(id)) return
+function observe(next) {
+  stopPolling()
+  state.value=next
+  if (next?.run.enabled) {
+    const id=next.run.id
+    timer=setInterval(()=>refresh(id),2500)
+  }
+}
+async function attach(book) {
+  if (state.value && state.value.run.book!==book) { stopPolling(); state.value=null }
   try {
-    const job=await postJson(base+id+'/candles',{symbol,timestamp,interval:'1m',
-      book:state.value.run.book,short:short.value,long:long.value})
-    if(current(id) && job.status==='awaiting_capture') {
-      const payload={}
-      try { payload.image_url=await renderer.value.take(job.snapshot) }
-      catch(e) { payload.capture_error=e.message.slice(0,300) }
-      if(current(id)) await postJson(base+id+'/jobs/'+job.id+'/analyze',payload)
-    }
-    await refresh(id)
-    if(error.value.startsWith(symbol+' · '))error.value=''
-  } catch(e) { if(current(id)) error.value=symbol+' · '+e.message }
+    const running=await requestJson(base+'active/'+encodeURIComponent(book))
+    if (!disposed && book===props.portfolio.id && running && !active.value) observe(running)
+  } catch(e) { if(book===props.portfolio.id) error.value=e.message }
 }
-function connect(id,symbol) {
-  if(!current(id)) return
-  const ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+
-    '/api/candles/live?interval=1m&session=RTH&symbol='+encodeURIComponent(symbol))
-  sockets.add(ws)
-  const queued=new Set()
-  feeds.value[symbol]='Connecting'
-  ws.onmessage=event=>{
-    if(!current(id)) return
-    const data=JSON.parse(event.data)
-    if(data.symbol!==symbol) return
-    feeds.value[symbol]=data.feed_status+' · '+(data.latest_minute || 'Waiting for data')
-    for(const row of data.candles) {
-      const time=row.candle.timestamp
-      if(row.ended && !queued.has(time) && Date.parse(time)+60000>Date.parse(state.value.run.started_at)){
-        queued.add(time)
-        queue=queue.then(()=>process(id,symbol,time))
-      }
-    }
-  }
-  ws.onclose=()=>{
-    sockets.delete(ws)
-    if(current(id)) {
-      feeds.value[symbol]='Disconnected · retrying'
-      setTimeout(()=>connect(id,symbol),3000)
-    }
-  }
-}
+watch(()=>props.portfolio.id,attach,{immediate:true})
 async function start() {
   busy.value=true
   error.value=''
@@ -174,13 +143,9 @@ async function start() {
       {strategy:combined.value||null,ignoreNews:ignoreNews.value,supervisor:supervisor.value,riskOverrides}))
     previous.value={symbols:[...symbols.value],mode:mode.value,short:short.value,long:long.value,options:!!options.value,mixed:options.value==='both',
       strategy:combined.value||null,ignore_news:ignoreNews.value,supervisor:supervisor.value,risk_overrides:{...riskOverrides}}
-    const id=result.run.id
-    if(disposed) return await postJson(base+id+'/stop',{})
-    state.value=result
+    if(disposed) return
+    observe(result)
     emit('changed')
-    feeds.value={}
-    for(const symbol of symbols.value) connect(id,symbol)
-    timer=setInterval(()=>refresh(id),2500)
   } catch(e) { error.value=e.message } finally { busy.value=false }
 }
 const more=ref(false), result=ref('')
@@ -214,7 +179,7 @@ async function liquidate(){
     if(!window.confirm(['Stop automation for '+book.name+' and sell these AI positions?',...lines,
       'Pending automated orders will be cancelled. Stocks wait for the next eligible trade. Options use the available bid. Some sales may fail.'].join('\n')))return
     result.value=(await postJson(url,{confirm:true,orders})).join(' · ')
-    if(active.value){state.value.run.enabled=false;closeFeeds()}
+    if(active.value){state.value.run.enabled=false;stopPolling()}
     emit('changed')
   }catch(e){result.value=e.message}
   finally{busy.value=false}
@@ -222,34 +187,27 @@ async function liquidate(){
 async function stop() {
   busy.value=true
   try {
-    state.value=await postJson(base+state.value.run.id+'/stop',{})
+    observe(await postJson(base+state.value.run.id+'/stop',{}))
     emit('changed')
-    closeFeeds()
   } catch(e) { error.value='Stop unconfirmed. '+e.message } finally { busy.value=false }
 }
-function leave() {
-  disposed=true
-  closeFeeds()
-  if(active.value) fetch(base+state.value.run.id+'/stop',{method:'POST',keepalive:true}).catch(()=>{})
-}
 onMounted(async()=>{
-  window.addEventListener('pagehide',leave)
   loadEngineOptions()
   try { lists.value=await requestJson('/api/profiles/'+props.profile.id+'/watchlists') }
   catch(e) { error.value=e.message }
 })
-onBeforeUnmount(()=>{closedRead?.abort();window.removeEventListener('pagehide',leave);leave()})
+// Leaving the page does not stop a run: the backend keeps trading until Stop.
+onBeforeUnmount(()=>{closedRead?.abort();disposed=true;stopPolling()})
 </script>
 <template>
-  <FrozenChartCapture ref="renderer"/>
   <div class="page-heading"><div><span class="eyebrow">Simulation · Regular session</span><h1>Paper Trade automation</h1>
-    <p>Keep this page open. Each symbol uses completed one-minute candles and the same portfolio cash.</p></div>
+    <p>The backend runs automation on each completed one-minute candle, sharing the portfolio cash. Closing this page does not stop it.</p></div>
     <strong role="status" class="auto-label" :class="{running: active || portfolio.automated_symbols?.length}">
       (AUTO TRADING) · {{ active ? 'Running' : portfolio.automated_symbols?.length ? 'Running in another view' : 'Stopped' }}
     </strong></div>
   <section class="panel tool-panel">
     <fieldset :disabled="active || busy || savingRisk" class="tool-form">
-      <label><span><img v-if="portfolio.webull" class="webull-logo" src="/webull.png" alt="Webull">Paper portfolio</span><select :value="portfolio.id" @change="state=null;$emit('select',$event.target.value)">
+      <label><span><img v-if="portfolio.webull" class="webull-logo" src="/webull.png" alt="Webull">Paper portfolio</span><select :value="portfolio.id" @change="observe(null);$emit('select',$event.target.value)">
         <option v-for="p in portfolios" :key="p.id" :value="p.id">{{ p.name }}</option></select></label>
       <label>Strategy<select v-model="choice" data-testid="automation-strategy">
         <option v-for="s in strategies" :key="s.id" :disabled="portfolio.webull&&s.id!=='openai'" :value="s.id">{{ s.name }}</option>
@@ -320,7 +278,7 @@ onBeforeUnmount(()=>{closedRead?.abort();window.removeEventListener('pagehide',l
     </div>
     <p role="status" v-if="result">{{result}}</p>
     <p v-if="error" role="alert">{{ error }}</p>
-    <p v-for="s in symbols" :key="s"><a target="_blank" rel="noopener" :href="'/?source=live&session=RTH&symbol='+encodeURIComponent(s)">{{ s }} ↗</a> {{ active ? feeds[s] : '' }}</p>
+    <p v-for="s in symbols" :key="s"><a target="_blank" rel="noopener" :href="'/?source=live&session=RTH&symbol='+encodeURIComponent(s)">{{ s }} ↗</a></p>
   </section>
   <section v-if="state" class="panel tool-panel"><details open><summary><strong>Latest decisions · {{ String(state.run.strategy||mode).split('-')[0].toUpperCase() }}</strong></summary>
     <AutomationInsights :state="state" :symbols="state.run.symbols ?? symbols"/>

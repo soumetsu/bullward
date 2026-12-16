@@ -106,12 +106,32 @@ def _stop(connection, run_id, reason):
 
 
 def stop_previous_runs(db_path):
+    """Startup recovery. Replay runs are browser-stepped, so they stop. Live runs resume under the backend entry
+    engine (automation_engine.py); only their interrupted in-flight candles are closed out."""
     with _reader(db_path) as reader:
         if not has_automation(reader):
             return
     with transaction(db_path) as connection:
-        for row in connection.execute("SELECT id FROM paper_automation_runs WHERE enabled = 1").fetchall():
-            _stop(connection, row["id"], "Backend restarted. Start paper automation again to continue.")
+        for row in connection.execute("SELECT id, replay_start FROM paper_automation_runs WHERE enabled = 1").fetchall():
+            if row["replay_start"] is not None:
+                _stop(connection, row["id"], "Backend restarted. Start paper automation again to continue.")
+                continue
+            connection.execute(
+                """UPDATE paper_automation_jobs SET status = 'skipped', reason = ?
+                   WHERE run_id = ? AND status IN ('preparing', 'awaiting_capture', 'analyzing')""",
+                ("Backend restarted while this candle was in progress. The run resumed with the next candle.",
+                 row["id"]),
+            )
+
+
+def active_run(db_path, book):
+    """automation_state of the enabled live run for a portfolio, or None. Lets the page reattach after reload."""
+    with _reader(db_path) as reader:
+        if not has_automation(reader):
+            return None
+        row = reader.execute("SELECT id FROM paper_automation_runs WHERE book = ? AND enabled = 1 "
+                             "AND replay_start IS NULL", (book,)).fetchone()
+    return automation_state(db_path, row["id"]) if row else None
 
 
 def start_automation(db_path, settings):
@@ -347,7 +367,9 @@ def _apply_saved(db_path,run_id,job_id,decision_id):
         if decision["status"] != "valid" or decision["reviewer"]["answers"].get("verdict") != "accept":
             _skip(connection, job_id, decision["explanation"])
             return
-        if not decision["capture"] or decision["visual_comparison"]["status"] != "matches":
+        # A chart image is optional (server-side entries send structured facts only). When one was supplied,
+        # the model's visual reading must still match the Python-calculated crossover.
+        if decision["capture"] and (decision["visual_comparison"] or {}).get("status") != "matches":
             _skip(connection, job_id, "Automation requires matching chart evidence.")
             return
         if facts["market_data"] == "constructed" and not run["test_mode"]:
@@ -404,8 +426,10 @@ def analyze_candle(db_path, run_id, job_id, request, decide):
         job = _job(connection, run_id, job_id)
         if not run["enabled"] or job["status"] != "awaiting_capture":
             return dict(job)
-        if not request.image_url:
-            _skip(connection, job_id, request.capture_error or "The chart PNG was unavailable.")
+        if not request.image_url and request.capture_error:
+            # A browser reported a failed capture (replay page). Without one, the decision uses structured
+            # frozen facts only: the backend entry engine has no chart renderer.
+            _skip(connection, job_id, request.capture_error)
             return dict(_job(connection, run_id, job_id))
         connection.execute("UPDATE paper_automation_jobs SET status = 'analyzing' WHERE id = ?", (job_id,))
         scan = _uses_scanner(connection, run_id)

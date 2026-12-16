@@ -33,8 +33,9 @@ from .webull import check_paper
 from .paper import cancel_manual, closed_positions, fill_paused_order
 from .observations import DEFAULT_DB_PATH
 from .paper import watched_symbols, LIVE_BOOK, advance_replay_account, execute_action, paper_state, process_live_account, replay_account_cursor
+from .automation_engine import EntryEngine, automation_symbols
 from .paper_automation import (
-    AutomationAnalysis, AutomationStart, analyze_candle, automation_state, claim_candle, run_exit_engine,
+    AutomationAnalysis, AutomationStart, active_run, analyze_candle, automation_state, claim_candle, run_exit_engine,
     start_automation, stop_automation, stop_previous_runs, strategy_options,
 )
 from . import news
@@ -65,11 +66,16 @@ class PaperOrderRequest(BaseModel):
 async def poll_order_quotes(application):
     state = application.state
     workers = {}
+    bar_workers = {}
     state.quote_feeds = {}
     try:
         while True:
             wanted = await asyncio.to_thread(watched_symbols, state.feed.db_path)
             wanted.update(symbol for symbol, paper in state.chart_feeds if not paper)
+            # Live automation symbols are fed by the backend itself; no browser chart has to stay open.
+            automated = await asyncio.to_thread(automation_symbols, state.feed.db_path)
+            automated.discard(SYMBOL)
+            wanted.update(automated)
             now = asyncio.get_running_loop().time()
             state.order_views = {key: expiry for key, expiry in state.order_views.items() if expiry > now}
             wanted.update(state.order_views)
@@ -83,11 +89,21 @@ async def poll_order_quotes(application):
                 feed = chart_feed(application, symbol, False)
                 state.quote_feeds[symbol] = feed
                 workers[symbol] = asyncio.create_task(feed.run())
+            # Minute bars for automated symbols, unless an open chart already refreshes them.
+            for symbol in list(bar_workers):
+                if symbol not in automated or bar_workers[symbol].done():
+                    task = bar_workers.pop(symbol)
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            for symbol in automated - bar_workers.keys():
+                viewer = state.chart_feeds.get((symbol, False))
+                if (viewer is None or viewer[1] is None) and symbol in state.quote_feeds:
+                    bar_workers[symbol] = asyncio.create_task(state.quote_feeds[symbol].run_bars())
             await asyncio.sleep(3)
     finally:
-        for task in workers.values():
+        for task in [*workers.values(), *bar_workers.values()]:
             task.cancel()
-        await asyncio.gather(*workers.values(), return_exceptions=True)
+        await asyncio.gather(*workers.values(), *bar_workers.values(), return_exceptions=True)
 
 
 async def watch_paper_account(database):
@@ -123,6 +139,8 @@ async def lifespan(app):
             asyncio.create_task(watch_paper_account(database)),
             # Tier 1 exits (stops, targets, trailing, time cutoffs, 0DTE flatten) run here, not in the browser.
             asyncio.create_task(run_exit_engine(database)),
+            # Tier 1 entries: each completed candle of every enabled live run is claimed here, not in the browser.
+            asyncio.create_task(EntryEngine(database, app.state.source_label).run()),
         ]
     try:
         yield
@@ -477,6 +495,12 @@ def previous_settings(book: str):
     from . import paper_automation, run_handoff
     with paper_automation._reader(app.state.feed.db_path) as reader:
         return run_handoff.settings(reader,book)
+
+
+@app.get("/api/paper/automation/active/{book}")
+def read_active_automation(book: UUID | Literal["live"]):
+    """The enabled live run for a portfolio (or null), so a reloaded page can observe and stop it."""
+    return active_run(app.state.feed.db_path, str(book))
 
 
 @app.get("/api/paper/automation/{run_id}")

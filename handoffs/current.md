@@ -2,6 +2,10 @@
 
 Updated: 2026-12-15
 
+## Server-side entry engine (uncommitted on main, pending owner review)
+
+`backend/automation_engine.py` now claims completed candles server-side; the browser only starts/stops/polls. 144 backend + 37 frontend tests and the SmokeTest pass. Owner decisions pending: OpenAI runs without a PNG (visual-match gate skipped when no capture), live runs resuming after restart, engine only active with `INVEST_LIVE_FEED`. Worktree `server-entry-loop` kept. Next: live-feed verification of engine claims, Schwab adapter, upgraded backtest.
+
 ## Wave 2 · wired (uncommitted on main, pending owner review)
 
 Backend: Level 1 option quote fields and spot_time, strategy signals, server-side exit engine with 0DTE flatten, `/api/news`, `/api/automation/options`, schema v2. Frontend: NewsPanel in Overview, strategy/Ignore news/supervisor/Advanced settings in AutomationDesk. Checks: 135 backend tests, 37 frontend tests, build, SmokeTest all pass (after two fixes). Worktrees `wave2-backend`, `wave2-frontend` and Wave 1 worktrees remain. Open: entries are still driven by browser candle POSTs and chart capture (violates the server-side invariant); stock entry gates are `evaluated:false`; real-key news UI and 0DTE clock untested.
