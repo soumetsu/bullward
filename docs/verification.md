@@ -1185,3 +1185,10 @@ The frontend build passed with npm.cmd --prefix frontend run build. Git diff che
 
 - Schema v3 (`profile_presence`, time-bounded indexes), `backend/presence.py`, `WelcomeBack.vue`. Re-verified by the coordinator on `main` with the worker's files overlaid: 160 backend unittests OK, 45 frontend node tests pass, `--workstation` SmokeTest exit 0 (includes the stale-heartbeat dialog check).
 - Not verified: visual review of light/dark rendering. Realized P&L counts only closed automated positions (stock and option); manual trades are excluded per owner direction. Window capped at 14 days.
+
+## Wave 3 · automatic news, risk-based sizing, cost-aware backtest, AI strategy picker, chart renderer (2026-12-16)
+
+- Pillow 13.0.0 installed into `.bullward-local/python` (owner-approved) via the bundled pip wheel with `--only-binary=:all: --no-deps --target`; declared in `backend/requirements.txt`.
+- Coordinator re-verification on `main` with all worker files overlaid: 229 backend unittests OK, 55 frontend node tests pass, `vite build` OK, `scripts.check_backtest` PASS, `--workstation` SmokeTest exit 0. Earlier in the wave each worker also ran the SmokeTest on its own.
+- Real-data note from the backtest worker: AAPL SMA 2/3 lost about 14% net over 298 trades with cost drag 431% (costs dominate).
+- Not verified: the AI strategy picker and news relevance judge against a real model (all tests mock the model); the server-side renderer is not yet wired into `analyze_candle`; 0DTE backtest uses underlying bars as a proxy.

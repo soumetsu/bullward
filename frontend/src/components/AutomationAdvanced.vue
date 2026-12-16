@@ -8,12 +8,14 @@ const props = defineProps({
   modelValue: { type: Object, default: () => ({}) },
   disabled: Boolean,
   loaded: Boolean,
+  newsMode: { type: String, default: 'auto' },
+  newsAvailable: Boolean,
 })
-const emit = defineEmits(['update:modelValue'])
+const emit = defineEmits(['update:modelValue', 'update:newsMode'])
 
 const groups = computed(() => riskFields(props.defaults))
 const check = computed(() => buildRiskOverrides(props.modelValue, props.defaults))
-const changed = computed(() => Object.keys(check.value.overrides).length)
+const changed = computed(() => Object.keys(check.value.overrides).length + (props.newsMode === 'off' ? 1 : 0))
 
 function value(key) {
   return key in props.modelValue ? props.modelValue[key] : props.defaults[key]
@@ -29,6 +31,7 @@ function saveWelcomeThreshold(input) {
 }
 function reset() {
   emit('update:modelValue', { ...props.defaults })
+  emit('update:newsMode', 'auto')
 }
 </script>
 
@@ -53,6 +56,19 @@ function reset() {
       </fieldset>
       <button type="button" :disabled="disabled || !changed && !Object.keys(check.errors).length" @click="reset">Reset to defaults</button>
     </template>
+    <fieldset class="risk-group" :disabled="disabled" data-testid="automation-news-mode">
+      <legend>News</legend>
+      <label :class="{ changed: newsMode === 'off' }">
+        <span>News in AI decisions</span>
+        <select :value="newsMode" @change="emit('update:newsMode', $event.target.value)">
+          <option value="auto">Automatic</option>
+          <option value="off">Off (price data only)</option>
+        </select>
+        <small v-if="newsMode === 'off'">Override: AI decisions never fetch news for this run.</small>
+        <small v-else-if="newsAvailable">Default. The backend checks recent Massive ticker and macro headlines and an AI check decides whether they are material before adding them. Nothing recent means no news and no extra model call.</small>
+        <small v-else>Default. News is not configured on the backend, so decisions currently use price data only.</small>
+      </label>
+    </fieldset>
     <fieldset class="risk-group" data-testid="welcome-threshold">
       <legend>Welcome back</legend>
       <label :class="{ changed: welcomeThreshold !== DEFAULT_THRESHOLD }">
@@ -76,6 +92,7 @@ function reset() {
 .risk-group label.changed span::after { content:' •'; color:#286b55; }
 .risk-group input[type=number] { width:100%; border:1px solid #d3ded5; border-radius:6px; padding:8px 10px; background:#f8faf7; color:#284c3f; font:inherit; font-variant-numeric:tabular-nums; }
 .risk-group label.invalid input { border-color:#b91c1c; }
+.risk-group select { width:100%; border:1px solid #d3ded5; border-radius:6px; padding:8px 10px; background:#f8faf7; color:#284c3f; font:inherit; }
 .risk-group input[type=checkbox] { justify-self:start; width:18px; height:18px; }
 .risk-group small { margin:0; }
 </style>

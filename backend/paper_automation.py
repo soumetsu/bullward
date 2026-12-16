@@ -12,7 +12,7 @@ import os
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 import sqlite3
 
 from .chart_capture import MAX_DATA_URL
@@ -40,9 +40,19 @@ class AutomationStart(BaseModel):
     replay: ReplayContext | None = None
     # Wave 2: None keeps the mode-based behavior. Names come from GET /api/automation/options.
     strategy: Annotated[str, Field(min_length=1, max_length=40)] | None = None
-    ignore_news: bool = True
+    # News: "auto" (default) lets the backend decide per symbol whether recent news is material (Tier 2,
+    # cached); "off" never fetches. ignore_news is the legacy flag: true maps to off, false to auto.
+    news_mode: Literal["auto", "off"] | None = None
+    ignore_news: bool | None = None
     supervisor: bool = False
     risk_overrides: dict[str, float] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _resolve_news(self):
+        if self.news_mode is None:
+            self.news_mode = "off" if self.ignore_news else "auto"
+        self.ignore_news = self.news_mode == "off"
+        return self
 
     @field_validator("strategy")
     @classmethod
@@ -187,7 +197,7 @@ def start_automation(db_path, settings):
         )
         overrides = dict(settings.risk_overrides)
         connection.execute("INSERT INTO automation_run_settings VALUES (?, ?, ?, ?, ?, ?)",
-                           (run_id, chosen, int(settings.ignore_news), int(settings.supervisor),
+                           (run_id, chosen, int(settings.news_mode == "off"), int(settings.supervisor),
                             int(bool(overrides.get("allow_0dte"))), json.dumps(overrides)))
     return automation_state(db_path, run_id)
 
@@ -263,15 +273,18 @@ def claim_candle(db_path, run_id, request, source):
         cfg = _settings(connection, run_id)
         level = risk_level(connection, run["book"]) if cfg else None
         prior_signal = _previous_signal(connection, run_id, request.symbol.upper()) if cfg else None
+        local_basis = portfolio_equity(connection, run["book"]) if cfg and not request.replay and not remote else None
     try:
         account=option_strategy.account(db_path,run["book"],request.symbol.upper(),remote) if remote or options or (has_contracts and not request.replay) else None
+        basis = (_remote_basis(account) if remote else local_basis) if cfg and not request.replay else None
         # Runs with settings build option_plan in _enrich so allow_0dte and risk overrides reach the candidate.
         snapshot = create_snapshot(db_path, request, source, risk=risk, strategy="sma" if mode == "openai" else mode,
                                    automation_account=account,options=options and not cfg,mixed=mixed,previous=previous,
-                                   ignore_news=cfg["ignore_news"] if cfg else None,
+                                   news_mode=cfg["news_mode"] if cfg else None,
                                    supervisor=cfg["supervisor"] if cfg else None)
         record, crossover = _enrich(db_path, snapshot, cfg, mode=mode, options=options, level=level,
-                                    previous=prior_signal) if cfg else (None, None)
+                                    previous=prior_signal, basis=basis,
+                                    live=not request.replay) if cfg else (None, None)
     except Exception:
         with transaction(db_path) as connection:
             connection.execute(
@@ -311,13 +324,17 @@ def _apply_indicator(connection, run_id, job_id, snapshot, label, *, cfg=None, l
         _skip(connection, job_id, "Downward crossover while flat.", "no_order")
     else:
         side = "buy" if signal == "up" else "sell"
+        # Replay runs (browser-stepped, legacy) keep the configured sizes. Live runs size by risk.
         qty = facts["order_size"] if side == "buy" else min(facts["sell_size"], facts["account"]["shares"])
         entry = None
-        if cfg and side == "buy" and run["replay_start"] is None:
+        live = bool(cfg) and run["replay_start"] is None
+        if live and side == "sell":
+            qty = _exit_quantity(connection, run_id, job["symbol"], facts["account"]["shares"])
+        if live and side == "buy":
             if _managed(connection, run_id, job["symbol"]):
                 _skip(connection, job_id, "Already holding a position managed by the exit engine.", "no_order")
                 return dict(_job(connection, run_id, job_id))
-            qty, entry = _stock_entry(snapshot, cfg, level, qty)
+            qty, entry = _stock_entry(snapshot, cfg, level)
             if not qty:
                 _skip(connection, job_id, entry, "no_order")
                 return dict(_job(connection, run_id, job_id))
@@ -405,7 +422,7 @@ def _apply_saved(db_path,run_id,job_id,decision_id):
                 _skip(connection, job_id, "Already holding a position managed by the exit engine.", "no_order")
                 return
             quantity, entry = _stock_entry(_snapshot(connection, job["snapshot_id"]), cfg,
-                                           risk_level(connection, job["book"]), quantity)
+                                           risk_level(connection, job["book"]))
             if not quantity:
                 _skip(connection, job_id, entry, "no_order")
                 return
@@ -474,7 +491,7 @@ def automation_state(db_path, run_id):
         connection.execute("BEGIN")
         run = _run(connection, run_id)
         account = position(connection, run["book"], run["symbol"])
-        jobs = []
+        jobs, latest_news = [], {}
         scanner = _uses_scanner(connection, run_id)
         has_decisions = connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decisions'"
@@ -499,6 +516,10 @@ def automation_state(db_path, run_id):
                     for role in ("analyst", "reviewer")
                     if (decision_role := decision.get(role, {})).get("called_at")
                 }
+                if decision.get("news"):
+                    job["news"] = {k: decision["news"].get(k) for k in ("mode", "used", "status", "reason", "count",
+                                                                        "category", "horizon", "cached")}
+                    latest_news.setdefault(job["symbol"], dict(job["news"], candle=job["candle"]))
                 job.update(proposal=decision["proposal"], verdict=decision["reviewer"]["answers"].get("verdict"),
                            crossover=(decision["facts"] or {}).get("sma", {}).get("crossover"),
                            analysis_status=decision["status"], explanation=decision["explanation"],
@@ -513,7 +534,7 @@ def automation_state(db_path, run_id):
                     if "explanation" in signal:
                         job["explanation"] = signal["explanation"]
             jobs.append(job)
-        extra = _wave2_state(connection, run)
+        extra = _wave2_state(connection, run, latest_news)
     return {"run": dict(run, scanner=scanner, **extra["run"]),
             "account": {"cash": account["cash"], "shares": account["shares"]}, "jobs": jobs, **extra["state"]}
 
@@ -530,7 +551,7 @@ import math
 import time as _time
 
 from . import indicators, risk as risk_rules
-from .paper import _last_trade, _live_candles
+from .paper import _last_trade, _live_candles, holdings as paper_holdings
 
 MODE_STRATEGIES = {
     "sma": ("SMA crossover", "Buys an upward and sells a downward crossover of two completed-candle SMAs."),
@@ -562,6 +583,9 @@ def _risk_bounds():
         "stock_stop_atr_mult": (1.5, 0.25, 10.0, "float"),
         "stock_stop_pct": (0.01, 0.001, 0.25, "float"),
         "stock_take_profit_r": (2.0, 0.0, 20.0, "float"),
+        "stock_slippage": (0.01, 0.0, 1.0, "float"),
+        "max_position_pct": (risk_rules.DEFAULT_MAX_POSITION_PCT, 0.01, 1.0, "float"),
+        "reduce_fraction": (risk_rules.DEFAULT_REDUCE_FRACTION, 0.05, 1.0, "float"),
         "stock_trail_atr_mult": (1.0, 0.0, 10.0, "float"),
         "atr_period": (14, 2, 100, "int"),
     }
@@ -647,8 +671,10 @@ def strategy_options():
         if item.get("regime_filter"):
             text += " Trades only in a trending regime."
         strategies.append({"name": item["name"], "label": item["name"], "description": text, "kind": "combined"})
-    return {"strategies": strategies, "risk_defaults": dict(RISK_DEFAULTS),
-            "news_available": news.configured(), "ignore_news_default": news.resolve_ignore_news(None)}
+    return {"strategies": strategies, "risk_defaults": dict(RISK_DEFAULTS), "news_available": news.configured(),
+            "news_modes": list(news.NEWS_MODES), "news_mode_default": news.DEFAULT_NEWS_MODE,
+            "ignore_news_default": news.DEFAULT_NEWS_MODE == "off",
+            "risk_pct_by_level": dict(risk_rules.RISK_PCT)}
 
 
 def _mode_for(settings):
@@ -670,7 +696,9 @@ def _settings(connection, run_id):
     row = connection.execute("SELECT * FROM automation_run_settings WHERE run=?", (run_id,)).fetchone()
     if not row:
         return None
-    return dict(strategy=row["strategy"], ignore_news=bool(row["ignore_news"]), supervisor=bool(row["supervisor"]),
+    # The ignore_news column stores the news mode: 1 = off, 0 = auto.
+    return dict(strategy=row["strategy"], ignore_news=bool(row["ignore_news"]),
+                news_mode="off" if row["ignore_news"] else "auto", supervisor=bool(row["supervisor"]),
                 allow_0dte=bool(row["allow_0dte"]), risk_overrides=json.loads(row["risk_overrides"]))
 
 
@@ -724,10 +752,11 @@ def _tightened(base, overrides):
 
 
 def _option_plan(db_path, facts, cfg, level, crossover, now=None):
-    """option_strategy.candidate with the run's allow_0dte, risk_pct, max_contracts and exit overrides."""
+    """option_strategy.candidate with the run's allow_0dte, risk_pct, max_contracts, position cap and exits."""
     now = now or datetime.now(UTC)
     o = effective_risk(cfg["risk_overrides"], level)
     view = dict(facts, allow_0dte=cfg["allow_0dte"], risk_pct=o["risk_pct"], max_contracts=o["max_contracts"] or None,
+                max_position_pct=o["max_position_pct"],
                 option_exits={"stop_pct": o["option_stop_pct"], "take_profit_pct": o["option_take_profit_pct"] or None,
                               "trail_pct": o["option_trail_pct"] or None})
     if is_combined(cfg["strategy"]):
@@ -754,7 +783,7 @@ def _option_plan(db_path, facts, cfg, level, crossover, now=None):
         sized = option_strategy.size_and_plan(
             plan["quote"], price, account["value"], risk_pct=o["risk_pct"], now=now,
             buying_power=min(Decimal(str(account["cash"])), Decimal(str(account["option_power"]))),
-            max_contracts=o["max_contracts"] or None,
+            max_contracts=o["max_contracts"] or None, max_position_pct=o["max_position_pct"],
             exits={"stop_pct": o["zero_dte_stop_pct"], "take_profit_pct": o["zero_dte_take_profit_pct"] or None,
                    "trail_pct": o["zero_dte_trail_pct"] or None})
         if sized["quantity"] <= 0:
@@ -764,8 +793,9 @@ def _option_plan(db_path, facts, cfg, level, crossover, now=None):
     return plan
 
 
-def _enrich(db_path, snapshot, cfg, *, mode, options, level, previous):
-    """Evaluate the run's strategy on completed bars and store run policy in the frozen snapshot facts."""
+def _enrich(db_path, snapshot, cfg, *, mode, options, level, previous, basis=None, live=False):
+    """Evaluate the run's strategy on completed bars and store run policy plus the risk-sizing plan in the
+    frozen snapshot facts. Live runs get facts["sizing"] (quantity, dollars at risk, stop distance)."""
     facts = snapshot["facts"]
     name = cfg["strategy"]
     crossover = None
@@ -780,9 +810,24 @@ def _enrich(db_path, snapshot, cfg, *, mode, options, level, previous):
             snapshot["missing"] = [m for m in snapshot["missing"] if m != "both completed-candle SMAs"]
     else:
         record = _mode_record(mode, facts)
-    facts.update(allow_0dte=cfg["allow_0dte"], risk_overrides=cfg["risk_overrides"])
+    facts.update(allow_0dte=cfg["allow_0dte"], risk_overrides=cfg["risk_overrides"], news_mode=cfg["news_mode"])
+    if live:
+        o = effective_risk(cfg["risk_overrides"], level)
+        facts.update(risk_level=level or "balanced", risk_pct=o["risk_pct"])
+        if basis:
+            facts["sizing_basis"] = basis
+        if facts.get("close") and facts.get("account"):
+            try:
+                facts["sizing"] = _stock_sizing(snapshot, cfg, level)[0]
+            except Exception:
+                facts["sizing"] = {"quantity": 0, "reason": "Risk sizing unavailable for this candle.",
+                                   "reduce_fraction": o["reduce_fraction"]}
     if options:
         facts["option_plan"] = _option_plan(db_path, facts, cfg, level, crossover)
+    if live and isinstance(facts.get("option_plan"), dict) and facts["option_plan"].get("sizing"):
+        record["option_sizing"] = facts["option_plan"]["sizing"]
+    if live and facts.get("sizing"):
+        record["sizing"] = facts["sizing"]
     with transaction(db_path) as connection:
         connection.execute("UPDATE decision_snapshots SET snapshot_json=? WHERE id=?",
                            (json.dumps(snapshot), snapshot["id"]))
@@ -811,11 +856,53 @@ def _managed(connection, run_id, symbol):
         (run_id, symbol)).fetchone() is not None
 
 
-def _stock_entry(snapshot, cfg, level, order_size):
-    """(quantity, entry) for a long stock entry: ATR stop (pct fallback), R take-profit, ATR trail.
+def portfolio_equity(connection, book):
+    """Current local equity: cash plus every stock position at its latest recorded trade (cost basis when
+    unpriced) plus local option contracts at their mark. Indexed lookups only; no history scans."""
+    account = _account(connection, book)
+    if not account:
+        return None
+    cash = Decimal(str(account["cash"]))
+    equity, held, unpriced = cash, {}, []
+    for item in paper_holdings(connection, book):
+        trade = _last_trade(connection, item["symbol"])
+        price = Decimal(str(trade["price"])) if trade and trade["price"] is not None else None
+        notional = price * item["shares"] if price is not None else Decimal(str(item["cost_basis"]))
+        if price is None:
+            unpriced.append(item["symbol"])
+        equity += notional
+        held[item["symbol"]] = held.get(item["symbol"], Decimal(0)) + notional
+    if venues.exists(connection, "contracts") and not venues.linked(connection, book):
+        for code, qty, mark, basis in connection.execute(
+                "SELECT code, qty, mark, basis FROM contracts WHERE book=? AND qty>0", (book,)):
+            value = Decimal(str(mark if mark is not None else basis or 0)) * risk_rules.OPTION_MULTIPLIER * qty
+            equity += value
+            try:
+                underlying = option_chain.contract(code)["underlying"]
+            except Exception:
+                underlying = code
+            held[underlying] = held.get(underlying, Decimal(0)) + value
+    return {"equity": str(equity), "cash": str(cash), "held": {k: str(v) for k, v in held.items()},
+            "source": "Local marks" + (f" (cost basis for {', '.join(unpriced)})" if unpriced else "")}
 
-    The quantity never exceeds the configured order size; dollar-risk sizing and cash can only shrink it.
-    Returns (0, reason) when nothing can be bought within risk.
+
+def _remote_basis(account):
+    """Sizing basis from a synced broker paper account (option_strategy.account)."""
+    if not account or account.get("value") is None:
+        return None
+    held = {}
+    for p in account.get("positions") or []:
+        if p.get("value") is not None:
+            held[p["symbol"]] = str(Decimal(str(p["value"])))
+    return {"equity": str(account["value"]), "cash": str(account["cash"]), "held": held,
+            "source": account.get("venue") or "Broker paper account"}
+
+
+def _stock_sizing(snapshot, cfg, level):
+    """(sizing, distance, trail, atr) for a long stock entry at the candle close. Pure over frozen facts.
+
+    Stop: ATR multiple (percent fallback). Quantity: risk.size_entry from portfolio equity, risk percent, stop
+    distance and slippage, capped by cash and max_position_pct of equity. Never a fixed share count.
     """
     facts = snapshot["facts"]
     o = effective_risk(cfg["risk_overrides"], level)
@@ -824,30 +911,60 @@ def _stock_entry(snapshot, cfg, level, order_size):
     bars = [c for c in snapshot["candles"] if c["timestamp"] <= candle]
     atr = risk_rules.average_true_range([c["high"] for c in bars], [c["low"] for c in bars],
                                         [c["close"] for c in bars], int(o["atr_period"]))
-    distance, basis = risk_rules.atr_stop_distance(atr, o["stock_stop_atr_mult"]), "atr"
+    distance, basis_kind = risk_rules.atr_stop_distance(atr, o["stock_stop_atr_mult"]), "atr"
     if not distance or distance >= close:
-        distance, basis = close * o["stock_stop_pct"], "pct"
+        distance, basis_kind = close * o["stock_stop_pct"], "pct"
     trail = risk_rules.atr_stop_distance(atr, o["stock_trail_atr_mult"]) if atr and o["stock_trail_atr_mult"] else None
     account = facts["account"]
-    cash = Decimal(str(account["cash"]))
-    equity = Decimal(str(account["value"])) if account.get("value") is not None else \
-        cash + Decimal(int(account.get("shares") or 0)) * Decimal(str(close))
-    slippage = 0.01
-    risk_qty = risk_rules.position_size(equity, o["risk_pct"], distance, slippage)
-    afford = int(cash // Decimal(str(close))) if close > 0 else 0
-    qty = max(0, min(int(order_size), risk_qty, afford))
-    sizing = {"equity": str(equity), "risk_pct": o["risk_pct"], "stop_distance": round(distance, 6),
-              "stop_basis": basis, "atr": None if atr is None else round(atr, 6), "slippage": slippage,
-              "multiplier": 1, "risk_quantity": risk_qty, "order_size": int(order_size),
-              "max_loss": str(round((Decimal(str(distance)) + Decimal(str(slippage))) * qty, 2))}
+    basis = facts.get("sizing_basis") or {}
+    cash = Decimal(str(basis.get("cash", account["cash"])))
+    if basis.get("equity") is not None:
+        equity = Decimal(str(basis["equity"]))
+    elif account.get("value") is not None:
+        equity = Decimal(str(account["value"]))
+    else:
+        equity = cash + Decimal(int(account.get("shares") or 0)) * Decimal(str(close))
+    held = (basis.get("held") or {}).get(facts.get("symbol"))
+    if held is None:
+        held = Decimal(int(account.get("shares") or 0)) * Decimal(str(close))
+    sizing = risk_rules.size_entry(equity, o["risk_pct"], round(distance, 6), price=close, cash=cash,
+                                   slippage=o["stock_slippage"], multiplier=risk_rules.STOCK_MULTIPLIER,
+                                   max_position_pct=o["max_position_pct"], held_notional=held)
+    sizing.update(instrument="stock", stop_basis=basis_kind, atr=None if atr is None else round(atr, 6),
+                  stop_distance=round(distance, 6), max_loss=sizing["dollars_at_risk"], risk_level=level,
+                  reduce_fraction=o["reduce_fraction"], held_notional=str(held),
+                  equity_source=basis.get("source") or "Snapshot account")
+    return sizing, distance, trail, atr
+
+
+def _stock_entry(snapshot, cfg, level, order_size=None):
+    """(quantity, entry) for a long stock entry: ATR stop (pct fallback), R take-profit, ATR trail.
+
+    Quantity is risk-based (see _stock_sizing). ``order_size`` is accepted for compatibility and ignored.
+    Returns (0, reason) when nothing can be bought within risk, cash or the position cap.
+    """
+    sizing, distance, trail, _ = _stock_sizing(snapshot, cfg, level)
+    qty = sizing["quantity"]
     if qty <= 0:
-        return 0, ("Risk budget is smaller than one share's stop loss." if risk_qty <= 0 else
-                   "Cash does not cover one share at the candle close.")
+        return 0, sizing["reason"] or "Risk sizing allows no shares for this entry."
+    o = effective_risk(cfg["risk_overrides"], level)
+    close = float(snapshot["facts"]["close"])
     plan = risk_rules.build_exit_plan(close, stop_distance=distance, take_profit_r=o["stock_take_profit_r"] or None,
                                       trail_distance=trail)
     gates = {"ok": True, "reasons": [], "evaluated": False,
              "note": "Stock observations carry trade prices only; NBBO gates apply to option entries."}
     return qty, {"plan": plan, "sizing": sizing, "gates": gates}
+
+
+def _exit_quantity(connection, run_id, symbol, shares):
+    """Shares a deterministic sell signal closes: the managed position quantity when one exists (capped by what
+    is held), otherwise the whole held position. Never a fixed count."""
+    row = connection.execute(
+        "SELECT sum(quantity) FROM automation_positions WHERE run=? AND symbol=? AND instrument='stock' "
+        "AND status IN ('open','exiting')", (run_id, symbol)).fetchone() if venues.exists(
+            connection, "automation_positions") else None
+    managed = int(row[0]) if row and row[0] else 0
+    return min(managed, int(shares)) if managed else int(shares)
 
 
 def _insert_position(connection, run, job, *, code, instrument, venue, quantity, entry_price, plan, sizing, gates,
@@ -904,7 +1021,7 @@ def _record_routed_entry(db_path, run_id, job_id):
         if plan.get("code") == ticket["code"] and plan.get("exit_plan"):
             instrument, exit_plan, sizing, gates = "option", plan["exit_plan"], plan.get("sizing", {}), plan.get("gates") or {}
         else:
-            qty, entry = _stock_entry(snapshot, cfg, risk_level(c, run["book"]), ticket["qty"])
+            qty, entry = _stock_entry(snapshot, cfg, risk_level(c, run["book"]))
             if not qty:
                 return
             instrument, exit_plan, sizing, gates = "stock", entry["plan"], entry["sizing"], entry["gates"]
@@ -1232,8 +1349,21 @@ def _public_position(row):
     }
 
 
-def _wave2_state(connection, run):
-    """Per-symbol signals, managed positions with exit plans and the run's AI/risk policy."""
+def _news_note(policy, mode, latest):
+    """One-line per-symbol news status for run insights."""
+    if latest:
+        return latest
+    if policy["news_mode"] == "off":
+        return {"mode": "off", "used": False, "status": "off", "reason": "News is off for this run (Advanced settings)."}
+    if mode != "openai":
+        return {"mode": "auto", "used": False, "status": "not_applicable",
+                "reason": "Deterministic strategy: no AI decision, so news is not consulted."}
+    return {"mode": "auto", "used": False, "status": "pending",
+            "reason": "Checked automatically at the next AI decision."}
+
+
+def _wave2_state(connection, run, latest_news=None):
+    """Per-symbol signals, sizing and news use, managed positions with exit plans and the run's AI/risk policy."""
     from . import news
     run_id = run["id"]
     cfg = _settings(connection, run_id)
@@ -1252,19 +1382,29 @@ def _wave2_state(connection, run):
             item = _public_position(row)
             (positions if row["status"] in ACTIVE_POSITION else exits).append(item)
     if cfg:
-        policy = dict(strategy=cfg["strategy"], ignore_news=cfg["ignore_news"], supervisor=cfg["supervisor"],
-                      allow_0dte=cfg["allow_0dte"], risk_overrides=cfg["risk_overrides"])
+        policy = dict(strategy=cfg["strategy"], news_mode=cfg["news_mode"], ignore_news=cfg["ignore_news"],
+                      supervisor=cfg["supervisor"], allow_0dte=cfg["allow_0dte"], risk_overrides=cfg["risk_overrides"])
     else:
         mode = members[0][1] if members else None
-        policy = dict(strategy="ai" if mode in ("openai", None) else mode, ignore_news=news.resolve_ignore_news(None),
-                      supervisor=False, allow_0dte=False, risk_overrides={})
+        legacy = news.resolve_news_mode(None, None)
+        policy = dict(strategy="ai" if mode in ("openai", None) else mode, news_mode=legacy,
+                      ignore_news=legacy == "off", supervisor=False, allow_0dte=False, risk_overrides={})
     flatten = sorted(p["flatten_at"] for p in positions if p["flatten_at"] and p["status"] != "error")
-    symbols = [{"symbol": ticker, "mode": mode, "signal": signals.get(ticker)} for ticker, mode in members]
+    latest_news = latest_news or {}
+    symbols = []
+    for ticker, mode in members:
+        record = signals.get(ticker) or {}
+        symbols.append({"symbol": ticker, "mode": mode, "signal": signals.get(ticker),
+                        "sizing": record.get("option_sizing") or record.get("sizing"),
+                        "news": _news_note(policy, mode, latest_news.get(ticker))})
     gates = next((p["gates"] for p in positions), None)
     sizing = next((p["sizing"] for p in positions), None)
+    news_used = [s["symbol"] for s in symbols if s["news"].get("used")]
+    level = risk_level(connection, run["book"]) if venues.exists(connection, "paper_risk") else "balanced"
     state = dict(policy, symbols=symbols, signals={s["symbol"]: s["signal"] for s in symbols}, positions=positions,
+                 news_used=news_used,
                  exits=exits[:20], flatten_at=flatten[0] if flatten else None, gates=gates, sizing=sizing,
-                 risk_effective=effective_risk(policy["risk_overrides"]))
+                 risk_level=level, risk_effective=effective_risk(policy["risk_overrides"], level))
     # run["strategy"] stays the stored strategy id (the desk labels it); the chosen name is run["strategy_name"].
     run_policy = {("strategy_name" if k == "strategy" else k): v for k, v in policy.items()}
     return {"run": run_policy, "state": state}

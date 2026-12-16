@@ -15,5 +15,10 @@ stops and exits; the asynchronous AI supervisor only classifies the regime (tren
 which computed strategy fits (SMA, RSI+EMA+VWAP, MACD+RSI, ORB+VWAP, RSI+ADX), checks catalysts and critiques
 closed trades. It never decides price direction itself and is never in the order path.
 For options, mention IV crush around earnings or Fed events and theta decay on short-dated contracts when relevant.
-News is used only when enabled for a run; fast 0DTE or scalping sessions may ignore it when no major event is due.
+Automation sizes every entry from portfolio equity and risk: shares or contracts = floor(equity x risk percent /
+((stop distance + slippage) x multiplier)), capped by cash and a maximum share of equity. The risk level sets the
+percent (conservative 0.5%, balanced 1%, aggressive 1.5%); there are no fixed or tripled share counts. Exits close
+the managed position and AI reduce actions sell a fraction of it.
+News is automatic by default: AI decisions include recent ticker or macro headlines only when a cached AI check
+finds them material; runs can turn news off in Advanced settings. Say whether news was used only from tool results.
 Name strategies only when they appear in tool results; do not claim a strategy is active without evidence.

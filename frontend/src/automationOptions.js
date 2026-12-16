@@ -3,7 +3,8 @@
  *
  * Pure functions only. Signal evaluation, gates, sizing and exits all run in
  * the backend engine; these helpers format its state and build the start
- * request (strategy, ignore_news, supervisor, risk_overrides).
+ * request (strategy, news_mode, supervisor, risk_overrides). Quantities are risk-based and
+ * computed by the backend; the page never sends a share count.
  */
 
 export const BUILTIN_MODES = Object.freeze([
@@ -59,8 +60,48 @@ export function normalizeAutomationOptions(data) {
     modeHelp,
     riskDefaults,
     newsAvailable: source.news_available === true,
-    ignoreNewsDefault: source.ignore_news_default !== false,
+    newsModeDefault: normalizeNewsMode(source.news_mode_default, source.ignore_news_default),
+    ignoreNewsDefault: normalizeNewsMode(source.news_mode_default, source.ignore_news_default) === 'off',
+    riskPctByLevel: riskPctByLevel(source.risk_pct_by_level),
   }
+}
+
+export const NEWS_MODES = Object.freeze(['auto', 'off'])
+
+/** 'auto' or 'off'. An explicit mode wins; the legacy ignore flag maps true->off, false->auto; default auto. */
+export function normalizeNewsMode(mode, ignoreNews) {
+  if (mode === 'auto' || mode === 'off') return mode
+  if (typeof ignoreNews === 'boolean') return ignoreNews ? 'off' : 'auto'
+  return 'auto'
+}
+
+const FALLBACK_RISK_PCT = Object.freeze({ conservative: 0.005, balanced: 0.01, aggressive: 0.015 })
+
+function riskPctByLevel(raw) {
+  const out = { ...FALLBACK_RISK_PCT }
+  if (raw && typeof raw === 'object') {
+    for (const level of Object.keys(FALLBACK_RISK_PCT)) {
+      const value = raw[level]
+      if (typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 1) out[level] = value
+    }
+  }
+  return out
+}
+
+/** Honest helper text for the risk selector: percent of equity risked per entry, sized by stop distance. */
+export function riskLevelHelp(level, { options = false, riskPctByLevel: table = FALLBACK_RISK_PCT } = {}) {
+  const pct = table[level] ?? FALLBACK_RISK_PCT[level] ?? FALLBACK_RISK_PCT.balanced
+  const percent = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }).format(pct * 100) + '%'
+  const unit = options ? 'contracts' : 'shares'
+  const formula = options
+    ? `Contracts = risk budget ÷ ((premium × stop % + slippage) × 100).`
+    : `Shares = risk budget ÷ (stop distance + slippage).`
+  const behaviour = {
+    conservative: 'Buys only when this ticker is flat. The model favors waiting on mixed evidence.',
+    balanced: 'Standard signal rules.',
+    aggressive: 'Adding to a position is allowed. The model can act on supported signals with mixed secondary evidence.',
+  }[level] ?? ''
+  return `Risks ${percent} of portfolio equity per entry. ${formula} ${unit[0].toUpperCase() + unit.slice(1)} are capped by cash and the max position size in Advanced settings. ${behaviour}`.trim()
 }
 
 /** Resolve the selector value to the {mode, strategy} pair sent to the backend. */
@@ -89,6 +130,9 @@ const LABELS = {
   take_profit_pct: 'Take profit (fraction)',
   trail_pct: 'Trailing stop (fraction)',
   risk_pct: 'Risk per trade (fraction of equity)',
+  max_position_pct: 'Max position size (fraction of equity)',
+  reduce_fraction: 'AI reduce sells (fraction of position)',
+  slippage: 'Slippage ($ per share)',
 }
 
 const WORDS = { pct: '(fraction)', ms: '(ms)', abs: '($)', oi: 'open interest', dte: 'DTE', atr: 'ATR', zero: '0', max: 'Max', min: 'Min' }
@@ -109,7 +153,7 @@ export function riskLabel(key) {
 export function riskGroup(key) {
   if (/zero_dte|0dte|flatten/.test(key)) return '0DTE'
   if (/stop|take_profit|trail|exit|cutoff/.test(key)) return 'Exits'
-  if (/risk|equity|loss|qty|quantity|position|size_mult|slippage|atr/.test(key) && !/bid_size|ask_size/.test(key)) return 'Sizing'
+  if (/risk|equity|loss|qty|quantity|position|size_mult|slippage|atr|reduce|contracts/.test(key) && !/bid_size|ask_size/.test(key)) return 'Sizing'
   if (/_ms$|age|latency|skew|sync|delayed/.test(key)) return 'Quote freshness'
   if (/spread|bid_size|ask_size|volume|open_interest/.test(key)) return 'Liquidity'
   return 'Other'
@@ -170,9 +214,9 @@ export function buildRiskOverrides(values, defaults) {
   return { overrides, errors }
 }
 
-/** Adds the Wave 2 fields to the existing start payload without changing old defaults. */
-export function buildStartPayload(base, { strategy = null, ignoreNews = true, supervisor = false, riskOverrides = {} } = {}) {
-  const payload = { ...base, ignore_news: ignoreNews !== false, supervisor: supervisor === true }
+/** Adds the engine fields to the start payload. News defaults to automatic; the legacy ignoreNews flag maps true->off. */
+export function buildStartPayload(base, { strategy = null, newsMode, ignoreNews, supervisor = false, riskOverrides = {} } = {}) {
+  const payload = { ...base, news_mode: normalizeNewsMode(newsMode, ignoreNews), supervisor: supervisor === true }
   if (strategy) payload.strategy = strategy
   if (riskOverrides && Object.keys(riskOverrides).length) payload.risk_overrides = { ...riskOverrides }
   return payload
@@ -245,9 +289,42 @@ export function normalizeExitPlan(raw) {
 
 export function normalizeSizing(raw) {
   if (!raw || typeof raw !== 'object') return null
-  const quantity = num(raw.risk_quantity)
-  const maxLoss = num(raw.max_loss)
-  return quantity == null && maxLoss == null ? null : { riskQuantity: quantity, maxLoss }
+  const riskQuantity = num(raw.risk_quantity)
+  const quantity = num(raw.quantity)
+  const maxLoss = num(raw.max_loss ?? raw.dollars_at_risk)
+  if (riskQuantity == null && quantity == null && maxLoss == null) return null
+  return {
+    riskQuantity,
+    quantity: quantity ?? riskQuantity,
+    maxLoss,
+    dollarsAtRisk: num(raw.dollars_at_risk) ?? maxLoss,
+    stopDistance: num(raw.stop_distance),
+    equity: num(raw.equity),
+    riskPct: num(raw.risk_pct),
+    multiplier: num(raw.multiplier),
+    limitedBy: text(raw.limited_by, 20),
+    reason: text(raw.reason, 200),
+    instrument: text(raw.instrument, 10),
+  }
+}
+
+const LIMIT_LABELS = { risk: 'risk budget', cash: 'cash', notional: 'max position size', max_quantity: 'quantity cap' }
+
+/** Short label for the binding sizing constraint. */
+export function limitLabel(limitedBy) {
+  return LIMIT_LABELS[limitedBy] ?? ''
+}
+
+/** Per-symbol news state from the engine: whether news was used and the one-line reason. */
+export function normalizeNews(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  return {
+    mode: normalizeNewsMode(raw.mode),
+    used: raw.used === true,
+    status: text(raw.status, 30),
+    reason: text(raw.reason, 200),
+    horizon: text(raw.horizon, 20),
+  }
 }
 
 export function normalizeGates(raw) {
@@ -300,6 +377,7 @@ export function collectRunInsights(state, symbols = []) {
       signal: normalizeSignal(entry.signal ?? signals.get(symbol)?.signal ?? signals.get(symbol)),
       sizing: normalizeSizing(entry.sizing),
       gates: normalizeGates(entry.gates),
+      news: normalizeNews(entry.news),
       flattenAt: text(entry.flatten_at, 40) || held.find(p => p.flattenAt)?.flattenAt || null,
       positions: held,
     }
@@ -308,11 +386,14 @@ export function collectRunInsights(state, symbols = []) {
   return {
     strategy: text(pick('strategy'), 80),
     ignoreNews: typeof pick('ignore_news') === 'boolean' ? pick('ignore_news') : null,
+    newsMode: pick('news_mode') === 'auto' || pick('news_mode') === 'off' ? pick('news_mode')
+      : typeof pick('ignore_news') === 'boolean' ? normalizeNewsMode(null, pick('ignore_news')) : null,
     supervisor: typeof pick('supervisor') === 'boolean' ? pick('supervisor') : null,
     riskOverrides: overrides && typeof overrides === 'object' && !Array.isArray(overrides) ? overrides : {},
     flattenAt: runFlatten,
     rows,
-    hasEngineDetail: rows.some(r => r.signal || r.sizing || r.gates || r.positions.length || r.flattenAt) || Boolean(runFlatten),
+    newsUsed: rows.filter(r => r.news?.used).map(r => r.symbol),
+    hasEngineDetail: rows.some(r => r.signal || r.sizing || r.gates || r.positions.length || r.flattenAt || r.news?.used) || Boolean(runFlatten),
   }
 }
 

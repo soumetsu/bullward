@@ -70,12 +70,14 @@ async def _run_model(payload):
     return result.final_output
 
 
-async def screen(snapshot, *, ignore_news=None, run_model=None, news_fetcher=None):
+async def screen(snapshot, *, ignore_news=None, run_model=None, news_fetcher=None, news_mode=None, news_judge=None):
     """Return (selected, evidence). Signature-compatible with the old screen(snapshot).
 
-    ignore_news: True skips any news fetch (suitable for fast 0DTE/scalping sessions with no major macro or Fed
-    events); None follows the snapshot ai_policy, then BULLWARD_AI_NEWS (off by default).
-    run_model(payload) -> Screen and news_fetcher(symbol) -> news_context dict are injection points for tests.
+    news_mode: "auto" adds news only when the cached deterministic prefilter plus AI relevance judge finds it
+    material (shared with the decision, so one judgement per symbol and headline set); "off" never fetches.
+    None follows the legacy ignore_news flag, then the snapshot ai_policy, then BULLWARD_AI_NEWS (off).
+    run_model(payload) -> Screen, news_fetcher(symbol) -> news_context dict and news_judge(payload) are
+    injection points for tests.
     """
     facts = snapshot["facts"]
     sma = facts["sma"]
@@ -88,17 +90,13 @@ async def screen(snapshot, *, ignore_news=None, run_model=None, news_fetcher=Non
     described = ", ".join(f"{name} {direction}" for name, direction in signals.items())
     if run_model is None and not setting("OPENAI_API_KEY", "OPEN_API_KEY"):
         return False, "Scanner requires an OpenAI key."
-    from . import news
-    if ignore_news is None:
-        ignore_news = (snapshot.get("ai_policy") or {}).get("ignore_news")
+    from . import decisions
+    mode = decisions._news_mode(snapshot, news_mode, ignore_news)
     summary = ""
-    if not news.resolve_ignore_news(ignore_news):
-        try:
-            context = await asyncio.to_thread(
-                news_fetcher or (lambda symbol: news.news_context(symbol, ignore_news=False)), facts["symbol"])
-            summary = (context or {}).get("summary") or ""
-        except Exception:
-            summary = ""
+    if mode == "auto":
+        state = await asyncio.to_thread(decisions.decision_news_state, snapshot, news_fetcher=news_fetcher,
+                                        news_judge=news_judge)
+        summary = (state.get("summary") or "") if state.get("used") else ""
     pick = await (run_model or _run_model)(_compact(facts, signals, summary))
     if not isinstance(pick, Screen):
         pick = Screen.model_validate(pick)

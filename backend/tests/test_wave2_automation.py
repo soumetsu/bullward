@@ -165,7 +165,10 @@ class EndpointTests(Case):
         self.assertEqual(set(body["risk_defaults"]), set(pa.RISK_BOUNDS))
         self.assertTrue(all(isinstance(v, (int, float)) for v in body["risk_defaults"].values()))
         self.assertIs(body["news_available"], False)
-        self.assertIs(body["ignore_news_default"], True)
+        self.assertIs(body["ignore_news_default"], False)
+        self.assertEqual((body["news_mode_default"], body["news_modes"]), ("auto", ["auto", "off"]))
+        self.assertEqual(body["risk_pct_by_level"], risk.RISK_PCT)
+        self.assertTrue({"max_position_pct", "reduce_fraction", "stock_slippage"} <= set(body["risk_defaults"]))
 
     def test_news_without_key_is_unavailable_not_an_error(self):
         status, body = asgi("GET", "/api/news", query="symbol=AAPL")
@@ -246,11 +249,14 @@ class RunSettingsTests(Case):
         state = self.start(mode="sma")
         self.assertEqual(state["run"]["strategy"], pa.STRATEGY_ID)  # desk label unchanged
         self.assertEqual(state["strategy"], "sma")
-        self.assertIs(state["ignore_news"], True)
+        self.assertIs(state["ignore_news"], False)
+        self.assertEqual(state["news_mode"], "auto")
         self.assertIs(state["supervisor"], False)
         self.assertEqual(state["risk_overrides"], {})
         self.assertIsNone(state["flatten_at"])
-        self.assertEqual(state["symbols"], [{"symbol": "AAPL", "mode": "sma", "signal": None}])
+        [entry] = state["symbols"]
+        self.assertEqual((entry["symbol"], entry["mode"], entry["signal"], entry["sizing"]), ("AAPL", "sma", None, None))
+        self.assertEqual(entry["news"]["status"], "not_applicable")
         self.assertEqual(state["positions"], [])
 
     def test_combined_strategy_runs_deterministically(self):
@@ -324,7 +330,11 @@ class ClaimCandleTests(Case):
         self.assertIn("max_loss", position["sizing"])
         self.assertEqual(position["gates"]["ok"], True)
         snapshot = json.loads(self.rows("SELECT snapshot_json FROM decision_snapshots")[0]["snapshot_json"])
-        self.assertEqual(snapshot["ai_policy"], {"ignore_news": True, "supervisor": False})
+        self.assertEqual(snapshot["ai_policy"], {"ignore_news": False, "news_mode": "auto", "supervisor": False})
+        sizing = snapshot["facts"]["sizing"]
+        self.assertEqual(sizing["quantity"], position["quantity"])
+        self.assertEqual(Decimal(sizing["equity"]), Decimal(snapshot["facts"]["sizing_basis"]["equity"]))
+        self.assertEqual(state["symbols"][0]["sizing"]["quantity"], position["quantity"])
         self.assertEqual(snapshot["facts"]["strategy_signal"]["crossover"], "up")
         self.assertIs(snapshot["facts"]["allow_0dte"], False)
 
@@ -360,28 +370,56 @@ class StockEntryTests(Case):
         return {"facts": {"close": close, "candle_timestamp": candles[-1]["timestamp"],
                           "account": {"cash": cash, "shares": 0}}, "candles": candles}
 
-    def test_atr_stop_and_risk_capped_quantity(self):
-        cfg = {"risk_overrides": {}}
+    def test_atr_stop_and_risk_based_quantity(self):
+        cfg = {"risk_overrides": {"max_position_pct": 1.0}}
         qty, entry = pa._stock_entry(self.snapshot(), cfg, "balanced", order_size=50)
         plan = entry["plan"]
         self.assertEqual(entry["sizing"]["stop_basis"], "atr")
         self.assertAlmostEqual(plan.entry_price - plan.stop_loss, 1.5)        # ATR 1.0 * 1.5
         self.assertAlmostEqual(plan.take_profit - plan.entry_price, 3.0)      # 2R
         self.assertAlmostEqual(plan.trail_distance, 1.0)
-        # floor(1000 * 0.01 / (1.5 + 0.01)) = 6 shares, below order size 50 and cash 10 shares.
-        self.assertEqual((qty, entry["sizing"]["risk_quantity"]), (6, 6))
+        # floor(1000 * 0.01 / (1.5 + 0.01)) = 6 shares; the legacy order_size argument no longer drives quantity.
+        self.assertEqual((qty, entry["sizing"]["risk_quantity"], entry["sizing"]["limited_by"]), (6, 6, "risk"))
+        self.assertEqual(entry["sizing"]["dollars_at_risk"], "9.06")       # 6 * (1.5 + 0.01)
+        self.assertEqual(entry["sizing"]["stop_distance"], 1.5)
 
-    def test_order_size_and_cash_cap_and_rejection(self):
-        cfg = {"risk_overrides": {"risk_pct": 0.05}}
-        self.assertEqual(pa._stock_entry(self.snapshot(), cfg, "balanced", order_size=1)[0], 1)
-        self.assertEqual(pa._stock_entry(self.snapshot(cash="250"), cfg, "balanced", order_size=99)[0], 2)
-        qty, reason = pa._stock_entry(self.snapshot(cash="50"), {"risk_overrides": {}}, "balanced", order_size=1)
+    def test_risk_level_changes_quantity(self):
+        cfg = {"risk_overrides": {"max_position_pct": 1.0}}
+        sizes = {level: pa._stock_entry(self.snapshot(), cfg, level)[0] for level in risk.RISK_PCT}
+        # floor(1000 * pct / 1.51): 0.5% -> 3, 1% -> 6, 1.5% -> 9.
+        self.assertEqual(sizes, {"conservative": 3, "balanced": 6, "aggressive": 9})
+
+    def test_quantity_scales_with_portfolio_equity(self):
+        cfg = {"risk_overrides": {"max_position_pct": 1.0}}
+        sizes = []
+        for equity in ("1000", "10000", "100000"):
+            snap = self.snapshot(cash="1000000")
+            snap["facts"]["sizing_basis"] = {"equity": equity, "cash": "1000000", "held": {}}
+            sizes.append(pa._stock_entry(snap, cfg, "balanced")[0])
+        self.assertEqual(sizes, [6, 66, 662])
+
+    def test_position_cap_cash_cap_and_rejection(self):
+        qty, entry = pa._stock_entry(self.snapshot(), {"risk_overrides": {}}, "balanced")
+        # Default 25% of $1,000 equity at $100 = 2 shares, below the 6-share risk quantity.
+        self.assertEqual((qty, entry["sizing"]["limited_by"]), (2, "notional"))
+        cfg = {"risk_overrides": {"risk_pct": 0.05, "max_position_pct": 1.0}}
+        snap = self.snapshot(cash="250")
+        snap["facts"]["sizing_basis"] = {"equity": "5000", "cash": "250", "held": {}}
+        qty, entry = pa._stock_entry(snap, cfg, "balanced")
+        self.assertEqual((qty, entry["sizing"]["limited_by"]), (2, "cash"))
+        qty, reason = pa._stock_entry(self.snapshot(cash="50"), {"risk_overrides": {}}, "balanced")
         self.assertEqual(qty, 0)
         self.assertIn("share", reason)
+        held = self.snapshot()
+        held["facts"]["sizing_basis"] = {"equity": "1000", "cash": "750", "held": {"AAPL": "250"}}
+        held["facts"]["symbol"] = "AAPL"
+        qty, reason = pa._stock_entry(held, {"risk_overrides": {}}, "balanced")
+        self.assertEqual(qty, 0)
+        self.assertIn("maximum share of equity", reason)
 
     def test_percent_fallback_without_atr(self):
         qty, entry = pa._stock_entry(self.snapshot(bars=3), {"risk_overrides": {"stock_stop_pct": 0.02}},
-                                     "balanced", order_size=1)
+                                     "balanced")
         self.assertEqual(entry["sizing"]["stop_basis"], "pct")
         self.assertAlmostEqual(entry["plan"].stop_loss, 98.0)
         self.assertIsNone(entry["plan"].trail_distance)

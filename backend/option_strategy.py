@@ -57,31 +57,29 @@ def select_contract(contracts, desired, spot, *, now, spot_time_ms=None, allow_0
     return q, gate.to_dict(), rejected
 
 
-def size_and_plan(q, price, equity, *, risk_pct, now, buying_power=None, max_contracts=None, exits=None):
+def size_and_plan(q, price, equity, *, risk_pct, now, buying_power=None, max_contracts=None, exits=None,
+                  max_position_pct=risk.DEFAULT_MAX_POSITION_PCT):
     """Risk-sized contract count and exit plan for a long option bought at ``price``.
 
-    Returns dict(quantity, risk_quantity, exit_plan, sizing). ``quantity`` is 0 when
-    nothing can be bought within risk and buying power.
+    Contracts = floor((Equity * RiskPct) / ((Premium * StopPct + Slippage) * 100)), capped by premium buying
+    power, ``max_position_pct`` of equity in premium and ``max_contracts``. Returns dict(quantity,
+    risk_quantity, exit_plan, sizing). ``quantity`` is 0 when nothing can be bought within risk.
     """
     zero = risk.is_zero_dte(q["expiry"], now)
     rules = dict(ZERO_DTE_EXIT_DEFAULTS if zero else EXIT_DEFAULTS, **(exits or {}))
     bid, ask = risk._num(q.get("bid")), risk._num(q.get("ask"))
     slippage = max(0.01, round((ask - bid) / 2, 4)) if bid and ask and ask >= bid else 0.01
-    risk_qty = risk.option_contracts(equity, risk_pct, price, rules["stop_pct"], slippage)
-    qty = risk_qty
-    if buying_power is not None:
-        afford = int(Decimal(str(buying_power)) // (Decimal(str(price)) * risk.OPTION_MULTIPLIER)) if price > 0 else 0
-        qty = min(qty, max(0, afford))
-    if max_contracts is not None:
-        qty = min(qty, max(0, int(max_contracts)))
+    stop = Decimal(str(price)) * Decimal(str(rules["stop_pct"]))
+    sized = risk.size_entry(equity, risk_pct, stop, price=price, cash=buying_power, slippage=slippage,
+                            multiplier=risk.OPTION_MULTIPLIER, max_position_pct=max_position_pct,
+                            max_quantity=max_contracts)
+    qty = sized["quantity"]
     plan = risk.build_exit_plan(float(price), side="long", stop_pct=rules["stop_pct"],
                                 take_profit_pct=rules.get("take_profit_pct"), trail_pct=rules.get("trail_pct"),
                                 expiry=q["expiry"], now=now)
-    sizing = dict(equity=str(equity), risk_pct=risk_pct, stop_distance=round(float(price) * rules["stop_pct"], 4),
-                  slippage=slippage, multiplier=risk.OPTION_MULTIPLIER, risk_quantity=risk_qty,
-                  max_loss=str(round((Decimal(str(price)) * Decimal(str(rules["stop_pct"])) + Decimal(str(slippage)))
-                                     * risk.OPTION_MULTIPLIER * qty, 2)))
-    return dict(quantity=qty, risk_quantity=risk_qty, exit_plan=plan, sizing=sizing)
+    sizing = dict(sized, equity=str(equity), stop_distance=round(float(stop), 4), slippage=slippage,
+                  max_loss=sized["dollars_at_risk"], instrument="option")
+    return dict(quantity=qty, risk_quantity=sized["risk_quantity"], exit_plan=plan, sizing=sizing)
 
 
 def _spot_time(chain, symbol):
@@ -132,11 +130,13 @@ def candidate(db,facts,now=None):
         risk_pct=float(facts.get("risk_pct") or risk.RISK_PCT.get(level,risk.RISK_PCT["balanced"]))
         power=min(Decimal(str(account["cash"])),Decimal(str(account["option_power"])))
         sized=size_and_plan(q,price,account["value"],risk_pct=risk_pct,now=now,buying_power=power,
-                            max_contracts=facts.get("max_contracts"),exits=facts.get("option_exits"))
+                            max_contracts=facts.get("max_contracts"),exits=facts.get("option_exits"),
+                            max_position_pct=facts.get("max_position_pct",risk.DEFAULT_MAX_POSITION_PCT))
         qty=sized["quantity"]
         if qty<=0:
-            reason=("Insufficient premium buying power." if sized["risk_quantity"]>0
-                    else "Risk budget is smaller than one contract's stop loss.")
+            reason=sized["sizing"].get("reason") or "Risk budget is smaller than one contract's stop loss."
+            if sized["sizing"].get("limited_by")=="cash":
+                reason="Insufficient premium buying power."
             return {"reason":reason,"sizing":sized["sizing"]}
         extra=dict(exit_plan=sized["exit_plan"].to_dict(),sizing=sized["sizing"],gates=gate,
                    zero_dte=sized["exit_plan"].zero_dte)

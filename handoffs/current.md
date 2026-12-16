@@ -2,6 +2,10 @@
 
 Updated: 2026-12-15
 
+## Wave 3 (uncommitted on main, pending owner review)
+
+Pushed through `f20c7a1`. Uncommitted: automatic news relevance (`news_mode` auto/off) and risk-based sizing for all automation paths, cost-aware `backtest.py` + `strategy_picker.py` (AI picks strategy out of band, `BULLWARD_REASONING_MODEL`, default `gpt-6-luna`), new backtest endpoints and Backtest page, `chart_render.py` (Pillow 13.0.0). 229 backend + 55 frontend tests and SmokeTest pass. Open: wire renderer into `analyze_candle` (decision pending: always send image vs run setting), confirm backtest cost defaults, news judge still uses urllib `ask_openai`, replay runs keep fixed sizing, restart services to see changes. Next: Schwab adapter, live-feed verification at market open.
+
 ## Welcome back window (uncommitted on main, pending owner review)
 
 Entry engine committed as `b8c7077`. Welcome back (presence heartbeat, `GET /api/profiles/{id}/welcome-back`, `WelcomeBack.vue`, threshold in Automation Advanced settings) passes 160 backend, 45 frontend tests and the SmokeTest. Open: visual light/dark review, 14-day cap, manual option P&L excluded. Next: live-feed verification at market open, Schwab adapter, upgraded backtest, optional server-side renderer.

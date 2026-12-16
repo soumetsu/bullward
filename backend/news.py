@@ -58,8 +58,28 @@ _transport_override: list = [None]  # test hook only (see install_transport)
 # --------------------------------------------------------------------------- configuration
 
 def news_enabled_default() -> bool:
-    """Whether AI prompts include news when a caller does not say. Off unless BULLWARD_AI_NEWS is truthy."""
+    """Whether AI prompts include news when a caller does not say. Off unless BULLWARD_AI_NEWS is truthy.
+
+    Automation runs always store an explicit news_mode ("auto" by default), so this only affects
+    callers without a run policy (manual chart decisions, ad hoc scanner calls)."""
     return setting(ENABLE_NAME).lower() in ("1", "true", "yes", "on")
+
+
+NEWS_MODES = ("auto", "off")
+DEFAULT_NEWS_MODE = "auto"
+
+
+def resolve_news_mode(news_mode: str | None = None, ignore_news: bool | None = None) -> str:
+    """'auto' or 'off'. An explicit news_mode wins; the legacy ignore_news flag maps true->off, false->auto;
+    with neither, BULLWARD_AI_NEWS decides (off unless enabled)."""
+    if news_mode is not None:
+        mode = str(news_mode).strip().lower()
+        if mode not in NEWS_MODES:
+            raise ValueError("news_mode must be 'auto' or 'off'.")
+        return mode
+    if ignore_news is not None:
+        return "off" if ignore_news else "auto"
+    return "auto" if news_enabled_default() else "off"
 
 
 def resolve_ignore_news(ignore_news: bool | None) -> bool:
@@ -431,3 +451,160 @@ async def news_context_async(symbol: str | None, *, ignore_news: bool | None = N
     cached = {(r["ticker"] or None): r for r in results}
     return news_context(symbol, ignore_news=False, limit=limit, max_items=max_items, max_chars=max_chars,
                         fetch=lambda ticker, limit: cached[_normalize_ticker(ticker)])
+
+
+# --------------------------------------------------------------------------- automatic relevance (Tier 2)
+#
+# news_mode "auto": a cheap deterministic prefilter decides whether any recent ticker or macro headline exists.
+# Only then does a compact AI judge answer three choice questions (material, reason, horizon). The judgement is
+# cached per symbol and headline set for RELEVANCE_TTL, so it is never repeated on every candle, and any failure
+# degrades to "decide on price data only". Nothing here runs in the Tier 1 loop or places orders.
+
+RELEVANCE_WINDOW = timedelta(hours=12)
+RELEVANCE_TTL = 900.0
+FAILURE_TTL = 120.0
+MAX_CANDIDATES = 6
+REASONS = {
+    "earnings": "Earnings or results",
+    "guidance": "Guidance or outlook change",
+    "macro": "Macro or Fed event",
+    "analyst": "Analyst rating change",
+    "legal_regulatory": "Legal or regulatory action",
+    "deal": "Merger, deal or financing",
+    "product": "Product or operational news",
+    "other": "Other company news",
+    "none": "No material catalyst",
+}
+HORIZONS = ("intraday", "multi_day", "none")
+_relevance: dict[tuple, tuple[float, dict]] = {}
+
+
+def clear_relevance_cache() -> None:
+    with _lock:
+        _relevance.clear()
+
+
+def _published(item):
+    try:
+        return datetime.fromisoformat(str(item.get("published_utc") or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def prefilter(symbol: str | None, results, *, now: datetime | None = None, window: timedelta = RELEVANCE_WINDOW,
+              limit: int = MAX_CANDIDATES) -> list[dict]:
+    """Deterministic, no I/O: recent headlines naming the symbol, plus recent macro/catalyst headlines.
+
+    Returns newest-first candidates (at most ``limit``). An empty list means news cannot matter.
+    """
+    now = now or datetime.now(UTC)
+    focus = _normalize_ticker(symbol)
+    seen, picked = set(), []
+    for result in results if isinstance(results, list) else [results]:
+        if not isinstance(result, dict) or result.get("status") not in ("ok", "stale"):
+            continue
+        for item in result.get("items") or []:
+            marker = item.get("id") or item.get("title")
+            when = _published(item)
+            if marker in seen or when is None or when.tzinfo is None or not (now - window <= when <= now + timedelta(minutes=5)):
+                continue
+            if not ((focus and focus in item.get("tickers", [])) or item.get("macro")):
+                continue
+            seen.add(marker)
+            picked.append(item)
+    picked.sort(key=lambda i: i.get("published_utc") or "", reverse=True)
+    return picked[:limit]
+
+
+def _digest(candidates):
+    return tuple(sorted(str(i.get("id") or i.get("title")) for i in candidates))
+
+
+def _judge_input(symbol, candidates, context):
+    """Compact judge payload: headlines only, no URLs, no account data. Untrusted text."""
+    lines = summarize_for_prompt({"status": "ok", "items": candidates}, max_items=MAX_CANDIDATES, max_chars=900,
+                                 focus=symbol)
+    data = {"symbol": symbol, "headlines": lines}
+    for key in ("interval", "signal", "position"):
+        if context and context.get(key) is not None:
+            data[key] = context[key]
+    return data
+
+
+def _verdict(raw):
+    """Validate a judge reply into (material, reason, horizon) or raise ValueError."""
+    if not isinstance(raw, dict):
+        raise ValueError("malformed")
+    material = raw.get("material")
+    if isinstance(material, str):
+        material = {"yes": True, "no": False}.get(material.strip().lower())
+    reason = raw.get("reason")
+    horizon = raw.get("horizon")
+    if not isinstance(material, bool) or reason not in REASONS or horizon not in HORIZONS:
+        raise ValueError("malformed")
+    return material, reason, horizon
+
+
+def decision_news(symbol: str | None, *, news_mode: str = DEFAULT_NEWS_MODE, judge=None, context: dict | None = None,
+                  fetch=None, now: datetime | None = None, ttl: float = RELEVANCE_TTL, limit: int = 8) -> dict:
+    """News state for one AI decision. Always returns a dict and never raises.
+
+    {"mode", "used", "status", "reason", "material", "category", "horizon", "summary", "count", "cached"}
+    ``used`` is True only when the AI judge found the recent headlines material; only then is ``summary``
+    non-empty and meant for the decision prompt. status: off, unconfigured, no_news, unavailable, judged,
+    judge_error. ``judge(payload) -> {"material", "reason", "horizon"}``; ``fetch`` defaults to fetch_news_sync.
+    """
+    state = {"mode": news_mode, "used": False, "status": "off", "reason": "News is off for this run.",
+             "material": None, "category": None, "horizon": None, "summary": "", "count": 0, "cached": False}
+    if news_mode != "auto":
+        return state
+    ticker = _normalize_ticker(symbol)
+    if fetch is None:
+        if not configured():
+            return dict(state, status="unconfigured", reason="News is not configured on the backend; price data only.")
+        fetch = fetch_news_sync
+    try:
+        results = ([fetch(ticker, limit=limit)] if ticker else []) + [fetch(None, limit=limit)]
+    except Exception:
+        results = []
+    statuses = {r.get("status") for r in results if isinstance(r, dict)}
+    if statuses and statuses <= {"unconfigured"}:
+        return dict(state, status="unconfigured", reason="News is not configured on the backend; price data only.")
+    candidates = prefilter(ticker, results, now=now)
+    if not candidates:
+        if not statuses & {"ok", "stale", "empty"}:
+            return dict(state, status="unavailable", reason="News could not be fetched; decided on price data only.")
+        return dict(state, status="no_news", reason="No recent ticker or macro headlines; no AI news check needed.")
+    key = (ticker or "", _digest(candidates))
+    clock = time.monotonic()
+    with _lock:
+        hit = _relevance.get(key)
+        if hit and hit[0] > clock:
+            return dict(hit[1], cached=True)
+    payload = _judge_input(ticker, candidates, context or {})
+    try:
+        if judge is None:
+            raise ValueError("no judge")
+        material, category, horizon = _verdict(judge(payload))
+    except Exception:
+        out = dict(state, status="judge_error", count=len(candidates),
+                   reason="AI news relevance check failed; decided on price data only.")
+        with _lock:
+            _relevance[key] = (clock + FAILURE_TTL, out)
+        return out
+    top = candidates[0]["title"]
+    label = REASONS[category]
+    if material:
+        reason = _clean(f"{label} ({horizon.replace('_', '-')}): {top}", 160)
+        summary = payload["headlines"]
+    else:
+        reason = _clean(f"Recent headlines judged not material ({label.lower()}); price data only.", 160)
+        summary = ""
+    out = dict(state, used=bool(material and summary), status="judged", reason=reason, material=material,
+               category=category, horizon=horizon, summary=summary, count=len(candidates))
+    with _lock:
+        _relevance[key] = (clock + ttl, out)
+        if len(_relevance) > MAX_CACHE:
+            for stale in sorted(_relevance, key=lambda k: _relevance[k][0])[: len(_relevance) - MAX_CACHE]:
+                _relevance.pop(stale, None)
+    return out

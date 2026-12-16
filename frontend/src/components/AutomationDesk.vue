@@ -8,7 +8,8 @@ import StockIcon from './StockIcon.vue'
 import AutomationAdvanced from './AutomationAdvanced.vue'
 import AutomationInsights from './AutomationInsights.vue'
 import {
-  BUILTIN_MODES, COMBINED_PREFIX, buildRiskOverrides, buildStartPayload, normalizeAutomationOptions, resolveStrategyChoice,
+  BUILTIN_MODES, COMBINED_PREFIX, buildRiskOverrides, buildStartPayload, normalizeAutomationOptions, normalizeNewsMode,
+  resolveStrategyChoice, riskLevelHelp,
 } from '../automationOptions'
 const props=defineProps({profile:Object,portfolio:Object,portfolios:Array})
 const emit=defineEmits(['select','changed'])
@@ -25,8 +26,10 @@ const strategies = BUILTIN_MODES
 const mode=ref('sma'), short=ref(2), long=ref(3), lists=ref([]), state=ref(null)
 // Wave 2 engine settings. The backend evaluates signals, gates, sizing and exits; the page only sends choices.
 const engineOptions=ref(normalizeAutomationOptions(null)), optionsError=ref('')
-const combined=ref(''), ignoreNews=ref(true), supervisor=ref(false), riskValues=ref({})
-let ignoreNewsTouched=false
+// News is decided automatically by the backend (auto). "off" is an override inside Advanced settings only.
+const combined=ref(''), newsMode=ref('auto'), supervisor=ref(false), riskValues=ref({})
+let newsModeTouched=false
+function setNewsMode(value){ newsMode.value=normalizeNewsMode(value); newsModeTouched=true }
 const choice=computed({
   get:()=>combined.value?COMBINED_PREFIX+combined.value:mode.value,
   set:value=>{
@@ -47,7 +50,7 @@ async function loadEngineOptions(){
     const next=normalizeAutomationOptions(await requestJson('/api/automation/options'))
     engineOptions.value=next
     optionsError.value=''
-    if(!ignoreNewsTouched)ignoreNews.value=next.ignoreNewsDefault
+    if(!newsModeTouched)newsMode.value=next.newsModeDefault
     riskValues.value={...next.riskDefaults,...riskCheck.value.overrides}
     if(combined.value&&!next.combined.some(s=>s.name===combined.value))choice.value='sma'
   } catch(e) { optionsError.value='Engine options unavailable. Combined strategies and advanced thresholds are hidden. '+e.message }
@@ -81,17 +84,13 @@ function restore(){
   options.value=saved.mixed?'both':saved.options
   combined.value=saved.strategy&&engineOptions.value.combined.some(s=>s.name===saved.strategy)?saved.strategy:''
   if(combined.value)mode.value='sma'
-  if(typeof saved.ignore_news==='boolean'){ignoreNews.value=saved.ignore_news;ignoreNewsTouched=true}
+  if(saved.news_mode||typeof saved.ignore_news==='boolean'){newsMode.value=normalizeNewsMode(saved.news_mode,saved.ignore_news);newsModeTouched=true}
   if(typeof saved.supervisor==='boolean')supervisor.value=saved.supervisor
   if(saved.risk_overrides&&typeof saved.risk_overrides==='object')riskValues.value={...engineOptions.value.riskDefaults,...saved.risk_overrides}
 }
 watch(()=>props.portfolio.id,()=>{options.value=false;if(props.portfolio.webull){mode.value='openai';combined.value=''}},{immediate:true})
 const savingRisk=ref(false)
-const riskHelp={
-  conservative:'Buy one share only when this ticker has no open position.',
-  balanced:'Use the configured order sizes, normally one share.',
-  aggressive:'Triple the configured buy and sell sizes. The model can favor a crossover with mixed secondary indicators.',
-}
+const riskHelp=computed(()=>riskLevelHelp(props.portfolio.risk_level,{options:mode.value==='openai'&&options.value===true,riskPctByLevel:engineOptions.value.riskPctByLevel}))
 async function setRisk(event) {
   const level=event.target.value
   event.target.value=props.portfolio.risk_level
@@ -140,9 +139,9 @@ async function start() {
     const riskOverrides=riskCheck.value.overrides
     const result=await postJson(base+'start',buildStartPayload({symbol:symbols.value[0],symbols:symbols.value,
       webull_paper:!!props.portfolio.webull,options:mode.value==="openai"&&!!options.value,mixed:mode.value==="openai"&&options.value==="both",mode:mode.value,short:short.value,long:long.value,interval:'1m',book:props.portfolio.id},
-      {strategy:combined.value||null,ignoreNews:ignoreNews.value,supervisor:supervisor.value,riskOverrides}))
+      {strategy:combined.value||null,newsMode:newsMode.value,supervisor:supervisor.value,riskOverrides}))
     previous.value={symbols:[...symbols.value],mode:mode.value,short:short.value,long:long.value,options:!!options.value,mixed:options.value==='both',
-      strategy:combined.value||null,ignore_news:ignoreNews.value,supervisor:supervisor.value,risk_overrides:{...riskOverrides}}
+      strategy:combined.value||null,news_mode:newsMode.value,ignore_news:newsMode.value==='off',supervisor:supervisor.value,risk_overrides:{...riskOverrides}}
     if(disposed) return
     observe(result)
     emit('changed')
@@ -218,27 +217,25 @@ onBeforeUnmount(()=>{closedRead?.abort();disposed=true;stopPolling()})
       <label v-if="!combined && !['rsi','macd'].includes(mode)">Long {{ mode==='ema' ? 'EMA' : 'SMA' }}<input type="number" min="2" v-model.number="long"></label>
     </fieldset>
     <fieldset :disabled="active || busy" class="tool-form engine-toggles">
-      <label class="toggle"><input type="checkbox" v-model="ignoreNews" data-testid="automation-ignore-news" @change="ignoreNewsTouched=true">
-        <span>Ignore news<small>{{ ignoreNews ? 'Decisions use price data only.' : engineOptions.newsAvailable ? 'The backend adds recent Massive headlines to AI review context.' : 'News is not configured on the backend, so runs behave as if news is ignored.' }}</small></span></label>
       <label class="toggle"><input type="checkbox" v-model="supervisor" data-testid="automation-supervisor">
         <span>AI supervisor<small>{{ supervisor ? 'Adds asynchronous regime, strategy and catalyst review. It never sits in the order path. May make paid model calls.' : 'Off. No supervisor model calls.' }}</small></span></label>
     </fieldset>
     <p v-if="optionsError" class="options-note">{{ optionsError }}</p>
-    <AutomationAdvanced v-model="riskValues" :defaults="engineOptions.riskDefaults" :loaded="engineOptions.loaded && Object.keys(engineOptions.riskDefaults).length>0" :disabled="active || busy"/>
-    <div v-if="mode==='openai'" class="risk-settings">
-      <label>OpenAI risk<select :value="portfolio.risk_level" :disabled="savingRisk || busy" @change="setRisk">
+    <AutomationAdvanced v-model="riskValues" :news-mode="newsMode" :news-available="engineOptions.newsAvailable" @update:news-mode="setNewsMode" :defaults="engineOptions.riskDefaults" :loaded="engineOptions.loaded && Object.keys(engineOptions.riskDefaults).length>0" :disabled="active || busy"/>
+    <div class="risk-settings">
+      <label>Risk per entry<select data-testid="automation-risk-level" :value="portfolio.risk_level" :disabled="savingRisk || busy" @change="setRisk">
         <option value="conservative">Conservative</option><option value="balanced">Balanced</option>
         <option value="aggressive">Aggressive</option>
       </select></label>
-      <label>Trade instrument<select v-model="options" :disabled="active||busy">
+      <label v-if="mode==='openai'">Trade instrument<select v-model="options" :disabled="active||busy">
         <option :value="false">Shares</option><option :value="true">Options</option><option value="both">Shares + options</option>
       </select></label>
-      <div>{{ options===true ? ({conservative:'One contract per entry. The model favors waiting on mixed evidence.',balanced:'Use the configured contract count, normally one.',aggressive:'Triple the configured contract count. The model can accept mixed secondary evidence.'})[portfolio.risk_level] : riskHelp[portfolio.risk_level] }}
-        <small>Saved for {{ portfolio.name }}. Applies to future decisions, including during a run. Existing orders stay unchanged. Crossover, review and balance checks still apply.</small>
+      <div data-testid="automation-risk-help">{{ riskHelp }}
+        <small>Saved for {{ portfolio.name }}. Applies to future entries, including during a run. Existing orders stay unchanged. Exits close the managed position; an AI reduce sells a fraction of it. Crossover, review and balance checks still apply.</small>
       </div>
     </div>
     <p v-if="mode==='openai'&&options==='both'">The AI compares shares and long options. It can submit one checked order per ticker per candle or skip. Risk sizing applies to both.</p>
-    <p v-if="mode==='openai'&&options">Long options only. An up cross can open a call and a down cross can open a put. An opposite signal exits first. The agent reviews a near-money contract beyond today. Each contract represents 100 shares. Aggressive triples the default contract count. Sandbox quotes may be delayed. Close local positions before expiry.</p>
+    <p v-if="mode==='openai'&&options">Long options only. An up cross can open a call and a down cross can open a put. An opposite signal exits first. The agent reviews a near-money contract beyond today. Each contract represents 100 shares. Contract counts come from the risk level, the premium stop and the position cap, not a fixed count. Sandbox quotes may be delayed. Close local positions before expiry.</p>
     <p v-if="portfolio.webull"><b>Webull PaperTrade</b> · Starting sends approved DAY limits to the sandbox. Stop leaves submitted orders at Webull. Manage them there. Last sync {{new Date(portfolio.synced).toLocaleString()}}.</p>
     <fieldset :disabled="active || busy || savingRisk" class="tool-form">
       <div class="ticker-editor">
@@ -265,8 +262,8 @@ onBeforeUnmount(()=>{closedRead?.abort();disposed=true;stopPolling()})
     </fieldset>
     <small>⭐ Recommended for getting started · ✦ Uses OpenAI</small>
     <p>{{ strategyHelp }}</p>
-    <p v-if="mode==='openai'">Up to two paid model calls per symbol per completed minute use your backend API key. Stop to end new requests.</p>
-    <p v-else>No model calls. Sell signals only apply to shares held in this portfolio.</p>
+    <p v-if="mode==='openai'">Up to two paid model calls per symbol per completed minute use your backend API key. With automatic news, recent headlines add one short relevance check per symbol at most every 15 minutes. Stop to end new requests.</p>
+    <p v-else>No model calls. Entries are risk-sized from portfolio equity. A sell signal closes the position the engine manages for that ticker, or the shares held when nothing is managed.</p>
     <p v-if="!portfolio.webull && !(mode==='openai' && options)">Orders wait for a later eligible trade. Starting replaces any active run for this portfolio. Stopping cancels its pending automated orders.</p>
     <p v-if="mode==='openai'">On restart, the AI reviews the last outcome and available intervening candles for each ticker. Missed signals are never replayed.</p>
     <div class="automation-actions">

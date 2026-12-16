@@ -10,13 +10,13 @@ import os
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
 from .candles import load_observed_minutes
-from .backtest import BacktestRequest, run_backtest
+from .backtest import BacktestRequest, resolve_strategy, run_backtest_async, strategy_catalog
 from .benchmarks import benchmarks
 from . import stocks, venues, option_routes
 from .chart_agent import ChartAgentRequest, run_chart_agent
@@ -297,12 +297,75 @@ def replay(
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
+def _check_backtest(settings):
+    if settings.start >= settings.end:
+        raise HTTPException(status_code=422, detail="Choose an end after the start.")
+    if settings.strategy.strip().lower() != "ai":
+        try:
+            resolve_strategy(settings.strategy)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+
 @app.post("/api/backtest")
-def backtest(settings: BacktestRequest):
+async def backtest(settings: BacktestRequest):
+    """Run and wait. strategy='ai' awaits the Tier 2 picker first; the bar loop runs in a thread."""
+    _check_backtest(settings)
     try:
-        return run_backtest(app.state.feed.db_path, settings)
-    except ValueError as error:
+        return await run_backtest_async(app.state.feed.db_path, settings)
+    except (ValueError, sqlite3.Error) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.get("/api/backtest/strategies")
+def backtest_strategies():
+    defaults = {name: field.default for name, field in BacktestRequest.model_fields.items()
+                if not field.is_required() and name not in ("through_id", "strategy_settings")}
+    return {**strategy_catalog(), "defaults": defaults}
+
+
+# Backtest jobs live in memory only (no DDL, no request-path writes); the newest few are kept.
+BACKTEST_JOBS: dict[str, dict] = {}
+BACKTEST_JOB_LIMIT = 20
+
+
+async def _run_backtest_job(job, settings, database):
+    try:
+        job["result"] = await run_backtest_async(database, settings)
+        job["status"] = "done"
+    except (ValueError, sqlite3.Error) as error:
+        job.update(status="error", error=str(error))
+    except Exception:  # noqa: BLE001 - report a generic failure; details go to the server log
+        logging.getLogger(__name__).exception("Backtest job %s failed", job["id"])
+        job.update(status="error", error="The backtest failed unexpectedly.")
+    finally:
+        job["finished"] = datetime.now(UTC).isoformat()
+        job.pop("task", None)
+
+
+@app.post("/api/backtests", status_code=202)
+async def start_backtest(settings: BacktestRequest):
+    """Start a backtest without holding the request open; poll GET /api/backtests/{id}."""
+    _check_backtest(settings)
+    job_id = uuid4().hex
+    job = {"id": job_id, "status": "running", "strategy": settings.strategy, "symbol": settings.symbol.upper(),
+           "created": datetime.now(UTC).isoformat(), "finished": None, "result": None, "error": None}
+    while len(BACKTEST_JOBS) >= BACKTEST_JOB_LIMIT:
+        oldest = next((key for key, item in BACKTEST_JOBS.items() if item["status"] != "running"), None)
+        if oldest is None:
+            raise HTTPException(status_code=429, detail="Too many backtests are running. Try again shortly.")
+        BACKTEST_JOBS.pop(oldest)
+    BACKTEST_JOBS[job_id] = job
+    job["task"] = asyncio.create_task(_run_backtest_job(job, settings, app.state.feed.db_path))
+    return {key: job[key] for key in ("id", "status", "strategy", "symbol", "created")}
+
+
+@app.get("/api/backtests/{job_id}")
+def backtest_job(job_id: str):
+    job = BACKTEST_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Unknown or expired backtest.")
+    return {key: value for key, value in job.items() if key != "task"}
 
 
 @app.post("/api/indicators/calculate")

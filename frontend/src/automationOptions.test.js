@@ -7,7 +7,11 @@ import {
   collectRunInsights,
   flattenCountdown,
   fractionHint,
+  limitLabel,
   normalizeAutomationOptions,
+  normalizeNewsMode,
+  normalizeSizing,
+  riskLevelHelp,
   resolveStrategyChoice,
   riskFields,
   riskLabel,
@@ -31,7 +35,9 @@ const optionsPayload = {
     require_spot_sync: true, 'bad key': 3, junk: 'text', nan: Number.NaN,
   },
   news_available: true,
-  ignore_news_default: true,
+  news_mode_default: 'auto',
+  ignore_news_default: false,
+  risk_pct_by_level: { conservative: 0.005, balanced: 0.01, aggressive: 0.02 },
 }
 
 test('normalizeAutomationOptions splits built-in modes from combined strategies', () => {
@@ -46,7 +52,9 @@ test('normalizeAutomationOptions splits built-in modes from combined strategies'
   assert.deepEqual(Object.keys(options.riskDefaults).sort(),
     ['max_quote_age_ms', 'option_max_spread_pct', 'option_min_open_interest', 'require_spot_sync', 'risk_pct', 'stop_pct', 'take_profit_pct', 'zero_dte_stop_pct'])
   assert.equal(options.newsAvailable, true)
-  assert.equal(options.ignoreNewsDefault, true)
+  assert.equal(options.newsModeDefault, 'auto')
+  assert.equal(options.ignoreNewsDefault, false)
+  assert.equal(options.riskPctByLevel.aggressive, 0.02)
 })
 
 test('normalizeAutomationOptions falls back safely when the endpoint is missing', () => {
@@ -55,8 +63,32 @@ test('normalizeAutomationOptions falls back safely when the endpoint is missing'
   assert.deepEqual(options.combined, [])
   assert.deepEqual(options.riskDefaults, {})
   assert.equal(options.newsAvailable, false)
-  assert.equal(options.ignoreNewsDefault, true)
-  assert.equal(normalizeAutomationOptions({ ignore_news_default: false }).ignoreNewsDefault, false)
+  assert.equal(options.newsModeDefault, 'auto')
+  assert.equal(options.ignoreNewsDefault, false)
+  assert.deepEqual(options.riskPctByLevel, { conservative: 0.005, balanced: 0.01, aggressive: 0.015 })
+  assert.equal(normalizeAutomationOptions({ ignore_news_default: true }).newsModeDefault, 'off')
+  assert.equal(normalizeAutomationOptions({ news_mode_default: 'off' }).ignoreNewsDefault, true)
+  assert.equal(normalizeAutomationOptions({ risk_pct_by_level: { balanced: 7 } }).riskPctByLevel.balanced, 0.01)
+})
+
+test('normalizeNewsMode maps the legacy ignore flag', () => {
+  assert.equal(normalizeNewsMode('off'), 'off')
+  assert.equal(normalizeNewsMode(undefined, true), 'off')
+  assert.equal(normalizeNewsMode(undefined, false), 'auto')
+  assert.equal(normalizeNewsMode('sometimes'), 'auto')
+})
+
+test('riskLevelHelp describes risk-based sizing without fixed or tripled counts', () => {
+  for (const level of ['conservative', 'balanced', 'aggressive']) {
+    for (const options of [false, true]) {
+      const help = riskLevelHelp(level, { options })
+      assert.doesNotMatch(help, /triple|configured (buy|sell|order|contract)|one share|one contract/i)
+      assert.match(help, /portfolio equity/)
+    }
+  }
+  assert.match(riskLevelHelp('conservative'), /0\.5% of portfolio equity/)
+  assert.match(riskLevelHelp('aggressive', { riskPctByLevel: { aggressive: 0.02 } }), /2% of portfolio equity/)
+  assert.match(riskLevelHelp('balanced', { options: true }), /× 100/)
 })
 
 test('resolveStrategyChoice maps selector values to mode and strategy', () => {
@@ -93,13 +125,27 @@ test('buildRiskOverrides sends only changed, valid, known keys', () => {
   assert.equal(buildRiskOverrides({ stop_pct: -1 }, defaults).errors.stop_pct, 'Must be zero or more.')
 })
 
-test('buildStartPayload keeps old defaults and adds Wave 2 fields', () => {
+test('buildStartPayload defaults news to auto and maps the legacy flag', () => {
   const base = { symbols: ['SPY'], mode: 'sma', short: 2, long: 3 }
-  assert.deepEqual(buildStartPayload(base), { ...base, ignore_news: true, supervisor: false })
+  assert.deepEqual(buildStartPayload(base), { ...base, news_mode: 'auto', supervisor: false })
   assert.deepEqual(
-    buildStartPayload(base, { strategy: 'RSI+ADX', ignoreNews: false, supervisor: true, riskOverrides: { risk_pct: 0.02 } }),
-    { ...base, ignore_news: false, supervisor: true, strategy: 'RSI+ADX', risk_overrides: { risk_pct: 0.02 } },
+    buildStartPayload(base, { strategy: 'RSI+ADX', newsMode: 'off', supervisor: true, riskOverrides: { risk_pct: 0.02 } }),
+    { ...base, news_mode: 'off', supervisor: true, strategy: 'RSI+ADX', risk_overrides: { risk_pct: 0.02 } },
   )
+  assert.equal(buildStartPayload(base, { ignoreNews: true }).news_mode, 'off')
+  assert.equal('ignore_news' in buildStartPayload(base), false)
+})
+
+test('normalizeSizing exposes quantity, dollars at risk and stop distance', () => {
+  const sizing = normalizeSizing({ quantity: 6, risk_quantity: 6, dollars_at_risk: '9.06', stop_distance: 1.5,
+    equity: '1000', risk_pct: 0.01, multiplier: 1, limited_by: 'notional', max_loss: '9.06' })
+  assert.equal(sizing.quantity, 6)
+  assert.equal(sizing.dollarsAtRisk, 9.06)
+  assert.equal(sizing.stopDistance, 1.5)
+  assert.equal(sizing.equity, 1000)
+  assert.equal(limitLabel(sizing.limitedBy), 'max position size')
+  assert.equal(normalizeSizing({ risk_quantity: 2 }).quantity, 2)
+  assert.equal(normalizeSizing({}), null)
 })
 
 // Mock of GET /api/paper/automation/{run_id} with the Wave 2 state fields.
@@ -116,6 +162,7 @@ const runState = {
         reasons: ['rsi: RSI recovered.'],
       },
       sizing: { risk_quantity: 3, max_loss: 42.5 },
+      news: { mode: 'auto', used: true, status: 'judged', reason: 'Earnings or results (intraday): Beat', horizon: 'intraday' },
       gates: { ok: false, reasons: [{ code: 'spread_wide', message: 'Spread 12% exceeds 10%.' }, 'stale quote'] },
     },
   },
@@ -136,7 +183,14 @@ test('collectRunInsights reads per-symbol signal, gates, sizing and exit plans',
   assert.equal(spy.signal.signal, 'buy')
   assert.equal(spy.signal.regime, 'trend')
   assert.deepEqual(spy.signal.votes.map(v => [v.name, v.signal, v.ready]), [['rsi', 'buy', true], ['vwap', 'hold', false]])
-  assert.deepEqual(spy.sizing, { riskQuantity: 3, maxLoss: 42.5 })
+  assert.equal(spy.sizing.riskQuantity, 3)
+  assert.equal(spy.sizing.quantity, 3)
+  assert.equal(spy.sizing.maxLoss, 42.5)
+  assert.equal(insights.newsMode, 'off')
+  assert.deepEqual(insights.newsUsed, ['SPY'])
+  assert.equal(spy.news.used, true)
+  assert.match(spy.news.reason, /Earnings/)
+  assert.equal(qqq.news, null)
   assert.equal(spy.gates.ok, false)
   assert.deepEqual(spy.gates.reasons, [{ code: 'spread_wide', message: 'Spread 12% exceeds 10%.' }, { code: '', message: 'stale quote' }])
   assert.equal(spy.positions.length, 1)
@@ -150,6 +204,7 @@ test('collectRunInsights tolerates the pre-Wave-2 state shape', () => {
   const insights = collectRunInsights({ run: { id: 'r', strategy: 'sma-2-3', symbols: ['SPY'] }, account: {}, jobs: [] })
   assert.equal(insights.hasEngineDetail, false)
   assert.equal(insights.ignoreNews, null)
+  assert.equal(insights.newsMode, null)
   assert.deepEqual(insights.riskOverrides, {})
   assert.equal(insights.rows[0].signal, null)
   assert.equal(collectRunInsights(null).rows.length, 0)

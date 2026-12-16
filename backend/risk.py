@@ -6,10 +6,11 @@ from math import isfinite
 from zoneinfo import ZoneInfo
 
 POLICIES = {
-    "conservative": "Buy one share only when flat. Prefer waiting when evidence is mixed.",
-    "balanced": "Use the configured buy and sell sizes and the standard crossover rules.",
-    "aggressive": "Use triple the configured buy size. Adding to an existing position is allowed. "
-                  "Favor acting on supported crossovers even with mixed secondary indicators.",
+    "conservative": "Risk 0.5% of portfolio equity per entry, sized by stop distance. Buy only when this ticker "
+                    "is flat. Prefer waiting when evidence is mixed.",
+    "balanced": "Risk 1% of portfolio equity per entry, sized by stop distance, with the standard signal rules.",
+    "aggressive": "Risk 1.5% of portfolio equity per entry, sized by stop distance. Adding to a position is allowed. "
+                  "Favor acting on supported signals even with mixed secondary indicators.",
 }
 
 
@@ -22,14 +23,9 @@ def risk_level(connection, book, change=None):
 
 
 def apply_policy(facts, level):
-    facts.update(risk_level=level, risk_policy=POLICIES[level])
-    if level == "conservative":
-        facts["order_size"] = 1
-    elif level == "aggressive":
-        facts["order_size"] *= 3
-        facts["sell_size"] *= 3
-    if level != "balanced" and facts["account"]:
-        facts["sell_size"] = min(facts["sell_size"], max(1, facts["account"]["shares"]))
+    """Record the risk level, its policy text and risk percent. Quantities come from size_entry, never from
+    multiplying a fixed order size; order_size/sell_size stay only as legacy replay fields."""
+    facts.update(risk_level=level, risk_policy=POLICIES[level], risk_pct=RISK_PCT[level])
 
 
 # ---------------------------------------------------------------------------
@@ -273,6 +269,85 @@ def position_size(equity, risk_pct, stop_distance, slippage=0, multiplier=STOCK_
         return 0
     qty = ((e * r) / ((s + slip) * m)).to_integral_value(rounding=ROUND_FLOOR)
     return max(0, int(qty))
+
+
+DEFAULT_MAX_POSITION_PCT = 0.25
+DEFAULT_REDUCE_FRACTION = 0.5
+
+
+def size_entry(equity, risk_pct, stop_distance, *, price, cash=None, slippage=0, multiplier=STOCK_MULTIPLIER,
+               max_position_pct=DEFAULT_MAX_POSITION_PCT, held_notional=0, max_quantity=None):
+    """Risk-based entry size with every cap applied. Pure; returns a dict that is safe to show and store.
+
+    quantity = min(floor((Equity * RiskPct) / ((StopDist + Slippage) * Multiplier)),
+                   floor(Cash / (Price * Multiplier)),
+                   floor((Equity * MaxPositionPct - HeldNotional) / (Price * Multiplier)),
+                   max_quantity)
+    ``limited_by`` names the binding constraint; ``reason`` explains a zero quantity.
+    """
+    e, p, m, cap_pct = _dec(equity), _dec(price), _dec(multiplier), _dec(max_position_pct)
+    s, slip, held = _dec(stop_distance), _dec(slippage) or Decimal(0), _dec(held_notional) or Decimal(0)
+    out = {"quantity": 0, "risk_quantity": 0, "cash_quantity": None, "notional_quantity": None,
+           "equity": None if e is None else str(e), "risk_pct": _num(risk_pct),
+           "stop_distance": _num(stop_distance), "slippage": _num(slippage) or 0.0,
+           "multiplier": int(m) if m is not None and m == m.to_integral_value() else _num(multiplier),
+           "price": None if p is None else str(p), "max_position_pct": _num(max_position_pct),
+           "risk_budget": None, "dollars_at_risk": "0.00", "notional": "0.00", "limited_by": None, "reason": None}
+    if e is None or e <= 0:
+        out["reason"] = "Portfolio equity is unavailable or not positive."
+        return out
+    if p is None or p <= 0 or m is None or m <= 0:
+        out["reason"] = "No valid entry price."
+        return out
+    if s is None or s <= 0:
+        out["reason"] = "No valid stop distance."
+        return out
+    r = _dec(risk_pct)
+    if r is None or r <= 0 or r > 1:
+        out["reason"] = "Risk percent must be between 0 and 100%."
+        return out
+    out["risk_budget"] = str((e * r).quantize(Decimal("0.01"), rounding=ROUND_FLOOR))
+    unit = p * m
+    caps = {"risk": position_size(e, r, s, slip, m)}
+    out["risk_quantity"] = caps["risk"]
+    if cash is not None:
+        c = _dec(cash)
+        caps["cash"] = max(0, int((c / unit).to_integral_value(rounding=ROUND_FLOOR))) if c is not None and c > 0 else 0
+        out["cash_quantity"] = caps["cash"]
+    if cap_pct is not None and cap_pct > 0:
+        room = e * min(cap_pct, Decimal(1)) - held
+        caps["notional"] = max(0, int((room / unit).to_integral_value(rounding=ROUND_FLOOR))) if room > 0 else 0
+        out["notional_quantity"] = caps["notional"]
+    if max_quantity is not None and int(max_quantity) > 0:
+        caps["max_quantity"] = int(max_quantity)
+    limited_by = min(caps, key=lambda k: (caps[k], k != "risk"))
+    qty = max(0, caps[limited_by])
+    out.update(quantity=qty, limited_by=limited_by,
+               dollars_at_risk=str(((s + slip) * m * qty).quantize(Decimal("0.01"))),
+               notional=str((unit * qty).quantize(Decimal("0.01"))))
+    if not qty:
+        unit_name = "contract" if m == OPTION_MULTIPLIER else "share"
+        out["reason"] = {
+            "risk": f"Risk budget is smaller than one {unit_name}'s stop loss.",
+            "cash": f"Cash does not cover one {unit_name} at the entry price.",
+            "notional": "The position already uses the maximum share of equity.",
+            "max_quantity": "The quantity cap allows no units.",
+        }[limited_by]
+    return out
+
+
+def reduce_quantity(held, fraction=DEFAULT_REDUCE_FRACTION):
+    """Shares for a partial reduce: floor(held * fraction), at least 1 and never more than held."""
+    try:
+        h = int(held or 0)
+    except (TypeError, ValueError):
+        return 0
+    f = _num(fraction)
+    if h <= 0:
+        return 0
+    if f is None or f <= 0:
+        f = DEFAULT_REDUCE_FRACTION
+    return min(h, max(1, int(h * min(f, 1.0))))
 
 
 def option_contracts(equity, risk_pct, premium, stop_pct, slippage=0):

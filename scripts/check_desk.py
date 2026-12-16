@@ -212,21 +212,30 @@ def multi(db, ai=False):
         Clock.current=fixture.at("14:35:06")
         if ai:
             check_risk_chat(db)
+        sized={}
         for symbol in ("SPY","MSFT"):
             job=bot.claim_candle(db,run,SnapshotRequest(symbol=symbol,timestamp=fixture.at("14:34:00")),"Fixture")
             if ai:
                 facts = job["snapshot"]["facts"]
-                assert facts["risk_level"] == "aggressive" and facts["order_size"] == 3
+                sizing = facts["sizing"]
+                assert facts["risk_level"] == "aggressive" and facts["risk_pct"] == 0.015, facts
+                assert sizing["quantity"] >= 1 and sizing["risk_pct"] == 0.015, sizing
+                assert Decimal(sizing["dollars_at_risk"]) <= Decimal(sizing["equity"]) * Decimal("0.015"), sizing
+                sized[symbol] = sizing["quantity"]
                 job = fixture.analyze(db,run,job,controlled_decision)
             assert job["status"]=="pending",job
             tick(symbol,"14:35:15",10)
         Clock.current=fixture.at("14:35:16")
         paper.process_live_account(db)
+        held={}
         for symbol in ("SPY","MSFT"):
             state=paper.paper_state(db,"live",symbol)
-            assert state["account"]["shares"]==(3 if ai else 1)
-            assert Decimal(state["account"]["cash"])==(940 if ai else 980)
+            held[symbol]=state["account"]["shares"]
+            # Risk-based sizing: never a fixed count. AI buys fill the Python-sized quantity.
+            assert held[symbol]>=1 and held[symbol]==sized.get(symbol,held[symbol]), (held, sized)
             assert all(o["origin"]==("OpenAI" if ai else "SMA") for o in state["orders"])
+        # Both symbols filled at $10 from the shared $1,000 cash.
+        assert Decimal(state["account"]["cash"])==1000-10*sum(held.values()), (state["account"], held)
         bot.stop_automation(db,run)
         assert not w.workspace(db)["portfolios"][0]["automated_symbols"]
     print("PASS", "controlled AI" if ai else "SMA", "two symbols, separate fills, shared cash, order origins and Stop")

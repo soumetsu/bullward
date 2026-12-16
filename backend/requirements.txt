@@ -5,3 +5,4 @@ exchange-calendars==4.13.4
 openai-agents==0.26.0
 openai==3.52.0
 httpx2==2.18.1
+Pillow==13.0.0
