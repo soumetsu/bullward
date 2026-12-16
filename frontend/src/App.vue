@@ -18,6 +18,7 @@ import ReplayControls from './components/ReplayControls.vue'
 import Overview from './components/Overview.vue'
 import Backtest from './components/Backtest.vue'
 import EngineStatus from './components/EngineStatus.vue'
+import WelcomeBack from './components/WelcomeBack.vue'
 import { savedReplay } from './replaySession'
 import { postJson, requestJson } from './api'
 import { candleIndex, indicatorColor, mergeCandleDelta, utcDate, utcTime } from './chartData'
@@ -682,6 +683,7 @@ onBeforeUnmount(() => {
     </nav>
   </header>
   <FillAlerts v-if="profile && !popout" :key="profile.id" :profile="profile.id" :portfolios="portfolios" :desk="desk"/>
+  <WelcomeBack v-if="profile && !popout" :key="'welcome-' + profile.id" :profile="profile.id"/>
   <main v-if="desk || listsPage">
     <p v-if="workspaceError" role="alert">{{ workspaceError }}</p>
     <Watchlists v-if="listsPage && profile" :key="profile.id" :profile="profile" :portfolios="portfolios"/>

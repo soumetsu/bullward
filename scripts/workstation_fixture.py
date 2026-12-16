@@ -169,6 +169,32 @@ def serve(port, database):
                 conn.execute("INSERT INTO paper_fills VALUES (?, ?, ?, ?)", (order_id, obs_id, fill_price, ts))
         return {"seeded": len(entries)}
 
+    @app.post("/api/workstation-smoke/stale-presence")
+    def stale_presence():
+        """Backdate every profile's last heartbeat two hours so the next page load shows Welcome back."""
+        from backend.paper import stamp, transaction
+        now_utc = datetime.now(UTC)
+        stale = stamp(now_utc - timedelta(hours=2))
+        with transaction(database) as conn:
+            row = conn.execute(
+                """SELECT p.profile_id FROM paper_orders o JOIN paper_portfolios p ON p.id = o.account_id
+                   WHERE o.submitted_at >= ? ORDER BY o.submitted_at DESC LIMIT 1""", (stale,)).fetchone()
+            assert row is not None, "No recent order to summarize."
+            conn.execute(
+                """INSERT INTO profile_presence (profile_id, last_seen_at)
+                   SELECT id, ? FROM workstation_profiles WHERE true
+                   ON CONFLICT(profile_id) DO UPDATE SET last_seen_at = excluded.last_seen_at,
+                   last_welcome_dismissed_at = NULL""", (stale,))
+        return {"profile": row["profile_id"], "last_seen_at": stale}
+
+    @app.get("/api/workstation-smoke/presence/{profile_id}")
+    def smoke_presence(profile_id: str):
+        with closing(read_database(database)) as connection:
+            row = connection.execute(
+                "SELECT last_seen_at, last_welcome_dismissed_at FROM profile_presence WHERE profile_id = ?",
+                (profile_id,)).fetchone()
+        return {"last_seen_at": row[0], "dismissed_at": row[1]} if row else {}
+
     def transport(request, timeout):
         assert request.full_url == "https://api.openai.com/v1/decisions" and request.get_method() == "POST"
         assert 0 < timeout <= 20

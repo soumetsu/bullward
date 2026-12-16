@@ -38,7 +38,7 @@ from .paper_automation import (
     AutomationAnalysis, AutomationStart, active_run, analyze_candle, automation_state, claim_candle, run_exit_engine,
     start_automation, stop_automation, stop_previous_runs, strategy_options,
 )
-from . import news
+from . import news, presence
 from .replay import recorded_symbols, replay_step
 from .timeframes import aggregate_candles
 from .voice import VoiceConnectionError, VoiceRequest, decision_voice_summary, exchange_voice_offer
@@ -332,6 +332,32 @@ def change_risk(profile_id: UUID, book: UUID | Literal["live"], change: RiskChan
                           (str(profile_id),str(book))).fetchone():
             raise HTTPException(404,"Portfolio not found.")
         return {"level":risk_level(db,str(book),change.level)}
+
+
+@app.post("/api/profiles/{profile_id}/presence")
+def profile_heartbeat(profile_id: UUID, request: Request):
+    require_local_dashboard(request)
+    try:
+        return presence.record_presence(app.state.feed.db_path, str(profile_id))
+    except LookupError as error:
+        raise HTTPException(404, str(error)) from error
+
+
+@app.post("/api/profiles/{profile_id}/presence/dismiss")
+def dismiss_welcome_back(profile_id: UUID, request: Request):
+    require_local_dashboard(request)
+    try:
+        return presence.dismiss_welcome(app.state.feed.db_path, str(profile_id))
+    except LookupError as error:
+        raise HTTPException(404, str(error)) from error
+
+
+@app.get("/api/profiles/{profile_id}/welcome-back")
+def read_welcome_back(profile_id: UUID, threshold_minutes: int = presence.DEFAULT_THRESHOLD_MINUTES):
+    try:
+        return presence.welcome_back(app.state.feed.db_path, str(profile_id), threshold_minutes)
+    except LookupError as error:
+        raise HTTPException(404, str(error)) from error
 
 
 @app.post("/api/profiles", status_code=201)

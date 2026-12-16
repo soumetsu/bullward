@@ -719,6 +719,51 @@ async function checkWorkstation() {
   await button('Shares')
   await checkVoiceHistory()
   await checkListsAndDesk()
+  await checkWelcomeBack()
+}
+
+async function checkWelcomeBack() {
+  const { profile, last_seen_at: stale } = await fixture('stale-presence', 'POST')
+  await evaluate(id => localStorage.setItem('invest-workspace-profile', id), profile)
+  await send('Page.navigate', { url: base + '/' })
+  const dialog = '[data-testid="welcome-back"]'
+  await wait('welcome back dialog with focus inside', selector => {
+    const box = document.querySelector(selector)
+    return box?.getAttribute('role') === 'dialog' && box.getAttribute('aria-modal') === 'true' &&
+      document.getElementById(box.getAttribute('aria-labelledby'))?.textContent === 'Welcome back' &&
+      box.contains(document.activeElement)
+  }, dialog)
+  const shown = await evaluate(selector => {
+    const box = document.querySelector(selector)
+    return {
+      orders: Number(box.querySelector('[data-testid="welcome-orders"] strong').textContent),
+      cards: box.querySelectorAll('.welcome-card').length,
+      notes: [...box.querySelectorAll('.welcome-note')].map(item => item.className),
+    }
+  }, dialog)
+  assert.ok(shown.orders >= 1, JSON.stringify(shown))
+  assert.equal(shown.cards, 5)
+  assert.ok(shown.notes.length && shown.notes.every(name => /welcome-note (good|warn|bad|info)/.test(name)), JSON.stringify(shown))
+  assert.equal((await fixture('presence/' + profile)).last_seen_at, stale, 'no heartbeat while the window is open')
+  await evaluate(() => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+  await wait('welcome back dismissed', selector => !document.querySelector(selector), dialog)
+  let state = {}
+  for (let attempt = 0; attempt < 50 && !(state.dismissed_at && state.last_seen_at > state.dismissed_at); attempt++) {
+    await delay(100)
+    state = await fixture('presence/' + profile)
+  }
+  assert.ok(state.dismissed_at && state.last_seen_at > state.dismissed_at, JSON.stringify(state))
+  const beforeReload = await evaluate(() => performance.timeOrigin)
+  await send('Page.reload')
+  await wait('reloaded page with workspace', origin => performance.timeOrigin !== origin && !!document.querySelector('.profile-button'), beforeReload)
+  let after = state
+  for (let attempt = 0; attempt < 50 && after.last_seen_at === state.last_seen_at; attempt++) {
+    await delay(100)
+    after = await fixture('presence/' + profile)
+  }
+  assert.ok(after.last_seen_at > state.last_seen_at, 'reload checked the summary and resumed heartbeats')
+  assert.equal(await evaluate(selector => !!document.querySelector(selector), dialog), false)
+  console.log('Browser PASS: Welcome back opens once after a stale heartbeat, focuses inside, dismisses with Esc and records the dismissal.')
 }
 
 async function checkVoiceHistory() {

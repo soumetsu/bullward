@@ -2,6 +2,10 @@
 
 Updated: 2026-12-15
 
+## Welcome back window (uncommitted on main, pending owner review)
+
+Entry engine committed as `b8c7077`. Welcome back (presence heartbeat, `GET /api/profiles/{id}/welcome-back`, `WelcomeBack.vue`, threshold in Automation Advanced settings) passes 160 backend, 45 frontend tests and the SmokeTest. Open: visual light/dark review, 14-day cap, manual option P&L excluded. Next: live-feed verification at market open, Schwab adapter, upgraded backtest, optional server-side renderer.
+
 ## Server-side entry engine (uncommitted on main, pending owner review)
 
 `backend/automation_engine.py` now claims completed candles server-side; the browser only starts/stops/polls. 144 backend + 37 frontend tests and the SmokeTest pass. Owner decisions pending: OpenAI runs without a PNG (visual-match gate skipped when no capture), live runs resuming after restart, engine only active with `INVEST_LIVE_FEED`. Worktree `server-entry-loop` kept. Next: live-feed verification of engine claims, Schwab adapter, upgraded backtest.

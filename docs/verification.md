@@ -1180,3 +1180,8 @@ The frontend build passed with npm.cmd --prefix frontend run build. Git diff che
 - `backend/automation_engine.py` claims completed run candles on the backend (started in the `main.py` lifespan next to `run_exit_engine`); `AutomationDesk.vue` no longer relays candles or captures charts.
 - Re-verified by the coordinator on `main` with the worker's files overlaid: 144 backend unittests OK, 37 frontend node tests pass, `--workstation` SmokeTest exit 0.
 - Not covered: engine claims against a live feed (the SmokeTest does not enable `INVEST_LIVE_FEED`). OpenAI runs send structured facts only (no server-side chart renderer), and `_apply_saved` now accepts decisions without a capture.
+
+## Welcome back window (2026-12-16)
+
+- Schema v3 (`profile_presence`, time-bounded indexes), `backend/presence.py`, `WelcomeBack.vue`. Re-verified by the coordinator on `main` with the worker's files overlaid: 160 backend unittests OK, 45 frontend node tests pass, `--workstation` SmokeTest exit 0 (includes the stale-heartbeat dialog check).
+- Not verified: visual review of light/dark rendering. Realized P&L counts only closed automated positions (stock and option); manual trades are excluded per owner direction. Window capped at 14 days.

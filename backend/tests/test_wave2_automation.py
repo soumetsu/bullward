@@ -209,8 +209,8 @@ class MigrationTests(Case):
         database.migrate_database(path)
         database.migrate_database(path.with_name("bars.sqlite3"), database.BARS)
         with closing(sqlite3.connect(path)) as c:
-            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 2)
-            self.assertEqual(c.execute("SELECT version FROM schema_metadata").fetchone()[0], 2)
+            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], database.SCHEMA_VERSION)
+            self.assertEqual(c.execute("SELECT version FROM schema_metadata").fetchone()[0], database.SCHEMA_VERSION)
             names = {r[0] for r in c.execute("SELECT name FROM sqlite_master")}
         self.assertTrue({"automation_run_settings", "automation_signals", "automation_positions",
                          "automation_positions_active"} <= names)

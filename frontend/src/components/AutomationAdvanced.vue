@@ -1,6 +1,7 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { buildRiskOverrides, fractionHint, riskFields } from '../automationOptions'
+import { MAX_THRESHOLD, MIN_THRESHOLD, THRESHOLD_EVENT, DEFAULT_THRESHOLD, readThreshold, writeThreshold } from '../welcomeBack'
 
 const props = defineProps({
   defaults: { type: Object, default: () => ({}) },
@@ -19,6 +20,12 @@ function value(key) {
 }
 function set(key, next) {
   emit('update:modelValue', { ...props.modelValue, [key]: next })
+}
+const welcomeThreshold = ref(readThreshold(globalThis.localStorage))
+function saveWelcomeThreshold(input) {
+  welcomeThreshold.value = writeThreshold(globalThis.localStorage, input.value)
+  input.value = String(welcomeThreshold.value)
+  window.dispatchEvent(new Event(THRESHOLD_EVENT))
 }
 function reset() {
   emit('update:modelValue', { ...props.defaults })
@@ -46,6 +53,15 @@ function reset() {
       </fieldset>
       <button type="button" :disabled="disabled || !changed && !Object.keys(check.errors).length" @click="reset">Reset to defaults</button>
     </template>
+    <fieldset class="risk-group" data-testid="welcome-threshold">
+      <legend>Welcome back</legend>
+      <label :class="{ changed: welcomeThreshold !== DEFAULT_THRESHOLD }">
+        <span>Away threshold (minutes)</span>
+        <input type="number" :min="MIN_THRESHOLD" :max="MAX_THRESHOLD" step="5" :value="welcomeThreshold"
+               @change="saveWelcomeThreshold($event.target)">
+        <small>Default {{ DEFAULT_THRESHOLD }} · {{ MIN_THRESHOLD }}–{{ MAX_THRESHOLD }}. Saved in this browser. The summary of server-side automation opens after this long away.</small>
+      </label>
+    </fieldset>
   </details>
 </template>
 

@@ -8,7 +8,7 @@ import time
 
 PRIMARY = "primary"
 BARS = "bars"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 BUSY_TIMEOUT_MS = 30_000
 
 
@@ -261,8 +261,33 @@ def _migrate_bars_v2(connection):
     """The bars database has no automation state."""
 
 
-PRIMARY_MIGRATIONS = {1: _migrate_primary_v1, 2: _migrate_primary_v2}
-BARS_MIGRATIONS = {1: _migrate_bars_v1, 2: _migrate_bars_v2}
+# Version 3: per-profile presence for the Welcome back summary, plus time-bounded indexes so that summary reads
+# only the away window (never a full-history scan).
+PRESENCE_V3_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS profile_presence (
+        profile_id TEXT PRIMARY KEY REFERENCES workstation_profiles(id) ON DELETE CASCADE,
+        last_seen_at TEXT NOT NULL, last_welcome_dismissed_at TEXT
+    )""",
+    """CREATE INDEX IF NOT EXISTS paper_orders_account_submitted ON paper_orders(account_id, submitted_at)""",
+    """CREATE INDEX IF NOT EXISTS paper_pnl_account_time ON paper_pnl(account_id, event_time)""",
+    """CREATE INDEX IF NOT EXISTS paper_automation_jobs_book_cutoff ON paper_automation_jobs(book, cutoff)""",
+    """CREATE INDEX IF NOT EXISTS paper_automation_runs_book_started ON paper_automation_runs(book, started_at)""",
+    """CREATE INDEX IF NOT EXISTS automation_positions_book_closed ON automation_positions(book, closed_at)""",
+    """CREATE INDEX IF NOT EXISTS tickets_book_submitted ON tickets(book, submitted)""",
+)
+
+
+def _migrate_primary_v3(connection):
+    for statement in PRESENCE_V3_SCHEMA:
+        connection.execute(statement)
+
+
+def _migrate_bars_v3(connection):
+    """The bars database has no profiles."""
+
+
+PRIMARY_MIGRATIONS = {1: _migrate_primary_v1, 2: _migrate_primary_v2, 3: _migrate_primary_v3}
+BARS_MIGRATIONS = {1: _migrate_bars_v1, 2: _migrate_bars_v2, 3: _migrate_bars_v3}
 
 
 def _schema_kind(connection):
