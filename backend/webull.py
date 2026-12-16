@@ -235,6 +235,11 @@ def _number(row, *keys, integer=False):
     return None
 
 
+def valid_ms(value):
+    """A usable epoch-milliseconds stamp: a real finite positive number (bool and NaN/inf are rejected)."""
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and isfinite(value) and value > 0
+
+
 def normalize_snapshot(rows, ticker, recv_ts_ms=None):
     if not isinstance(rows, list):
         raise WebullError("invalid")
@@ -265,6 +270,8 @@ def normalize_snapshot(rows, ticker, recv_ts_ms=None):
         "bid": bid, "ask": ask, "bid_size": bid_size, "ask_size": ask_size,
         "last": price, "quote_time_ms": quote_time, "recv_ts_ms": received,
     }
+    if row.get("delayed"):
+        message["delayed"] = True   # e.g. a delayed Schwab quote: keep the flag through storage
     volume = str(row.get("volume", ""))
     if volume.isascii() and volume.isdecimal() and len(volume) <= 19:
         message["day_volume"] = int(volume)
@@ -327,11 +334,11 @@ async def snapshots_async(tickers, *, batch_size=MAX_BATCH_SIZE, concurrency=4):
     if not 1 <= batch_size <= MAX_BATCH_SIZE or concurrency < 1:
         raise ValueError("Invalid batching limits.")
     semaphore = asyncio.Semaphore(concurrency)
-    received = int(time.time() * 1000)
 
     async def fetch(batch):
         async with semaphore:
             rows = await market_request_async(SNAPSHOTS, {"category": "US_STOCK", "symbols": ",".join(batch)})
+        received = int(time.time() * 1000)  # stamped at actual receipt of this batch, not before the request
         return {ticker: normalize_snapshot(rows, ticker, received) for ticker in batch}
 
     groups = [symbols[index:index + batch_size] for index in range(0, len(symbols), batch_size)]
@@ -464,14 +471,21 @@ class WebullStreamAdapter:
         added = ticker not in self.symbols
         self.symbols.add(ticker)
         if added and self.connected:
-            await self.transport.subscribe((ticker,))
+            try:
+                await self.transport.subscribe((ticker,))
+            except Exception:
+                # Broken socket: run() sees connected=False, reconnects and resubscribes every symbol.
+                self.connected = False
 
     async def unsubscribe(self, symbol):
         ticker = _symbols((symbol,))[0]
         removed = ticker in self.symbols
         self.symbols.discard(ticker)
         if removed and self.connected:
-            await self.transport.unsubscribe((ticker,))
+            try:
+                await self.transport.unsubscribe((ticker,))
+            except Exception:
+                self.connected = False   # reconnect subscribes only the remaining symbols
 
     async def _fallback(self, on_quote):
         if not self.symbols:
@@ -485,6 +499,14 @@ class WebullStreamAdapter:
             await on_quote(quote)
 
     async def run(self, on_quote: Callable[[dict], Awaitable[None]]):
+        try:
+            await self._run(on_quote)
+        finally:
+            # Cancelled or failed: nobody serves the stream now, so shared feeds must stop reporting it live.
+            self.connected = False
+            self.mode = "disconnected"
+
+    async def _run(self, on_quote):
         backoff = 1.0
         while True:
             try:
@@ -501,11 +523,18 @@ class WebullStreamAdapter:
                     except TimeoutError:
                         if self.clock() - self.last_message_at >= self.stale_after:
                             raise StreamUnavailable("Webull stream heartbeat is stale.")
+                        if not self.connected:
+                            raise StreamUnavailable("Stream subscription failed; reconnecting.")
                         continue
-                    quote = normalize_stream_message(raw, int(time.time() * 1000))
+                    # Keep the transport's own receipt stamp (taken when the frame arrived) when it has one.
+                    stamped = raw.get("recv_ts_ms") if isinstance(raw, dict) else None
+                    received = int(stamped) if valid_ms(stamped) else int(time.time() * 1000)
+                    quote = normalize_stream_message(raw, received)
                     self.last_message_at = self.clock()
                     self.mode = "streaming"
                     await on_quote(quote)
+                    if not self.connected:
+                        raise StreamUnavailable("Stream subscription failed; reconnecting.")
             except asyncio.CancelledError:
                 raise
             except Exception:

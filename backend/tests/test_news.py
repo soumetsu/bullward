@@ -11,6 +11,15 @@ from unittest.mock import patch
 from backend import news
 from backend.news import httpx
 
+try:
+    import pytest
+except ImportError:  # pragma: no cover - unittest-only environments
+    pytest = None
+
+
+def _mark(name):
+    return getattr(pytest.mark, name) if pytest is not None else (lambda obj: obj)
+
 SECRET = "sk-test-SECRET-massive-0123456789"
 
 
@@ -110,6 +119,7 @@ class FetchTests(NewsTestCase):
         news.fetch_news_sync("AAPL", ttl=0)
         self.assertEqual(len(handler.requests), 3)
 
+    @_mark("thread")
     def test_sync_in_flight_dedupe(self):
         handler = self.use(Recorder(delay=0.2))
         results = []
@@ -117,7 +127,8 @@ class FetchTests(NewsTestCase):
         for thread in threads:
             thread.start()
         for thread in threads:
-            thread.join()
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
         self.assertEqual(len(handler.requests), 1)
         self.assertEqual({r["status"] for r in results}, {"ok"})
 

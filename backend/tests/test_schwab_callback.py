@@ -5,6 +5,15 @@ from unittest import mock
 
 from backend import schwab_callback
 
+try:
+    import pytest
+except ImportError:  # pragma: no cover - unittest-only environments
+    pytest = None
+
+
+def _mark(name):
+    return getattr(pytest.mark, name) if pytest is not None else (lambda obj: obj)
+
 
 class FakeClient:
     def __init__(self, fail=False):
@@ -22,11 +31,17 @@ async def fetch(port, target):
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
     reader, writer = await asyncio.open_connection("127.0.0.1", port, ssl=context)
-    writer.write(f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
-    await writer.drain()
-    data = await asyncio.wait_for(reader.read(), 5)
-    writer.close()
-    return data.decode()
+    try:
+        writer.write(f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+        await writer.drain()
+        data = await asyncio.wait_for(reader.read(), 5)
+        return data.decode()
+    finally:
+        writer.close()
+        try:
+            await asyncio.wait_for(writer.wait_closed(), 2)
+        except Exception:
+            pass
 
 
 def free_port():
@@ -40,10 +55,23 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         schwab_callback._task = None
 
+    async def asyncTearDown(self):
+        task = schwab_callback._task
+        schwab_callback._task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
+            except TimeoutError:
+                pass
+
+    @_mark("loopback")
+    @_mark("thread")
     async def test_redirect_is_exchanged_once_and_listener_closes(self):
         port, client = free_port(), FakeClient()
         self.assertTrue(schwab_callback.start(client, f"https://127.0.0.1:{port}", timeout=10))
         self.assertFalse(schwab_callback.start(client, f"https://127.0.0.1:{port}", timeout=10))
+        page = ""
         for _ in range(50):  # wait for the certificate and bind
             try:
                 page = await fetch(port, "/?code=abc%40&session=s&state=x")
@@ -56,9 +84,12 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(OSError):
             await fetch(port, "/")
 
+    @_mark("loopback")
+    @_mark("thread")
     async def test_failure_is_shown_without_secrets_and_ignores_unrelated_requests(self):
         port, client = free_port(), FakeClient(fail=True)
         schwab_callback.start(client, f"https://127.0.0.1:{port}", timeout=2)
+        idle = ""
         for _ in range(50):
             try:
                 idle = await fetch(port, "/favicon.ico")

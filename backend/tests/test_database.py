@@ -13,6 +13,15 @@ from backend.database import BARS, SCHEMA_VERSION, migrate_database
 from backend.observations import initialize_database
 from backend.workspace import DEFAULT_PROFILE_ID, initialize_workspace
 
+try:
+    import pytest
+except ImportError:  # pragma: no cover - unittest-only environments
+    pytest = None
+
+
+def _mark(name):
+    return getattr(pytest.mark, name) if pytest is not None else (lambda obj: obj)
+
 
 class DatabaseMigrationTests(unittest.TestCase):
     def test_primary_migration_uses_wal_seeds_and_foreign_keys(self):
@@ -106,12 +115,13 @@ class DatabaseMigrationTests(unittest.TestCase):
                 ).fetchone(), ("MSFT", 2, "market"))
                 self.assertFalse(connection.execute("PRAGMA foreign_key_check").fetchall())
 
+    @_mark("thread")
     def test_repeated_and_concurrent_startup_is_idempotent(self):
         with TemporaryDirectory(dir=Path.cwd()) as directory:
             root = Path(directory)
             for iteration in range(12):
                 path = root / f"concurrent-{iteration}.sqlite3"
-                barrier = Barrier(4)
+                barrier = Barrier(4, timeout=5)
 
                 def start(_):
                     barrier.wait()

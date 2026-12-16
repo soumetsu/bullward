@@ -1,6 +1,10 @@
 # Current project state
 
-Updated: 2026-12-15
+Updated: 2026-12-16
+
+## Wave 6 (committed on main, not pushed)
+
+History data (Schwab + Massive, cached, cross-checked), Schwab-first quotes and options with Webull fallback, local Schwab order preview (no sends), pytest and coverage tooling, and 11 review fixes. 505 pytest, 473 unittest, 61 frontend tests, build and SmokeTest pass. Servers on 8001/5175 predate Wave 6: restart the backend to see it. Next: Wave 7 (strategy lab, recommender, scorecard UI, exit lab) per the approved plan; Wave 8 analyzer, replay/soak, wide E2E; Wave 9 live verification at market open. Open items are listed under Wave 6 in `docs/verification.md`. Workers: claude and antigravity only.
 
 ## Schwab connected and compared (2026-12-16)
 

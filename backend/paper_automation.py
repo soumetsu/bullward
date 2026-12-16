@@ -1190,7 +1190,21 @@ TERMINAL_TICKET = ("cancelled", "canceled", "rejected", "expired", "failed")
 OPTION_POLL_SECONDS = 5.0
 EXIT_RETRY_SECONDS = 10.0
 MAX_EXIT_ATTEMPTS = 10
+EXIT_QUOTE_MAX_AGE_MS = 60_000   # older option quotes never move stops, targets, trails or the high-water mark
+FORCED_EXITS = ("time_cutoff", "zero_dte_flatten")
 _option_polled = {}
+
+
+def _live_option_quote(q, now):
+    """True when an option quote may drive price-based exits: real-time (not delayed, not the 15-minute
+    Webull sandbox) and stamped within EXIT_QUOTE_MAX_AGE_MS of now."""
+    if not q or q.get("delayed") or (q.get("delay") or 0) > 0 or q.get("source") == option_chain.SANDBOX:
+        return False
+    stamp = q.get("quote_time_ms") or q.get("time")
+    if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or not math.isfinite(stamp) or stamp <= 0:
+        return False
+    age = now.timestamp() * 1000 - stamp
+    return -EXIT_QUOTE_MAX_AGE_MS <= age <= EXIT_QUOTE_MAX_AGE_MS
 
 
 def _option_quotes(db_path, codes, fetcher):
@@ -1316,7 +1330,8 @@ def _evaluate(db_path, row, now, quotes):
         return risk_rules.ExitDecision("exit", "zero_dte_flatten", None, water, plan.stop_loss), water, last_bar
     if row["instrument"] == "option":
         q = quotes.get(row["code"])
-        if q:
+        # Delayed or stale quotes never trigger stops/targets/trails; time cutoffs and 0DTE flatten still apply.
+        if _live_option_quote(q, now):
             bar = {"bid": q.get("bid"), "ask": q.get("ask"), "last": q.get("last") or q.get("price"),
                    "quote_time_ms": q.get("quote_time_ms") or q.get("time")}
             decision = option_strategy.exit_check(plan, bar, now=now, high_water=water)
@@ -1346,9 +1361,11 @@ def _evaluate(db_path, row, now, quotes):
     return None, water, last_bar
 
 
-def _exit_price(db_path, row, quotes):
+def _exit_price(db_path, row, quotes, reason=None, now=None):
     if row["instrument"] == "option":
         q = quotes.get(row["code"]) or option_chain.quotes(db_path, [row["code"]]).get(row["code"])
+        if reason not in FORCED_EXITS and not _live_option_quote(q, now or datetime.now(UTC)):
+            return None   # a price-based exit never routes at a delayed or stale bid
         bid = (q or {}).get("bid")
         return Decimal(str(bid)).quantize(Decimal(".01"), rounding="ROUND_DOWN") if bid else None
     with _reader(db_path) as reader:
@@ -1385,7 +1402,7 @@ def _route_exit(db_path, row, decision, quotes, submit, now):
             return "failed"
     ref = uuid4().hex
     try:
-        limit = _exit_price(db_path, row, quotes)
+        limit = _exit_price(db_path, row, quotes, decision.reason, now)
         if limit is None or limit <= 0:
             raise ValueError("No executable exit price.")
         status, reason = submit(db_path, row["book"], row["code"], row["instrument"] == "option", "SELL", qty, limit, ref)

@@ -32,6 +32,15 @@ from backend.paper import transaction
 from backend.tests.test_backtest_engine import OPEN as BT_OPEN, request as bt_request
 from backend.tests.test_strategy_picker import DAY, seed_bars
 
+try:
+    import pytest
+except ImportError:  # pragma: no cover - unittest-only environments
+    pytest = None
+
+
+def _mark(name):
+    return getattr(pytest.mark, name) if pytest is not None else (lambda obj: obj)
+
 ENV = {
     news.KEY_NAME: "",
     news.ENABLE_NAME: "",
@@ -169,6 +178,7 @@ class ServerChartRenderWiringTests(unittest.TestCase):
         final = pa.automation_state(self.db, run_id)
         self.assertIsNone(final["jobs"][0]["capture"])
 
+    @_mark("thread")
     def test_chart_image_true_renders_async_and_records_server_provenance(self):
         run_id, state = self.start_run(mode="openai", chart_image=True)
         self.assertIs(state["chart_image"], True)
@@ -455,6 +465,7 @@ class MultiTimeframeEngineTests(unittest.TestCase):
         self.assertEqual([e[2] for e in events], ["2026-12-15T15:00:00Z"])
         self.assertEqual([j["candle"] for j in self.jobs(run_id)], ["2026-12-15T14:45:00Z", "2026-12-15T15:00:00Z"])
 
+    @_mark("slow")
     def test_1h_buckets_including_30m_session_close_clip_in_et(self):
         # Dec 15 2026 RTH: 14:30Z (09:30 ET) .. 21:00Z (16:00 ET).
         # 1h buckets: 14:30..15:30, ..., 19:30..20:30, and clipped final bucket 20:30..21:00 (30m).
@@ -521,6 +532,7 @@ class WalkForwardRankingTests(unittest.TestCase):
             for fold in single_day_folds:
                 self.assertLess(fold["train_end"], fold["test_start"])
 
+    @_mark("slow")
     def test_no_lookahead_and_model_payload_anonymization(self):
         with TemporaryDirectory(dir=Path.cwd()) as directory:
             db = Path(directory) / "wf_noleak.sqlite3"

@@ -8,7 +8,7 @@ import time
 
 PRIMARY = "primary"
 BARS = "bars"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 BUSY_TIMEOUT_MS = 30_000
 
 
@@ -295,17 +295,54 @@ def _migrate_bars_v4(connection):
     """The bars database has no automation state."""
 
 
+# Version 5: deep price history for backtests (Schwab pricehistory and Massive aggregates), cached per source,
+# plus the fetched-range coverage that lets get_history() request only missing ranges. Reads are time-bounded
+# through the primary key (symbol, interval, ts_ms, source) or the per-source index.
+HISTORY_V5_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS history_bars (
+        symbol TEXT NOT NULL, interval TEXT NOT NULL, ts_ms INTEGER NOT NULL CHECK (ts_ms > 0),
+        source TEXT NOT NULL CHECK (source IN ('schwab', 'massive')),
+        open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL,
+        volume REAL NOT NULL DEFAULT 0, vwap REAL, trades INTEGER,
+        session TEXT NOT NULL CHECK (session IN ('regular', 'pre', 'post', 'overnight')),
+        adjusted INTEGER NOT NULL DEFAULT 1 CHECK (adjusted IN (0, 1)),
+        fetched_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (symbol, interval, ts_ms, source)
+    ) WITHOUT ROWID""",
+    """CREATE INDEX IF NOT EXISTS history_bars_source_time
+       ON history_bars(symbol, interval, source, ts_ms)""",
+    """CREATE TABLE IF NOT EXISTS history_coverage (
+        symbol TEXT NOT NULL, interval TEXT NOT NULL,
+        source TEXT NOT NULL CHECK (source IN ('schwab', 'massive')),
+        start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL CHECK (end_ms > start_ms),
+        fetched_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (symbol, interval, source, start_ms)
+    ) WITHOUT ROWID""",
+)
+
+
+def _migrate_primary_v5(connection):
+    for statement in HISTORY_V5_SCHEMA:
+        connection.execute(statement)
+
+
+def _migrate_bars_v5(connection):
+    """History lives in the primary database only."""
+
+
 PRIMARY_MIGRATIONS = {
     1: _migrate_primary_v1,
     2: _migrate_primary_v2,
     3: _migrate_primary_v3,
     4: _migrate_primary_v4,
+    5: _migrate_primary_v5,
 }
 BARS_MIGRATIONS = {
     1: _migrate_bars_v1,
     2: _migrate_bars_v2,
     3: _migrate_bars_v3,
     4: _migrate_bars_v4,
+    5: _migrate_bars_v5,
 }
 
 

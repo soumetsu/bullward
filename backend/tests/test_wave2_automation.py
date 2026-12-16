@@ -647,7 +647,7 @@ class OptionChainLevel1Tests(Case):
         with patch.object(option_chain.webull, "snapshot", lambda s: {"price": 500.0, "time": NOW_MS}), \
                 patch.object(option_chain, "listed", lambda *a, **k: listed), \
                 patch.object(option_chain, "today", lambda: datetime(2026, 12, 15).date()), \
-                patch.object(option_chain, "quotes", lambda db, codes: {}):
+                patch.object(option_chain, "_webull_quotes", lambda db, codes: {}):
             chain = option_chain.chain(self.db, "SPY")
         self.assertEqual(chain["spot_time"], NOW_MS)
 

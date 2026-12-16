@@ -1,12 +1,22 @@
 import asyncio
 from decimal import Decimal
 from types import SimpleNamespace
+import threading
 from threading import Event, current_thread
 import time
 import unittest
 from unittest.mock import patch
 
 from backend.webull_stream import WebullSDKStreamTransport, WebullStreamError, make_transport
+
+try:
+    import pytest
+except ImportError:  # pragma: no cover - unittest-only environments
+    pytest = None
+
+
+def _mark(name):
+    return getattr(pytest.mark, name) if pytest is not None else (lambda obj: obj)
 
 
 NOW = time.time_ns() // 1_000_000
@@ -54,6 +64,7 @@ def payload(symbol="AAPL", timestamp=NOW, **fields):
     return SimpleNamespace(basic=SimpleNamespace(symbol=symbol, timestamp=timestamp), **fields)
 
 
+@_mark("thread")
 class WebullStreamTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.clients = []
@@ -73,7 +84,16 @@ class WebullStreamTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def asyncTearDown(self):
+        for client in self.clients:
+            client.stopped.set()
         await self.transport.disconnect()
+        # Wait briefly for any short-lived webull-sdk-control thread to exit cleanly.
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            lingering = [t for t in threading.enumerate() if t.name.startswith("webull-sdk-") and t.is_alive()]
+            if not lingering:
+                break
+            await asyncio.sleep(0.01)
 
     async def test_connect_subscribe_and_clean_disconnect(self):
         await self.transport.connect()
@@ -147,10 +167,13 @@ class WebullStreamTests(unittest.IsolatedAsyncioTestCase):
         failing = WebullSDKStreamTransport(
             "key", "secret", client_factory=FailingClient, connect_timeout=1,
         )
-        with self.assertRaisesRegex(WebullStreamError, "connection failed") as raised:
-            await failing.connect()
-        self.assertNotIn("secret-bearing", str(raised.exception))
-        self.assertFalse(failing.worker_alive)
+        try:
+            with self.assertRaisesRegex(WebullStreamError, "connection failed") as raised:
+                await failing.connect()
+            self.assertNotIn("secret-bearing", str(raised.exception))
+            self.assertFalse(failing.worker_alive)
+        finally:
+            await failing.disconnect()
 
     async def test_unexpected_disconnect_signals_receive(self):
         await self.transport.connect()

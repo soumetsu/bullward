@@ -17,6 +17,15 @@ from backend.strategy_picker import (choose_plan, fallback_plan, rank_models, re
 from backend.tests.test_backtest_engine import OPEN, request
 import sqlite3
 
+try:
+    import pytest
+except ImportError:  # pragma: no cover - unittest-only environments
+    pytest = None
+
+
+def _mark(name):
+    return getattr(pytest.mark, name) if pytest is not None else (lambda obj: obj)
+
 DAY = timedelta(days=1)
 
 
@@ -136,6 +145,7 @@ class ModelChoiceTests(unittest.TestCase):
 
 
 class WalkForwardTests(unittest.TestCase):
+    @_mark("slow")
     def test_training_uses_only_pre_start_bars_and_plan_runs_without_model_in_loop(self):
         with TemporaryDirectory() as directory:
             db = Path(directory) / "test.sqlite3"

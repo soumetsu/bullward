@@ -183,7 +183,9 @@ def main():
                 frontend_url = f'http://127.0.0.1:{frontend_port}'
                 common = dict(stdout=log, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
                 database = Path(temp) / 'observations.sqlite3'
-                backend_env = dict(os.environ, INVEST_OBSERVATIONS_DB=str(database))
+                # Checks run against constructed fixtures: never use a real Schwab login or the real data-source choice.
+                backend_env = dict(os.environ, INVEST_OBSERVATIONS_DB=str(database), INVEST_DATA_SOURCE='webull',
+                                   INVEST_SCHWAB_STREAM='0', SCHWAB_TOKEN_PATH=str(Path(temp) / 'no-schwab-token.json'))
                 if options.live or options.fixture:
                     backend_env['INVEST_LIVE_FEED'] = '1'
                     backend_args = ['scripts.smoke_live_backend', str(backend_port), temp, 'fixture' if options.fixture else 'live']

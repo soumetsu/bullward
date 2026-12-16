@@ -1,0 +1,35 @@
+[run]
+branch = True
+source = backend
+omit =
+    backend/tests/*
+    backend/__init__.py
+data_file = ${TMPDIR-/tmp}/bullward-coverage/.coverage
+
+[report]
+show_missing = True
+skip_covered = False
+precision = 1
+exclude_also =
+    pragma: no cover
+    if __name__ == .__main__.:
+    if TYPE_CHECKING:
+
+[html]
+directory = ${TMPDIR-/tmp}/bullward-coverage/html
+
+[xml]
+output = ${TMPDIR-/tmp}/bullward-coverage/coverage.xml
+
+[json]
+output = ${TMPDIR-/tmp}/bullward-coverage/coverage.json
+
+# Per-module minimum branch-coverage percentages enforced by scripts/run_tests.py.
+# Set just below measured baseline so thresholds only ratchet up over time.
+[bullward:targets]
+backend/risk.py = 93.0
+backend/option_strategy.py = 75.0
+backend/automation_engine.py = 76.0
+backend/paper_automation.py = 70.0
+backend/presence.py = 90.0
+backend/backtest.py = 77.0

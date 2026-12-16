@@ -53,6 +53,13 @@ TOKEN_PATH_URL = "/v1/oauth/token"
 CHAINS_PATH = "/marketdata/v1/chains"
 EXPIRATIONS_PATH = "/marketdata/v1/expirationchain"
 QUOTES_PATH = "/marketdata/v1/quotes"
+PRICE_HISTORY_PATH = "/marketdata/v1/pricehistory"
+# pricehistory: frequencyType=minute takes frequency 1, 5, 10, 15 or 30; daily/weekly/monthly take 1.
+# Measured live 2026-12-16 (AAPL): 1-minute bars reach back about 48 calendar days, 5/30-minute bars
+# about 260 days, daily bars to 1985 (split-adjusted). One request returns the whole available depth;
+# a startDate earlier than the depth is silently clamped. The newest candle may still be forming.
+PRICE_HISTORY_MINUTES = (1, 5, 10, 15, 30)
+PRICE_HISTORY_FREQUENCY_TYPES = ("minute", "daily", "weekly", "monthly")
 ORDERS_PATH = "/trader/v1/accounts/{account}/orders"
 USER_PREFERENCE_PATH = "/trader/v1/userPreference"
 STREAMER_KEYS = ("streamerSocketUrl", "schwabClientCustomerId", "schwabClientCorrelId",
@@ -548,6 +555,43 @@ class SchwabClient:
             raise SchwabError("Schwab streamer URL is not a secure WebSocket.", 502)
         return {key: str(info[key]) for key in STREAMER_KEYS}
 
+    async def price_history(self, symbol: str, *, frequency_type: str = "minute", frequency: int = 1,
+                            start_ms: int | None = None, end_ms: int | None = None,
+                            period_type: str | None = None, period: int | None = None,
+                            extended_hours: bool = False) -> list[dict]:
+        """GET /marketdata/v1/pricehistory. Returns validated raw candles sorted by time:
+        [{"datetime": epoch ms (bar start), "open", "high", "low", "close", "volume"}]. Read-only market data."""
+        if frequency_type not in PRICE_HISTORY_FREQUENCY_TYPES:
+            raise SchwabError("Unsupported Schwab price history frequency type.", 400)
+        if frequency_type == "minute" and frequency not in PRICE_HISTORY_MINUTES:
+            raise SchwabError("Schwab minute history supports 1, 5, 10, 15 or 30 minutes.", 400)
+        if frequency_type != "minute" and frequency != 1:
+            raise SchwabError("Schwab daily, weekly and monthly history use frequency 1.", 400)
+        symbol = (symbol or "").strip().upper()
+        if not re.fullmatch(r"[A-Z0-9.$/^-]{1,12}", symbol):
+            raise SchwabError("Invalid symbol for Schwab price history.", 400)
+        params: dict = {
+            "symbol": symbol,
+            "periodType": period_type or ("day" if frequency_type == "minute" else "year"),
+            "frequencyType": frequency_type,
+            "frequency": str(frequency),
+            "needExtendedHoursData": "true" if extended_hours else "false",
+            "needPreviousClose": "false",
+        }
+        if period is not None:
+            params["period"] = str(int(period))
+        if start_ms is not None:
+            params["startDate"] = str(int(start_ms))
+        if end_ms is not None:
+            params["endDate"] = str(int(end_ms))
+        body = await self._get_json(PRICE_HISTORY_PATH, params)
+        candles = body.get("candles")
+        if candles is None and body.get("empty"):
+            return []
+        if not isinstance(candles, list):
+            raise SchwabError("Schwab returned unexpected price history.", 502)
+        return normalize_price_history(candles)
+
     async def expirations(self, symbol: str) -> list[str]:
         cached = self._expirations.get(symbol)
         if cached and time.monotonic() - cached[0] < 300:
@@ -684,6 +728,24 @@ def normalize_chain(body: dict, *, expiry: str | None = None, count: int = 10, c
                 spot_ask=_num(underlying.get("ask")), dates=dates if dates is not None else seen, expiry=expiry,
                 contracts=chosen, source="Schwab", delayed=bool(underlying.get("delayed")) or any(r["delayed"] for r in chosen),
                 recv_ts_ms=received)
+
+
+def normalize_price_history(candles: list) -> list[dict]:
+    """Keep well-formed pricehistory candles (finite positive prices, integer ms time), sorted and de-duplicated."""
+    out: dict[int, dict] = {}
+    for candle in candles:
+        if not isinstance(candle, dict):
+            continue
+        when = candle.get("datetime")
+        if isinstance(when, bool) or not isinstance(when, (int, float)) or when <= 0:
+            continue
+        values = [_num(candle.get(key)) for key in ("open", "high", "low", "close")]
+        if any(v is None or v <= 0 for v in values):
+            continue
+        volume = _num(candle.get("volume"))
+        out[int(when)] = {"datetime": int(when), "open": values[0], "high": values[1], "low": values[2],
+                          "close": values[3], "volume": volume if volume is not None and volume >= 0 else 0}
+    return [out[key] for key in sorted(out)]
 
 
 def normalize_quote(entry: dict, received_ms: int) -> dict:

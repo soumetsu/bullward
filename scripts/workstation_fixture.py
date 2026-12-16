@@ -238,8 +238,14 @@ def serve(port, database):
                             if agent and name == "action" else {})} for name, value in choices.items()],
         }).encode())
 
+    async def browser_chain_async(*args, **kwargs):
+        kwargs.pop("source", None)
+        kwargs.pop("client", None)
+        return browser_chain(*args, **kwargs)
+
     with (patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-only"}),
           patch("backend.option_chain.chain", browser_chain),
+          patch("backend.option_chain.chain_async", browser_chain_async),
           patch("backend.main.run_chart_agent", chart_agent_fixture),
           patch("backend.decisions.urlopen", transport),
           patch("backend.stocks.read_listings", return_value={

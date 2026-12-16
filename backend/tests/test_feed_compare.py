@@ -1,6 +1,7 @@
 """Feed comparison harness, stream wiring and the /api/feeds/compare route. No test reaches the network."""
 
 import asyncio
+from unittest import mock
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from backend import feed_compare as fc
-from backend import live_feed, schwab, webull
+from backend import data_source, live_feed, schwab, webull
 
 T0 = 1_800_000_000_000
 
@@ -371,15 +372,29 @@ class StreamWiringTests(unittest.TestCase):
         self.assertIs(live_feed.to_webull_raw(webull_shape), webull_shape)
 
     def test_schwab_fallback_never_raises(self):
+        calls = []
+
         class Broken:
+            def state(self):  # logged in, so the resolver really routes the fallback to Schwab
+                return "ok"
+
             async def quotes(self, symbols):
+                calls.append(list(symbols))
                 raise schwab.SchwabError("login required", 401)
 
+        async def no_webull(*args, **kwargs):  # keep the test offline even when Webull credentials are in the environment
+            raise OSError("offline")
+
+        data_source.set_resolver(None)
         schwab.set_client(Broken())
         try:
-            self.assertEqual(asyncio.run(live_feed.schwab_fallback(("SPY",))), {})
+            with mock.patch("backend.webull.snapshots_async", no_webull), \
+                    mock.patch.dict(os.environ, {"INVEST_DATA_SOURCE": "auto"}):
+                self.assertEqual(asyncio.run(live_feed.schwab_fallback(("SPY",))), {})
         finally:
             schwab.set_client(None)
+            data_source.set_resolver(None)
+        self.assertEqual(calls, [["SPY"]])  # the Schwab error path was exercised, not skipped
 
     def test_stream_feeds_livefeed_and_closes(self):
         clock = FakeClock()

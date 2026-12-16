@@ -13,6 +13,15 @@ from backend.chart_render import (
     render_snapshot_capture_async, render_snapshot_png, rendered_evidence,
 )
 
+try:
+    import pytest
+except ImportError:  # pragma: no cover - unittest-only environments
+    pytest = None
+
+
+def _mark(name):
+    return getattr(pytest.mark, name) if pytest is not None else (lambda obj: obj)
+
 
 def stamp(index, start=datetime(2026, 12, 14, 14, 30, tzinfo=UTC)):
     return (start + timedelta(minutes=5 * index)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -122,9 +131,14 @@ class RenderTests(unittest.TestCase):
         png, tag = decode_capture(url)
         self.assertEqual(tag, "snap-1")
         self.assertEqual(png, render_snapshot_png(snap))
-        self.assertEqual(asyncio.run(render_snapshot_capture_async(snap)), url)
         with self.assertRaises(ValueError):
             render_snapshot_capture({**snap, "candles": []})
+
+    @_mark("thread")
+    def test_snapshot_capture_async_matches_sync(self):
+        snap = snapshot()
+        url = render_snapshot_capture(snap)
+        self.assertEqual(asyncio.run(asyncio.wait_for(render_snapshot_capture_async(snap), 5.0)), url)
 
     def test_rendered_evidence_matches_or_refuses(self):
         self.assertEqual(rendered_evidence(snapshot()),

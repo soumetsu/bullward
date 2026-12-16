@@ -60,6 +60,10 @@ OPTION_FIELDS = {
     "underlying_price": 35, "mark": 37, "quote_time_ms": 38, "trade_time_ms": 39,
 }
 FIELD_MAPS = {EQUITIES: EQUITY_FIELDS, OPTIONS: OPTION_FIELDS}
+# Size units, verified live on 2026-12-16 (AAPL and SPY, stream and REST side by side with Webull): equity
+# bid_size/ask_size are SHARES, not round lots of 100 (values 40-600 in multiples of the 40-share round lot that
+# applies to $250-$1,000 stocks, equal to Webull's size at the same price). Option sizes are contracts. No scaling.
+SIZE_UNIT = "shares"
 _TEXT_FIELDS = {"symbol", "security_status", "contract_type", "underlying"}
 _INT_FIELDS = {"bid_size", "ask_size", "volume", "last_size", "open_interest", "days_to_expiration"}
 
@@ -416,6 +420,9 @@ class SchwabStreamTransport:
                 continue
             if self.last_frame_at is not None and self.clock() - self.last_frame_at >= self.stale_after:
                 self._fail("stale", "Schwab stream heartbeat is stale.")
+                # Cool Schwab down briefly (data_source "stale") so feeds poll Webull instead of a silent stream.
+                from . import data_source
+                data_source.get_resolver().note_failure("stale")
                 raise StreamUnavailable(self.last_error)
             remaining = deadline - loop.time()
             if remaining <= 0:

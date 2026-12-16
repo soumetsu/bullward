@@ -26,7 +26,7 @@ from .decisions import (
 )
 from .database import BARS, migrate_database
 from .indicators import IndicatorRequest, calculate_indicators
-from .live_feed import LiveFeed, SYMBOL, make_stream_adapter
+from .live_feed import LiveFeed, SYMBOL, make_stream_adapter, schwab_stream_ok
 from .market_bars import Session, merge_minutes
 from .overview import coverage, market_session
 from .webull import check_paper
@@ -38,7 +38,7 @@ from .paper_automation import (
     AutomationAnalysis, AutomationStart, active_run, analyze_candle, automation_state, claim_candle, run_exit_engine,
     start_automation, stop_automation, stop_previous_runs, strategy_options,
 )
-from . import feed_compare, news, presence, schwab
+from . import data_source, feed_compare, news, presence, schwab
 from .replay import recorded_symbols, replay_step
 from .timeframes import aggregate_candles
 from .voice import VoiceConnectionError, VoiceRequest, decision_voice_summary, exchange_voice_offer
@@ -63,6 +63,9 @@ class PaperOrderRequest(BaseModel):
     cursor: Annotated[int | None, Field(ge=1, le=2**63 - 1)] = None
 
 
+ORDER_QUOTE_POLL_SECONDS = 3.0
+
+
 async def poll_order_quotes(application):
     state = application.state
     workers = {}
@@ -85,6 +88,12 @@ async def poll_order_quotes(application):
                 task = workers.pop(symbol)
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+            for symbol in [symbol for symbol, task in workers.items() if task.done()]:
+                # A feed that ended (it should run forever) is restarted below instead of going silent.
+                task = workers.pop(symbol)
+                error = None if task.cancelled() else task.exception()
+                logging.getLogger(__name__).warning("%s quote feed stopped (%s); restarting.", symbol,
+                                                    type(error).__name__ if error else "ended")
             for symbol in wanted - workers.keys():
                 feed = chart_feed(application, symbol, False)
                 state.quote_feeds[symbol] = feed
@@ -99,7 +108,7 @@ async def poll_order_quotes(application):
                 viewer = state.chart_feeds.get((symbol, False))
                 if (viewer is None or viewer[1] is None) and symbol in state.quote_feeds:
                     bar_workers[symbol] = asyncio.create_task(state.quote_feeds[symbol].run_bars())
-            await asyncio.sleep(3)
+            await asyncio.sleep(ORDER_QUOTE_POLL_SECONDS)
     finally:
         for task in [*workers.values(), *bar_workers.values()]:
             task.cancel()
@@ -123,15 +132,22 @@ async def lifespan(app):
     await asyncio.to_thread(migrate_database, paper_database, BARS)
     tasks = []
     enabled = os.environ.get("INVEST_LIVE_FEED", "1") != "0"
-    # Opt-in streaming for the default feed (default off: REST polling). Webull wins when both are requested.
+    # Quote stream: Webull only when INVEST_WEBULL_STREAM=1 (opt-in, wins). Otherwise the Schwab stream is on by
+    # default whenever Schwab is configured (INVEST_SCHWAB_STREAM=0 turns it off; INVEST_DATA_SOURCE=webull too).
+    # It serves only while Schwab is authorized and healthy; feeds poll Webull otherwise.
     stream, stream_venue = None, None
     if enabled:
-        for venue, flag in (("webull", "INVEST_WEBULL_STREAM"), ("schwab", "INVEST_SCHWAB_STREAM")):
-            if stream is None and os.environ.get(flag) == "1":
-                stream = await make_stream_adapter(venue)
-                stream_venue = venue if stream is not None else None
+        if os.environ.get("INVEST_WEBULL_STREAM") == "1":
+            stream = await make_stream_adapter("webull")
+            stream_venue = "webull" if stream is not None else None
+        if stream is None and schwab_stream_wanted():
+            stream = await make_stream_adapter("schwab")
+            stream_venue = "schwab" if stream is not None else None
     app.state.stream_venue = stream_venue
-    app.state.feed = LiveFeed(database, stream=stream)
+    app.state.feed = LiveFeed(database, stream=stream, stream_venue=stream_venue,
+                              stream_ok=schwab_stream_ok if stream_venue == "schwab" else None)
+    # Worker threads (exit engine, option strategies) reach the pooled Schwab client through this loop.
+    data_source.get_resolver().bind_loop(asyncio.get_running_loop())
     app.state.paper_feed = LiveFeed(paper_database)
     schwab_stop = asyncio.Event()
     app.state.live_enabled = enabled
@@ -151,12 +167,13 @@ async def lifespan(app):
             # Tier 1 entries: each completed candle of every enabled live run is claimed here, not in the browser.
             asyncio.create_task(EntryEngine(database, app.state.source_label).run()),
         ]
-        if os.environ.get("INVEST_SCHWAB_STREAM") == "1":
+        if stream_venue == "schwab" or os.environ.get("INVEST_SCHWAB_STREAM") == "1":
             # Keep the 30-minute Schwab access token ahead of expiry while streaming (no-op until authorized).
             tasks.append(asyncio.create_task(schwab.get_client().keep_fresh(schwab_stop)))
     try:
         yield
     finally:
+        data_source.get_resolver().bind_loop(None)
         schwab_stop.set()
         for task in tasks:
             task.cancel()
@@ -167,6 +184,17 @@ async def lifespan(app):
             await news.aclose()
         with suppress(Exception):
             await schwab.get_client().aclose()
+
+
+def schwab_stream_wanted():
+    """Schwab stream default-on: unless INVEST_SCHWAB_STREAM=0 or INVEST_DATA_SOURCE=webull, and only when
+    Schwab credentials are configured (authorization is checked continuously by LiveFeed.stream_ok)."""
+    flag = os.environ.get("INVEST_SCHWAB_STREAM")
+    if flag == "0":
+        return False
+    if flag == "1":
+        return True
+    return data_source.configured_mode() != "webull" and schwab.configured()
 
 
 app = FastAPI(title="Project 4 Invest API", lifespan=lifespan)
@@ -282,6 +310,10 @@ def chart_feed(application, symbol, paper):
         return active[0]
     if not paper and symbol in getattr(state, "quote_feeds", {}):
         return state.quote_feeds[symbol]
+    if not paper and getattr(default, "stream", None) is not None:
+        # Share the default feed's stream: one socket for every quote symbol.
+        return LiveFeed(default.db_path, symbol, stream=default.stream, stream_venue=default.stream_venue,
+                        stream_ok=default.stream_ok, shared=True)
     return LiveFeed(default.db_path, symbol)
 
 
@@ -576,6 +608,8 @@ def fill_at_cursor(order_id: int, selection: PausedFill):
 def service_status():
     feed = app.state.feed
     return {**coverage(feed.db_path), "snapshot": feed.status, "history": dict(feed.bars),
+            "quote_provider": getattr(feed, "provider", None), "stream_venue": getattr(app.state, "stream_venue", None),
+            "quote_fallback_reason": getattr(feed, "fallback_reason", None), "data_source": data_source.get_resolver().status(),
             "checked_at": datetime.now(UTC).isoformat()}
 
 
