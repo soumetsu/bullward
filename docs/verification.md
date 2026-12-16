@@ -1,5 +1,148 @@
 # Verification log
 
+## Prompt 72 · Merge improved backend into main
+
+- Inspected local branches, worktrees and cached remote refs. Before integration was committed, `git rev-list --left-right --count main...improved-backend` returned `0 0`. `git diff --check` and the reverse apply check for both reviewed patches passed. Reused Prompt 71 application and SmokeTest results because the merge adds no application changes.
+
+## Prompt 71 · Integrated improved backend
+
+- Before applying the changes, `python -B .bullward-local/milestone70/validate.py review8` confirmed the reviewed source matched both current worker trees. Applied the 24 backend and 10 UI paths with `git apply --whitespace=error`. Reverse apply checks and `git diff --check` passed. The previously installed exchange-calendars 4.13.4 imported successfully. No installation was needed.
+- `PYTHONPATH="$PWD/.bullward-local/python" python -B -m unittest discover -s backend/tests` passed 14 tests covering the calendar, SQLite startup and migration, and candle updates after WAL writes. `node --test --test-isolation=none frontend/src/*.test.js` passed 16 tests, and `node node_modules/vite/bin/vite.js build` from `frontend` built 70 modules.
+- Ran `python -B -m scripts.check_<feature>` for assistant, automation, backtest, chart_agent, dashboard, decisions, desk, indicators, minute_candles, observation_storage, options, portfolios, prompt9, replay, timeframes, voice and webull. The sandboxed batch stalled at chart_agent and was stopped (exit 130). All 17 passed on the host with a 35-second timeout per check.
+- Run the browser SmokeTest with `INVEST_SMOKE_BROWSER=/usr/bin/brave PYTHONPATH="$PWD/.bullward-local/python" python -B -m scripts.smoke_test --workstation`. The sandboxed attempt failed with `Operation not permitted` when allocating local ports. The host run passed, as did the separate `--voice-auto` run. Both stopped their disposable services. Brave verified routing, Technical status, replay, indicators, automation and controlled voice. SQLite confirmed three simulated fills, $1,025 cash, and $25 realized.
+- The first `python -B -m backend.observations` invocation used the default local database despite setting `INVEST_OBSERVATIONS_DB`. The initializer takes its path through `--db`. The default database now reports schema version 1, WAL mode, `quick_check` OK and zero foreign-key violations. There was no pre-run snapshot for comparison. The corrected initializer command used `--db "$PWD/.bullward-local/tmp/integration-observations.sqlite3"` and passed. No running workstation service was restarted and no live providers were tested.
+
+## Safe service restart · December 14, 2026
+
+- Verified no `uvicorn` or `vite` processes were running on ports `8001` or `5175`, `.env` was present and nonempty, and `backend/data/market-observations.sqlite3` had zero pending `paper_orders`, open `tickets`, open `contracts`, or open share positions. One prior `paper_automation_runs` row (`ea6ac98a-2831-48b1-b3a4-a33eabaee4ae`, `live`, `GDXU` and `TQQQ`, `sma-crossover-v1`) remained `enabled = 1` from the interrupted session.
+- Restarted FastAPI on `127.0.0.1:8001` with `INVEST_LIVE_FEED=1` and Vite on `127.0.0.1:5175`. Verified `stop_previous_runs` set `ea6ac98a-2831-48b1-b3a4-a33eabaee4ae` to `enabled = 0` (`enabled_runs: []`).
+- Direct `http://127.0.0.1:8001/api/health` returned `200` (`{"status":"ok"}`), `http://127.0.0.1:5175/` returned `200`, proxied `http://127.0.0.1:5175/api/health` returned `200`, `GET /api/paper/closed?book=live&period=daily` returned `200`, and `GET /api/indicators` returned `404`.
+
+## Prompt 70 · Calendar, WAL and server telemetry
+
+- `git switch -c improved-backend` succeeded at `7039166`. The parent retained the edits for prompts 66–69. Saved the tracked pre-milestone diff to the ignored `.bullward-local/milestone70/baseline.patch` for the workers. `git worktree list` confirmed both child branches share the same starting commit. The parallel Orca launch receipts reported Codex ready in `engine-wal` and Antigravity ready in `ui-telemetry`.
+- Linux, Python 3.14.10, Node 26.15.0. The initial pip dry run lacked a local target and stopped at the system interpreter's externally managed environment check. The checkout-targeted dry run resolved the four missing wheels. Reused the existing NumPy, pandas, python-dateutil and tzdata. Ran the following in the parent checkout with pip 26.2.2 from Python's bundled wheel.
+
+```bash
+TMPDIR="$PWD/.bullward-local/tmp" PIP_CONFIG_FILE=/dev/null PYTHONPATH="$PWD/.bullward-local/python:/usr/lib/python3.14/ensurepip/_bundled/pip-26.2.2-py3-none-any.whl" python -B -m pip --disable-pip-version-check --cache-dir "$PWD/.bullward-local/cache/pip" install --index-url https://pypi.org/simple --only-binary=:all: --target "$PWD/.bullward-local/python" --no-deps exchange-calendars==4.13.4 pyluach==2.3.0 toolz==1.2.0 korean-lunar-calendar==0.4.0
+PYTHONPATH="$PWD/.bullward-local/python" python -B -c 'import exchange_calendars as x, pandas as p; print(x.__version__,p.__version__); c=x.get_calendar("NASDAQ"); print(c.name,c.session_open("2027-01-04"), c.session_close("2027-11-26"))'
+```
+
+Installation succeeded with a warning that the target `bin` directory already existed. Import returned 4.13.4 and pandas 3.1.2. The NASDAQ alias resolved to XNYS with the expected 14:30 UTC open on January 4, 2027 and 18:00 UTC close on November 26, 2027.
+
+Before incorporating child changes, `python -B -m scripts.check_timeframes`, `check_indicators`, `check_portfolios` and `check_prompt9` passed using the checkout-local Python target. `node --test frontend/src/chartData.test.js`, the Vite production build (67 modules), and `git diff --check` passed. `INVEST_SMOKE_BROWSER=/usr/bin/brave PYTHONPATH="$PWD/.bullward-local/python" python -B -m scripts.smoke_test --workstation` exited 0 on the parent baseline with simulated providers, three fills, $1,025 cash and $25 realized. Created a disposable pre-migration fixture with the original portfolio check, option contract, risk setting and stored bar. Its journal mode was delete, user_version 0 and integrity check OK.
+
+### Independent backend review
+
+All checks below used a disposable copy under `.bullward-local/milestone70/` or a worker checkout. The coordinator compared both workers against the parent’s pending work, excluding the existing changes from the proposed patches. The first two attempts at exporting patches stopped because of an incorrect `+++` header and then a missing empty comparison directory. Corrected the local review helper and verified the output using `git apply --check --whitespace=error`. The parent’s application files stayed unchanged.
+
+- The first four-thread test hit `database is locked` in 4 of 80 fresh starts. Codex added bounded retries for busy or locked WAL setup and coverage for races, metadata writes and unknown versions. The independent rerun passed 80 of 80. A separate four-process run passed all 64 starts on eight new and eight legacy databases, with WAL enabled, clean integrity and foreign key checks, and correct portfolio counts.
+- Compared all 730 dates in 2026 and 2027 against the [Nasdaq holiday and early close schedule](https://www.nasdaq.com/market-activity/stock-market-holiday-schedule?display=b2b). All 499 standard sessions, 3 early closes and 228 closed dates matched. Checked UTC boundaries, daylight saving, premarket, after-hours and daily aggregation. Three parallel passes over the first 15 days of 2024 through 2030 agreed.
+- The local `audit.py` exercised two FastAPI lifespans with market polling off. All 40 original rows in 19 tables survived, the primary file had 31 tables after migration, and the separate paper bars file had no copied bars. Both files used WAL. A reader retained its snapshot while a writer committed. The second startup preserved data and schema version.
+- In the initial 17-script run, six scripts expected the ignored `backend/data` directory. Running the normal `python -B -m backend.observations` initializer in the clean copy resolved all six. `scripts.check_assistant` separately failed opening its uninitialized fixture. It passed on the parent baseline. Codex added explicit test initialization, keeping schema creation out of the workspace read path. The corrected backend passed 13 unit tests and all 17 offline checks on the next fresh copy.
+- Codex’s report also noted test connection warnings, sandbox restrictions on local sockets and Python worker threads, and an initial TestClient assertion before startup. Reruns closed connections explicitly, used the host for the loopback checks and entered the app lifespan correctly. The final worker report matched the 23-file backend patch. An independent SQL trace of three workspace, coverage and watched-symbol reads saw 99 statements with no schema changes or writes.
+- In a separate test of chart updates, the original WebSocket cache used the primary file’s modification time. A retained reader and a WAL-only commit in the same minute left both regular and paper charts at 101 while the history API returned 222. The Codex follow-up changed the revision check to SQLite `PRAGMA data_version` on a read-only connection per socket and retained minute rollover. `backend/tests/test_live_candles.py` checks both feeds and cleanup on error. The independent `candles.py` probe with actual thread offloading then saw snapshot 101 followed by update 222 on both feeds, including the 2027 shortened session. The final backend patch covers 24 files. The expanded suite passed all 14 tests.
+
+To repeat the source checks in a review copy, set `PYTHONPATH` to the parent’s `.bullward-local/python`, `TMPDIR` to its `.bullward-local/tmp` and `INVEST_LIVE_FEED=0`. Use disposable storage and omit credentials.
+
+```bash
+python -B -m backend.observations
+python -B -m unittest discover -s backend/tests
+for feature in assistant automation backtest chart_agent dashboard decisions desk indicators minute_candles observation_storage options portfolios prompt9 replay timeframes voice webull
+do
+  python -B -m "scripts.check_$feature" || exit 1
+done
+```
+
+### Browser and routing review
+
+The first integrated copy passed the existing workstation and voice SmokeTests. The Technical page made one initial status request shared with the header. A supplementary Brave check simulated HTTP 503, an offline connection, a five-second timeout, malformed JSON data and recovery. The panel distinguished disabled polling from failed checks, used the health endpoint when the status endpoint failed and preserved keyboard focus after Escape. The check also caught a 46-pixel left overflow at a 390-pixel viewport and an anchor navigation regression. Selecting premarket then clicking **Paper order** reset the chart to **All sessions**. Both issues went to the UI worker for correction.
+
+After the first layout correction a three-pixel overflow remained at a width of 320 pixels with a scrollbar. Sizing against the header fixed it. The first popout check timed out with no saved data, revealing an empty screen. Added a simulated premarket bar and replay selection to the check and kept separate empty-data cases. The UI worker made empty-state messages and return links visible. The final independent browser check passed with the following results.
+
+- **Technical** reused the header request and showed older data as stale during failure. **Refresh status** distinguished a reachable API with a failing status endpoint from an offline API and recovered when responses resumed.
+- The server panel, navigation and profile controls fit at widths of 320, 360, 390, 480, 820, 1120 and 1440 pixels. Checked light and dark themes, Escape, focus return and browser history.
+- Invalid routes returned to Dashboard. **Paper order** and Back preserved premarket. The MSFT PaperTrade premarket chart and replay inspector opened with data and skipped extra status polling. Empty chart and replay windows both provided recovery links.
+
+In the combined review copy, `node --test --test-reporter=spec --test-isolation=none frontend/src/*.test.js` passed all 16 tests. From its `frontend` directory, `node node_modules/vite/bin/vite.js build` succeeded with 70 modules. For the browser checks use the same local Python path and temporary directory as above. These commands start and stop isolated services.
+
+```bash
+INVEST_SMOKE_BROWSER=/usr/bin/brave python -B -m scripts.smoke_test --workstation
+INVEST_SMOKE_BROWSER=/usr/bin/brave python -B -m scripts.smoke_test --voice-auto
+```
+
+Both commands exited 0 with controlled providers. The workstation verified replay, five chart sessions, long chart interaction, order controls, automation, ownership, indicators, chat, fill alerts, CSV import, appearance and the new navigation and status checks. SQLite showed three simulated fills, $1,025 cash and $25 realized. The voice check verified controlled chat, synthetic audio, stop, disconnect, signaling failure and microphone denial, with unchanged stored data.
+
+### Pre-merge review files
+
+Orca’s final `worker-list` for `run_99c9fd44367b` reported both workers and the Codex follow-up succeeded. Their completion reports matched the 24 backend paths and 10 UI paths reviewed. The UI worker separately verified the production build in Brave. The coordinator ran the combined checks above against the current backend and UI.
+
+The two patches in the ignored `.bullward-local/milestone70/review8/` exclude prior uncommitted changes. From the parent, `python -B .bullward-local/milestone70/validate.py review8` verified byte-for-byte agreement between the tested files and the workers, distinct file ownership, zero UI changes under `backend/`, and an unchanged parent source baseline. `git apply --check --whitespace=error .bullward-local/milestone70/review8/engine-wal.patch .bullward-local/milestone70/review8/ui-telemetry.patch` and `git diff --check` passed.
+
+The coordinator’s extra probes are local to this review. Run them from `.bullward-local/milestone70/review8/combined` with the environment described above, adding the current directory to the front of `PYTHONPATH`.
+
+```bash
+python -B ../../audit.py
+python -B ../../stress.py
+python -B ../../process_stress.py
+python -B ../../candles.py
+INVEST_SMOKE_BROWSER=/usr/bin/brave python -B ../../panel.py
+```
+
+The user's actual portfolio database and live broker services were outside these tests. The migration rejects unrecognized versions and foreign key violations. Calendar coverage follows the installed library and does not detect unscheduled market halts. The two code changes await review before integration or publication.
+
+## Prompt 69 · Order history collapse and Closed Positions
+
+- `npm_config_cache="$PWD/.bullward-local/cache/npm" node .bullward-local/npm/package/bin/npm-cli.js --prefix frontend run build` passed, transforming 67 modules into `frontend/dist/`.
+- `PYTHONPATH="$PWD/.bullward-local/python" python -B -m scripts.check_portfolios` passed, including exact average-cost `closed_positions` verification across `daily`, `weekly`, `monthly`, and `all` periods. `scripts.check_prompt9` and `git diff --check` passed.
+- `INVEST_SMOKE_BROWSER=/usr/bin/brave PYTHONPATH="$PWD/.bullward-local/python" python -B -m scripts.smoke_test --workstation`:
+  - Sandboxed attempt exited 1 because `/opt/brave-bin/brave` is outside the sandbox mount.
+  - Host Brave run exited 0 on the first attempt: verified Order history shows the latest 5 same-day orders by default with a flat, non-round (`borderRadius === '0px'`) `Show older orders (3)` control below them that expands to all 8 orders and collapses back to 5; verified **Closed Positions** sits directly below **Positions**, defaults to `daily` showing `TQQQ` (`+$10.00`) and `NVDA` (`-$5.00`) while excluding 10-day-old `AMD`, shows `AMD` (`+$20.00`) on `monthly`, and excludes `AMD` again on `weekly`. SQLite checks passed.
+- Pending: restart any running FastAPI process on port 8001 so `GET /api/paper/closed` is served on the live workstation, visually inspect the updated automation view on `http://127.0.0.1:5175/?source=automation`, and review changes before committing.
+
+## Prompt 68 · UI feedback: indicators, order controls, mini quote, and dark mode
+
+- `npm_config_cache="$PWD/.bullward-local/cache/npm" node .bullward-local/npm/package/bin/npm-cli.js --prefix frontend run build` passed, transforming 67 modules into `frontend/dist/`.
+- `PYTHONPATH="$PWD/.bullward-local/python" python -B -m scripts.check_indicators` passed all 6 tests; `PYTHONPATH="$PWD/.bullward-local/python" python -B -m scripts.check_prompt9` passed all assertions; `git diff --check` exited 0.
+- `INVEST_SMOKE_BROWSER=/usr/bin/brave PYTHONPATH="$PWD/.bullward-local/python" python -B -m scripts.smoke_test --workstation`:
+  - Initial sandboxed run without `INVEST_SMOKE_BROWSER` failed to locate a browser, and sandboxed Brave failed because `/opt/brave-bin/brave` is outside the sandbox mount.
+  - First host Brave run passed disclosure, built-in SMA, automation, and chart chat checks, then timed out in `checkChartHistory` after `Page.reload` clicked `Toggle chart chat` before navigation finished. Correction 1: waited for a new `performance.timeOrigin` before reopening chat after reload.
+  - Second host Brave run passed all replay, toggleable indicator, oscillator pane, dashboard, portfolio, and long-chart checks, then failed the new dark-mode computed-color assertion (`buyBg`, `sellBg`, and `closeBorder` rendered charcoal `#171717` / `#333333` instead of green/red) because `[data-theme=dark] #app :is(button,...,article > p:first-child)` had specificity `(1, 2, 2)`, overriding `button.action-buy` `(1, 2, 1)`. Correction 2: switched broad dark-mode base resets in `frontend/src/style.css` to `:where(...)` `(1, 1, 0)` and rebuilt the frontend.
+  - Final host Brave run exited 0 across the entire workstation suite: verified `#indicator-heading` is absent and `POST /api/indicators` returns 404; direct toggling of SMA, EMA, RSI, VWAP, and MACD from the top-of-chart menu (including oscillator height changes `200px` → `100px` → `200px` → `0px`); order ticket has no `Hold`/`Wait`, neutral `Shares`, distinct `Options chain`, green `Buy`, red `Sell` and `Close position`, and `.order-quote` displays `+$25.00 (+20.00%)`; dark mode computed styles confirmed `rgb(0, 0, 0)` root background, `rgb(74, 222, 128)` positive price change, `rgb(23, 23, 23)` `Shares`, `rgb(21, 128, 61)` `Buy`, `rgb(185, 28, 28)` `Sell`, and `rgb(239, 68, 68)` `Close position` border. SQLite checks passed.
+- Pending: restart any already-running host FastAPI process on port 8001 so `/api/indicators/calculate` serves the new `include` parameter and removes `/api/indicators` CRUD routes on the live session, and visually inspect live quotes/dark mode on `http://127.0.0.1:5175/`.
+
+## Local startup · December 14, 2026
+
+Ports 8001 and 5175 were initially free. Started both services using the handoff commands. The frontend root returned HTTP 200, and direct and proxied `/api/health` returned OK. `GET /api/status` reported live snapshots, updated regular, premarket and after-hours bars, and a subscription restriction for overnight bars.
+
+## Prompt 67 · Live services and local storage
+
+- Restarted FastAPI with `INVEST_LIVE_FEED=1` and Vite on 5175. Direct and proxied health returned OK. The frontend and workspace returned HTTP 200. `GET /api/status` reported live snapshots, updated regular, premarket and after-hours bars, and a subscription restriction for overnight bars.
+- The read-only `POST /api/status/webull-paper` probe returned OK for sandbox accounts and AAPL bars. `GET /api/benchmarks` returned six entries. The project settings reported configured Gemini and OpenAI credentials through presence checks. The owner reported Gemini chatbot success. No live OpenAI generation or order submission was used in this verification.
+- Verified that Git ignores the root `.env`, the default SQLite database and the sandbox bar database. No database schema or storage implementation changes were needed.
+
+## Local service restart · December 11, 2026
+
+Confirmed the existing localhost listeners were Bullward processes before stopping them. Restarted FastAPI and Vite using the launch commands in the handoff. Vite briefly logged a refused proxy connection while FastAPI was starting. Direct and proxied `/api/health` subsequently returned `{"status":"ok"}` and the dashboard returned HTTP 200. The root `.env` was present and nonempty. The backend retained `INVEST_LIVE_FEED=0`.
+
+- `node --test frontend/src/chartData.test.js` passed. The local npm CLI's `--prefix frontend run build` compiled 69 modules.
+- `PYTHONPATH="$PWD/.bullward-local/python" INVEST_SMOKE_BROWSER=/usr/bin/brave python -B -m scripts.smoke_test --workstation` exited 0 with controlled provider responses. The browser verified chart controls, indicators, replay, backtesting, portfolio isolation, chart chat, voice transcript restore, watchlists and multi-symbol SMA controls. SQLite confirmed three fills, $1,025 cash and $25 realized P&L. The test stopped its own servers. Live provider calls were outside this check.
+
+## Empty local environment file
+
+Created the root `.env` at the path used by `backend/settings.py`. `stat -c '%n %s bytes' .env` reported `.env 0 bytes`, and `git check-ignore .env` confirmed Git ignores it.
+
+## Prompt 66 · Repo-local setup on CachyOS
+
+- System Python 3.14.10 and Node 26.15.0 were already present. The prior system install failed because pacman requires root and sudo could not prompt. The sandboxed pip attempt returned no FastAPI candidates and curl could not resolve the npm registry. Retrying the downloads with network access succeeded. All install destinations, caches and temporary files were inside the checkout.
+- The bundled pip 26.2.2 wheel ran `python -B -m pip install --target "$PWD/.bullward-local/python" -r backend/requirements.txt` with the wheel on PYTHONPATH, a checkout-local TMPDIR and a checkout-local pip cache. It installed the pinned packages and reported conflicts involving preexisting system packages. The app imported and `python -m uvicorn --version` returned Uvicorn 0.54.0 with the project target on PYTHONPATH.
+- Downloaded npm 11.6.2 with `curl -fS https://registry.npmjs.org/npm/-/npm-11.6.2.tgz -o .bullward-local/npm/npm.tgz` and extracted it with `tar -xzf .bullward-local/npm/npm.tgz -C .bullward-local/npm`. The local CLI reported version 11.6.2. `node .bullward-local/npm/package/bin/npm-cli.js --cache "$PWD/.bullward-local/cache/npm" --prefix frontend ci --no-audit --no-fund` installed 37 packages. The equivalent `--prefix frontend run build` compiled 69 modules. `node --test frontend/src/chartData.test.js` passed.
+- Sandboxed server startup and the first SmokeTest could not bind ports. With localhost access, Vite served the frontend on 5175 and FastAPI served the backend on 8001 with `INVEST_LIVE_FEED=0`. Backend health and proxied health returned `{"status":"ok"}`. The frontend returned HTTP 200. No root `.env` was present. Live provider calls remain unverified.
+- `python -m scripts.check_options`, `check_indicators`, `check_portfolios`, `check_replay`, `check_backtest`, and `check_automation` passed with the checkout's dependency target on PYTHONPATH.
+- The browser command is `PYTHONPATH="$PWD/.bullward-local/python" INVEST_SMOKE_BROWSER=/usr/bin/brave python -B -m scripts.smoke_test --workstation`. The disposable Brave run passed chart controls, portfolio isolation, paper fills, replay, backtesting, chart chat and indicators before a voice reload race dereferenced a missing chat launcher. The first correction combined the wait and click, but the next run timed out waiting for the restored transcript. The second correction waits for the new document before opening chat.
+- After two correction cycles, the full workstation run exited 0. Brave verified voice transcript restore, fill alerts, watchlist CSV persistence, imported basis and multi-symbol SMA controls. SQLite confirmed three fills, $1,025 cash, $25 realized P&L, seven automation captures, two manual attempts and persisted portfolio ownership. The runner stopped its own services.
+- `python -m scripts.check_desk` stalled in the sandbox at an asyncio thread handoff during the chat risk check. The diagnostic retry showed the event loop waiting in its selector. With local socket access the full suite passed, including scoped chat risk and controlled two-symbol AI trades.
+
 ## Prompt 65 · Git publication review and Orca IDE migration
 
 The student reviewed the snapshot and approved committing all changes and pushing the same revision to `main` and `beta-inclass`. Before committing, `git status -sb` showed the reviewed changes and `git worktree list` showed only the project checkout. The branch comparison remained `0 18` before the new commit.

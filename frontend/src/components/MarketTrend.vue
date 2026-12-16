@@ -36,6 +36,6 @@ const trend = computed(() => {
 svg { display:block; width:100%; height:50px; margin:6px 0 10px; }
 .rising { color:#148058; }
 .falling { color:#c34442; }
-[data-theme=dark] .rising { color:#67d7a8; }
-[data-theme=dark] .falling { color:#ff9089; }
+[data-theme=dark] .rising { color:#4ade80; }
+[data-theme=dark] .falling { color:#f87171; }
 </style>

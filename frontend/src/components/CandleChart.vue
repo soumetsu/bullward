@@ -181,10 +181,17 @@ function load(newRows, oldRows) {
 }
 function applyTheme() {
   const dark = document.documentElement.dataset.theme === 'dark'
-  const grid = { color: dark ? '#30413f' : '#eef2ef' }
+  const grid = { color: dark ? '#1c1c1c' : '#eef2ef' }
+  const border = dark ? '#262626' : '#e3e9e5'
   chart.applyOptions({
-    layout: { background: { type: 'solid', color: dark ? '#172322' : '#ffffff' }, textColor: dark ? '#cad8d4' : '#66736e' },
+    layout: {
+      background: { type: 'solid', color: dark ? '#000000' : '#ffffff' },
+      textColor: dark ? '#b8b8b8' : '#66736e',
+      panes: { separatorColor: border, separatorHoverColor: dark ? '#404040' : '#c7d9d0' },
+    },
     grid: { vertLines: grid, horzLines: grid },
+    rightPriceScale: { borderColor: border },
+    timeScale: { borderColor: border },
   })
 }
 const themeObserver = new MutationObserver(applyTheme)

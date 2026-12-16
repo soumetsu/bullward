@@ -310,11 +310,6 @@ def create_snapshot(db_path, request, source, *, risk=None, strategy="sma", auto
         "missing": missing, "replay": request.replay.model_dump(mode="json") if request.replay else None,
     }
     with transaction(db_path) as connection:
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS decision_snapshots (
-                id TEXT PRIMARY KEY, snapshot_json TEXT NOT NULL CHECK (json_valid(snapshot_json))
-            )
-        """)
         connection.execute("INSERT INTO decision_snapshots VALUES (?, ?)", (snapshot["id"], json.dumps(snapshot)))
     return snapshot
 
@@ -626,19 +621,8 @@ def request_decision(db_path, snapshot_id, ask=ask_openai, *, provider="OpenAI",
         else:
             _review_result(result, snapshot, image_url, ask)
     with transaction(db_path) as connection:
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS decisions (
-                id TEXT PRIMARY KEY, decision_json TEXT NOT NULL CHECK (json_valid(decision_json))
-            )
-        """)
         connection.execute("INSERT INTO decisions VALUES (?, ?)", (result["id"], json.dumps(result)))
         if png is not None:
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS decision_captures (
-                    decision_id TEXT PRIMARY KEY REFERENCES decisions(id),
-                    snapshot_id TEXT NOT NULL REFERENCES decision_snapshots(id), png BLOB NOT NULL
-                )
-            """)
             connection.execute("INSERT INTO decision_captures VALUES (?, ?, ?)", (result["id"], snapshot_id, png))
     return result
 

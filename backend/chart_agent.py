@@ -70,17 +70,6 @@ def _remember_assessment(database, conversation_id, result):
     mode = "replay" if snapshot["replay"] is not None else "live"
     scope = (str(conversation_id), facts["symbol"], mode, facts["market_source"])
     with transaction(database) as connection:
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS chart_chat_assessments (
-                id INTEGER PRIMARY KEY, conversation_id TEXT NOT NULL, symbol TEXT NOT NULL,
-                mode TEXT NOT NULL, market_source TEXT NOT NULL,
-                decision_id TEXT NOT NULL UNIQUE REFERENCES decisions(id)
-            )
-        """)
-        connection.execute("""
-            CREATE INDEX IF NOT EXISTS chart_chat_assessment_scope
-            ON chart_chat_assessments (conversation_id, symbol, mode, market_source, id)
-        """)
         previous = connection.execute("""
             SELECT d.decision_json FROM chart_chat_assessments a JOIN decisions d ON a.decision_id = d.id
             WHERE a.conversation_id = ? AND a.symbol = ? AND a.mode = ? AND a.market_source = ?

@@ -48,6 +48,15 @@ const priceLabel = value => Number(value).toLocaleString('en-US', {
 const immediate = ref(!props.live)
 const quote = computed(() => props.live ? state.value?.last_trade
   : Number(props.replayPrice) > 0 ? { id: props.cursor, price: props.replayPrice } : null)
+const stockQuote = ref(null)
+const quoteChange = computed(() => {
+  if (!quote.value) return null
+  const previous = Number(stockQuote.value?.previous)
+  const current = Number(quote.value.price)
+  if (!(previous > 0) || !Number.isFinite(current)) return null
+  const amount = current - previous
+  return { amount, percent: 100 * amount / previous }
+})
 const useQuote = computed(() => !conditional.value && (immediate.value || props.finished))
 const submitting = ref(false)
 const retry = ref(null)
@@ -56,14 +65,27 @@ const trackedOrder = ref(null)
 const search = ref('')
 const statusFilter = ref('')
 const period = ref('today')
+const showOlderOrders = ref(false)
+const RECENT_ORDER_LIMIT = 5
 const eastern = { timeZone: 'America/New_York' }
 const dateKey = new Intl.DateTimeFormat('en-CA', eastern)
 const submitted = new Intl.DateTimeFormat('en-US', { ...eastern, month:'short', day:'numeric', year:'numeric',
   hour:'numeric', minute:'2-digit', second:'2-digit', timeZoneName:'short' })
 const today = ref(dateKey.format(new Date()))
-const visibleOrders = computed(() => (state.value?.orders ?? []).filter(o =>
-  (!props.live || archived.value || period.value === 'all' || dateKey.format(new Date(o.submitted_at)) === today.value) &&
+const matchingOrders = computed(() => (state.value?.orders ?? []).filter(o =>
   o.symbol.includes(search.value.trim().toUpperCase()) && (!statusFilter.value || o.status === statusFilter.value)))
+const visibleOrders = computed(() => matchingOrders.value.filter(o =>
+  !props.live || archived.value || period.value === 'all' || dateKey.format(new Date(o.submitted_at)) === today.value))
+const displayedOrders = computed(() => {
+  if (!props.live || archived.value) return visibleOrders.value
+  if (showOlderOrders.value) return matchingOrders.value
+  return period.value === 'today' ? visibleOrders.value.slice(0, RECENT_ORDER_LIMIT) : visibleOrders.value
+})
+const hiddenOlderCount = computed(() =>
+  props.live && !archived.value && !showOlderOrders.value
+    ? Math.max(0, matchingOrders.value.length - displayedOrders.value.length)
+    : 0)
+watch(period, value => { if (value === 'all') showOlderOrders.value = false })
 watch(state, current => {
   const item = current?.orders.find(row => row.id === trackedOrder.value)
   if (!item || item.status === 'pending') return
@@ -77,7 +99,27 @@ const selectedBook = computed(() => props.showReplayHistory ? historyBook.value 
 const archived = computed(() => props.showReplayHistory && selectedBook.value !== props.book)
 const money = (value) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(Number(value))
 const utc = (value) => value ? value.replace('T', ' ').replace(/(?:\.0+)?(?:Z|\+00:00)$/, ' UTC') : '—'
-let polling, read
+let polling, read, detailsRead, detailsTimer
+
+async function refreshDetails() {
+  clearTimeout(detailsTimer)
+  detailsRead?.abort()
+  if (!props.ordersOnly || !props.live) {
+    stockQuote.value = null
+    return
+  }
+  const pending = new AbortController()
+  detailsRead = pending
+  try {
+    const query = new URLSearchParams({ symbol: props.symbol, paper: 'false' })
+    const result = await requestJson(`/api/stocks/details?${query}`, { signal: pending.signal })
+    if (!pending.signal.aborted) stockQuote.value = result?.quote ?? null
+  } catch {
+    if (!pending.signal.aborted) stockQuote.value = null
+  } finally {
+    if (!pending.signal.aborted) detailsTimer = setTimeout(refreshDetails, 30000)
+  }
+}
 
 async function refresh() {
   today.value = dateKey.format(new Date())
@@ -180,6 +222,11 @@ watch([selectedBook, () => props.symbol, () => props.cursor], ([book, symbol], [
     state.value = null
     notice.value = ''
     error.value = ''
+    showOlderOrders.value = false
+  }
+  if (symbol !== previousSymbol) {
+    stockQuote.value = null
+    refreshDetails()
   }
   refresh()
 }, { immediate: true })
@@ -188,7 +235,9 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   clearInterval(polling)
+  clearTimeout(detailsTimer)
   read?.abort()
+  detailsRead?.abort()
 })
 </script>
 
@@ -200,13 +249,25 @@ onBeforeUnmount(() => {
     </p>
     <div v-if="ordersOnly" class="order-quote">
       <small>{{ symbol }} · Last recorded trade</small>
-      <strong>{{ quote ? money(quote.price) : 'Quote unavailable' }}</strong>
+      <div class="order-quote-price">
+        <strong>{{ quote ? money(quote.price) : 'Quote unavailable' }}</strong>
+        <span v-if="quoteChange" class="order-quote-change"
+              :class="{ 'positive-change': quoteChange.amount > 0, 'negative-change': quoteChange.amount < 0 }">
+          {{ signedUSD.format(quoteChange.amount) }} ({{ dayChange(quoteChange.percent) }})
+        </span>
+      </div>
       <small v-if="quote">{{ utc(new Date(quote.source_time_ms).toISOString()) }} · May be stale</small>
     </div>
     <slot />
-    <div v-if="ordersOnly&&live" class="tool-form" style="margin:14px 0">
-      <button :class="{'primary-action':!options}" :aria-pressed="!options" @click="options=false">Shares</button>
-      <button :class="{'primary-action':options}" :aria-pressed="options" @click="options=true">Options chain</button>
+    <div v-if="ordersOnly&&live" class="order-mode-bar" role="group" aria-label="Order instrument">
+      <button type="button" class="mode-tab" :aria-pressed="!options" @click="options=false">Shares</button>
+      <button type="button" class="options-chain-btn" :aria-pressed="options" @click="options=true">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2" y="2.5" width="12" height="11" rx="1.5"/>
+          <path d="M2 6h12M8 6v7.5"/>
+        </svg>
+        Options chain
+      </button>
     </div>
     <OptionChain v-if="ordersOnly&&live&&(options||remote)" :book="book" :symbol="symbol" :option="options" :positions="venue?.position_details" :remote="remote" :locked="locked" @ordered="emit('ordered')"/>
     <p v-if="venue&&remote">Webull paper cash {{money(venue.cash)}} · Last sync {{new Date(venue.synced).toLocaleString()}}</p>
@@ -257,8 +318,10 @@ onBeforeUnmount(() => {
           </select>
         </label>
         <label>Shares <input v-model.number="quantity" type="number" min="1" step="1"></label>
-        <button v-for="action in conditional ? ['buy', 'sell', 'close'] : ['buy', 'sell', 'close', 'hold', 'wait']" :key="action"
-                type="button" :disabled="submitting || locked || !!retry || (conditional && (!validTarget || finished)) || (useQuote && !quote && !['hold', 'wait'].includes(action))" @click="order(action)">
+        <button v-for="action in ['buy', 'sell', 'close']" :key="action"
+                type="button"
+                :class="action === 'buy' ? 'action-buy' : action === 'sell' ? 'action-sell' : 'action-close'"
+                :disabled="submitting || locked || !!retry || (conditional && (!validTarget || finished)) || (useQuote && !quote)" @click="order(action)">
           {{ action === 'close' ? 'Close position' : action[0].toUpperCase() + action.slice(1) }}
         </button>
         <button v-if="retry" type="button" :disabled="submitting" @click="order(retry.action)">Retry same request</button>
@@ -304,21 +367,27 @@ onBeforeUnmount(() => {
         <label>Status<select v-model="statusFilter"><option value="">All orders</option>
           <option v-for="s in ['pending','filled','cancelled','rejected']" :key="s">{{ s }}</option></select></label>
       </div>
-      <p v-if="state.orders.length && !visibleOrders.length">{{ live && !archived && period==='today' ? 'No matching orders today. Choose All for earlier dates.' : 'No matching orders.' }}</p>
-      <article v-for="o in visibleOrders" :key="o.id" class="order-line">
+      <p v-if="state.orders.length && !displayedOrders.length">{{ live && !archived && period==='today' && !showOlderOrders ? 'No matching orders today.' : 'No matching orders.' }}</p>
+      <article v-for="o in displayedOrders" :key="o.id" class="order-line">
         <div><strong>{{ o.side.toUpperCase() }} {{ o.quantity ?? '—' }} {{ o.symbol }}</strong> · {{ o.order_type }} {{ o.trigger_price ? priceLabel(o.trigger_price) : '' }}
           <time :datetime="o.submitted_at">{{ submitted.format(new Date(o.submitted_at)) }}</time>
           <small>#{{ o.id }} · <strong v-if="o.origin && o.origin!=='Manual'">⚙ Auto · </strong>{{ o.origin }}</small></div>
         <div><strong>{{ o.status }}</strong> {{ o.price ? 'at '+priceLabel(o.price) : '' }}
           <small>{{ o.price ? money(Number(o.price)*o.quantity)+' total' : o.reason }}</small></div>
       </article>
+      <div v-if="live && !archived && (hiddenOlderCount > 0 || showOlderOrders)" class="older-orders-bar">
+        <button type="button" class="older-orders-toggle" :aria-expanded="showOlderOrders"
+                @click="showOlderOrders = !showOlderOrders">
+          {{ showOlderOrders ? 'Hide older orders' : `Show older orders (${hiddenOlderCount})` }}
+        </button>
+      </div>
       <details><summary>Detailed order records</summary>
       <p v-if="!state.orders.length" class="muted">No paper orders yet.</p>
       <div v-else class="table-scroll">
         <table aria-label="Paper orders">
           <thead><tr><th>ID</th><th>Submitted</th><th>Symbol</th><th>Action</th><th>Shares</th><th>Status</th><th>Fill price</th><th>Observation</th><th>Executed</th></tr></thead>
           <tbody>
-            <tr v-for="item in visibleOrders" :key="item.id">
+            <tr v-for="item in displayedOrders" :key="item.id">
               <td>{{ item.id }} <strong v-if="item.origin && item.origin!=='Manual'">⚙ Auto</strong></td><td>{{ utc(item.submitted_at) }}</td><td>{{ item.symbol }}</td>
               <td>{{ item.action }} · {{ item.order_type }} <strong v-if="item.trigger_price">{{ priceLabel(item.trigger_price) }}</strong></td>
               <td>{{ item.quantity ?? '—' }}</td><td>{{ item.status }}<br v-if="item.reason">{{ item.reason }}</td>
@@ -329,6 +398,22 @@ onBeforeUnmount(() => {
         </table>
       </div>
       </details>
+      <details v-if="historyOnly"><summary>P&amp;L history</summary>
+      <p v-if="!state.pnl.length" class="muted">No valuations yet.</p>
+      <div v-else class="table-scroll">
+        <table aria-label="Paper profit and loss">
+          <thead><tr><th>Event time</th><th>Symbol</th><th>Price source</th><th>Price time</th><th>Price</th><th>Cash</th><th>Shares</th><th>Realized</th><th>Unrealized</th><th>Total P&amp;L</th></tr></thead>
+          <tbody>
+            <tr v-for="item in state.pnl" :key="item.id">
+              <td>{{ utc(item.event_time) }}</td><td>{{ item.symbol }}</td><td>{{ item.event }}</td><td>{{ utc(item.price_time) }}</td>
+              <td>{{ money(item.price) }}</td><td>{{ money(item.cash) }}</td><td>{{ item.shares }}</td>
+              <td>{{ money(item.realized) }}</td><td>{{ money(item.unrealized) }}</td><td>{{ money(item.total) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      </details>
+      <template v-else>
       <h3>P&amp;L history</h3>
       <p v-if="!state.pnl.length" class="muted">No valuations yet.</p>
       <div v-else class="table-scroll">
@@ -344,6 +429,7 @@ onBeforeUnmount(() => {
         </table>
       </div>
       </template>
+      </template>
     </template>
     <p v-else-if="error" role="alert">{{ error }}</p>
   </section>
@@ -356,4 +442,16 @@ onBeforeUnmount(() => {
 .order-line small { display:block; margin-top:5px; }
 details { margin:14px 0; }
 .pending-order { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; padding:8px 0; }
+.order-quote-price { display:flex; align-items:baseline; flex-wrap:wrap; gap:10px; }
+.order-quote-change { font-size:0.95rem; font-weight:650; font-variant-numeric:tabular-nums; }
+.order-mode-bar { display:flex; align-items:center; flex-wrap:wrap; gap:12px; margin:16px 0; padding-bottom:10px; border-bottom:1px solid #84958a3d; }
+.mode-tab { background:transparent; border:1px solid transparent; border-bottom:2px solid transparent; border-radius:6px 6px 0 0; padding:8px 14px; color:#52635b; font-weight:600; }
+.mode-tab:hover { background:#edf1ee; color:#1f2937; border-color:transparent; }
+.mode-tab[aria-pressed="true"] { background:#eef1f4; color:#111827; border-color:transparent; border-bottom-color:#111827; }
+.options-chain-btn { display:inline-flex; align-items:center; gap:7px; border-radius:999px; padding:7px 14px; border:1px dashed #63748a; background:#f4f7fb; color:#2b4162; font-weight:600; }
+.options-chain-btn:hover { background:#e6eef8; border-style:solid; border-color:#3b5998; color:#1e3457; }
+.options-chain-btn[aria-pressed="true"] { background:#2b4162; border-style:solid; border-color:#2b4162; color:#ffffff; }
+.older-orders-bar { padding:10px 0 4px; }
+.older-orders-toggle { display:inline-flex; align-items:center; gap:6px; padding:6px 2px; border:0; border-bottom:1px solid currentColor; border-radius:0; background:transparent; color:#286b55; font-weight:600; font-size:0.9rem; }
+.older-orders-toggle:hover { background:transparent; border-color:currentColor; opacity:0.8; }
 </style>

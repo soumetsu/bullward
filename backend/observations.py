@@ -7,36 +7,15 @@ import json
 from pathlib import Path
 import sqlite3
 
+from .database import migrate_database
+
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "data" / "market-observations.sqlite3"
 SOURCE = "webull"
 SOURCE_LABELS = {SOURCE: "Webull", "yahoo_finance": "Yahoo Finance (archive)"}
 
 
 def initialize_database(db_path: Path) -> None:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(db_path)) as connection, connection:
-        connection.executescript("""
-            BEGIN IMMEDIATE;
-            CREATE TABLE IF NOT EXISTS observations (
-                id INTEGER PRIMARY KEY,
-                source TEXT NOT NULL,
-                ticker TEXT NOT NULL,
-                source_time_ms INTEGER NOT NULL CHECK (source_time_ms > 0),
-                received_at_utc TEXT NOT NULL,
-                source_message_json TEXT NOT NULL CHECK (json_valid(source_message_json)),
-                source_event_id TEXT,
-                revision_of_id INTEGER REFERENCES observations(id)
-            );
-            CREATE UNIQUE INDEX IF NOT EXISTS observations_exact_message
-                ON observations(source, coalesce(source_event_id, ''), source_message_json);
-            CREATE INDEX IF NOT EXISTS observations_receipt_order
-                ON observations(source, ticker, received_at_utc, id);
-            CREATE INDEX IF NOT EXISTS observations_source_order
-                ON observations(ticker, source_time_ms, id);
-            CREATE INDEX IF NOT EXISTS observations_event
-                ON observations(source, ticker, source_event_id, id)
-                WHERE source_event_id IS NOT NULL;
-        """)
+    migrate_database(db_path)
 
 
 def record_observation(

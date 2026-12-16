@@ -3,19 +3,32 @@ import MarketTrend from './MarketTrend.vue'
 import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
 import { postJson, requestJson } from '../api'
 import { dayChange, money } from '../portfolioFormatting'
+import { chartHref, routeHref } from '../routes'
 
 const props = defineProps({
   technical: Boolean, market: Object, profile: Object, portfolios: Array, holdings: Array,
-  sessions: Object, labels: Object, resume: Boolean,
+  sessions: Object, labels: Object, resume: Boolean, engineTelemetry: Object,
 })
-defineEmits(['select'])
+const emit = defineEmits(['select', 'refresh-telemetry'])
 const expanded = ref(false)
 const ranked = computed(() => (props.holdings ?? []).map(h => ({
   ...h, total: h.price == null ? null : h.price * h.shares,
 })).sort((a,b) => (b.total ?? -1) - (a.total ?? -1) || a.symbol.localeCompare(b.symbol)))
 const now = ref(Date.now())
-const status = ref(null)
-const failed = ref(false)
+const localStatus = ref(null)
+const localFailed = ref(false)
+const usingSharedStatus = computed(() => Boolean(props.technical && props.engineTelemetry))
+const status = computed(() => usingSharedStatus.value ? props.engineTelemetry.status : localStatus.value)
+const failed = computed(() => usingSharedStatus.value
+  ? (props.engineTelemetry.phase === 'offline' || props.engineTelemetry.phase === 'degraded')
+  : localFailed.value)
+const statusError = computed(() => usingSharedStatus.value ? props.engineTelemetry.error : '')
+const liveHref = routeHref('live')
+const paperChartHref = chartHref({ paperFeed: true })
+const replayHref = routeHref('replay')
+const backtestHref = routeHref('backtest')
+const technicalHref = routeHref('technical')
+const paperHref = routeHref('paper')
 const paperResult = ref(null)
 const checkingPaper = ref(false)
 const paperError = ref('')
@@ -57,29 +70,52 @@ const describe = code => ({
   updated: 'Last request succeeded', subscription: 'Subscription denied',
   empty: 'No data returned', disabled: 'Disabled', invalid: 'Invalid response',
 }[code] ?? props.labels[code] ?? 'Unknown')
-const total = computed(() => Object.values(status.value?.saved_minutes ?? {}).reduce((a,b) => a+b, 0))
-const archive = computed(() => status.value?.recordings.yahoo_finance)
+const savedMinutes = computed(() => status.value?.saved_minutes && typeof status.value.saved_minutes === 'object' ? status.value.saved_minutes : {})
+const historyMap = computed(() => status.value?.history && typeof status.value.history === 'object' ? status.value.history : {})
+const total = computed(() => Object.values(savedMinutes.value).reduce((a, b) => a + (Number(b) || 0), 0))
+const archive = computed(() => status.value?.recordings && typeof status.value.recordings === 'object' ? status.value.recordings.yahoo_finance : null)
+const hasRecordings = computed(() => Boolean(status.value?.recordings && typeof status.value.recordings === 'object' && Object.keys(status.value.recordings).length))
+const statusHeading = computed(() => {
+  if (!status.value) return ''
+  const stamp = time(status.value.checked_at)
+  if (!failed.value) return `Backend reachable · Checked ${stamp}`
+  if (props.engineTelemetry?.phase === 'degraded') return `API reachable, status degraded · Showing older snapshot from ${stamp}`
+  return `Backend unreachable · Showing older snapshot from ${stamp}`
+})
 let clock, polling, pending
 async function check() {
+  if (usingSharedStatus.value) {
+    emit('refresh-telemetry')
+    return
+  }
   if (pending) return
   pending = new AbortController()
   try {
-    if (!props.technical) {
+      if (!props.technical) {
       benchmarks.value = await requestJson('/api/benchmarks', { signal: pending.signal })
-      failed.value = false
+      localFailed.value = false
       return
     }
-    status.value = await requestJson('/api/status', { signal: pending.signal })
-    failed.value = false
+    const next = await requestJson('/api/status', { signal: pending.signal })
+    if (!next || typeof next !== 'object' || typeof next.snapshot !== 'string' ||
+        !next.history || typeof next.history !== 'object' ||
+        !next.recordings || typeof next.recordings !== 'object' ||
+        !next.saved_minutes || typeof next.saved_minutes !== 'object') {
+      throw new Error('Status endpoint returned an invalid payload.')
+    }
+    localStatus.value = next
+    localFailed.value = false
   } catch {
-    failed.value = true
-    status.value = null
+    localFailed.value = true
+    localStatus.value = null
   } finally { pending = null }
 }
 onMounted(() => {
-  check()
   clock = setInterval(() => { now.value = Date.now() }, 1000)
-  polling = setInterval(() => { if (!document.hidden) check() }, 15000)
+  if (!usingSharedStatus.value) {
+    check()
+    polling = setInterval(() => { if (!document.hidden) check() }, 15000)
+  }
 })
 onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.abort() })
 </script>
@@ -92,20 +128,20 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
       <div class="clock"><strong><i :class="{ open: market?.session === 'RTH' }"></i>{{ sessionName }}</strong>
         <small>{{ time(now) }} · US exchange schedule</small></div>
     </div>
-    <p v-if="failed" role="alert">Unable to refresh this dashboard. <button @click="check">Retry</button></p>
+    <p v-if="failed" role="alert">Unable to refresh this dashboard.<template v-if="statusError"> {{ statusError }}</template> <button @click="check">Retry</button></p>
     <template v-if="technical">
       <p v-if="!status && !failed">Reading service status…</p>
       <template v-if="status">
-        <div class="line"><p>Backend reachable · Checked {{ time(status.checked_at) }}</p><button @click="check">Check again</button></div>
+        <div class="line"><p>{{ statusHeading }}</p><button @click="check">Check again</button></div>
         <section class="panel">
           <h2>Market data</h2>
           <dl>
             <div><dt>Webull OpenAPI · snapshots</dt><dd>{{ describe(status.snapshot) }}</dd></div>
-            <div v-for="(code, key) in status.history" :key="key">
+            <div v-for="(code, key) in historyMap" :key="key">
               <dt>Webull history · {{ sessions[key] }}</dt>
-              <dd>{{ describe(code) }} · {{ (status.saved_minutes[key] || 0).toLocaleString() }} saved minutes</dd>
+              <dd>{{ describe(code) }} · {{ (savedMinutes[key] || 0).toLocaleString() }} saved minutes</dd>
             </div>
-            <div><dt><a href="/?source=live">AAPL chart</a></dt><dd>{{ total.toLocaleString() }} saved Webull minutes
+            <div><dt><a :href="liveHref">AAPL chart</a></dt><dd>{{ total.toLocaleString() }} saved Webull minutes
               <small v-if="market?.observed_at">Latest price as of {{ time(market.observed_at) }}</small></dd></div>
             <div><dt>Yahoo Finance (archive)</dt><dd>{{ archive ? archive.count.toLocaleString() + ' recorded observations' : 'No local recording' }}
               <small v-if="archive">{{ time(archive.first) }} – {{ time(archive.last) }}</small></dd></div>
@@ -116,7 +152,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
           <div class="line"><h2>Webull PaperTrade</h2>
             <button :disabled="checkingPaper" @click="checkPaper">{{ checkingPaper ? 'Checking…' : 'Check PaperTrade' }}</button>
           </div>
-          <p>Read-only sandbox check. Prices may be delayed or synthetic. <a href="/?source=live&feed=paper">Open PaperTrade chart</a></p>
+          <p>Read-only sandbox check. Prices may be delayed or synthetic. <a :href="paperChartHref">Open PaperTrade chart</a></p>
           <p v-if="paperError" role="alert">{{ paperError }}</p>
           <dl v-if="paperResult" role="status">
             <div><dt>Sandbox accounts</dt><dd>{{ paperStatus(paperResult.accounts) }}</dd></div>
@@ -128,8 +164,8 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
         <section class="panel">
           <h2>Workstation</h2>
           <dl>
-            <div><dt><a href="/?source=replay">Replay</a> and <a href="/?source=backtest">backtests</a></dt>
-              <dd>{{ Object.keys(status.recordings).length ? 'Local recordings available' : 'No recorded observations' }}</dd></div>
+            <div><dt><a :href="replayHref">Replay</a> and <a :href="backtestHref">backtests</a></dt>
+              <dd>{{ hasRecordings ? 'Local recordings available' : 'No recorded observations' }}</dd></div>
             <div><dt>Paper portfolios</dt><dd>{{ profile ? 'Local simulator available' : 'Waiting for workspace' }}</dd></div>
             <div><dt>Order execution</dt><dd>Local simulation or linked Webull PaperTrade sandbox</dd></div>
             <div><dt>AI decisions, vision, chat and voice</dt><dd>Live access untested here<small>This check makes no model or microphone requests.</small></dd></div>
@@ -139,7 +175,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
     </template>
     <template v-else>
       <section aria-labelledby="markets-heading" class="panel markets">
-        <div class="line"><h2 id="markets-heading">Markets</h2><a href="/?source=technical">Service details</a></div>
+        <div class="line"><h2 id="markets-heading">Markets</h2><a :href="technicalHref">Service details</a></div>
         <p v-if="!benchmarks && !failed" role="status">Loading market prices…</p>
         <div class="market-grid">
           <article v-for="item in benchmarks" :key="item.name">
@@ -158,27 +194,27 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
       </section>
       <section class="panel holdings" aria-labelledby="holdings-heading">
         <div class="line"><h2 id="holdings-heading">Holdings across all paper portfolios</h2>
-          <a href="/?source=live">Open live chart →</a></div>
+          <a :href="liveHref">Open live chart →</a></div>
         <p v-if="!holdings">Loading holdings…</p>
         <p v-else-if="!holdings.length">No open positions.</p>
         <div v-if="ranked.length" class="table-scroll">
           <table aria-label="Combined holdings"><thead><tr><th>Stock only</th><th>Shares</th><th>Price</th><th>Total value ↓</th><th>Latest Webull price</th></tr></thead>
           <tbody><tr v-for="item in expanded ? ranked : ranked.slice(0,5)" :key="item.symbol">
           <td>
-          <a :href="'/?source=live&symbol=' + encodeURIComponent(item.symbol)">{{ item.symbol }}</a></td>
+          <a :href="chartHref({ symbol: item.symbol })">{{ item.symbol }}</a></td>
           <td>{{ item.shares }} {{ item.shares === 1 ? 'share' : 'shares' }}</td>
           <td>{{ money(item.price) }}</td><td><strong>{{ money(item.total) }}</strong></td><td><small>{{ time(item.observed_at) }}</small></td>
           </tr></tbody></table>
         </div>
         <button v-if="ranked.length > 5" :aria-expanded="expanded" @click="expanded=!expanded">{{ expanded ? 'Show less' : 'Show more (' + (ranked.length-5) + ')' }}</button>
-        <div class="actions"><a href="/?source=live&feed=paper">Open PaperTrade chart</a>
-          <a href="/?source=replay">{{ resume ? 'Return to replay' : 'Open replay' }}</a></div>
+        <div class="actions"><a :href="paperChartHref">Open PaperTrade chart</a>
+          <a :href="replayHref">{{ resume ? 'Return to replay' : 'Open replay' }}</a></div>
       </section>
-      <div class="line"><h2>Paper portfolios</h2><a class="primary-link" href="/?source=paper">Manage paper portfolios</a></div>
+      <div class="line"><h2>Paper portfolios</h2><a class="primary-link" :href="paperHref">Manage paper portfolios</a></div>
       <p v-if="!profile">Waiting for workspace…</p>
       <template v-else>
         <div class="books">
-          <a v-for="book in portfolios" :key="book.id" class="panel book" href="/?source=paper" @click="$emit('select', book.id)">
+          <a v-for="book in portfolios" :key="book.id" class="panel book" :href="paperHref" @click="$emit('select', book.id)">
             <h2><img v-if="book.webull" class="webull-logo" src="/webull.png" alt="Webull"><template v-else>{{ book.symbol }}</template> {{ book.name }} <span>↗</span></h2>
             <div class="price">{{ money(book.value) }}</div>
             <strong v-if="book.day_change != null" :class="tone(book.day_change)">{{ book.since_import ? 'Since import' : 'Daily' }} {{ signed(book.day_change) }}

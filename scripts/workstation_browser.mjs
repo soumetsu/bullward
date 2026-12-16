@@ -121,41 +121,30 @@ async function checkIndicatorGuidance() {
   })
   for (const time of ['14:31:05', '14:32:05', '14:33:05']) await step(time)
   await wait('sample chart', () => !!document.querySelector('.chart-panel canvas'))
+  assert.equal(await evaluate(() => !!document.querySelector('#indicator-heading')), false, 'Indicators settings panel must be removed')
+  assert.equal((await fetch(base + '/api/indicators', { method: 'POST' })).status, 404)
   await field('#candle-time', '2026-11-09T14:32:00Z')
-  const form = '[aria-labelledby="indicator-heading"] form:nth-of-type(2)'
-  for (const [kind, value, length] of [
-    ['ema', '65.00', 2], ['rsi', '0.00', 2], ['vwap', '65.00 · partial session', null], ['macd', 'Unavailable', null],
-  ]) {
-    await field(form + ' select', kind)
-    if (length) await field(form + ' input[type=number]', String(length))
-    else assert.equal(await evaluate(selector => !!document.querySelector(selector), form + ' input[type=number]'), false)
-    const name = 'Smoke ' + kind.toUpperCase()
-    await field(form + ' input[maxlength]', name)
-    await button('Add indicator')
-    await indicator(value, kind === 'macd' ? name + ' · MACD' : name)
-    await text('.indicator-legend', name)
-  }
-  await indicator('Unavailable', 'Smoke MACD · Signal')
-  await indicator('Unavailable', 'Smoke MACD · Histogram')
-  await text('.indicator-guidance', '3 of 34 closed')
-  assert.equal(await evaluate(() => document.querySelector('.chart-canvas').style.getPropertyValue('--oscillator-height')), '200px')
   await evaluate(() => document.querySelector('.chart-indicators summary').click())
+  for (const label of ['EMA', 'RSI', 'VWAP', 'MACD']) await button(label)
+  await indicator('Unavailable', 'EMA (20)')
+  await indicator('Unavailable', 'RSI (14)')
+  await indicator('65.00 · partial session', 'Session VWAP')
+  await indicator('Unavailable', 'MACD (12/26/9) · MACD')
+  await indicator('Unavailable', 'MACD (12/26/9) · Signal')
+  await indicator('Unavailable', 'MACD (12/26/9) · Histogram')
+  await text('.indicator-legend', 'Session VWAP')
+  assert.equal(await evaluate(() => document.querySelector('.chart-canvas').style.getPropertyValue('--oscillator-height')), '200px')
   await button('RSI')
   await wait('RSI pane hidden', () =>
     document.querySelector('.chart-canvas').style.getPropertyValue('--oscillator-height') === '100px')
   await button('RSI')
   await wait('RSI pane restored', () =>
     document.querySelector('.chart-canvas').style.getPropertyValue('--oscillator-height') === '200px')
-  await send('Page.navigate', { url: base + '/?source=replay' })
-  await text('.saved-indicators', 'Smoke VWAP')
-  await field(form + ' select', 'vwap')
-  await field('#timeframe', '1d')
-  await text('.indicator-guidance', 'Session VWAP is unavailable on daily candles.')
-  await text('.saved-indicators', 'Session VWAP is unavailable on daily candles.')
-  await field('#timeframe', '5m')
-  await text('.indicator-guidance', 'Your 5m chart fits')
-  assert.equal(await evaluate(() => document.querySelector('#timeframe').value), '5m')
-  console.log('Browser PASS: EMA, RSI and VWAP match replay fixture values; MACD warm-up and panes, saved configurations and interval guidance verified.')
+  for (const label of ['EMA', 'RSI', 'VWAP', 'MACD']) await button(label)
+  await wait('oscillator panes closed', () =>
+    document.querySelector('.chart-canvas').style.getPropertyValue('--oscillator-height') === '0px')
+  await evaluate(() => document.querySelector('.chart-indicators summary').click())
+  console.log('Browser PASS: indicator settings panel removed; EMA, RSI, VWAP and MACD toggle directly from the chart menu with oscillator panes.')
 }
 
 async function checkTimeControls() {
@@ -241,17 +230,10 @@ async function checkDisclosureControls() {
 
 async function checkChart() {
   await selectCandle('14:34')
-  await field('input[maxlength="64"]', 'Smoke SMA')
-  await button('Add indicator')
-  await indicator('87.50')
-  await button('Edit window for Smoke SMA')
-  await field('[aria-labelledby="indicator-heading"] form:nth-of-type(2) input[type="number"]', '3')
-  await button('Save window')
-  await text('.saved-indicators', '3 candles')
-  await indicator('78.33')
-  console.log('Browser PASS: saved SMA changed from 87.50 (2 closes) to 78.33 (3 closes).')
-
-
+  assert.equal(await evaluate(() => !!document.querySelector('#indicator-heading')), false)
+  await indicator('87.50', 'Short SMA (2)')
+  await indicator('78.33', 'Long SMA (3)')
+  console.log('Browser PASS: built-in Short SMA (87.50) and Long SMA (78.33) appear without an Indicators editor panel.')
 }
 
 async function checkAutomation() {
@@ -505,10 +487,6 @@ async function checkDiscussion() {
 }
 
 async function checkPlaybackAndBacktest() {
-  await button('Hide settings')
-  await wait('hidden editor with chart intact', () =>
-    !document.querySelector('#indicator-editor').getClientRects().length && !!document.querySelector('.chart-panel canvas'))
-  await button('Show settings')
   await labeledField('Start date (UTC)', '2026-11-09')
   await labeledField('Through date (UTC)', '2026-11-09')
   await button('Play')
@@ -530,9 +508,23 @@ async function checkPlaybackAndBacktest() {
   assert.equal(await evaluate(()=>document.querySelectorAll('.markets svg[role=img]').length),6)
   await text('.holdings', 'No open positions')
   await wait('dashboard without chart', () => !document.querySelector('.chart-panel, .replay-controls'))
+  await text('.engine-status-toggle', 'Server · Feed off')
+  await evaluate(() => document.querySelector('.engine-status-toggle').click())
+  await text('#engine-status-panel', 'Backend reachable')
+  await text('#engine-status-panel', 'Live feed disabled')
+  await text('#engine-status-panel', 'Not enabled for')
+  await text('#engine-status-panel', 'Paper simulation only')
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+  await wait('telemetry panel closed with focus restored', () =>
+    !document.querySelector('#engine-status-panel') &&
+    document.activeElement === document.querySelector('.engine-status-toggle'))
   await link('Technical')
   await text('.overview', 'Yahoo Finance (archive)')
   await text('.overview', 'Webull OpenAPI')
+  await send('Page.navigate', { url: base + '/?source=unknown-view' })
+  await text('.route-notice', 'Unknown view')
+  await text('.overview', 'Paper portfolios')
   await link('Dashboard')
   await link('Return to replay')
   await text('.replay-controls', 'Replay complete')
@@ -776,9 +768,15 @@ async function checkVoiceHistory() {
   await evaluate(()=>{navigator.mediaDevices.getUserMedia=async()=>{throw new DOMException('Denied','NotAllowedError')}})
   await button('Start Gemini voice')
   await text('.voice-bar','Allow microphone access')
+  const previousDocument = await evaluate(() => performance.timeOrigin)
   await send('Page.reload')
-  await wait('chat launcher after reload',()=>document.querySelector('.chat-launch')!=null)
-  await evaluate(()=>{const b=document.querySelector('.chat-launch');if(b.getAttribute('aria-expanded')!=='true') b.click()})
+  await wait('chat launcher in the reloaded document', (beforeReload) => {
+    if (performance.timeOrigin === beforeReload) return false
+    const launcher = document.querySelector('.chat-launch')
+    if (!launcher) return false
+    if (launcher.getAttribute('aria-expanded') !== 'true') launcher.click()
+    return true
+  }, previousDocument)
   await text('#chart-agent-chat','Fixture spoken reply')
   console.log('Browser PASS: controlled Gemini PCM transport, track release and restored transcript.')
 }
@@ -813,6 +811,38 @@ async function checkListsAndDesk() {
   await link('Paper Trade automation')
   await text('main','Imported desk')
   await text('.positions','SPY')
+  await text('.closed-positions','No closed positions today.')
+  await fixture('closed-history','POST')
+  const beforeClosedReload = await evaluate(() => performance.timeOrigin)
+  await send('Page.reload')
+  await wait('reloaded automation page', origin => performance.timeOrigin !== origin && document.querySelector('main')?.innerText.includes('Imported desk'), beforeClosedReload)
+  await wait('latest 5 same-day orders and flat Show older orders prompt', () => {
+    const orders = document.querySelectorAll('.order-line')
+    const toggle = document.querySelector('.older-orders-toggle')
+    return orders.length === 5 && toggle?.innerText.trim() === 'Show older orders (3)' &&
+      getComputedStyle(toggle).borderRadius === '0px'
+  })
+  await button('Show older orders (3)')
+  await wait('all 8 orders shown after expanding', () =>
+    document.querySelectorAll('.order-line').length === 8 &&
+    document.querySelector('.older-orders-toggle')?.innerText.trim() === 'Hide older orders')
+  await button('Hide older orders')
+  await wait('collapsed back to 5 orders', () => document.querySelectorAll('.order-line').length === 5)
+  await wait('Closed Positions below Positions with daily gains and losses', () => {
+    const pos = document.querySelector('aside.positions')?.getBoundingClientRect()
+    const closed = document.querySelector('.closed-positions')?.getBoundingClientRect()
+    const textContent = document.querySelector('.closed-positions')?.innerText ?? ''
+    return pos && closed && closed.top >= pos.bottom - 2 &&
+      textContent.includes('TQQQ') && textContent.includes('+$10.00') &&
+      textContent.includes('NVDA') && textContent.includes('-$5.00') &&
+      !textContent.includes('AMD')
+  })
+  await labeledField('Closed positions range','monthly')
+  await text('.closed-positions','AMD')
+  await text('.closed-positions','+$20.00')
+  await labeledField('Closed positions range','weekly')
+  await wait('weekly excludes 10-day-old AMD', () => !document.querySelector('.closed-positions').innerText.includes('AMD'))
+  await labeledField('Closed positions range','daily')
   await text('.paper-balances','Since import')
   await labeledField('Strategy','ema')
   await text('main','Exponential averages')
@@ -1014,8 +1044,15 @@ async function checkChartHistory(ask, callCount) {
   assert.equal(await callCount(), before + 2)
   await chartChatScreenshot('02-first-assessment', true)
 
+  const previousDocument = await evaluate(() => performance.timeOrigin)
   await send('Page.reload')
-  await button('Toggle chart chat')
+  await wait('chat launcher in the reloaded document', (beforeReload) => {
+    if (performance.timeOrigin === beforeReload) return false
+    const launcher = document.querySelector('.chat-launch')
+    if (!launcher || launcher.disabled) return false
+    if (launcher.getAttribute('aria-expanded') !== 'true') launcher.click()
+    return true
+  }, previousDocument)
   await text(last, "Run the decision on the chart I'm looking at.")
   assert.equal(await chatId(), conversation)
   await selectCandle('14:41')
@@ -1101,6 +1138,24 @@ async function checkTickerSelection() {
   await text('#manual-order h2', 'AAPL')
   await text('.market-session', 'MSFT')
   await text('.order-quote', 'AAPL')
+  await text('.order-quote', '+$25.00 (+20.00%)')
+  const orderControls = await evaluate(() => {
+    const labels = [...document.querySelectorAll('#manual-order button')].map(b => b.innerText.trim())
+    const shares = document.querySelector('#manual-order button.mode-tab')
+    const options = document.querySelector('#manual-order button.options-chain-btn')
+    const buy = document.querySelector('#manual-order button.action-buy')
+    const sell = document.querySelector('#manual-order button.action-sell')
+    const close = document.querySelector('#manual-order button.action-close')
+    return {
+      hasHoldOrWait: labels.includes('Hold') || labels.includes('Wait'),
+      sharesIsPrimary: shares?.classList.contains('primary-action') ?? true,
+      hasDistinctOptions: Boolean(options && options.innerText.trim() === 'Options chain'),
+      hasBuySellClose: Boolean(buy && sell && close),
+    }
+  })
+  assert.deepEqual(orderControls, {
+    hasHoldOrWait: false, sharesIsPrimary: false, hasDistinctOptions: true, hasBuySellClose: true,
+  })
   await text('.range-stats', 'Volume')
   await evaluate(() => document.querySelector('.candle-details summary').click())
   await wait('collapsed candle details', () => !document.querySelector('.candle-details').open)
@@ -1109,6 +1164,24 @@ async function checkTickerSelection() {
   await button('Dark mode')
   await wait('dark theme', () => document.documentElement.dataset.theme === 'dark')
   await wait('sun icon', () => !!document.querySelector('.theme-toggle svg circle'))
+  const darkColors = await evaluate(() => ({
+    bg: getComputedStyle(document.documentElement).backgroundColor,
+    quoteChange: getComputedStyle(document.querySelector('.order-quote .positive-change')).color,
+    sharesBg: getComputedStyle(document.querySelector('#manual-order button.mode-tab')).backgroundColor,
+    buyBg: getComputedStyle(document.querySelector('#manual-order button.action-buy')).backgroundColor,
+    sellBg: getComputedStyle(document.querySelector('#manual-order button.action-sell')).backgroundColor,
+    closeBorder: getComputedStyle(document.querySelector('#manual-order button.action-close')).borderTopColor,
+    telemetryBg: getComputedStyle(document.querySelector('.engine-status-toggle')).backgroundColor,
+  }))
+  assert.deepEqual(darkColors, {
+    bg: 'rgb(0, 0, 0)',
+    quoteChange: 'rgb(74, 222, 128)',
+    sharesBg: 'rgb(23, 23, 23)',
+    buyBg: 'rgb(21, 128, 61)',
+    sellBg: 'rgb(185, 28, 28)',
+    closeBorder: 'rgb(239, 68, 68)',
+    telemetryBg: 'rgb(23, 23, 23)',
+  })
   await button('Light mode')
   await wait('light theme', () => document.documentElement.dataset.theme === 'light')
   await button('Show in chart')
@@ -1125,6 +1198,16 @@ async function checkTickerSelection() {
   await load('AAPL')
   await text('.market-session', 'AAPL ·')
   await wait('AAPL chart restored', () => !!document.querySelector('.chart-panel canvas'))
+  await field('.stock-search select', 'PRE')
+  await wait('PRE session selected', () => document.querySelector('.stock-search select')?.value === 'PRE')
+  await link('Paper order')
+  await wait('anchor jump preserves PRE session', () =>
+    location.hash === '#manual-order' && document.querySelector('.stock-search select')?.value === 'PRE')
+  await evaluate(() => history.back())
+  await wait('back from anchor preserves PRE session', () =>
+    location.hash === '' && document.querySelector('.stock-search select')?.value === 'PRE')
+  await field('.stock-search select', 'ALL')
+  await wait('ALL session restored', () => document.querySelector('.stock-search select')?.value === 'ALL')
   const response = await fetch(base + '/api/history?symbol=msft')
   const history = await response.json()
   assert.equal(history.symbol, 'MSFT')

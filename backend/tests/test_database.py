@@ -1,0 +1,189 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
+import re
+import sqlite3
+from tempfile import TemporaryDirectory
+from threading import Barrier
+import unittest
+from unittest.mock import patch
+
+from backend import database
+from backend.database import BARS, SCHEMA_VERSION, migrate_database
+from backend.observations import initialize_database
+from backend.workspace import DEFAULT_PROFILE_ID, initialize_workspace
+
+
+class DatabaseMigrationTests(unittest.TestCase):
+    def test_primary_migration_uses_wal_seeds_and_foreign_keys(self):
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            path = Path(directory) / "primary.sqlite3"
+            initialize_database(path)
+            with closing(sqlite3.connect(path)) as connection, connection:
+                self.assertEqual(connection.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+                self.assertFalse(connection.execute("PRAGMA foreign_key_check").fetchall())
+                tables = {row[0] for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )}
+                self.assertTrue({
+                    "observations", "webull_bars", "paper_accounts", "paper_portfolios",
+                    "paper_automation_runs", "decisions", "option_iv", "paper_risk",
+                } <= tables)
+                self.assertEqual(
+                    connection.execute("SELECT name FROM workstation_profiles WHERE id=?", (DEFAULT_PROFILE_ID,)).fetchone(),
+                    ("Default",),
+                )
+                self.assertEqual(
+                    connection.execute("SELECT profile_id FROM paper_portfolios WHERE id='live'").fetchone(),
+                    (DEFAULT_PROFILE_ID,),
+                )
+                triggers = {row[0] for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='trigger'"
+                )}
+                self.assertEqual(triggers, {"save_mark_INSERT", "save_mark_UPDATE"})
+                indexes = {row[0] for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index'"
+                )}
+                self.assertTrue({
+                    "observations_exact_message", "observations_receipt_order",
+                    "one_active_paper_run", "chart_chat_assessment_scope",
+                } <= indexes)
+
+    def test_bars_database_gets_only_recording_schema(self):
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            path = Path(directory) / "paper-bars.sqlite3"
+            migrate_database(path, BARS)
+            with closing(sqlite3.connect(path)) as connection, connection:
+                tables = {row[0] for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )}
+                self.assertTrue({"schema_metadata", "observations", "webull_bars"} <= tables)
+                self.assertNotIn("paper_accounts", tables)
+                self.assertEqual(connection.execute("SELECT kind FROM schema_metadata").fetchone(), (BARS,))
+                self.assertEqual(connection.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+
+    def test_legacy_rows_survive_column_and_schema_upgrade(self):
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            path = Path(directory) / "legacy.sqlite3"
+            with closing(sqlite3.connect(path)) as connection, connection:
+                connection.execute("""CREATE TABLE observations (
+                    id INTEGER PRIMARY KEY, source TEXT NOT NULL, ticker TEXT NOT NULL,
+                    source_time_ms INTEGER NOT NULL CHECK(source_time_ms > 0), received_at_utc TEXT NOT NULL,
+                    source_message_json TEXT NOT NULL CHECK(json_valid(source_message_json)),
+                    source_event_id TEXT, revision_of_id INTEGER REFERENCES observations(id))""")
+                connection.execute("""CREATE TABLE paper_accounts (
+                    id TEXT PRIMARY KEY, symbol TEXT NOT NULL, cash TEXT NOT NULL,
+                    shares INTEGER NOT NULL DEFAULT 0 CHECK(shares >= 0), cost_basis TEXT NOT NULL DEFAULT '0',
+                    realized TEXT NOT NULL DEFAULT '0', cursor_id INTEGER REFERENCES observations(id))""")
+                connection.execute("""CREATE TABLE paper_orders (
+                    id INTEGER PRIMARY KEY, account_id TEXT NOT NULL REFERENCES paper_accounts(id),
+                    request_id TEXT NOT NULL, symbol TEXT NOT NULL, action TEXT NOT NULL, side TEXT NOT NULL,
+                    requested_quantity TEXT, quantity INTEGER, submitted_at TEXT NOT NULL, after_id INTEGER NOT NULL,
+                    status TEXT NOT NULL, reason TEXT, UNIQUE(account_id, request_id))""")
+                connection.execute("""CREATE TABLE workstation_profiles (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, avatar TEXT NOT NULL, bio TEXT NOT NULL)""")
+                connection.execute("""CREATE TABLE paper_portfolios (
+                    id TEXT PRIMARY KEY REFERENCES paper_accounts(id),
+                    profile_id TEXT NOT NULL REFERENCES workstation_profiles(id),
+                    name TEXT NOT NULL, symbol TEXT NOT NULL)""")
+                connection.execute("INSERT INTO workstation_profiles VALUES ('owner', 'Legacy', 'L', '')")
+                connection.execute("INSERT INTO paper_accounts (id, symbol, cash) VALUES ('book', 'MSFT', '2500')")
+                connection.execute("INSERT INTO paper_portfolios VALUES ('book', 'owner', 'Old book', 'O')")
+                connection.execute("""INSERT INTO paper_orders
+                    (account_id, request_id, symbol, action, side, quantity, submitted_at, after_id, status)
+                    VALUES ('book', 'request', 'MSFT', 'buy', 'buy', 2, '2026-01-01T00:00:00+00:00', 0, 'filled')""")
+            migrate_database(path)
+            with closing(sqlite3.connect(path)) as connection, connection:
+                self.assertEqual(connection.execute("SELECT cash FROM paper_accounts WHERE id='book'").fetchone(), ("2500",))
+                self.assertEqual(connection.execute(
+                    "SELECT name, starting_cash FROM paper_portfolios WHERE id='book'"
+                ).fetchone(), ("Old book", "1000"))
+                columns = {row[1] for row in connection.execute("PRAGMA table_info(paper_orders)")}
+                self.assertTrue({"order_type", "trigger_price", "cancelled_at", "checked_id"} <= columns)
+                self.assertEqual(connection.execute(
+                    "SELECT symbol, quantity, order_type FROM paper_orders WHERE request_id='request'"
+                ).fetchone(), ("MSFT", 2, "market"))
+                self.assertFalse(connection.execute("PRAGMA foreign_key_check").fetchall())
+
+    def test_repeated_and_concurrent_startup_is_idempotent(self):
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            root = Path(directory)
+            for iteration in range(12):
+                path = root / f"concurrent-{iteration}.sqlite3"
+                barrier = Barrier(4)
+
+                def start(_):
+                    barrier.wait()
+                    migrate_database(path)
+
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    list(pool.map(start, range(4)))
+            initialize_workspace(path)
+            initialize_workspace(path)
+            with closing(sqlite3.connect(path)) as connection, connection:
+                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+                self.assertEqual(connection.execute("SELECT COUNT(*) FROM workstation_profiles").fetchone()[0], 1)
+                self.assertEqual(connection.execute("SELECT COUNT(*) FROM paper_portfolios").fetchone()[0], 1)
+
+    def test_current_schema_startup_does_not_rewrite_metadata(self):
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            path = Path(directory) / "current.sqlite3"
+            migrate_database(path)
+            with closing(sqlite3.connect(path)) as observer:
+                before = observer.execute("PRAGMA data_version").fetchone()[0]
+                migrate_database(path)
+                after = observer.execute("PRAGMA data_version").fetchone()[0]
+                self.assertEqual(after, before)
+                self.assertEqual(
+                    observer.execute("SELECT kind, version FROM schema_metadata").fetchone(),
+                    (database.PRIMARY, SCHEMA_VERSION),
+                )
+
+    def test_unrecognized_nonzero_version_is_rejected_without_claiming_database(self):
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            path = Path(directory) / "unknown.sqlite3"
+            with closing(sqlite3.connect(path)) as connection, connection:
+                connection.execute("PRAGMA user_version = 1")
+            with self.assertRaisesRegex(RuntimeError, "unrecognized nonzero schema version"):
+                migrate_database(path)
+            with closing(sqlite3.connect(path)) as connection, connection:
+                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 1)
+                self.assertIsNone(connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_metadata'"
+                ).fetchone())
+
+    def test_failed_migration_rolls_back_schema_and_version(self):
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            path = Path(directory) / "rollback.sqlite3"
+
+            def broken(connection):
+                connection.execute("CREATE TABLE rollback_probe (id INTEGER)")
+                raise RuntimeError("controlled migration failure")
+
+            with patch.dict(database.PRIMARY_MIGRATIONS, {1: broken}):
+                with self.assertRaisesRegex(RuntimeError, "controlled migration failure"):
+                    migrate_database(path)
+            with closing(sqlite3.connect(path)) as connection, connection:
+                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 0)
+                self.assertIsNone(connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rollback_probe'"
+                ).fetchone())
+                self.assertIsNone(connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_metadata'"
+                ).fetchone())
+
+    def test_runtime_modules_contain_no_ddl(self):
+        ddl = re.compile(r"\b(?:CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX|TRIGGER)|ALTER\s+TABLE|DROP\s+(?:TABLE|INDEX|TRIGGER))\b", re.I)
+        backend = Path(__file__).resolve().parents[1]
+        offenders = []
+        for path in backend.glob("*.py"):
+            if path.name == "database.py":
+                continue
+            if ddl.search(path.read_text(encoding="utf-8")):
+                offenders.append(path.name)
+        self.assertEqual(offenders, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from .paper import transaction, stamp
-from .workspace import Name, initialize_workspace
+from .workspace import Name
 
 router = APIRouter()
 TICKER = re.compile(r"[A-Z][A-Z0-9.-]{0,15}")
@@ -127,7 +127,6 @@ class ListEdit(BaseModel):
 @router.get("/api/profiles/{profile}/fills")
 def fills(profile: UUID, request: Request, after: int = -1):
     path = request.app.state.feed.db_path
-    initialize_workspace(path)
     with transaction(path) as db:
         if after < 0:
             return {"cursor": db.execute("SELECT coalesce(max(id),0) FROM paper_pnl").fetchone()[0], "fills": []}
@@ -143,7 +142,6 @@ def fills(profile: UUID, request: Request, after: int = -1):
 @router.get("/api/profiles/{profile}/watchlists")
 def lists(profile: UUID, request: Request):
     path = request.app.state.feed.db_path
-    initialize_workspace(path)
     with transaction(path) as db:
         return [dict(id=r["id"], name=r["name"], tag=r["tag"], rows=json.loads(r["items"]))
                 for r in db.execute("SELECT * FROM watchlists WHERE owner=? ORDER BY name", (str(profile),))]
@@ -152,7 +150,6 @@ def lists(profile: UUID, request: Request):
 @router.post("/api/profiles/{profile}/watchlists")
 def save(profile: UUID, item: ListEdit, request: Request):
     path = request.app.state.feed.db_path
-    initialize_workspace(path)
     owner, key = str(profile), str(item.id or uuid4())
     with transaction(path) as db:
         if not db.execute("SELECT 1 FROM workstation_profiles WHERE id=?", (owner,)).fetchone():

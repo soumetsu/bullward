@@ -9,6 +9,7 @@ from backend.indicators import (
     IndicatorConfig, IndicatorRequest, IndicatorSettings, calculate_indicators,
     configurations, save_configuration, update_indicator_window,
 )
+from backend.observations import initialize_database
 
 
 def bars(prices, start="2026-11-09T14:30:00+00:00"):
@@ -86,6 +87,7 @@ class IndicatorTests(TestCase):
     def test_settings_round_trip(self):
         with TemporaryDirectory() as directory:
             db = Path(directory) / "indicators.db"
+            initialize_database(db)
             for kind in ("ema", "macd", "rsi", "vwap"):
                 save_configuration(db, IndicatorConfig(name=kind.upper(), type=kind))
             items = configurations(db)

@@ -137,6 +137,38 @@ def serve(port, database):
         process_live_account(database)
         return {"row_id": row_id}
 
+    @app.post("/api/workstation-smoke/closed-history")
+    def seed_closed_history():
+        from backend.paper import stamp, transaction
+        now_utc = datetime.now(UTC)
+        ten_days_ago = now_utc - timedelta(days=10)
+        with transaction(database) as conn:
+            row = conn.execute("SELECT id FROM paper_portfolios WHERE name = 'Imported desk'").fetchone()
+            assert row is not None
+            book = row["id"]
+            obs_id = conn.execute("SELECT id FROM observations ORDER BY id LIMIT 1").fetchone()[0]
+            entries = [
+                ("AMD", "buy", "buy", 1, "100", ten_days_ago),
+                ("AMD", "sell", "sell", 1, "120", ten_days_ago + timedelta(minutes=1)),
+                ("TQQQ", "buy", "buy", 1, "40", now_utc - timedelta(minutes=12)),
+                ("TQQQ", "sell", "sell", 1, "50", now_utc - timedelta(minutes=10)),
+                ("NVDA", "buy", "buy", 1, "100", now_utc - timedelta(minutes=8)),
+                ("NVDA", "sell", "sell", 1, "95", now_utc - timedelta(minutes=6)),
+                ("QQQ", "buy", "buy", 1, "500", now_utc - timedelta(minutes=4)),
+                ("QQQ", "sell", "sell", 1, "500", now_utc - timedelta(minutes=2)),
+            ]
+            for index, (sym, action, side, qty, fill_price, when) in enumerate(entries):
+                ts = stamp(when)
+                order_id = conn.execute(
+                    """INSERT INTO paper_orders
+                       (account_id, request_id, symbol, action, side, requested_quantity, quantity,
+                        submitted_at, after_id, status, order_type)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'filled', 'market') RETURNING id""",
+                    (book, f"smoke-closed-{index}", sym, action, side, str(qty), qty, ts, obs_id),
+                ).fetchone()[0]
+                conn.execute("INSERT INTO paper_fills VALUES (?, ?, ?, ?)", (order_id, obs_id, fill_price, ts))
+        return {"seeded": len(entries)}
+
     def transport(request, timeout):
         assert request.full_url == "https://api.openai.com/v1/decisions" and request.get_method() == "POST"
         assert 0 < timeout <= 20
@@ -192,6 +224,7 @@ def serve(port, database):
           patch("backend.stocks.logo", return_value=None),
           patch("backend.stocks._market_request", return_value=[
               dict(symbol="MSFT", price="250", pre_close="200", last_trade_time=1794236400000),
+              dict(symbol="AAPL", price="150", pre_close="125", last_trade_time=1794236400000),
           ]),
           patch("backend.benchmarks.daily_price", return_value=dict(price=100, previous=99, observed_at="2026-11-09",
               history=[dict(day="2026-11-08",price=99),dict(day="2026-11-09",price=100)])),
@@ -204,10 +237,6 @@ def serve(port, database):
 
 def check(database, calls):
     with closing(read_database(database)) as connection:
-        assert connection.execute("SELECT name, type, window FROM chart_indicators ORDER BY id").fetchall() == [
-            ("Smoke SMA", "sma", 3), ("Smoke EMA", "ema", 2), ("Smoke RSI", "rsi", 2),
-            ("Smoke VWAP", "vwap", 1), ("Smoke MACD", "macd", 1),
-        ]
         assert connection.execute("SELECT COUNT(*) FROM observations").fetchone() == (len(EVENTS) + 2,)
         book, enabled, test_mode = connection.execute("SELECT book, enabled, test_mode FROM paper_automation_runs").fetchone()
         assert (enabled, test_mode) == (0, 1)

@@ -1,49 +1,19 @@
 """Local long-only paper accounts and append-only valuation history."""
 
 from contextlib import closing, contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 import sqlite3
 
 from .candles import load_observed_minutes
+from .database import migrate_database
 from .observations import SOURCE
-from .timeframes import aggregate_candles
+from .timeframes import EASTERN, aggregate_candles
 
 STARTING_CASH = "1000"
 LIVE_BOOK = "live"
 DEFAULT_ORDER_SIZE = 1
 MAX_DECISION_AGE = timedelta(minutes=5)
-
-SCHEMA = """
-BEGIN IMMEDIATE;
-CREATE TABLE IF NOT EXISTS paper_accounts (
-    id TEXT PRIMARY KEY, symbol TEXT NOT NULL, cash TEXT NOT NULL,
-    shares INTEGER NOT NULL DEFAULT 0 CHECK (shares >= 0),
-    cost_basis TEXT NOT NULL DEFAULT '0', realized TEXT NOT NULL DEFAULT '0',
-    cursor_id INTEGER REFERENCES observations(id)
-);
-CREATE TABLE IF NOT EXISTS paper_orders (
-    id INTEGER PRIMARY KEY, account_id TEXT NOT NULL REFERENCES paper_accounts(id),
-    request_id TEXT NOT NULL, symbol TEXT NOT NULL, action TEXT NOT NULL, side TEXT NOT NULL,
-    requested_quantity TEXT, quantity INTEGER, submitted_at TEXT NOT NULL, after_id INTEGER NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('pending', 'filled', 'rejected')), reason TEXT,
-    UNIQUE (account_id, request_id)
-);
-CREATE TABLE IF NOT EXISTS paper_fills (
-    order_id INTEGER PRIMARY KEY REFERENCES paper_orders(id),
-    observation_id INTEGER NOT NULL REFERENCES observations(id),
-    price TEXT NOT NULL, executed_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS paper_pnl (
-    id INTEGER PRIMARY KEY, account_id TEXT NOT NULL REFERENCES paper_accounts(id),
-    symbol TEXT NOT NULL, event TEXT NOT NULL, event_key TEXT NOT NULL,
-    event_time TEXT NOT NULL, price_time TEXT NOT NULL, price TEXT NOT NULL,
-    cash TEXT NOT NULL, shares INTEGER NOT NULL, realized TEXT NOT NULL,
-    unrealized TEXT NOT NULL, total TEXT NOT NULL,
-    UNIQUE(account_id, event, event_key)
-);
-"""
-
 
 @contextmanager
 def transaction(db_path):
@@ -69,23 +39,7 @@ def has_positions(connection):
 
 
 def initialize_paper(db_path):
-    with closing(sqlite3.connect(db_path)) as connection, connection:
-        if not _has_accounts(connection):
-            connection.executescript(SCHEMA)
-        if not connection.in_transaction:
-            connection.execute("BEGIN IMMEDIATE")
-        columns = {row[1] for row in connection.execute("PRAGMA table_info(paper_orders)")}
-        for name, declaration in (
-            ("order_type", "TEXT NOT NULL DEFAULT 'market'"),
-            ("trigger_price", "TEXT"), ("cancelled_at", "TEXT"), ("checked_id", "INTEGER"),
-        ):
-            if name not in columns:
-                connection.execute(f"ALTER TABLE paper_orders ADD COLUMN {name} {declaration}")
-        if not has_positions(connection):
-            connection.execute("""CREATE TABLE IF NOT EXISTS paper_positions (
-                account_id TEXT REFERENCES paper_accounts(id), symbol TEXT NOT NULL,
-                shares INTEGER NOT NULL CHECK(shares >= 0), cost_basis TEXT NOT NULL,
-                PRIMARY KEY(account_id, symbol))""")
+    migrate_database(db_path)
 
 
 def _account(connection, book):
@@ -215,7 +169,6 @@ def execute_action(db_path, book, symbol, action, request_id, quantity=None, cur
         return None
     if action not in ("buy", "sell", "close"):
         raise ValueError("Unknown paper action.")
-    initialize_paper(db_path)
     with transaction(db_path) as connection:
         order = submit_order(connection, book, symbol, action, request_id, quantity, cursor,
                              order_type=order_type, trigger_price=trigger_price)
@@ -586,3 +539,121 @@ def paper_state(db_path, book, symbol):
                 order["manual"] = order["id"] not in automated
     return {"account": account, "orders": orders, "pnl": pnl, "replays": books,
             "last_trade": dict(quote) if quote and _price(quote["price"]) else None}
+
+
+CLOSED_PERIOD_DAYS = {"daily": 0, "weekly": 6, "monthly": 29, "all": None}
+
+
+def closed_positions(db_path, book, period="daily", *, now=None):
+    """Aggregate realized gain/loss by ticker across closed equity and local option sells."""
+    if period not in CLOSED_PERIOD_DAYS:
+        raise ValueError("Choose daily, weekly, monthly, or all.")
+    days = CLOSED_PERIOD_DAYS[period]
+    today_et = (now or datetime.now(UTC)).astimezone(EASTERN).date()
+    cutoff = None if days is None else datetime.combine(today_et - timedelta(days=days), time.min, EASTERN).astimezone(UTC)
+    grouped = {}
+    if db_path.exists():
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as connection, connection:
+            connection.row_factory = sqlite3.Row
+            tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            lots = {}
+            if "opening_positions" in tables:
+                for row in connection.execute(
+                    "SELECT symbol, shares, basis FROM opening_positions WHERE book = ?", (book,)
+                ):
+                    lots[row["symbol"]] = [int(row["shares"]), Decimal(row["basis"])]
+            if {"paper_orders", "paper_fills"} <= tables:
+                for row in connection.execute(
+                    """SELECT o.symbol, o.side, o.quantity, f.price, f.executed_at
+                       FROM paper_orders o JOIN paper_fills f ON f.order_id = o.id
+                       WHERE o.account_id = ? AND o.status = 'filled'
+                       ORDER BY f.executed_at ASC, o.id ASC""",
+                    (book,),
+                ):
+                    symbol = row["symbol"]
+                    qty = int(row["quantity"])
+                    price = Decimal(row["price"])
+                    shares, basis = lots.get(symbol, [0, Decimal(0)])
+                    if row["side"] == "buy":
+                        lots[symbol] = [shares + qty, basis + qty * price]
+                    elif row["side"] == "sell":
+                        disposed = Decimal(0) if shares <= 0 else (basis if shares <= qty else basis * qty / shares)
+                        proceeds = qty * price
+                        gain = proceeds - disposed
+                        lots[symbol] = [max(0, shares - qty), max(Decimal(0), basis - disposed)]
+                        when = datetime.fromisoformat(row["executed_at"])
+                        if when.tzinfo is None:
+                            when = when.replace(tzinfo=UTC)
+                        if cutoff is None or when >= cutoff:
+                            key = (symbol, "EQUITY")
+                            entry = grouped.setdefault(key, dict(
+                                symbol=symbol, instrument="EQUITY", shares=0, trades=0,
+                                cost=Decimal(0), proceeds=Decimal(0), gain=Decimal(0), last_closed_at=row["executed_at"],
+                            ))
+                            entry["shares"] += qty
+                            entry["trades"] += 1
+                            entry["cost"] += disposed
+                            entry["proceeds"] += proceeds
+                            entry["gain"] += gain
+                            if row["executed_at"] > entry["last_closed_at"]:
+                                entry["last_closed_at"] = row["executed_at"]
+            linked = ("sandbox_book" in tables and
+                      connection.execute("SELECT 1 FROM sandbox_book WHERE book = ?", (book,)).fetchone() is not None)
+            if not linked and "tickets" in tables:
+                opt_lots = {}
+                for row in connection.execute(
+                    """SELECT code, side, qty, price, submitted FROM tickets
+                       WHERE book = ? AND status = 'filled' ORDER BY submitted ASC, rowid ASC""",
+                    (book,),
+                ):
+                    code = row["code"]
+                    qty = int(row["qty"])
+                    price = Decimal(row["price"])
+                    held, basis = opt_lots.get(code, [0, Decimal(0)])
+                    value = price * 100 * qty
+                    if row["side"] == "BUY":
+                        opt_lots[code] = [held + qty, basis + value]
+                    elif row["side"] == "SELL":
+                        disposed = Decimal(0) if held <= 0 else (basis if held <= qty else basis * qty / held)
+                        gain = value - disposed
+                        opt_lots[code] = [max(0, held - qty), max(Decimal(0), basis - disposed)]
+                        when = datetime.fromisoformat(row["submitted"])
+                        if when.tzinfo is None:
+                            when = when.replace(tzinfo=UTC)
+                        if cutoff is None or when >= cutoff:
+                            key = (code, "OPTION")
+                            entry = grouped.setdefault(key, dict(
+                                symbol=code, instrument="OPTION", shares=0, trades=0,
+                                cost=Decimal(0), proceeds=Decimal(0), gain=Decimal(0), last_closed_at=row["submitted"],
+                            ))
+                            entry["shares"] += qty
+                            entry["trades"] += 1
+                            entry["cost"] += disposed
+                            entry["proceeds"] += value
+                            entry["gain"] += gain
+                            if row["submitted"] > entry["last_closed_at"]:
+                                entry["last_closed_at"] = row["submitted"]
+    items = sorted(grouped.values(), key=lambda item: (item["last_closed_at"], item["symbol"]), reverse=True)
+    total_gain = sum((item["gain"] for item in items), Decimal(0))
+    total_cost = sum((item["cost"] for item in items), Decimal(0))
+    return {
+        "book": book,
+        "period": period,
+        "total_gain": str(total_gain),
+        "total_cost": str(total_cost),
+        "total_gain_percent": float(100 * total_gain / total_cost) if total_cost > 0 else None,
+        "items": [
+            {
+                "symbol": item["symbol"],
+                "instrument": item["instrument"],
+                "shares": item["shares"],
+                "trades": item["trades"],
+                "cost": str(item["cost"]),
+                "proceeds": str(item["proceeds"]),
+                "gain": str(item["gain"]),
+                "gain_percent": float(100 * item["gain"] / item["cost"]) if item["cost"] > 0 else None,
+                "last_closed_at": item["last_closed_at"],
+            }
+            for item in items
+        ],
+    }

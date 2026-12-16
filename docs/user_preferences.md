@@ -4,6 +4,17 @@ Source: the project owner's messages typed directly in this chat. These are stat
 
 ## Product direction
 
+- December 15, 2026. Merge the integrated improved-backend work into main.
+
+- December 15, 2026. Integrate the reviewed engine-wal and ui-telemetry work into improved-backend and verify the combined application.
+
+- December 14, 2026. The long-term goal now includes personal live trading through a linked brokerage account, superseding the earlier simulation-only product goal. Explore in-app Webull linking if feasible. Retain paper trading during this infrastructure milestone.
+- December 14, 2026. Improve algorithmic, AI and combined strategies with signals such as IV crush, theta decay and upcoming events. Display Schwab and Massive information and make it available to automation. The owner reports having implemented those APIs. Their availability in this checkout still needs verification.
+
+- December 11, 2026. Keep paper portfolio storage local and out of Git. SQLite is acceptable. Run the live market feed and other available services. The owner confirmed Gemini works for the chatbot.
+
+- December 11, 2026. Keep Bullward dependency installation inside the project checkout and update the agent instructions and handoffs as prompts progress.
+
 - December 11, 2026. Use `main` for ongoing development, replacing `codex/ai-automation` as the primary working branch. Archive the same current snapshot on `beta-inclass` and leave that branch unused. Plan to move from Codex Desktop to Orca IDE using the GitHub repository.
 
 - December 10, 2026. Remove the inspector toggle, show data age and put a refresh selector beside candle interval. Continue into later option expirations when scrolling.
@@ -38,13 +49,17 @@ Source: the project owner's messages typed directly in this chat. These are stat
 - Support options trading as well as general market research.
 - Provide an automated trading bot and a general, clean interface for charts, indicators, and option chains.
 - Provide advising alongside charts and automation, with a Decisions API as part of the intended direction.
-- Replace Yahoo Finance with Webull for market data. Keep all trading simulated.
+- Replace Yahoo Finance with Webull for market data. The earlier simulation-only goal was revised December 14, 2026.
 - Use Webull for the main candlestick chart and general workstation market data as well as replay. Use the local environment keys and keep the environment file out of Git.
 - Prioritize two SMAs, crossovers, understandable orders, fills, balances and P&L, and historical backtests with explicit timing, assumptions and limitations.
 - Connect checked AI decisions to SMA automation. Include grounded chat, chart vision and two-way live audio. Distinguish controlled tests from live observations.
 - Use Python, FastAPI, and Vue. Keep the existing project root and incorporate the owner's future images, examples, designs, and Markdown prompts.
 
 ## Interface and information priorities
+
+- December 14, 2026. In Order history, keep the latest few orders made on the same day visible by default and place a non-round `Show older orders` prompt directly below them to expand older orders. Add a **Closed Positions** block directly below **Positions** on Paper Trade automation showing realized gain and loss per ticker for today by default, with a range selector for weekly or longer periods.
+
+- December 14, 2026. Remove the Indicators setup panel and the feature of adding indicators; keep indicators directly toggleable from the top-of-chart Indicators menu (superseding the earlier compact hideable indicator panel preference). In the manual order ticket, do not color `Shares` green, give `Options chain` a distinct button style, remove `Hold` and `Wait`, color `Buy` green and `Sell` / `Close position` red, and add color-coded price change to the mini quote. Use a pure black dark-mode background instead of dark green and ensure red and green percentage changes remain clearly visible in dark mode.
 
 - December 10, 2026. Keep the floating chat launcher at bottom right on every page. This replaces the December 8 bottom-left placement.
 
@@ -94,6 +109,8 @@ Source: the project owner's messages typed directly in this chat. These are stat
 The owner has not yet specified the final AI provider mix, alert thresholds or channels, stop-loss/take-profit calculation rules, options data provider, IV display format, or visual theme. Do not present implementation assumptions as user preferences.
 
 ## Chat decision record
+
+- December 14, 2026. Start the revamp on `improved-backend` with two supervised child worktrees covering the exchange calendar, SQLite startup, frontend routing and server telemetry. Review the work before merging.
 
 - December 8, 2026. Requested Chart chat history, comparisons with an earlier assessment of the same ticker and data mode within one conversation, a New chat control, and screenshots of the verified flow.
 - December 8, 2026. Requested a chart chat panel with expandable tool results and one consistent assessment in chat and on the chart. For unclear requests such as “Should I wait?”, offer a rule explanation or chart assessment. Keep responses for earlier charts off the current chart.
@@ -172,4 +189,6 @@ The owner has not yet specified the final AI provider mix, alert thresholds or c
 - 2026-12-10. Include shares and option holdings when adding portfolio tickers. Offer both instruments together. Give restarted AI automation the prior context and an analysis of the time away. Explain observed failures in chat.
 
 - December 10, 2026. Use moon and sun icons for theme switching and slight gaps between Restore last settings, Start, Stop and Liquidate AI positions.
- - December 10, 2026. Remove the beige paper trading background from Live chart.
+- December 10, 2026. Remove the beige paper trading background from Live chart.
+- December 14, 2026. Remove the Indicators settings panel and adding indicators in favor of direct top-of-chart toggles; remove `Hold`/`Wait` from manual orders, style `Shares` neutrally and `Options chain` as a distinct button, color `Buy` green and `Sell`/`Close position` red, add color-coded price change to the order mini quote, and change dark mode to a black background with working red and green percentage changes.
+- December 14, 2026. Keep the latest few same-day orders visible in Order history with a non-round `Show older orders` prompt directly below them, and add a **Closed Positions** block below **Positions** showing per-ticker realized gain/loss with a daily default and weekly/monthly/all-time range selector.

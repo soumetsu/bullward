@@ -32,21 +32,6 @@ def option_baseline(c,book,cutoff):
     return cash
 
 
-def schema(c):
-    c.execute("CREATE TABLE IF NOT EXISTS option_marks(code TEXT,day TEXT,seen TEXT,mark TEXT,PRIMARY KEY(code,day))")
-    record="""INSERT INTO option_marks VALUES(new.code,date(new.seen,'-5 hours'),new.seen,new.mark)
-        ON CONFLICT(code,day) DO UPDATE SET seen=excluded.seen,mark=excluded.mark WHERE excluded.seen>seen;"""
-
-    c.execute("CREATE TABLE IF NOT EXISTS sandbox_book(book TEXT PRIMARY KEY,fingerprint TEXT UNIQUE,snapshot TEXT)")
-    c.execute("CREATE TABLE IF NOT EXISTS option_runs(run TEXT PRIMARY KEY)")
-    c.execute("CREATE TABLE IF NOT EXISTS contracts(book TEXT,code TEXT,qty INTEGER,basis TEXT,mark TEXT,seen TEXT,PRIMARY KEY(book,code))")
-    for event in ("INSERT","UPDATE"):
-        c.execute(f"CREATE TRIGGER IF NOT EXISTS save_mark_{event} AFTER {event} ON contracts BEGIN {record} END")
-    c.execute("INSERT OR IGNORE INTO option_marks SELECT code,date(seen,'-5 hours'),seen,mark FROM contracts")
-    c.execute("""CREATE TABLE IF NOT EXISTS tickets(id TEXT PRIMARY KEY,book TEXT,code TEXT,side TEXT,
-        qty INTEGER,price TEXT,status TEXT,submitted TEXT,job TEXT UNIQUE)""")
-
-
 def exists(c,name):
     return bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(name,)).fetchone())
 
@@ -121,13 +106,11 @@ def save(c,book,data):
 
 
 def link(db,profile):
-    from .workspace import initialize_workspace,_add_portfolio,PortfolioSettings
-    initialize_workspace(db)
+    from .workspace import _add_portfolio,PortfolioSettings
     with lock:
         key,fp=identity()
         data=download(key)
         with transaction(db) as c:
-            schema(c)
             old=c.execute("SELECT book FROM sandbox_book WHERE fingerprint=?",(fp,)).fetchone()
             if old:
                 book=old[0]
@@ -185,7 +168,6 @@ def decorate(c,p):
 
 def poll(db):
     with transaction(db) as c:
-        schema(c)
         books=[r[0] for r in c.execute("SELECT book FROM sandbox_book")]
         codes=[r[0] for r in c.execute("SELECT DISTINCT code FROM contracts")]
     for book in books:
@@ -237,7 +219,6 @@ def submit(db,book,code,option,side,qty,limit,ref,job=None):
         raise ValueError("Invalid side, quantity or limit.")
     with lock:
         with transaction(db) as c:
-            schema(c)
             remote=bool(linked(c,book))
             if not c.execute("SELECT 1 FROM paper_portfolios WHERE id=?",(book,)).fetchone():
                 raise ValueError("Choose a paper portfolio.")

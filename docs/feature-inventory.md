@@ -33,7 +33,7 @@ Profile watchlists accept typed symbols and CSV snapshots, with an optional port
 
 ## Current boundaries
 
-Live paper portfolios share cash across separate stock positions using the 2026 Nasdaq calendar. Brokerage execution, option chains, options paper trading and alerts are outside the current workstation features.
+Live paper portfolios share cash across separate stock positions using the exchange-calendars schedule for Nasdaq regular sessions. Brokerage execution, option chains, options paper trading and alerts are outside the current workstation features.
 
 The dashboard reads Webull stock marks from the workstation and requests Bitcoin and Ether from Webull OpenAPI. The St. Louis Fed's FRED service supplies daily S&P 500, Nasdaq Composite, Dow Jones Industrial Average and WTI spot oil observations and a daily crypto fallback. Each FRED label links to its series. The backend caches daily readings for 15 minutes and crypto snapshots for 30 seconds. These dashboard benchmarks are display-only.
 

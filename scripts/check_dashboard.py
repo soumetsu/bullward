@@ -19,7 +19,7 @@ def check(db):
     for stamp, expected in [
         ("2026-11-26T15:00Z", "closed"), ("2026-11-27T17:59Z", "RTH"),
         ("2026-11-27T18:00Z", "ATH"), ("2026-11-30T02:00Z", "OVN"),
-        ("2026-11-30T12:00Z", "PRE"), ("2027-01-04T15:00Z", "unknown"),
+        ("2026-11-30T12:00Z", "PRE"), ("2027-01-04T15:00Z", "RTH"),
     ]:
         assert market_session(at(stamp)) == expected
     assert workspace(db)["market"]["price"] is None

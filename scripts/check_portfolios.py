@@ -1,6 +1,6 @@
 """Check profile persistence and isolation of paper portfolios."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from math import isclose
 from pathlib import Path
@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from backend.decisions import SnapshotRequest, create_snapshot
 from backend.observations import initialize_database, record_observation
-from backend.paper import LIVE_BOOK, execute_action, paper_state, process_live_account
+from backend.paper import LIVE_BOOK, closed_positions, execute_action, paper_state, process_live_account
 from backend.workspace import (
     PortfolioSettings, ProfileSettings, create_portfolio, create_profile,
     update_portfolio, update_profile, workspace,
@@ -144,7 +144,21 @@ def check(database):
         execute_action(database, LIVE_BOOK, "MSFT", "close", str(uuid4()), quote_id=msft["last_trade"]["id"])
         assert paper_state(database, LIVE_BOOK, "MSFT")["account"]["shares"] == 0
         assert paper_state(database, LIVE_BOOK, "AAPL")["account"]["shares"] == 1
-    print("PASS: default migration, profile edits, isolated live fills, chart evidence and daily portfolio values")
+
+        daily = closed_positions(database, book, "daily", now=at(10, "15:05:00"))
+        assert Decimal(daily["total_gain"]) == 40
+        assert len(daily["items"]) == 1 and daily["items"][0]["symbol"] == TICKER
+        assert daily["items"][0]["shares"] == 2 and Decimal(daily["items"][0]["gain"]) == 40
+        assert closed_positions(database, book, "daily", now=at(12, "15:05:00"))["items"] == []
+        weekly = closed_positions(database, book, "weekly", now=at(12, "15:05:00"))
+        assert len(weekly["items"]) == 1 and Decimal(weekly["total_gain"]) == 40
+        assert closed_positions(database, book, "weekly", now=at(25, "15:05:00"))["items"] == []
+        monthly = closed_positions(database, book, "monthly", now=at(25, "15:05:00"))
+        assert len(monthly["items"]) == 1 and Decimal(monthly["total_gain"]) == 40
+        later = at(10, "15:05:00") + timedelta(days=40)
+        assert closed_positions(database, book, "monthly", now=later)["items"] == []
+        assert len(closed_positions(database, book, "all", now=later)["items"]) == 1
+    print("PASS: default migration, profile edits, isolated live fills, chart evidence, closed positions and daily portfolio values")
 
 
 if __name__ == "__main__":

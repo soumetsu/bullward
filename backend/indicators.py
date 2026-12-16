@@ -43,6 +43,7 @@ class IndicatorRequest(BaseModel):
     long: Window
     candles: list[IndicatorCandle]
     interval: Literal["1m", "5m", "15m", "1h", "1d"] = "1m"
+    include: list[Literal["ema", "rsi", "macd", "vwap"]] | None = None
 
 
 class RollingMean:
@@ -258,6 +259,14 @@ def configured_series(item, candles, closes, interval):
     return [{**base, "values": data}]
 
 
+BUILT_IN = {
+    "ema": {"id": "ema", "name": "EMA (20)", "type": "ema", "settings": {"window": 20}},
+    "rsi": {"id": "rsi", "name": "RSI (14)", "type": "rsi", "settings": {"window": 14}},
+    "macd": {"id": "macd", "name": "MACD (12/26/9)", "type": "macd", "settings": {}},
+    "vwap": {"id": "vwap", "name": "Session VWAP", "type": "vwap", "settings": {}},
+}
+
+
 def calculate_indicators(request, configured=()):
     pair = SmaPair(request.short, request.long)
     candles = sorted(request.candles, key=lambda item: item.timestamp)
@@ -275,7 +284,8 @@ def calculate_indicators(request, configured=()):
         {"id": "short", "type": "sma", "name": f"Short SMA ({request.short})", "values": short},
         {"id": "long", "type": "sma", "name": f"Long SMA ({request.long})", "values": long},
     ]
-    for item in configured:
+    items = [BUILT_IN[kind] for kind in dict.fromkeys(request.include)] if request.include is not None else configured
+    for item in items:
         series.extend(configured_series(item, candles, closes, request.interval))
     for item in series:
         if "points" in item:
@@ -307,12 +317,6 @@ def _prepare_configurations(connection, window):
     if window > 2**63 - 1:
         raise ValueError("The window is too large to save.")
     connection.execute("BEGIN IMMEDIATE")
-    connection.execute("""
-        CREATE TABLE IF NOT EXISTS chart_indicators (
-            id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE,
-            type TEXT NOT NULL, window INTEGER NOT NULL CHECK (window > 0)
-        )
-    """)
 
 
 def save_configuration(db_path, config):

@@ -1,0 +1,200 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  DEFAULT_SESSION,
+  DEFAULT_SYMBOL,
+  PRIMARY_NAV_ITEMS,
+  chartHref,
+  isHashOnlyNavigation,
+  isValidSymbol,
+  liveSocketUrl,
+  normalizeSession,
+  normalizeSymbol,
+  parseRoute,
+  popoutHref,
+  routeHref,
+  withSymbolHref,
+} from './routes.js'
+
+test('parseRoute resolves root and every supported workstation view', () => {
+  const home = parseRoute('http://127.0.0.1:5175/')
+  assert.deepEqual(home, {
+    view: 'dashboard',
+    rawSource: null,
+    sandbox: false,
+    symbol: DEFAULT_SYMBOL,
+    session: DEFAULT_SESSION,
+    popout: null,
+    decision: '',
+    invalid: false,
+    invalidReason: null,
+  })
+
+  for (const view of ['dashboard', 'live', 'automation', 'watchlists', 'replay', 'backtest', 'voice', 'technical', 'paper', 'profile']) {
+    const parsed = parseRoute(`http://127.0.0.1:5175/?source=${view}`)
+    assert.equal(parsed.view, view)
+    assert.equal(parsed.invalid, false)
+    assert.equal(parsed.invalidReason, null)
+  }
+
+  assert.equal(parseRoute('http://127.0.0.1:5175/?source=').view, 'dashboard')
+  assert.equal(parseRoute('http://127.0.0.1:5175/?source=').invalid, false)
+  assert.equal(parseRoute('http://127.0.0.1:5175/?source=LIVE').view, 'live')
+  assert.equal(parseRoute('http://127.0.0.1:5175/index.html?source=paper').view, 'paper')
+})
+
+test('parseRoute preserves live feed, session, symbol, voice decision, and valid popouts', () => {
+  const livePaper = parseRoute('http://127.0.0.1:5175/?source=live&feed=paper&session=rth&symbol=msft&panel=chart')
+  assert.deepEqual(livePaper, {
+    view: 'live',
+    rawSource: 'live',
+    sandbox: true,
+    symbol: 'MSFT',
+    session: 'RTH',
+    popout: 'chart',
+    decision: '',
+    invalid: false,
+    invalidReason: null,
+  })
+
+  const replayPopout = parseRoute('http://127.0.0.1:5175/?source=replay&panel=inspector&feed=paper')
+  assert.equal(replayPopout.view, 'replay')
+  assert.equal(replayPopout.sandbox, false)
+  assert.equal(replayPopout.popout, 'inspector')
+
+  const voice = parseRoute('http://127.0.0.1:5175/?source=voice&decision=abc-123&vetoed=def-456')
+  assert.equal(voice.view, 'voice')
+  assert.equal(voice.decision, 'abc-123')
+  assert.equal(voice.invalid, false)
+})
+
+test('parseRoute handles unknown sources, unknown paths, and invalid query values gracefully', () => {
+  const unknownSource = parseRoute('http://127.0.0.1:5175/?source=bogus&panel=chart')
+  assert.equal(unknownSource.view, 'dashboard')
+  assert.equal(unknownSource.invalid, true)
+  assert.match(unknownSource.invalidReason, /bogus/)
+  assert.equal(unknownSource.popout, null)
+
+  const unknownPath = parseRoute('http://127.0.0.1:5175/not-a-route?source=live')
+  assert.equal(unknownPath.view, 'dashboard')
+  assert.equal(unknownPath.invalid, true)
+  assert.match(unknownPath.invalidReason, /\/not-a-route/)
+  assert.equal(unknownPath.popout, null)
+
+  const badParams = parseRoute('http://127.0.0.1:5175/?source=live&symbol=AAPL%20MSFT&session=NOPE&feed=other&panel=invalid')
+  assert.equal(badParams.view, 'live')
+  assert.equal(badParams.invalid, false)
+  assert.equal(badParams.symbol, 'AAPL')
+  assert.equal(badParams.session, 'ALL')
+  assert.equal(badParams.sandbox, false)
+  assert.equal(badParams.popout, null)
+
+  const dashboardPanel = parseRoute('http://127.0.0.1:5175/?source=dashboard&panel=chart')
+  assert.equal(dashboardPanel.view, 'dashboard')
+  assert.equal(dashboardPanel.popout, null)
+  assert.equal(dashboardPanel.invalid, false)
+
+  const malformed = parseRoute('http://[::1')
+  assert.equal(malformed.view, 'dashboard')
+  assert.equal(malformed.invalid, true)
+})
+
+test('routeHref and chartHref build canonical query URLs', () => {
+  assert.equal(routeHref('dashboard'), '/')
+  assert.equal(routeHref('live'), '/?source=live')
+  assert.equal(routeHref('paper'), '/?source=paper')
+  assert.equal(routeHref('profile'), '/?source=profile')
+  assert.equal(routeHref('automation', { symbol: 'nvda' }), '/?source=automation&symbol=NVDA')
+  assert.equal(routeHref('automation', { symbol: 'BAD TICKER' }), '/?source=automation')
+  assert.equal(routeHref('voice', { decision: '1111-2222' }), '/?source=voice&decision=1111-2222')
+  assert.equal(routeHref('unknown'), '/')
+
+  assert.equal(chartHref({ symbol: 'AAPL' }), '/?source=live&symbol=AAPL')
+  assert.equal(chartHref({ symbol: 'AAPL', paperFeed: true }), '/?source=live&symbol=AAPL&feed=paper')
+  assert.equal(chartHref({ symbol: 'AAPL', regular: true }), '/?source=live&symbol=AAPL&session=RTH')
+  assert.equal(chartHref({ symbol: 'BRK.B', session: 'PRE' }), '/?source=live&symbol=BRK.B&session=PRE')
+
+  assert.deepEqual(
+    PRIMARY_NAV_ITEMS.map((item) => [item.label, item.href]),
+    [
+      ['Dashboard', '/'],
+      ['Live chart', '/?source=live'],
+      ['Paper Trade automation', '/?source=automation'],
+      ['Watchlists', '/?source=watchlists'],
+      ['Replay', '/?source=replay'],
+      ['Backtest', '/?source=backtest'],
+      ['Chat & voice', '/?source=voice'],
+      ['Technical', '/?source=technical'],
+    ],
+  )
+})
+
+test('popoutHref, withSymbolHref, and liveSocketUrl preserve expected query parameters', () => {
+  const livePop = popoutHref('http://127.0.0.1:5175/?source=live&feed=paper', {
+    replay: false,
+    panel: 'chart',
+    session: 'PRE',
+    symbol: 'msft',
+    sandbox: true,
+  })
+  assert.equal(livePop, 'http://127.0.0.1:5175/?source=live&feed=paper&session=PRE&symbol=MSFT&panel=chart')
+
+  const replayPop = popoutHref('http://127.0.0.1:5175/?source=replay&symbol=AAPL', {
+    replay: true,
+    panel: 'inspector',
+  })
+  assert.equal(replayPop, 'http://127.0.0.1:5175/?source=replay&panel=inspector')
+
+  assert.equal(popoutHref('http://127.0.0.1:5175/?source=live', { panel: 'bogus' }), null)
+
+  assert.equal(
+    withSymbolHref('http://127.0.0.1:5175/?source=live&feed=paper&session=RTH', 'nvda'),
+    'http://127.0.0.1:5175/?source=live&feed=paper&session=RTH&symbol=NVDA',
+  )
+  assert.equal(withSymbolHref('http://127.0.0.1:5175/?source=live', 'INVALID TICKER'), null)
+
+  assert.equal(
+    liveSocketUrl('https://workstation.local/?source=live', {
+      symbol: 'msft',
+      interval: '5m',
+      session: 'RTH',
+      refresh: 3,
+      sandbox: true,
+    }),
+    'wss://workstation.local/api/candles/live?symbol=MSFT&interval=5m&session=RTH&refresh=3&paper=true',
+  )
+})
+
+test('symbol and session validation helpers reject malformed values', () => {
+  assert.equal(isValidSymbol('AAPL'), true)
+  assert.equal(isValidSymbol('brk.b'), true)
+  assert.equal(isValidSymbol('AAPL MSFT'), false)
+  assert.equal(isValidSymbol('123'), false)
+  assert.equal(normalizeSymbol(' msft '), 'MSFT')
+  assert.equal(normalizeSymbol('bad!'), 'AAPL')
+  assert.equal(normalizeSession('ath'), 'ATH')
+  assert.equal(normalizeSession('invalid'), 'ALL')
+})
+
+test('isHashOnlyNavigation distinguishes anchor jumps from query or path changes', () => {
+  assert.equal(
+    isHashOnlyNavigation('http://127.0.0.1:5175/?source=live&symbol=AAPL', 'http://127.0.0.1:5175/?source=live&symbol=AAPL#manual-order'),
+    true,
+  )
+  assert.equal(
+    isHashOnlyNavigation('http://127.0.0.1:5175/?source=live&symbol=MSFT#manual-order', 'http://127.0.0.1:5175/?source=live&symbol=MSFT'),
+    true,
+  )
+  assert.equal(
+    isHashOnlyNavigation('http://127.0.0.1:5175/?source=live&symbol=AAPL', 'http://127.0.0.1:5175/?source=live&symbol=MSFT'),
+    false,
+  )
+  assert.equal(
+    isHashOnlyNavigation('http://127.0.0.1:5175/?source=live&session=RTH', 'http://127.0.0.1:5175/?source=live&session=PRE'),
+    false,
+  )
+  assert.equal(
+    isHashOnlyNavigation('http://127.0.0.1:5175/', 'http://127.0.0.1:5175/other'),
+    false,
+  )
+})

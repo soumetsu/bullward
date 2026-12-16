@@ -58,7 +58,6 @@ def quotes(db, codes):
             data=webull._market_request(QUOTES,params,paper=True)
             source="Webull sandbox"
         with transaction(db) as c:
-            c.execute("CREATE TABLE IF NOT EXISTS option_iv(code TEXT,t INTEGER,iv REAL,PRIMARY KEY(code,t))")
             for q in data:
                 code=q["symbol"]
                 if code not in group:

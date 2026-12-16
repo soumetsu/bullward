@@ -8,6 +8,7 @@ import tempfile
 from unittest.mock import patch
 
 from backend.assistant_data import lookup
+from backend.observations import initialize_database
 from backend.workspace import DEFAULT_PROFILE_ID as PROFILE
 
 
@@ -100,6 +101,7 @@ async def live(db):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         db = Path(folder)/"assistant.sqlite"
+        initialize_database(db)
         def read(kind, query="", profile=PROFILE):
             return lookup(db, profile, "live", kind, query)
         assert read("portfolios","Default")["cash"] == "1000"

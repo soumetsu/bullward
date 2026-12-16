@@ -45,11 +45,6 @@ def store_bars(path, symbol, rows, origin, session=None, *, acquired=None):
             values.append((symbol, minute.strftime("%Y-%m-%dT%H:%M:%SZ"), name,
                            now.isoformat(timespec="microseconds"), origin, *prices))
     with closing(sqlite3.connect(path)) as db, db:
-        db.execute("""CREATE TABLE IF NOT EXISTS webull_bars (
-            symbol TEXT NOT NULL, minute TEXT NOT NULL, session TEXT NOT NULL,
-            acquired TEXT NOT NULL, origin TEXT NOT NULL,
-            open REAL, high REAL, low REAL, close REAL, volume INTEGER,
-            PRIMARY KEY(symbol, minute, acquired))""")
         for value in values:
             prior = db.execute("""SELECT open,high,low,close,volume FROM webull_bars
                                   WHERE symbol=? AND minute=? ORDER BY acquired DESC LIMIT 1""",

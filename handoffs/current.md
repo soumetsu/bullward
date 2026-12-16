@@ -1,6 +1,95 @@
 # Current project state
 
-Updated: 2026-12-11
+Updated: 2026-12-15
+
+## Prompt 72 · Main integration
+
+Prompts 66–72 are the reviewed scope for the local fast-forward from `improved-backend` to `main`. The starting commit and cached `origin/main` were `7039166`. The worker branches and worktrees are preserved. The separately created `prompts/BIG.md` is outside the merge scope. This is local branch work.
+
+## Historical integration review · Prompt 71
+
+The paper trading workstation in `/home/henry/orca/bullward` remains on `improved-backend`. The reviewed `engine-wal` and `ui-telemetry` patches are now in the parent working tree alongside the existing edits. The combined changes include the calendar, WAL migration, live candle revision checks, routing and read-only engine status. The calendar docs and CI test list were updated. `improved-backend`, `main`, both workers and the locally recorded `origin/main` and `origin/beta-inclass` still point to `7039166`. The integration is uncommitted and unpublished pending review.
+
+Fourteen backend unit tests, all seventeen offline checks, sixteen frontend tests, the production build, and both Brave SmokeTests passed. See the [verification log](../docs/verification.md) for the commands and the default database initializer incident. The local database reports schema version 1 with clean SQLite checks. The existing service session was left alone. Review the working diff before committing. Restarting the workstation would load the integrated backend and should be coordinated with any active paper automation.
+
+## Safe service restart · December 14, 2026
+
+Checked host processes, ports `8001` and `5175`, and `backend/data/market-observations.sqlite3`: no `uvicorn` or `vite` processes were active, and there were zero pending `paper_orders`, open `tickets`, open `contracts`, or open share positions. One interrupted `paper_automation_runs` row (`ea6ac98a-2831-48b1-b3a4-a33eabaee4ae`, `live`, `GDXU` and `TQQQ`, `sma-crossover-v1`) had `enabled = 1` and was automatically stopped (`enabled = 0`) by FastAPI startup (`stop_previous_runs`). Restarted FastAPI on `127.0.0.1:8001` (`INVEST_LIVE_FEED=1`) and Vite on `127.0.0.1:5175`; direct health, frontend root, proxied health, and `GET /api/paper/closed?book=live&period=daily` returned HTTP 200, and `GET /api/indicators` returned 404.
+
+## Historical pre-integration review · Prompt 70
+
+Bullward is a paper trading workstation. This milestone prepares the market calendar, local storage, routing and service status for further development. Live execution, account linking, event and options strategies, and Schwab and Massive data integration remain separate work. No live orders or personal database migrations were used for this review.
+
+The parent checkout `/home/henry/orca/bullward` is on `improved-backend`. Local `main`, both child branches and the locally recorded `origin/main` and `origin/beta-inclass` refs pointed to `7039166`. No new commit, merge or publication occurred. Prompts 66–69 remain uncommitted. The parent changes for prompt 70 are `prompts/70-improved-backend.md`, `docs/user_preferences.md`, `docs/verification.md` and this handoff. The ignored local Python target now includes exchange_calendars 4.13.4.
+
+Both workers and the Codex follow-up succeeded in Orca run `run_99c9fd44367b`. The two children live under `/home/henry/orca/workspaces/bullward/`. Their diffs against HEAD also contain the relevant pre-milestone changes. Compare their work against the saved parent baseline to avoid duplicating those changes.
+
+- Codex worked in `engine-wal` on `soumetsu/engine-wal` (dispatch `ctx_01943c5f6328`, follow-up `ctx_946c85eb1675`). The patch updates the calendar in `backend/timeframes.py` and `overview.py`, pins exchange-calendars, centralizes DDL in `backend/database.py`, updates callers and FastAPI startup, and adds three unit test modules plus fixture fixes. A four-thread startup race and a stale chart after WAL-only commits both reproduced and passed after corrections.
+- Antigravity worked in `ui-telemetry` on `soumetsu/ui-telemetry` (dispatch `ctx_1910fc05dc6b`). The frontend work covers `App.vue`, `routes.js`, `engineTelemetry.js`, `EngineStatus.vue`, `Overview.vue`, `voiceConnection.js`, responsive styles, Node tests and workstation browser checks. The status panel uses read-only service endpoints and distinguishes the selected portfolio’s paper settings from execution in an open view.
+
+Use the two local patches in `.bullward-local/milestone70/review8/` for review. `python -B .bullward-local/milestone70/validate.py review8` confirmed both apply together against this checkout and that the tested changes match the workers. The UI worker made no backend changes. See [the verification log](../docs/verification.md) for the complete commands, failures and fixes. In `review8/combined`, `python -B -m unittest discover -s backend/tests` passed 14 tests, all 17 offline scripts passed, `node --test --test-isolation=none frontend/src/*.test.js` passed 16 tests and Vite built 70 modules. `python -B -m scripts.smoke_test --workstation` and `--voice-auto` passed in Brave. Extra browser checks reproduced and verified corrections for mobile clipping, the premarket selection reset and empty popouts.
+
+Student review is pending. The new application code lives only in the uncommitted child worktrees and the disposable review copy. Merging branch tips at their current commit would omit it. After approval, integrate only the reviewed changes onto the preserved parent edits. Update the old 2026-only calendar descriptions in `README.md`, `docs/design-pipeline.md` and `docs/feature-inventory.md` alongside the implementation, and include the new test modules in CI. Recheck the database migration against a backup before using personal data.
+
+## Prompt 69 · Order history collapse and Closed Positions
+
+Bullward is a simulated trading workstation in `/home/henry/orca/bullward` on `main` (tracking `origin/main` at `7039166`). Changes from Prompts 66–69 remain uncommitted pending student review.
+
+- **Files changed/added**:
+  - `backend/paper.py` and `backend/main.py`: added `closed_positions(db_path, book, period)` using exact Decimal average-cost accounting over filled equity orders (seeded from `opening_positions`) and local filled option tickets across `daily` (ET today), `weekly` (7 days), `monthly` (30 days), and `all`, exposed at `GET /api/paper/closed`.
+  - `frontend/src/components/PaperAccount.vue` and `frontend/src/style.css`: capped default same-day Order history display to the latest 5 orders with a flat, non-round (`border-radius: 0`) `Show older orders (N)` / `Hide older orders` link-style toggle directly below the list, and wrapped `P&L history` in `<details>` in `history-only` views.
+  - `frontend/src/components/AutomationDesk.vue`: stacked a **Closed Positions** panel directly below **Positions** showing per-ticker realized gain/loss and percentage, period total, and a range selector (`Daily` default, `Weekly`, `Monthly`, `All time`).
+  - Updated `scripts/check_portfolios.py`, `scripts/workstation_fixture.py`, `scripts/workstation_browser.mjs`, `prompts/69-order-history-and-closed-positions.md`, `docs/user_preferences.md`, and `docs/verification.md`.
+- **Checks run**:
+  - Frontend production build (`npm run build`): passed (67 modules).
+  - `PYTHONPATH="$PWD/.bullward-local/python" python -B -m scripts.check_portfolios` and `scripts.check_prompt9`: passed.
+  - `INVEST_SMOKE_BROWSER=/usr/bin/brave PYTHONPATH="$PWD/.bullward-local/python" python -B -m scripts.smoke_test --workstation`: passed (exit 0).
+  - `git diff --check`: passed.
+- **Next concrete step**: Restart FastAPI on port 8001 so `GET /api/paper/closed` and the Prompt 68 `/api/indicators/calculate` changes are active on the live session, visually inspect `http://127.0.0.1:5175/?source=automation`, and review all pending changes before committing.
+
+## Prompt 68 · UI feedback: indicators, order controls, mini quote, and dark mode
+
+Bullward is a simulated trading workstation in `/home/henry/orca/bullward` on `main` (tracking `origin/main` at `7039166`). Changes remain uncommitted pending student review.
+
+- **Files changed/removed**:
+  - Removed `frontend/src/components/IndicatorControls.vue` and removed the Indicators settings panel and `GET/POST/PATCH /api/indicators` routes from `frontend/src/App.vue` and `backend/main.py`.
+  - Updated `backend/indicators.py` (`BUILT_IN`, `IndicatorRequest.include`) and `frontend/src/App.vue` so `SMA`, `EMA`, `RSI`, `MACD`, `VWAP`, and `Show/Hide SMA markers` toggle directly from the top-of-chart Indicators menu.
+  - Updated `frontend/src/components/PaperAccount.vue` and `frontend/src/components/OptionChain.vue`: removed `Hold`/`Wait`, styled `Shares` neutrally (`.mode-tab`), styled `Options chain` as a distinct outlined pill button with an icon (`.options-chain-btn`), colored `Buy` green and `Sell`/`Close position` red, and added color-coded price change (via `/api/stocks/details`) to `.order-quote`.
+  - Updated `frontend/src/style.css`, `frontend/src/components/CandleChart.vue`, and `frontend/src/components/MarketTrend.vue`: switched dark mode to a pure black `#000000` background with neutral dark panels/controls and `#000000` chart canvas, and fixed CSS specificity (using `:where(...)` for base dark resets) so red/green percentage changes and order buttons render reliably in dark mode.
+  - Updated `scripts/workstation_browser.mjs`, `scripts/workstation_fixture.py`, `prompts/68-ui-feedback-dark-mode-orders-indicators.md`, `docs/user_preferences.md`, and `docs/verification.md`.
+- **Checks run**:
+  - Frontend production build (`npm run build` via checkout-local npm): passed (67 modules).
+  - `PYTHONPATH="$PWD/.bullward-local/python" python -B -m scripts.check_indicators` and `scripts.check_prompt9`: passed.
+  - `INVEST_SMOKE_BROWSER=/usr/bin/brave PYTHONPATH="$PWD/.bullward-local/python" python -B -m scripts.smoke_test --workstation`: passed (exit 0) after two AutoLoop fixes recorded in `docs/verification.md`.
+  - `git diff --check`: passed.
+- **Next concrete step**: Restart FastAPI on port 8001 if still running from before these backend edits so live `/api/indicators/calculate` serves the built-in toggleable indicators, visually review the changes in light and dark mode on `http://127.0.0.1:5175/`, and obtain student approval before committing.
+
+## Local startup · December 14, 2026
+
+Started FastAPI on 8001 with live polling enabled and Vite on 5175 using the commands below. Both health endpoints passed. Webull snapshots were live. On resume, recheck localhost health and market status.
+
+## Prompt 67 · Live services and local storage
+
+FastAPI on 8001 now runs with `INVEST_LIVE_FEED=1` and Vite on 5175 serves the dashboard. Direct and proxied health returned OK. Webull production snapshots reported live, and regular, premarket, and after-hours bars updated. Overnight bars returned a subscription status. Webull PaperTrade account and bar reads passed. The owner confirmed Gemini chat works. See the verification log for checks.
+
+Paper portfolios and market recordings already use the Git-ignored `backend/data/market-observations.sqlite3`. Sandbox bars have a separate ignored sidecar. Chat history uses browser storage. Keep these data and the root `.env` local. On resume, check health and provider status. No automation run was initiated during this restart.
+
+## Local service restart · December 11, 2026
+
+Restarted FastAPI on 8001 and Vite on 5175 using the checkout's local dependencies and the commands below. The backend still runs with live feed polling disabled. Direct and proxied health returned OK and the dashboard returned HTTP 200. The root `.env` was present and nonempty during restart. Recheck the same URLs when resuming. See the verification log for the smoke run and provider coverage.
+
+## Prompt 66 · Repo-local setup on CachyOS
+
+Bullward is a simulated trading workstation in `/home/henry/orca/bullward`. This checkout is on `main` at `7039166` and tracks `origin/main`. Vue, Vite and Lightweight Charts run on Node. FastAPI and Uvicorn run on Python and use local SQLite. Dependencies were restored under `.bullward-local/` and `frontend/node_modules/` using the checked-in requirements and lockfile. Project setup documentation, the prompt archive and the browser smoke driver changed. No commit was made.
+
+Start each service from the checkout in its own terminal:
+
+```bash
+PYTHONPATH="$PWD/.bullward-local/python" INVEST_LIVE_FEED=1 python -B -m uvicorn backend.main:app --host 127.0.0.1 --port 8001
+npm_config_cache="$PWD/.bullward-local/cache/npm" node .bullward-local/npm/package/bin/npm-cli.js --prefix frontend run dev -- --host 127.0.0.1 --port 5175 --strictPort
+```
+
+Both services answered on localhost. The frontend build, full Brave SmokeTest and focused backend suites passed. See the verification log for commands, retries and SQLite results. The root `.env` was initially created as an empty, Git-ignored file.
 
 ## Prompt 65 · Git publication and Orca IDE migration
 

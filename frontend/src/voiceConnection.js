@@ -1,3 +1,5 @@
+import { routeHref } from './routes.js'
+
 export function waitForIce(peer, signal) {
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => finish(new Error('Preparing the WebRTC connection timed out.')), 10_000)
@@ -20,5 +22,5 @@ export function waitForIce(peer, signal) {
 }
 
 export function voiceLink(decisionId) {
-  return '/?source=voice&decision=' + encodeURIComponent(decisionId)
+  return routeHref('voice', { decision: decisionId })
 }

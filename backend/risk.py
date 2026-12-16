@@ -9,9 +9,6 @@ POLICIES = {
 
 
 def risk_level(connection, book, change=None):
-    connection.execute("""CREATE TABLE IF NOT EXISTS paper_risk (
-        book TEXT PRIMARY KEY, level TEXT NOT NULL CHECK(level IN ('conservative','balanced','aggressive'))
-    )""")
     if change is not None:
         connection.execute("""INSERT INTO paper_risk VALUES (?,?)
             ON CONFLICT(book) DO UPDATE SET level=excluded.level""", (book, change))

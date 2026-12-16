@@ -167,7 +167,7 @@ async function order(){
     <label>{{option?'Contracts':'Shares'}}<input type="number" min="1" step="1" required v-model.number="qty"></label>
     <label>Limit (USD)<input type="number" min=".0001" step=".0001" required v-model="limit"></label>
     <strong>${{total.toFixed(2)}} at limit</strong>
-    <button class="primary-action" :disabled="sending||locked||!limit">{{side}} · {{remote?'Webull paper':'Local paper'}}</button>
+    <button :class="side === 'BUY' ? 'action-buy' : 'action-sell'" :disabled="sending||locked||!limit">{{side}} · {{remote?'Webull paper':'Local paper'}}</button>
   </form>
   <small>{{remote?'Webull sandbox DAY limits. Manage resting orders in Webull PaperTrade.':'Local options fill immediately at the quoted ask or bid if within your limit. Otherwise the order is declined.'}}
     <template v-if="option"> Standard contracts × 100. Long positions only. Close local contracts before expiry. No automatic exercise or settlement.</template></small>

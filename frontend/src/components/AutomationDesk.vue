@@ -1,5 +1,6 @@
 <script setup>
 import { contractLabel } from '../contractLabel'
+import { dayChange } from '../portfolioFormatting'
 import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { postJson, requestJson, patchJson } from '../api'
 import FrozenChartCapture from './FrozenChartCapture.vue'
@@ -147,7 +148,23 @@ async function start() {
   } catch(e) { error.value=e.message } finally { busy.value=false }
 }
 const more=ref(false), result=ref('')
-watch(()=>props.portfolio.id,()=>{result.value='';more.value=false})
+const closedPeriod=ref('daily'), closedPositions=ref(null), closedError=ref('')
+const signedUSD=new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',signDisplay:'exceptZero'})
+let closedRead
+async function loadClosed(){
+  closedRead?.abort()
+  const pending=new AbortController()
+  closedRead=pending
+  try {
+    const query=new URLSearchParams({book:props.portfolio.id,period:closedPeriod.value})
+    const data=await requestJson('/api/paper/closed?'+query,{signal:pending.signal})
+    if(!pending.signal.aborted){closedPositions.value=data;closedError.value=''}
+  } catch(e){
+    if(!pending.signal.aborted) closedError.value=e.message
+  }
+}
+watch(()=>props.portfolio.id,()=>{result.value='';more.value=false;closedPositions.value=null})
+watch([()=>props.portfolio.id,closedPeriod,()=>props.portfolio.cash,()=>props.portfolio.gain_loss],loadClosed,{immediate:true})
 async function liquidate(){
   const book=props.portfolio
   const url='/api/paper/'+book.id+'/ai-close'
@@ -184,7 +201,7 @@ onMounted(async()=>{
   try { lists.value=await requestJson('/api/profiles/'+props.profile.id+'/watchlists') }
   catch(e) { error.value=e.message }
 })
-onBeforeUnmount(()=>{window.removeEventListener('pagehide',leave);leave()})
+onBeforeUnmount(()=>{closedRead?.abort();window.removeEventListener('pagehide',leave);leave()})
 </script>
 <template>
   <FrozenChartCapture ref="renderer"/>
@@ -272,27 +289,71 @@ onBeforeUnmount(()=>{window.removeEventListener('pagehide',leave);leave()})
   <div class="portfolio-grid">
     <PaperAccount :key="portfolio.id" :portfolio-name="portfolio.name" :portfolio-summary="portfolio"
                   :book="portfolio.id" :symbol="portfolio.ticker" live history-only/>
-    <aside class="panel tool-panel positions" aria-labelledby="positions-heading">
-      <h2 id="positions-heading">Positions <small>{{ portfolio.position_details.length }}</small></h2>
-      <small>{{ portfolio.name }}</small>
-      <p v-if="!portfolio.position_details.length">No open positions.</p>
-      <ul v-else>
-        <li v-for="item in portfolio.position_details" :key="item.symbol">
-          <div>
-            <strong v-if="item.instrument==='OPTION'" :title="item.symbol">{{contractLabel(item.symbol)}}</strong><a v-else :href="'/?source=live&symbol='+encodeURIComponent(item.symbol)" target="_blank" rel="noopener">{{ item.symbol }} ↗</a>
-            <small>{{ item.shares.toLocaleString('en-US') }} {{ item.instrument==='OPTION'?'contracts':item.shares === 1 ? 'share' : 'shares' }}</small>
-          </div>
-          <div class="valuation">
-            <strong>{{ (Number(item.basis) + Number(item.gain)).toLocaleString('en-US', {style:'currency',currency:'USD'}) }}</strong>
-            <small v-if="item.gain == null">At cost</small>
-            <small v-else :class="{ 'positive-change': Number(item.gain)>0, 'negative-change': Number(item.gain)<0 }">
-              {{ Number(item.gain).toLocaleString('en-US', {style:'currency',currency:'USD',signDisplay:'exceptZero'}) }} open P&amp;L
-            </small>
-          </div>
-        </li>
-      </ul>
-      <small v-if="portfolio.estimated">Some values use imported prices or cost until a market price is available.</small>
-    </aside>
+    <div class="positions-column">
+      <aside class="panel tool-panel positions" aria-labelledby="positions-heading">
+        <h2 id="positions-heading">Positions <small>{{ portfolio.position_details.length }}</small></h2>
+        <small>{{ portfolio.name }}</small>
+        <p v-if="!portfolio.position_details.length">No open positions.</p>
+        <ul v-else>
+          <li v-for="item in portfolio.position_details" :key="item.symbol">
+            <div>
+              <strong v-if="item.instrument==='OPTION'" :title="item.symbol">{{contractLabel(item.symbol)}}</strong><a v-else :href="'/?source=live&symbol='+encodeURIComponent(item.symbol)" target="_blank" rel="noopener">{{ item.symbol }} ↗</a>
+              <small>{{ item.shares.toLocaleString('en-US') }} {{ item.instrument==='OPTION'?'contracts':item.shares === 1 ? 'share' : 'shares' }}</small>
+            </div>
+            <div class="valuation">
+              <strong>{{ (Number(item.basis) + Number(item.gain)).toLocaleString('en-US', {style:'currency',currency:'USD'}) }}</strong>
+              <small v-if="item.gain == null">At cost</small>
+              <small v-else :class="{ 'positive-change': Number(item.gain)>0, 'negative-change': Number(item.gain)<0 }">
+                {{ Number(item.gain).toLocaleString('en-US', {style:'currency',currency:'USD',signDisplay:'exceptZero'}) }} open P&amp;L
+              </small>
+            </div>
+          </li>
+        </ul>
+        <small v-if="portfolio.estimated">Some values use imported prices or cost until a market price is available.</small>
+      </aside>
+      <section class="panel tool-panel positions closed-positions" aria-labelledby="closed-positions-heading">
+        <div class="closed-heading">
+          <h2 id="closed-positions-heading">Closed Positions <small>{{ closedPositions?.items.length ?? 0 }}</small></h2>
+          <select v-model="closedPeriod" aria-label="Closed positions range">
+            <option value="daily">Daily</option>
+            <option value="weekly">Weekly</option>
+            <option value="monthly">Monthly</option>
+            <option value="all">All time</option>
+          </select>
+        </div>
+        <div class="closed-meta">
+          <small>{{ portfolio.name }}</small>
+          <strong v-if="closedPositions?.items.length"
+                  :class="{ 'positive-change': Number(closedPositions.total_gain) > 0, 'negative-change': Number(closedPositions.total_gain) < 0 }">
+            {{ signedUSD.format(Number(closedPositions.total_gain)) }}
+            <span v-if="closedPositions.total_gain_percent != null"> ({{ dayChange(closedPositions.total_gain_percent) }})</span>
+          </strong>
+        </div>
+        <p v-if="closedError" role="alert">{{ closedError }}</p>
+        <p v-else-if="!closedPositions">Loading closed positions…</p>
+        <p v-else-if="!closedPositions.items.length">
+          No closed positions {{ closedPeriod === 'daily' ? 'today' : closedPeriod === 'weekly' ? 'in the last 7 days' : closedPeriod === 'monthly' ? 'in the last 30 days' : 'yet' }}.
+        </p>
+        <ul v-else>
+          <li v-for="item in closedPositions.items" :key="item.instrument + ':' + item.symbol">
+            <div>
+              <strong v-if="item.instrument==='OPTION'" :title="item.symbol">{{ contractLabel(item.symbol) }}</strong>
+              <a v-else :href="'/?source=live&symbol='+encodeURIComponent(item.symbol)" target="_blank" rel="noopener">{{ item.symbol }} ↗</a>
+              <small>{{ item.shares.toLocaleString('en-US') }} {{ item.instrument==='OPTION'?(item.shares===1?'contract':'contracts'):(item.shares===1?'share':'shares') }} closed</small>
+            </div>
+            <div class="valuation">
+              <strong :class="{ 'positive-change': Number(item.gain) > 0, 'negative-change': Number(item.gain) < 0 }">
+                {{ signedUSD.format(Number(item.gain)) }}
+              </strong>
+              <small v-if="item.gain_percent != null"
+                     :class="{ 'positive-change': Number(item.gain) > 0, 'negative-change': Number(item.gain) < 0 }">
+                {{ dayChange(item.gain_percent) }}
+              </small>
+            </div>
+          </li>
+        </ul>
+      </section>
+    </div>
   </div>
 </template>
 <style scoped>
@@ -310,7 +371,13 @@ fieldset { border:0; padding:0; margin:0; }
 input[type=number] { width:6rem; }
 section { margin-bottom:18px; }
 .portfolio-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(280px,30%); gap:20px; align-items:start; }
-.positions h2 { display:flex; align-items:center; justify-content:space-between; }
+.positions-column { display:grid; gap:18px; align-content:start; }
+.positions-column > .panel { margin-bottom:0; }
+.positions h2 { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.closed-heading { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:6px; }
+.closed-heading h2 { margin:0; }
+.closed-heading select { width:auto; padding:5px 8px; min-height:32px; font-size:0.85rem; }
+.closed-meta { display:flex; align-items:baseline; justify-content:space-between; gap:8px; flex-wrap:wrap; font-variant-numeric:tabular-nums; }
 .positions ul { list-style:none; margin:12px 0 0; padding:0; }
 .positions li { display:flex; justify-content:space-between; gap:12px; padding:15px 0; border-top:1px solid #84958a55; }
 .positions a { font-weight:600; }
@@ -318,6 +385,6 @@ section { margin-bottom:18px; }
 .valuation { text-align:right; font-variant-numeric:tabular-nums; }
 @media(max-width:850px) {
   .portfolio-grid { grid-template-columns:minmax(0,1fr); gap:12px; }
-  .positions { grid-row:1; margin-bottom:0; }
+  .positions-column { grid-row:1; }
 }
 </style>

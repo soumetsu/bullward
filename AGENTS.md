@@ -2,7 +2,8 @@
 
 ## Work area and preservation
 
-- Treat `C:\Users\henry\Desktop\IST 402\Project 4 Invest` as the project root. Keep project changes inside it.
+- Treat the Bullward checkout as the project root. The current Linux checkout is `/home/henry/orca/bullward`. The original Windows checkout is `C:\Users\henry\Desktop\IST 402\Project 4 Invest`.
+- Keep project changes, dependency installs, package caches, and installation temporary files inside the active checkout. Reuse installed system runtimes without modifying them.
 - Before editing, inspect the relevant files and the current Git status when a Git repository exists. Preserve existing user work and follow the current prompt's scope.
 - Show the proposed changes to the student for review before making a commit. Do not commit until the student has reviewed the changes.
 - Save each major project prompt under `prompts/`, keeping existing prompt numbering. Record the checks performed and their observed results, including failures, in `docs/verification.md`.

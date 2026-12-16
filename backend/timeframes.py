@@ -4,27 +4,36 @@ from datetime import UTC, datetime, time, timedelta
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 
+import exchange_calendars
+
 from .candles import CandleMinute
 
 INTERVAL_MINUTES = {"1m": 1, "5m": 5, "15m": 15, "1h": 60, "1d": 390}
 EASTERN = ZoneInfo("America/New_York")
 
-# https://nasdaqtrader.com/Trader.aspx?id=Calendar
-HOLIDAYS_2026 = {"01-01", "01-19", "02-16", "04-03", "05-25", "06-19",
-                 "07-03", "09-07", "11-26", "12-25"}
-EARLY_CLOSES_2026 = {"11-27", "12-24"}
+
+@lru_cache(maxsize=32)
+def _calendar_for_year(year):
+    try:
+        return exchange_calendars.get_calendar(
+            "XNAS", start=f"{year:04d}-01-01", end=f"{year:04d}-12-31"
+        )
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
-@lru_cache(maxsize=512)
+@lru_cache(maxsize=2048)
 def session_bounds(day):
-    if day.year != 2026 or day.weekday() >= 5:
+    calendar = _calendar_for_year(day.year)
+    if calendar is None:
         return None
-    month_day = day.strftime("%m-%d")
-    if month_day in HOLIDAYS_2026:
+    try:
+        if not calendar.is_session(day):
+            return None
+        start = calendar.session_open(day).to_pydatetime().astimezone(UTC)
+        end = calendar.session_close(day).to_pydatetime().astimezone(UTC)
+    except (TypeError, ValueError, OverflowError):
         return None
-    close_hour = 13 if month_day in EARLY_CLOSES_2026 else 16
-    start = datetime.combine(day, time(9, 30), EASTERN).astimezone(UTC)
-    end = datetime.combine(day, time(close_hour), EASTERN).astimezone(UTC)
     return start, end
 
 

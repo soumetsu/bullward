@@ -3,6 +3,9 @@
 .env.*
 !.env.example
 
+# Tools, packages, and caches installed in this checkout
+/.bullward-local/
+
 # Local desktop metadata
 .DS_Store
 

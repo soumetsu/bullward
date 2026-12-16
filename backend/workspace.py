@@ -10,10 +10,10 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, Field, StringConstraints
 
 from . import venues
+from .database import migrate_database
 from .live_feed import SYMBOL
-from .observations import initialize_database
 from .overview import latest_mark, market_session
-from .paper import LIVE_BOOK, STARTING_CASH, holdings as open_positions, initialize_paper, stamp, transaction
+from .paper import LIVE_BOOK, STARTING_CASH, holdings as open_positions, stamp, transaction
 from .timeframes import EASTERN
 
 
@@ -57,46 +57,7 @@ def _add_portfolio(connection, profile_id, settings, book, starting_cash=STARTIN
 
 
 def initialize_workspace(db_path):
-    if db_path.exists():
-        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
-            if reader.execute("SELECT 1 FROM sqlite_master WHERE name = 'watchlists'").fetchone():
-                return
-    initialize_database(db_path)
-    initialize_paper(db_path)
-    with transaction(db_path) as connection:
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS workstation_profiles (
-                id TEXT PRIMARY KEY, name TEXT NOT NULL, avatar TEXT NOT NULL, bio TEXT NOT NULL
-            )
-        """)
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS paper_portfolios (
-                id TEXT PRIMARY KEY REFERENCES paper_accounts(id),
-                profile_id TEXT NOT NULL REFERENCES workstation_profiles(id),
-                name TEXT NOT NULL, symbol TEXT NOT NULL, starting_cash TEXT NOT NULL DEFAULT '1000'
-            )
-        """)
-        if "starting_cash" not in {row["name"] for row in connection.execute("PRAGMA table_info(paper_portfolios)")}:
-            connection.execute("ALTER TABLE paper_portfolios ADD COLUMN starting_cash TEXT NOT NULL DEFAULT '1000'")
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS portfolio_contributions (
-                portfolio_id TEXT NOT NULL REFERENCES paper_portfolios(id),
-                request_id TEXT NOT NULL, amount TEXT NOT NULL, added_at TEXT NOT NULL,
-                PRIMARY KEY (portfolio_id, request_id)
-            )
-        """)
-        connection.execute(
-            "INSERT OR IGNORE INTO workstation_profiles VALUES (?, ?, ?, ?)",
-            (DEFAULT_PROFILE_ID, "Default", "●", ""),
-        )
-        connection.execute("""CREATE TABLE IF NOT EXISTS opening_positions (
-            book TEXT REFERENCES paper_portfolios(id), symbol TEXT, shares INTEGER, basis TEXT,
-            value TEXT, imported TEXT, PRIMARY KEY(book,symbol))""")
-        connection.execute("""CREATE TABLE IF NOT EXISTS watchlists (
-            id TEXT PRIMARY KEY, owner TEXT REFERENCES workstation_profiles(id), name TEXT,
-            tag TEXT REFERENCES paper_portfolios(id), items TEXT)""")
-        if not connection.execute("SELECT 1 FROM paper_portfolios WHERE id = ?", (LIVE_BOOK,)).fetchone():
-            _add_portfolio(connection, DEFAULT_PROFILE_ID, PortfolioSettings(name="Default"), LIVE_BOOK)
+    migrate_database(db_path)
 
 
 def _portfolio_balances(connection, portfolio, marks, day_start):
@@ -189,7 +150,6 @@ def _portfolio_balances(connection, portfolio, marks, day_start):
 
 
 def workspace(db_path):
-    initialize_workspace(db_path)
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as reader, reader:
         reader.row_factory = sqlite3.Row
         reader.execute("BEGIN")
@@ -245,7 +205,6 @@ def workspace(db_path):
 
 
 def create_profile(db_path, settings):
-    initialize_workspace(db_path)
     with transaction(db_path) as connection:
         profile_id = str(uuid4())
         profile = connection.execute(
@@ -257,7 +216,6 @@ def create_profile(db_path, settings):
 
 
 def update_profile(db_path, profile_id, settings):
-    initialize_workspace(db_path)
     with transaction(db_path) as connection:
         profile = connection.execute(
             "UPDATE workstation_profiles SET name = ?, avatar = ?, bio = ? WHERE id = ? RETURNING *",
@@ -269,7 +227,6 @@ def update_profile(db_path, profile_id, settings):
 
 
 def create_portfolio(db_path, profile_id, settings, *, starting_cash=STARTING_CASH):
-    initialize_workspace(db_path)
     with transaction(db_path) as connection:
         if not connection.execute("SELECT 1 FROM workstation_profiles WHERE id = ?", (profile_id,)).fetchone():
             raise LookupError("Profile not found.")
@@ -281,7 +238,6 @@ def create_portfolio(db_path, profile_id, settings, *, starting_cash=STARTING_CA
 
 
 def delete_portfolio(db_path, profile_id, book):
-    initialize_workspace(db_path)
     with transaction(db_path) as db:
         books = [r[0] for r in db.execute("SELECT id FROM paper_portfolios WHERE profile_id=? ORDER BY rowid", (profile_id,))]
         if book not in books:
@@ -319,7 +275,6 @@ def delete_portfolio(db_path, profile_id, book):
 
 
 def add_contribution(db_path, profile_id, book, contribution):
-    initialize_workspace(db_path)
     with transaction(db_path) as connection:
         if venues.linked(connection,book):
             raise ValueError("Webull manages sandbox funding.")
@@ -345,7 +300,6 @@ def add_contribution(db_path, profile_id, book, contribution):
 
 
 def update_portfolio(db_path, profile_id, book, settings):
-    initialize_workspace(db_path)
     with transaction(db_path) as connection:
         portfolio = connection.execute(
             """UPDATE paper_portfolios SET name = ?, symbol = ?

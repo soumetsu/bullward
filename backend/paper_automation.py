@@ -21,35 +21,10 @@ from .live_feed import SYMBOL
 from .observations import DEFAULT_DB_PATH
 from .paper import (
     LIVE_BOOK, MAX_DECISION_AGE, _account, _observation, ensure_account,
-    has_automation, initialize_paper, is_live_book, position, stamp, submit_order, transaction,
+    has_automation, is_live_book, position, stamp, submit_order, transaction,
 )
 
 STRATEGY_ID = "sma-crossover-v1"
-SCHEMA = (
-    "CREATE TABLE IF NOT EXISTS mixed_runs(run TEXT PRIMARY KEY)",
-    "CREATE TABLE IF NOT EXISTS run_symbols (run TEXT, ticker TEXT, mode TEXT, PRIMARY KEY(run,ticker))",
-    "CREATE TABLE IF NOT EXISTS scanner_runs (id TEXT PRIMARY KEY)",
-    "CREATE TABLE IF NOT EXISTS scanner_log (job TEXT PRIMARY KEY, evidence TEXT NOT NULL)",
-    """CREATE TABLE IF NOT EXISTS paper_automation_runs (
-           id TEXT PRIMARY KEY, book TEXT NOT NULL REFERENCES paper_accounts(id),
-           symbol TEXT NOT NULL, interval TEXT NOT NULL, strategy TEXT NOT NULL,
-           short_window INTEGER NOT NULL, long_window INTEGER NOT NULL,
-           started_at TEXT NOT NULL, replay_start TEXT, replay_ceiling INTEGER,
-           enabled INTEGER NOT NULL DEFAULT 1, test_mode INTEGER NOT NULL
-       )""",
-    """CREATE UNIQUE INDEX IF NOT EXISTS one_active_paper_run
-       ON paper_automation_runs(book) WHERE enabled = 1""",
-    """CREATE TABLE IF NOT EXISTS paper_automation_jobs (
-           id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES paper_automation_runs(id),
-           book TEXT NOT NULL, symbol TEXT NOT NULL, interval TEXT NOT NULL, strategy TEXT NOT NULL,
-           candle TEXT NOT NULL, cutoff TEXT NOT NULL, cursor INTEGER,
-           snapshot_id TEXT, decision_id TEXT UNIQUE, order_id INTEGER UNIQUE REFERENCES paper_orders(id),
-           status TEXT NOT NULL, reason TEXT,
-           UNIQUE(book, strategy, symbol, interval, candle)
-       )""",
-)
-
-
 class AutomationStart(BaseModel):
     symbols: list[Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9.-]{0,15}$")]] = Field(default_factory=list, max_length=30)
     mode: Literal["sma", "ema", "rsi", "macd", "openai"] = "openai"
@@ -138,15 +113,11 @@ def start_automation(db_path, settings):
     if replay and settings.symbols:
         raise ValueError("Replay uses its recorded symbol.")
     test_mode = os.environ.get("INVEST_PAPER_TEST_MODE") == "1" and db_path.resolve() != DEFAULT_DB_PATH.resolve()
-    initialize_paper(db_path)
     with transaction(db_path) as connection:
-        for statement in SCHEMA:
-            connection.execute(statement)
         started = _replay_clock(connection, symbol, replay) if replay else stamp(datetime.now(UTC))
         book = str(replay.book) if replay else str(settings.book)
         if bool(replay) == is_live_book(connection, book):
             raise ValueError("Choose a paper portfolio for live automation or start a separate replay.")
-        venues.schema(connection)
         if settings.webull_paper != bool(venues.linked(connection,book)):
             raise ValueError("Confirm the selected paper destination in Paper Trade automation.")
         if settings.mixed and not settings.options:

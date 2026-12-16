@@ -10,7 +10,6 @@ import ChartTimeControls from './components/ChartTimeControls.vue'
 import ChartDecision from './components/ChartDecision.vue'
 import ChartAgentChat from './components/ChartAgentChat.vue'
 import DecisionVoice from './components/DecisionVoice.vue'
-import IndicatorControls from './components/IndicatorControls.vue'
 import PaperAccount from './components/PaperAccount.vue'
 import PaperAutomation from './components/PaperAutomation.vue'
 import PaperPortfolios from './components/PaperPortfolios.vue'
@@ -18,23 +17,55 @@ import ProfileSettings from './components/ProfileSettings.vue'
 import ReplayControls from './components/ReplayControls.vue'
 import Overview from './components/Overview.vue'
 import Backtest from './components/Backtest.vue'
+import EngineStatus from './components/EngineStatus.vue'
 import { savedReplay } from './replaySession'
 import { postJson, requestJson } from './api'
 import { candleIndex, indicatorColor, mergeCandleDelta, utcDate, utcTime } from './chartData'
 import { portfolioLabel } from './portfolioFormatting'
+import {
+  PRIMARY_NAV_ITEMS,
+  STOCK_SYMBOL_PATTERN,
+  TRADING_SESSIONS,
+  chartHref,
+  isHashOnlyNavigation,
+  liveSocketUrl,
+  parseRoute,
+  popoutHref,
+  routeHref,
+  withSymbolHref,
+} from './routes'
+import {
+  DEFAULT_POLL_MS,
+  TECHNICAL_POLL_MS,
+  createEngineTelemetryPoller,
+  initialEngineTelemetryState,
+} from './engineTelemetry'
 import './style.css'
 
-const popout = new URLSearchParams(location.search).get('panel')
+const route = ref(parseRoute(location.href))
+const navItems = PRIMARY_NAV_ITEMS
+const dashboardHref = routeHref('dashboard')
+const paperHref = routeHref('paper')
+const profileHref = routeHref('profile')
+const popout = computed(() => route.value.popout)
+const view = computed(() => route.value.view)
+const invalidRoute = computed(() => route.value.invalid ? route.value.invalidReason : '')
+const popoutReturnHref = computed(() =>
+  replay.value
+    ? routeHref('replay')
+    : chartHref({ symbol: symbol.value, paperFeed: sandbox.value, session: session.value }),
+)
 function openPanel(panel) {
-  const url = new URL(location.href)
-  url.searchParams.set('source', replay ? 'replay' : 'live')
-  if (!replay) {
-    url.searchParams.set('session', session.value)
-    url.searchParams.set('symbol', symbol.value)
-  }
-  url.searchParams.set('panel', panel)
-  sessionStorage.setItem('invest-popout', JSON.stringify({ rows: rows.value, context: replayContext.value, indicators: indicators.value, selected: selectedTime.value, interval: interval.value, range: range.value }))
-  window.open(url.href, '_blank', 'popup=yes,width=1100,height=760,resizable=yes,scrollbars=yes')
+  const href = popoutHref(location.href, {
+    replay: replay.value,
+    panel,
+    session: session.value,
+    symbol: symbol.value,
+    sandbox: sandbox.value,
+  })
+  if (!href) return
+  sessionStorage.setItem('invest-popout', JSON.stringify({ rows: rows.value, context: replayContext.value, indicators: indicators.value, enabledIndicators: enabledIndicators.value, selected: selectedTime.value, interval: interval.value, range: range.value }))
+  window.open(href, '_blank', 'popup=yes,width=1100,height=760,resizable=yes,scrollbars=yes')
 }
 const rows = ref([])
 const crossoversExpanded = ref(false)
@@ -45,7 +76,7 @@ const CHART_PAGE_SIZE = 1500
 const chartStart = ref(null)
 const showSmaMarkers = ref(false)
 const indicatorTypes = { sma: 'SMA', ema: 'EMA', rsi: 'RSI', macd: 'MACD', vwap: 'VWAP' }
-const hiddenIndicators = ref({})
+const enabledIndicators = ref({ sma: true, ema: false, rsi: false, macd: false, vwap: false })
 const selectedTime = ref('')
 const selectionPinned = ref(false)
 const loading = ref(true)
@@ -61,21 +92,19 @@ const automationActive = ref(false)
 const paperPanel = ref(null)
 const automationBusy = ref(false)
 const smaWindows = ref({ short: 2, long: 3 })
-const mode = new URLSearchParams(location.search).get('source')
 const restored = savedReplay()
-const desk = mode === 'automation'
-const listsPage = mode === 'watchlists'
-const replay = mode === 'replay'
-const backtest = mode === 'backtest'
-const technical = mode === 'technical'
-const dashboard = !mode || mode === 'dashboard'
-const paper = mode === 'paper'
-const profilePage = mode === 'profile'
-const voice = mode === 'voice'
-const defaultSymbol = 'AAPL'
-const stockSymbolPattern = /^[A-Z][A-Z0-9.\-]{0,15}$/
-const initialSymbol = new URLSearchParams(location.search).get('symbol')?.trim().toUpperCase()
-const symbol = ref(stockSymbolPattern.test(initialSymbol ?? '') ? initialSymbol : defaultSymbol)
+const desk = computed(() => view.value === 'automation')
+const listsPage = computed(() => view.value === 'watchlists')
+const replay = computed(() => view.value === 'replay')
+const backtest = computed(() => view.value === 'backtest')
+const technical = computed(() => view.value === 'technical')
+const dashboard = computed(() => view.value === 'dashboard')
+const paper = computed(() => view.value === 'paper')
+const profilePage = computed(() => view.value === 'profile')
+const voice = computed(() => view.value === 'voice')
+const liveView = computed(() => view.value === 'live')
+const stockSymbolPattern = STOCK_SYMBOL_PATTERN
+const symbol = ref(route.value.symbol)
 const cadence=ref(Number(localStorage.getItem('chart-refresh'))||5)
 function changeCadence(){
   localStorage.setItem('chart-refresh',String(cadence.value))
@@ -112,14 +141,26 @@ function closeSide() {
   opener?.focus({ preventScroll: true })
 }
 
-const sessions = { RTH: 'Regular', PRE: 'Premarket', ATH: 'After hours', OVN: 'Overnight', ALL: 'All sessions' }
-const sandbox = mode === 'live' && new URLSearchParams(location.search).get('feed') === 'paper'
-const initialSession = new URLSearchParams(location.search).get('session')
-const session = ref(Object.hasOwn(sessions, initialSession) ? initialSession : 'ALL')
+const sessions = TRADING_SESSIONS
+const sandbox = computed(() => route.value.sandbox)
+const session = ref(route.value.session)
 const barsStatus = ref({})
 const refreshing = ref(false)
 const workspace = ref(null)
 const workspaceError = ref('')
+const workspaceCheckedAtMs = ref(null)
+const workspacePolled = computed(() => !replay.value && !profilePage.value && !voice.value && !backtest.value && !popout.value)
+const engineTelemetry = ref(initialEngineTelemetryState())
+let telemetryPoller
+function refreshEngineTelemetry() {
+  telemetryPoller?.refresh({ manual: true })
+}
+function onTelemetryVisibility() {
+  telemetryPoller?.handleVisibilityChange()
+}
+function onTelemetryOnline() {
+  telemetryPoller?.handleOnline()
+}
 const profileId = ref(localStorage.getItem('invest-workspace-profile'))
 const portfolioId = ref(null)
 const profile = computed(() => workspace.value?.profiles.find(item => item.id === profileId.value))
@@ -135,7 +176,7 @@ const orderBusy = ref(false)
 const portfolioLocked = computed(() => orderBusy.value || automationActive.value || automationBusy.value || decisionBusy.value)
 let workspaceRead, workspacePolling
 const intervals = { '1m': '1 minute', '5m': '5 minutes', '15m': '15 minutes', '1h': '1 hour', '1d': 'Daily' }
-const interval = ref(replay && restored?.selection?.interval in intervals ? restored.selection.interval : '1m')
+const interval = ref(replay.value && restored?.selection?.interval in intervals ? restored.selection.interval : '1m')
 const ranges = {
   '1H': { label: 'Last hour', seconds: 3600, interval: '1m' },
   '1D': { label: 'Last day', seconds: 86400, interval: '5m' },
@@ -143,7 +184,7 @@ const ranges = {
   '1M': { label: 'Last 30 days', seconds: 30 * 86400, interval: '1h' },
   All: { label: 'All loaded candles', seconds: null },
 }
-const range = ref(replay ? '1H' : '1D')
+const range = ref(replay.value ? '1H' : '1D')
 const dark = ref(localStorage.getItem('bullward-theme') === 'dark')
 const playing = ref(false)
 watch(dark, value => {
@@ -165,9 +206,9 @@ const stats = computed(() => {
   return { low, high, volume: known ? volume : null, partial: known < bars.length,
     open: bars[0].open, close: end.close, start: bars[0].timestamp, end: end.timestamp }
 })
-const intervalLocked = computed(() => (replay && Boolean(popout)) ||
+const intervalLocked = computed(() => (replay.value && Boolean(popout.value)) ||
   replayBusy.value || automationActive.value || automationBusy.value)
-const source = ref(sandbox ? 'Webull PaperTrade' : 'Webull')
+const source = ref(sandbox.value ? 'Webull PaperTrade' : 'Webull')
 const sourceTime = ref(null)
 const now = ref(Date.now())
 const feedStatus = ref('connecting')
@@ -192,12 +233,40 @@ const chartStatus = computed(() => {
   if (!polling || !(age >= 0 && age <= 180000)) return { state: 'delayed', text: label + ' · Delayed or stopped' }
   return { state: 'live', text: label + ' · Live' }
 })
-watch(() => replay && playing.value,
+watch(() => replay.value && playing.value,
   active => document.documentElement.classList.toggle('streaming', active), { immediate: true })
 const indicators = ref({ series: [], crossovers: [] })
-const availableIndicators = computed(() => new Set(indicators.value.series.map(item => item.type)))
+const closedRows = computed(() => rows.value.filter(row => row.ended))
+const indicatorFields = ['timestamp', 'close', 'high', 'low', 'volume', 'observed_minutes', 'expected_minutes']
+let indicatorPending
+async function calculateChartIndicators() {
+  indicatorPending?.abort()
+  if (!closedRows.value.length) {
+    indicators.value = { series: [], crossovers: [] }
+    return
+  }
+  const request = new AbortController()
+  indicatorPending = request
+  try {
+    const result = await postJson('/api/indicators/calculate', {
+      ...smaWindows.value, interval: interval.value, include: ['ema', 'rsi', 'macd', 'vwap'],
+      candles: closedRows.value.map(({ timestamp, close, high, low, volume, ended, observed_minutes, expected_minutes }) =>
+        ({ timestamp, close, high, low, volume, ended, observed_minutes, expected_minutes })),
+    }, request.signal)
+    if (!request.signal.aborted) indicators.value = result
+  } catch {
+    if (!request.signal.aborted) indicators.value = { series: [], crossovers: [] }
+  }
+}
+watch([closedRows, interval], ([nextRows, nextInterval], previous) => {
+  if (popout.value && replay.value) return
+  const [oldRows, oldInterval] = previous ?? []
+  const sameInput = oldRows?.length === nextRows.length && nextInterval === oldInterval && nextRows.every((row, index) =>
+    row === oldRows[index] || indicatorFields.every(field => row[field] === oldRows[index][field]))
+  if (!sameInput) calculateChartIndicators()
+}, { immediate: true })
 const chartIndicators = computed(() => ({
-  ...indicators.value, series: indicators.value.series.filter(item => !hiddenIndicators.value[item.type]),
+  ...indicators.value, series: indicators.value.series.filter(item => enabledIndicators.value[item.type]),
 }))
 const feedLabels = {
   connecting: 'Connecting to Webull',
@@ -239,7 +308,7 @@ const historyStatus = computed(() => {
   return feedLabels[statuses[0]] ?? 'Checking Webull history'
 })
 const selectedIndicators = computed(() => {
-  return indicators.value.series.map(item => {
+  return chartIndicators.value.series.map(item => {
     const point = item.points[candleIndex(item.points, selectedTime.value)]
     return { id: item.id, name: item.name, point: point?.timestamp === selectedTime.value ? point : null }
   })
@@ -287,12 +356,13 @@ function connect(clearHistory = false) {
   loading.value = !rows.value.length
   error.value = ''
   socketStatus.value = 'Connecting'
-  const url = new URL('/api/candles/live', location.href)
-  url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
-  url.search = new URLSearchParams({ symbol: symbol.value, interval: interval.value, session: session.value })
-  url.searchParams.set('refresh',String(cadence.value))
-  if (sandbox) url.searchParams.set('paper', 'true')
-  const connection = new WebSocket(url)
+  const connection = new WebSocket(liveSocketUrl(location.href, {
+    symbol: symbol.value,
+    interval: interval.value,
+    session: session.value,
+    refresh: cadence.value,
+    sandbox: sandbox.value,
+  }))
   socket = connection
   connection.onopen = () => {
     if (socket === connection) socketStatus.value = 'Connected'
@@ -328,13 +398,16 @@ function changeSession(next) {
   connect(true)
 }
 
+let lastRouteHref = location.href
+
 function selectSymbol(next) {
   if (portfolioLocked.value) return
   if (symbol.value === next) return
+  const nextHref = withSymbolHref(location.href, next)
+  if (!nextHref) return
   symbol.value = next
-  const url = new URL(location.href)
-  url.searchParams.set('symbol', next)
-  history.replaceState(history.state, '', url)
+  history.replaceState(history.state, '', nextHref)
+  lastRouteHref = location.href
   sourceTime.value = null
   feedStatus.value = 'connecting'
   barsStatus.value = {}
@@ -342,17 +415,44 @@ function selectSymbol(next) {
   connect(true)
 }
 
+function handlePopstate() {
+  const previousHref = lastRouteHref
+  const currentHref = location.href
+  lastRouteHref = currentHref
+  if (isHashOnlyNavigation(previousHref, currentHref)) return
+  const next = parseRoute(currentHref)
+  const previousView = route.value.view
+  const previousSandbox = route.value.sandbox
+  const previousPopout = route.value.popout
+  route.value = next
+  if (next.view !== previousView || next.sandbox !== previousSandbox || next.popout !== previousPopout) {
+    location.reload()
+    return
+  }
+  if (next.view === 'live' && !portfolioLocked.value) {
+    const prevHasSession = new URL(previousHref).searchParams.has('session')
+    const nextHasSession = new URL(currentHref).searchParams.has('session')
+    const nextSession = (prevHasSession || nextHasSession) ? next.session : session.value
+    if (next.symbol !== symbol.value || nextSession !== session.value) {
+      symbol.value = next.symbol
+      session.value = nextSession
+      sourceTime.value = null
+      feedStatus.value = 'connecting'
+      barsStatus.value = {}
+      indicators.value = { series: [], crossovers: [] }
+      connect(true)
+    }
+  }
+}
+
 function chartLink({ paperFeed = false, regular = false } = {}) {
-  const params = new URLSearchParams({ source: 'live', symbol: symbol.value })
-  if (paperFeed) params.set('feed', 'paper')
-  if (regular) params.set('session', 'RTH')
-  return '/?' + params
+  return chartHref({ symbol: symbol.value, paperFeed, regular })
 }
 
 async function refreshHistory() {
   refreshing.value = true
   try {
-    await postJson('/api/history/refresh?' + new URLSearchParams({ symbol: symbol.value, paper: sandbox }), {})
+    await postJson('/api/history/refresh?' + new URLSearchParams({ symbol: symbol.value, paper: sandbox.value }), {})
     connect()
   } catch (cause) {
     error.value = cause.message
@@ -368,7 +468,7 @@ function loadHistory() {
 function changeInterval(next) {
   if (intervalLocked.value || interval.value === next) return
   interval.value = next
-  if (!replay) connect(true)
+  if (!replay.value) connect(true)
 }
 
 function changeRange(next) {
@@ -412,6 +512,7 @@ async function refreshWorkspace({ profile: nextProfile, portfolio: nextPortfolio
     if (pending.signal.aborted) return
     workspace.value = next
     workspaceError.value = ''
+    workspaceCheckedAtMs.value = Date.now()
     if (nextProfile || !profile.value) selectProfile(nextProfile ?? next.default_profile_id)
     else if (!portfolio.value) selectProfile(profileId.value)
     if (nextPortfolio) selectPortfolio(nextPortfolio)
@@ -423,12 +524,12 @@ async function refreshWorkspace({ profile: nextProfile, portfolio: nextPortfolio
 }
 
 function chartSelection(timestamp) {
-  if (!timestamp || (replay ? !replayContext.value : !portfolio.value)) return null
+  if (!timestamp || (replay.value ? !replayContext.value : !portfolio.value)) return null
   const { symbol: replaySymbol, start, cursor, through_id, book: replayBook } = replayContext.value ?? {}
   return {
     symbol: replaySymbol ?? symbol.value, interval: interval.value, timestamp,
     range_start: rangeStart(timestamp), ...smaWindows.value,
-    ...(replay ? { replay: { start, cursor, through_id, book: replayBook } } : { book: portfolioId.value, chart_session: session.value }),
+    ...(replay.value ? { replay: { start, cursor, through_id, book: replayBook } } : { book: portfolioId.value, chart_session: session.value }),
   }
 }
 
@@ -443,21 +544,21 @@ watch(() => JSON.stringify([
   chartDecision.value?.clearChatAssessment()
 }, { flush: 'sync' })
 
-const chatHasChart = !sandbox && !popout && (mode === 'live' || replay)
+const chatHasChart = computed(() => !sandbox.value && !popout.value && (liveView.value || replay.value))
 function currentChatChart() {
-  if (!chatHasChart) return { selection: null }
+  if (!chatHasChart.value) return { selection: null }
   const selection = chartSelection(chatCandle.value?.timestamp)
   return { selection, revision: chartRevision, view: JSON.stringify(chart.value?.visibleRange() ?? null) }
 }
 
 function voiceChart() {
-  if (!chatHasChart) return null
+  if (!chatHasChart.value) return null
   const candle = chatCandle.value
   if (!candle) return null
   const { timestamp, open, high, low, close, volume } = candle
   return {
     interval: interval.value, timestamp, open, high, low, close, volume,
-    indicators: indicators.value.series.slice(0, 8).map(({ name, points }) => ({
+    indicators: chartIndicators.value.series.slice(0, 8).map(({ name, points }) => ({
       name, point: points.find(point => point.timestamp === timestamp) ?? null,
     })),
   }
@@ -466,8 +567,8 @@ function voiceChart() {
 function voiceFrame() {
   const data = voiceChart()
   if (!data) return {}
-  const frame = { chart: { ...data, symbol: replay ? replayContext.value?.symbol : symbol.value,
-    mode: replay ? 'Replay' : 'Live', captured: new Date().toISOString() } }
+  const frame = { chart: { ...data, symbol: replay.value ? replayContext.value?.symbol : symbol.value,
+    mode: replay.value ? 'Replay' : 'Live', captured: new Date().toISOString() } }
   try {
     const jpeg = chart.value.screenshot().toDataURL('image/jpeg', .78).split(',')[1]
     if (jpeg.length < 1800000) frame.jpeg = jpeg
@@ -490,21 +591,32 @@ function askAboutChart() {
   if (!selection) return
   chartRevision += 1
   chartDecision.value.ask(selection)
-  if (!popout) openSide('analysis')
+  if (!popout.value) openSide('analysis')
 }
 
 onMounted(() => {
+  window.addEventListener('popstate', handlePopstate)
   refreshWorkspace()
-  if (!replay && !profilePage && !voice && !backtest && !popout) {
+  if (workspacePolled.value) {
     workspacePolling = setInterval(() => {
       if (!document.hidden && !workspaceRead) refreshWorkspace()
     }, 5000)
   }
-  if (popout) {
+  if (!popout.value) {
+    telemetryPoller = createEngineTelemetryPoller({
+      onUpdate: (next) => { engineTelemetry.value = next },
+      baseIntervalMs: technical.value ? TECHNICAL_POLL_MS : DEFAULT_POLL_MS,
+    })
+    telemetryPoller.start()
+    document.addEventListener('visibilitychange', onTelemetryVisibility)
+    window.addEventListener('online', onTelemetryOnline)
+  }
+  if (popout.value) {
     const saved = JSON.parse(sessionStorage.getItem('invest-popout') || '{}')
     if (saved.range in ranges) range.value = saved.range
     if (saved.interval in intervals) interval.value = saved.interval
-    if (replay) {
+    if (saved.enabledIndicators) enabledIndicators.value = { ...enabledIndicators.value, ...saved.enabledIndicators }
+    if (replay.value) {
       setRows(saved.rows || [])
       replayContext.value = saved.context || null
       indicators.value = saved.indicators || { series: [], crossovers: [] }
@@ -513,18 +625,24 @@ onMounted(() => {
       return
     }
   }
-  if (desk || listsPage || dashboard || technical || replay || paper || voice || profilePage || backtest) {
+  if (!liveView.value) {
     loading.value = false
+    if (!popout.value) clock = setInterval(() => { now.value = Date.now() }, 5000)
     return
   }
   loadHistory()
   clock = setInterval(() => { now.value = Date.now() }, 1000)
 })
 onBeforeUnmount(() => {
+  window.removeEventListener('popstate', handlePopstate)
+  document.removeEventListener('visibilitychange', onTelemetryVisibility)
+  window.removeEventListener('online', onTelemetryOnline)
+  telemetryPoller?.dispose()
   clearTimeout(retry)
   clearInterval(clock)
   clearInterval(workspacePolling)
   workspaceRead?.abort()
+  indicatorPending?.abort()
   const connection = socket
   socket = undefined
   connection?.close()
@@ -533,25 +651,30 @@ onBeforeUnmount(() => {
 
 <template>
   <header class="app-header">
-    <a class="brand" href="/" aria-label="Bullward home" title="Dashboard"><span class="brand-mark" aria-hidden="true">I↗</span></a>
+    <a class="brand" :href="dashboardHref" aria-label="Bullward home" title="Dashboard"><span class="brand-mark" aria-hidden="true">I↗</span></a>
     <nav aria-label="Workspace">
-      <a href="/" :aria-current="dashboard ? 'page' : undefined">Dashboard</a>
-      <a href="/?source=live" :aria-current="mode === 'live' ? 'page' : undefined">Live chart</a>
-      <a href="/?source=automation" :aria-current="desk ? 'page' : undefined">Paper Trade automation</a>
-      <a href="/?source=watchlists" :aria-current="listsPage ? 'page' : undefined">Watchlists</a>
-      <a href="/?source=replay"  :aria-current="replay ? 'page' : undefined">Replay</a>
-      <a href="/?source=backtest" :aria-current="backtest ? 'page' : undefined">Backtest</a>
-      <a href="/?source=voice" :aria-current="voice ? 'page' : undefined">Chat &amp; voice</a>
-      <a href="/?source=technical" :aria-current="technical ? 'page' : undefined">Technical</a>
+      <a v-for="item in navItems" :key="item.view" :href="item.href" :aria-current="view === item.view && !invalidRoute ? 'page' : undefined">{{ item.label }}</a>
       <div class="header-actions">
-        <a class="paper-nav" href="/?source=paper" :aria-current="paper ? 'page' : undefined">Paper portfolios</a>
+        <a class="paper-nav" :href="paperHref" :aria-current="paper ? 'page' : undefined">Paper portfolios</a>
+        <EngineStatus
+          v-if="!popout"
+          :telemetry="engineTelemetry"
+          :now="now"
+          :automation-running-locally="automationActive"
+          :workspace-fresh="workspacePolled && !!workspace"
+          :workspace-checked-at-ms="workspaceCheckedAtMs"
+          :workspace-error="workspaceError"
+          :selected-portfolio-name="portfolio?.name || ''"
+          :selected-portfolio-automated-symbols="portfolio ? (portfolio.automated_symbols ?? []) : null"
+          @refresh="refreshEngineTelemetry"
+        />
         <button class="theme-toggle" :aria-label="dark ? 'Light mode' : 'Dark mode'" :title="dark ? 'Switch to light mode' : 'Switch to dark mode'" @click="dark = !dark">
           <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <g v-if="dark"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M19 5l-1.5 1.5m-11 11L5 19"/></g>
             <path v-else d="M20.5 14.1A8.8 8.8 0 0 1 9.9 3.5a8.8 8.8 0 1 0 10.6 10.6Z"/>
           </svg>
         </button>
-        <a class="profile-button" href="/?source=profile" aria-label="User accounts"
+        <a class="profile-button" :href="profileHref" aria-label="User accounts"
            :title="profile?.name || 'User accounts'" :aria-current="profilePage ? 'page' : undefined">
           <span class="profile-avatar" aria-hidden="true">{{ profile?.avatar || '👤' }}</span>
         </a>
@@ -565,9 +688,11 @@ onBeforeUnmount(() => {
     <AutomationDesk v-if="desk && portfolio" :key="profile.id" :profile="profile" :portfolio="portfolio" :portfolios="portfolios" @select="selectPortfolio" @changed="refreshWorkspace()"/>
   </main>
   <main v-else-if="dashboard || technical">
+    <p v-if="invalidRoute" class="notice route-notice" role="status">{{ invalidRoute }} <a :href="dashboardHref">Open Dashboard</a></p>
     <p v-if="workspaceError" role="alert">Workspace unavailable. {{ workspaceError }} <button @click="refreshWorkspace()">Retry</button></p>
     <Overview :holdings="workspace?.holdings" :technical="technical" :market="workspace?.market" :profile="profile" :portfolios="portfolios"
-              :sessions="sessions" :labels="feedLabels" :resume="!!restored" @select="selectPortfolio" />
+              :sessions="sessions" :labels="feedLabels" :resume="!!restored" :engine-telemetry="engineTelemetry"
+              @select="selectPortfolio" @refresh-telemetry="refreshEngineTelemetry" />
   </main>
   <main v-else-if="voice"><DecisionVoice /></main>
   <main v-else-if="backtest"><Backtest /></main>
@@ -616,7 +741,7 @@ onBeforeUnmount(() => {
           <template v-if="latest && feedStatus !== 'live'"> · Showing saved history</template></template>
         </small>
         <small v-if="session !== 'RTH'">Daily bars are grouped by session. <a v-if="!sandbox" :href="chartLink({ regular: true })">Regular chart with paper automation</a></small>
-        <a v-if="!sandbox" :href="'/?source=automation&symbol='+symbol">Automate {{ symbol }} or multiple stocks</a>
+        <a v-if="!sandbox" :href="routeHref('automation', { symbol })">Automate {{ symbol }} or multiple stocks</a>
       </div>
       <a v-if="!sandbox && !popout && portfolio" href="#manual-order">Paper order</a>
       <button :disabled="refreshing" @click="refreshHistory">Refresh Webull</button>
@@ -630,8 +755,10 @@ onBeforeUnmount(() => {
                     @frame="setRows($event.map(({ candle, ...status }) => ({ ...candle, ...status })))"
                     @playing="playing = $event" @context="replayContext = $event" @ready="replayReady = $event" @busy="replayBusy = $event" />
     <section v-if="loading || (!replay && !rows.length && !error && historyStatus === 'Checking Webull history')" class="notice" role="status">Loading candles…</section>
-    <section v-else-if="error" class="notice error" role="alert"><h2>Unable to load history</h2><p>{{ error }}</p><button @click="loadHistory">Retry</button></section>
-    <section v-else-if="!rows.length && !replay" class="notice" role="status"><h2>No candles available for {{ symbol }}</h2><p>{{ historyStatus }}. Saved candles appear here when available.</p><button @click="loadHistory">Reload history</button></section>
+    <section v-else-if="error" class="notice error" role="alert"><h2>Unable to load history</h2><p>{{ error }}</p><p v-if="popout"><a :href="popoutReturnHref">Return to workstation</a></p><button @click="loadHistory">Retry</button></section>
+    <section v-else-if="popout === 'quote' && (replay || sandbox)" class="notice" role="status"><h2>Live quote pop-out unavailable here</h2><p>The quote summary panel is available on the production Live chart.</p><p><a :href="popoutReturnHref">Return to {{ replay ? 'Replay' : 'PaperTrade chart' }}</a></p></section>
+    <section v-else-if="!rows.length && !replay" class="notice" role="status"><h2>No candles available for {{ symbol }}</h2><p>{{ historyStatus }}. Saved candles appear here when available.</p><p v-if="popout"><a :href="popoutReturnHref">Open full chart</a></p><button @click="loadHistory">Reload history</button></section>
+    <section v-else-if="!rows.length && replay && popout" class="notice" role="status"><h2>No replay data loaded in this pop-out</h2><p>Open a replay pop-out from an active Replay view to inspect candles here.</p><p><a :href="popoutReturnHref">Open Replay</a></p></section>
     <template v-else-if="rows.length">
       <div class="analysis-grid">
         <section v-if="!popout || popout === 'chart'" class="panel chart-panel" aria-label="Price chart">
@@ -655,14 +782,12 @@ onBeforeUnmount(() => {
               <summary>Indicators</summary>
               <div class="chart-indicator-options" role="group" aria-label="Indicator visibility">
                 <button v-for="(label, type) in indicatorTypes" :key="type" type="button"
-                        :disabled="!availableIndicators.has(type)"
-                        :title="availableIndicators.has(type) ? label : 'Add ' + label + ' in the Indicators panel'"
-                        :aria-pressed="availableIndicators.has(type) && !hiddenIndicators[type]"
-                        @click="hiddenIndicators[type] = !hiddenIndicators[type]">{{ label }}</button>
+                        :title="'Toggle ' + label"
+                        :aria-pressed="enabledIndicators[type]"
+                        @click="enabledIndicators[type] = !enabledIndicators[type]">{{ label }}</button>
                 <button type="button" class="marker-toggle" :aria-pressed="showSmaMarkers"
                         @click="showSmaMarkers = !showSmaMarkers">{{ showSmaMarkers ? 'Hide SMA markers' : 'Show SMA markers' }}</button>
               </div>
-              <p>Add indicators in the Indicators panel to enable their chart toggles.</p>
             </details>
             <span v-if="!replay" title="Age of the latest recorded trade or start of the latest available minute. Quiet markets and closed sessions can increase this age.">
               <template v-if="sourceTime">Last trade {{sourceAge}}</template>
@@ -772,8 +897,6 @@ onBeforeUnmount(() => {
                      :replay-ready="replayReady" :range-start="rangeStart"
                      @active="automationActive = $event" @busy="automationBusy = $event"
                      @account-ready="replayControls?.enablePaperAccount()" />
-    <IndicatorControls :rows="rows" :interval="interval" :lock-windows="automationActive || automationBusy"
-                       @result="indicators = $event" @windows="smaWindows = $event" />
     <section v-if="!replay && !sandbox" class="summary-grid" aria-label="Market feed">
       <div class="summary-card"><button class="quiet" @click="openPanel('quote')">Pop out quote ↗</button><span class="label">Instrument</span><strong>{{ symbol }}</strong><span class="muted">{{ intervals[interval] }} · {{ source }}</span></div>
       <div class="summary-card"><span class="label">Latest source observation</span><strong class="numeric">{{ sourceAge }}</strong><span v-if="sourceTime !== null" class="muted">{{ new Date(sourceTime).toISOString() }}</span></div>
@@ -844,7 +967,7 @@ body:has(.popout) .app-header { display: none; }
 .side-open .decision-roles { grid-template-columns: minmax(0, 1fr); }
 .side-open img { max-width: 100%; }
 .side-open .chart-decision { overflow-wrap: anywhere; }
-.popout > :not(.analysis-grid, .summary-grid, .chart-decision-active, .capture-render) { display: none !important; }
+.popout > :not(.analysis-grid, .summary-grid, .chart-decision-active, .capture-render, .notice) { display: none !important; }
 .popout .analysis-grid { grid-template-columns: 1fr; }
 .popout-chart .summary-grid, .popout-chart .inspector { display: none !important; }
 .popout-inspector .summary-grid, .popout-inspector .chart-panel { display: none !important; }

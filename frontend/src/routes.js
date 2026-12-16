@@ -1,0 +1,249 @@
+/**
+ * Query-based workstation route parsing, validation, and URL builders.
+ *
+ * Preserves Bullward's existing query URLs (`/?source=...`) and full-document
+ * navigation so paper automation lifecycles and component mounts are unchanged.
+ */
+
+export const DEFAULT_SYMBOL = 'AAPL'
+export const DEFAULT_SESSION = 'ALL'
+export const STOCK_SYMBOL_PATTERN = /^[A-Z][A-Z0-9.\-]{0,15}$/
+
+export const TRADING_SESSIONS = Object.freeze({
+  RTH: 'Regular',
+  PRE: 'Premarket',
+  ATH: 'After hours',
+  OVN: 'Overnight',
+  ALL: 'All sessions',
+})
+
+export const POPOUT_PANELS = Object.freeze(['chart', 'inspector', 'quote'])
+
+export const WORKSTATION_VIEWS = Object.freeze([
+  'dashboard',
+  'live',
+  'automation',
+  'watchlists',
+  'replay',
+  'backtest',
+  'voice',
+  'technical',
+  'paper',
+  'profile',
+])
+
+const VALID_VIEWS = new Set(WORKSTATION_VIEWS)
+const VALID_POPOUTS = new Set(POPOUT_PANELS)
+const POPOUT_VIEWS = new Set(['live', 'replay'])
+const FALLBACK_ORIGIN = 'http://localhost'
+
+export const PRIMARY_NAV_ITEMS = Object.freeze([
+  { view: 'dashboard', label: 'Dashboard', href: routeHref('dashboard') },
+  { view: 'live', label: 'Live chart', href: routeHref('live') },
+  { view: 'automation', label: 'Paper Trade automation', href: routeHref('automation') },
+  { view: 'watchlists', label: 'Watchlists', href: routeHref('watchlists') },
+  { view: 'replay', label: 'Replay', href: routeHref('replay') },
+  { view: 'backtest', label: 'Backtest', href: routeHref('backtest') },
+  { view: 'voice', label: 'Chat & voice', href: routeHref('voice') },
+  { view: 'technical', label: 'Technical', href: routeHref('technical') },
+])
+
+export function isValidSymbol(value) {
+  if (typeof value !== 'string') return false
+  return STOCK_SYMBOL_PATTERN.test(value.trim().toUpperCase())
+}
+
+export function normalizeSymbol(value, fallback = DEFAULT_SYMBOL) {
+  if (typeof value !== 'string') return fallback
+  const candidate = value.trim().toUpperCase()
+  return STOCK_SYMBOL_PATTERN.test(candidate) ? candidate : fallback
+}
+
+export function normalizeSession(value, fallback = DEFAULT_SESSION) {
+  if (typeof value !== 'string') return fallback
+  const candidate = value.trim().toUpperCase()
+  return Object.hasOwn(TRADING_SESSIONS, candidate) ? candidate : fallback
+}
+
+function toUrl(input) {
+  if (input instanceof URL) return new URL(input.href)
+  if (typeof input === 'string') return new URL(input, FALLBACK_ORIGIN)
+  if (input && typeof input === 'object') {
+    if (typeof input.href === 'string') return new URL(input.href, FALLBACK_ORIGIN)
+    const pathname = typeof input.pathname === 'string' && input.pathname ? input.pathname : '/'
+    const search = typeof input.search === 'string' ? input.search : ''
+    return new URL(pathname + search, FALLBACK_ORIGIN)
+  }
+  return new URL('/', FALLBACK_ORIGIN)
+}
+
+function isKnownPathname(pathname) {
+  return pathname === '/' || pathname === '/index.html'
+}
+
+export function parseRoute(input) {
+  let url
+  try {
+    url = toUrl(input)
+  } catch {
+    return {
+      view: 'dashboard',
+      rawSource: null,
+      sandbox: false,
+      symbol: DEFAULT_SYMBOL,
+      session: DEFAULT_SESSION,
+      popout: null,
+      decision: '',
+      invalid: true,
+      invalidReason: 'Unrecognized URL format. Showing Dashboard.',
+    }
+  }
+
+  const params = url.searchParams
+  const rawSourceParam = params.get('source')
+  const trimmedSource = rawSourceParam === null ? null : rawSourceParam.trim()
+  const normalizedSource = trimmedSource ? trimmedSource.toLowerCase() : null
+
+  if (!isKnownPathname(url.pathname)) {
+    return {
+      view: 'dashboard',
+      rawSource: trimmedSource,
+      sandbox: false,
+      symbol: DEFAULT_SYMBOL,
+      session: DEFAULT_SESSION,
+      popout: null,
+      decision: '',
+      invalid: true,
+      invalidReason: `Unknown path “${url.pathname}”. Showing Dashboard.`,
+    }
+  }
+
+  let view = 'dashboard'
+  let invalid = false
+  let invalidReason = null
+
+  if (normalizedSource === null) {
+    view = 'dashboard'
+  } else if (VALID_VIEWS.has(normalizedSource)) {
+    view = normalizedSource
+  } else {
+    view = 'dashboard'
+    invalid = true
+    invalidReason = `Unknown view “${trimmedSource}”. Showing Dashboard.`
+  }
+
+  const rawFeed = params.get('feed')?.trim().toLowerCase() ?? ''
+  const sandbox = view === 'live' && rawFeed === 'paper'
+  const symbol = normalizeSymbol(params.get('symbol'), DEFAULT_SYMBOL)
+  const session = normalizeSession(params.get('session'), DEFAULT_SESSION)
+
+  const rawPanel = params.get('panel')?.trim().toLowerCase() ?? ''
+  const popout = POPOUT_VIEWS.has(view) && VALID_POPOUTS.has(rawPanel) ? rawPanel : null
+  const decision = params.get('decision')?.trim() ?? ''
+
+  return {
+    view,
+    rawSource: trimmedSource,
+    sandbox,
+    symbol,
+    session,
+    popout,
+    decision,
+    invalid,
+    invalidReason,
+  }
+}
+
+export function routeHref(view = 'dashboard', options = {}) {
+  const normalizedView = VALID_VIEWS.has(view) ? view : 'dashboard'
+  const params = new URLSearchParams()
+
+  if (normalizedView !== 'dashboard') {
+    params.set('source', normalizedView)
+  }
+
+  if (normalizedView === 'live') {
+    if (options.symbol && isValidSymbol(options.symbol)) {
+      params.set('symbol', normalizeSymbol(options.symbol))
+    }
+    if (options.paperFeed) {
+      params.set('feed', 'paper')
+    }
+    if (options.regular) {
+      params.set('session', 'RTH')
+    } else if (options.session && Object.hasOwn(TRADING_SESSIONS, String(options.session).trim().toUpperCase())) {
+      params.set('session', normalizeSession(String(options.session)))
+    }
+    if (options.panel && VALID_POPOUTS.has(options.panel)) {
+      params.set('panel', options.panel)
+    }
+  } else if (normalizedView === 'automation') {
+    if (options.symbol && isValidSymbol(options.symbol)) {
+      params.set('symbol', normalizeSymbol(options.symbol))
+    }
+  } else if (normalizedView === 'replay') {
+    if (options.panel && VALID_POPOUTS.has(options.panel)) {
+      params.set('panel', options.panel)
+    }
+  } else if (normalizedView === 'voice') {
+    if (typeof options.decision === 'string' && options.decision.trim()) {
+      params.set('decision', options.decision.trim())
+    }
+  }
+
+  const query = params.toString()
+  return query ? '/?' + query : '/'
+}
+
+export function chartHref({ symbol, paperFeed = false, regular = false, session, panel } = {}) {
+  return routeHref('live', { symbol, paperFeed, regular, session, panel })
+}
+
+export function popoutHref(currentHref, { replay = false, panel, session = DEFAULT_SESSION, symbol = DEFAULT_SYMBOL, sandbox = false } = {}) {
+  if (!VALID_POPOUTS.has(panel)) return null
+  const url = toUrl(currentHref)
+  url.pathname = '/'
+  url.searchParams.set('source', replay ? 'replay' : 'live')
+  if (replay) {
+    url.searchParams.delete('session')
+    url.searchParams.delete('symbol')
+    url.searchParams.delete('feed')
+  } else {
+    url.searchParams.set('session', normalizeSession(session))
+    url.searchParams.set('symbol', normalizeSymbol(symbol))
+    if (sandbox) url.searchParams.set('feed', 'paper')
+    else url.searchParams.delete('feed')
+  }
+  url.searchParams.set('panel', panel)
+  return url.href
+}
+
+export function withSymbolHref(currentHref, nextSymbol) {
+  if (!isValidSymbol(nextSymbol)) return null
+  const url = toUrl(currentHref)
+  url.searchParams.set('symbol', normalizeSymbol(nextSymbol))
+  return url.href
+}
+
+export function isHashOnlyNavigation(previousHref, nextHref) {
+  try {
+    const prev = toUrl(previousHref)
+    const next = toUrl(nextHref)
+    return prev.origin === next.origin && prev.pathname === next.pathname && prev.search === next.search
+  } catch {
+    return false
+  }
+}
+
+export function liveSocketUrl(currentHref, { symbol = DEFAULT_SYMBOL, interval = '1m', session = DEFAULT_SESSION, refresh = 5, sandbox = false } = {}) {
+  const url = new URL('/api/candles/live', toUrl(currentHref))
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+  url.search = new URLSearchParams({
+    symbol: normalizeSymbol(symbol),
+    interval: String(interval),
+    session: normalizeSession(session),
+    refresh: String(refresh),
+  }).toString()
+  if (sandbox) url.searchParams.set('paper', 'true')
+  return url.href
+}

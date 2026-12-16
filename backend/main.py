@@ -24,17 +24,15 @@ from .chat import ChatError, Question, ask as ask_chat
 from .decisions import (
     DecisionRequest, SnapshotRequest, create_snapshot, get_capture, get_decision, get_snapshot, request_decision,
 )
-from .indicators import (
-    IndicatorConfig, IndicatorRequest, IndicatorSettings, available_types, calculate_indicators,
-    configurations, save_configuration, update_indicator_window,
-)
+from .database import BARS, migrate_database
+from .indicators import IndicatorRequest, calculate_indicators
 from .live_feed import LiveFeed, SYMBOL
 from .market_bars import Session, merge_minutes
 from .overview import coverage, market_session
 from .webull import check_paper
-from .paper import cancel_manual, fill_paused_order
-from .observations import DEFAULT_DB_PATH, initialize_database
-from .paper import initialize_paper, watched_symbols, LIVE_BOOK, advance_replay_account, execute_action, paper_state, process_live_account, replay_account_cursor
+from .paper import cancel_manual, closed_positions, fill_paused_order
+from .observations import DEFAULT_DB_PATH
+from .paper import watched_symbols, LIVE_BOOK, advance_replay_account, execute_action, paper_state, process_live_account, replay_account_cursor
 from .paper_automation import (
     AutomationAnalysis, AutomationStart, analyze_candle, automation_state, claim_candle,
     start_automation, stop_automation, stop_previous_runs,
@@ -103,17 +101,16 @@ async def watch_paper_account(database):
 @asynccontextmanager
 async def lifespan(app):
     database = Path(os.environ.get("INVEST_OBSERVATIONS_DB", DEFAULT_DB_PATH))
+    paper_database = database.with_name(database.name + ".paper-bars.sqlite3")
+    await asyncio.to_thread(migrate_database, database)
+    await asyncio.to_thread(migrate_database, paper_database, BARS)
     app.state.feed = LiveFeed(database)
-    app.state.paper_feed = LiveFeed(database.with_name(database.name + ".paper-bars.sqlite3"))
-    await asyncio.to_thread(initialize_database, app.state.paper_feed.db_path)
+    app.state.paper_feed = LiveFeed(paper_database)
     tasks = []
     enabled = os.environ.get("INVEST_LIVE_FEED", "1") != "0"
     app.state.live_enabled = enabled
     app.state.chart_feeds = {}
     app.state.order_views = {}
-    if enabled or not database.exists():
-        await asyncio.to_thread(initialize_database, database)
-    await asyncio.to_thread(initialize_paper, database)
     await asyncio.to_thread(stop_previous_runs, database)
     if enabled:
         tasks = [
@@ -180,6 +177,17 @@ def chart_minutes(db_path, symbol, session):
 def market_history(db_path, symbol, interval, session="RTH"):
     minutes, source_time, as_of = chart_minutes(db_path, symbol, session)
     return aggregate_candles(minutes, interval, as_of), source_time
+
+
+def _open_data_version_reader(db_path):
+    uri = db_path.resolve().as_uri() + "?mode=ro"
+    connection = sqlite3.connect(uri, uri=True)
+    try:
+        connection.execute("PRAGMA query_only = ON")
+    except BaseException:
+        connection.close()
+        raise
+    return connection
 
 
 @app.get("/api/history")
@@ -266,11 +274,6 @@ def replay(
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
-@app.get("/api/indicators")
-def indicator_catalog():
-    return {"types": available_types(), "configured": configurations(app.state.feed.db_path)}
-
-
 @app.post("/api/backtest")
 def backtest(settings: BacktestRequest):
     try:
@@ -279,28 +282,10 @@ def backtest(settings: BacktestRequest):
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
-@app.post("/api/indicators")
-def create_indicator(config: IndicatorConfig):
-    try:
-        return save_configuration(app.state.feed.db_path, config)
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-
-
 @app.post("/api/indicators/calculate")
 def indicators(request: IndicatorRequest):
     try:
-        return calculate_indicators(request, configurations(app.state.feed.db_path))
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-
-
-@app.patch("/api/indicators/{indicator_id}")
-def edit_indicator_window(indicator_id: Annotated[int, Field(ge=1, le=2**63 - 1)], settings: IndicatorSettings):
-    try:
-        return update_indicator_window(app.state.feed.db_path, indicator_id, settings)
-    except LookupError as error:
-        raise HTTPException(status_code=404, detail=str(error)) from error
+        return calculate_indicators(request)
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -386,6 +371,14 @@ async def paper_account(book: UUID | Literal["live"] = LIVE_BOOK, symbol: str = 
     if watch_quote and re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,15}", ticker):
         app.state.order_views[ticker] = asyncio.get_running_loop().time() + 12
     return await asyncio.to_thread(paper_state, app.state.feed.db_path, str(book), ticker)
+
+
+@app.get("/api/paper/closed")
+def paper_closed_positions(
+    book: UUID | Literal["live"] = LIVE_BOOK,
+    period: Literal["daily", "weekly", "monthly", "all"] = "daily",
+):
+    return closed_positions(app.state.feed.db_path, str(book), period)
 
 
 @app.post("/api/paper/orders")
@@ -609,10 +602,13 @@ async def live_candles(socket: WebSocket, symbol: Symbol = SYMBOL, interval: Int
     previous = None
     last_status = None
     revision = None
+    revision_reader = None
     try:
+        revision_reader = _open_data_version_reader(feed.db_path)
         while True:
             # Rebuild only on writes or a minute boundary. A session can contain thousands of bars.
-            version = (feed.db_path.stat().st_mtime_ns, int(datetime.now(UTC).timestamp()) // 60)
+            data_version = revision_reader.execute("PRAGMA data_version").fetchone()[0]
+            version = (data_version, int(datetime.now(UTC).timestamp()) // 60)
             if version != revision:
                 minutes, source_time, as_of = await asyncio.to_thread(chart_minutes, feed.db_path, symbol, session)
                 latest_minute = minutes[-1]["candle"]["timestamp"] if minutes else None
@@ -645,6 +641,8 @@ async def live_candles(socket: WebSocket, symbol: Symbol = SYMBOL, interval: Int
     except WebSocketDisconnect:
         pass
     finally:
+        if revision_reader is not None:
+            revision_reader.close()
         feed.refresh_rates.pop(id(socket), None)
         feed.viewers -= 1
         if symbol != SYMBOL and not feed.viewers:

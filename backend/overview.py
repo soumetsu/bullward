@@ -14,7 +14,7 @@ def market_session(now):
         bounds = trading_bounds(now, code)
         if bounds and bounds[0] <= now < bounds[1]:
             return code
-    return "closed" if now.astimezone(EASTERN).year == 2026 else "unknown"
+    return "closed"
 
 
 def has_bars(db):
