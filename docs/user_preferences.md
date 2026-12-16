@@ -4,6 +4,8 @@ Source: the project owner's messages typed directly in this chat. These are stat
 
 ## Product direction
 
+- December 15, 2026. Publish the merged main branch to GitHub and restore and verify the local Bullward dashboard and backend.
+
 - December 15, 2026. Merge the integrated improved-backend work into main.
 
 - December 15, 2026. Integrate the reviewed engine-wal and ui-telemetry work into improved-backend and verify the combined application.

@@ -1,5 +1,12 @@
 # Verification log
 
+## Prompt 73 · Publish main and restore services
+
+- `git push origin main` published `28b72fe` to GitHub and a repeat push reported everything up to date. Local `main` and `origin/main` both showed `28b72fe`.
+- The earlier background startup attempts left no host listeners. A host `ss -ltnp` check found both ports free and the first host HTTP requests failed with connection refused. A read-only SQLite check found all 28 paper orders and 13 tickets filled, with zero enabled automation runs. The installed Uvicorn 0.54.0 and exchange-calendars 4.13.4 imported successfully. No installation was needed.
+- Started Uvicorn and Vite in separate host sessions using `setsid --fork`. Uvicorn used the checkout-local Python dependencies and `INVEST_LIVE_FEED=1`. Vite used the installed CLI and targeted port 8001. Both bound to loopback. A separate host command after startup exited confirmed both processes remained running.
+- Host `curl --noproxy '*' -fsS` returned HTTP 200 for the dashboard, its Vue entry module, direct and proxied health, and proxied `/api/status`. Direct health returned `{"status":"ok"}`. These checks verified service startup and proxy routing. They did not exercise external provider connectivity.
+
 ## Training pack, AGENTS.md modernization, and Schwab docs · December 15, 2026
 
 - Fast-forwarded `soumetsu/Reflection` cleanly from `7039166` to `origin/main` (`28b72fe`) via `git merge --ff-only origin/main`.
@@ -10,6 +17,7 @@
 ## Prompt 72 · Merge improved backend into main
 
 - Inspected local branches, worktrees and cached remote refs. Before integration was committed, `git rev-list --left-right --count main...improved-backend` returned `0 0`. `git diff --check` and the reverse apply check for both reviewed patches passed. Reused Prompt 71 application and SmokeTest results because the merge adds no application changes.
+- The first staging attempt failed because the sandbox mounted `.git` read-only. The approved host run committed `28b72fe` and fast-forwarded `main`. The branch tree comparison and commit-range whitespace check passed. On `main`, backend unit tests passed 14 of 14 and frontend unit tests passed 16 of 16 using the Prompt 71 commands.
 
 ## Prompt 71 · Integrated improved backend
 
