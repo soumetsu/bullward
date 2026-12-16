@@ -54,6 +54,10 @@ CHAINS_PATH = "/marketdata/v1/chains"
 EXPIRATIONS_PATH = "/marketdata/v1/expirationchain"
 QUOTES_PATH = "/marketdata/v1/quotes"
 ORDERS_PATH = "/trader/v1/accounts/{account}/orders"
+USER_PREFERENCE_PATH = "/trader/v1/userPreference"
+STREAMER_KEYS = ("streamerSocketUrl", "schwabClientCustomerId", "schwabClientCorrelId",
+                 "schwabClientChannel", "schwabClientFunctionId")
+L1_KEYS = ("symbol", "bid", "ask", "bid_size", "ask_size", "last", "quote_time_ms", "recv_ts_ms")
 
 DEFAULT_CALLBACK = "https://127.0.0.1:8182"
 FALLBACK_CALLBACK = "https://127.0.0.1"
@@ -459,6 +463,18 @@ class SchwabClient:
             except TimeoutError:
                 pass
 
+    def access_expires_at(self) -> float | None:
+        """Epoch seconds when the cached access token expires (None before login). No secrets."""
+        token = self._load() or {}
+        value = token.get("access_expires_at")
+        return float(value) if value else None
+
+    def invalidate_access(self) -> None:
+        """Force the next access_token() call to refresh (e.g. the streamer denied the login)."""
+        with self._lock:
+            if self._token:
+                self._token["access_expires_at"] = 0
+
     # ----- authenticated requests
 
     async def request(self, method: str, path: str, *, params=None, json_body=None) -> httpx.Response:
@@ -501,6 +517,36 @@ class SchwabClient:
         received = int(time.time() * 1000)
         return {compact_symbol(k): normalize_quote(v, received) for k, v in body.items()
                 if isinstance(v, dict) and isinstance(v.get("quote"), dict)}
+
+    async def level_one_quotes(self, symbols: list[str]) -> dict[str, dict]:
+        """REST quotes projected to the strict repo Level 1 shape (plus trade time, volume, delayed)."""
+        return {symbol: level_one(quote) for symbol, quote in (await self.quotes(symbols)).items()}
+
+    async def user_preference(self) -> dict:
+        """GET /trader/v1/userPreference. Contains account numbers: never log or return it to the browser."""
+        response = await self.request("GET", USER_PREFERENCE_PATH)
+        try:
+            body = response.json()
+        except ValueError:
+            raise SchwabError("Schwab returned unreadable user preferences.", 502) from None
+        if isinstance(body, list):
+            body = next((item for item in body if isinstance(item, dict)), None)
+        if not isinstance(body, dict):
+            raise SchwabError("Schwab returned unexpected user preferences.", 502)
+        return body
+
+    async def streamer_info(self) -> dict:
+        """streamerInfo[0] from userPreference: socket URL and client ids for the Streamer LOGIN."""
+        infos = (await self.user_preference()).get("streamerInfo")
+        info = infos[0] if isinstance(infos, list) and infos and isinstance(infos[0], dict) else infos
+        if not isinstance(info, dict):
+            raise SchwabError("Schwab user preferences have no streamer info.", 502)
+        missing = [key for key in STREAMER_KEYS if not info.get(key)]
+        if missing:
+            raise SchwabError(f"Schwab streamer info is missing {', '.join(missing)}.", 502)
+        if not str(info["streamerSocketUrl"]).startswith("wss://"):
+            raise SchwabError("Schwab streamer URL is not a secure WebSocket.", 502)
+        return {key: str(info[key]) for key in STREAMER_KEYS}
 
     async def expirations(self, symbol: str) -> list[str]:
         cached = self._expirations.get(symbol)
@@ -658,6 +704,16 @@ def normalize_quote(entry: dict, received_ms: int) -> dict:
                    vega=_num(q.get("vega")), rho=_num(q.get("rho")),
                    imp_vol=round(iv / 100, 6) if iv is not None else None,
                    open_interest=int(_num(q.get("openInterest")) or 0))
+    return out
+
+
+def level_one(quote: dict) -> dict:
+    """Normalized REST quote -> repo Level 1 shape, comparable with schwab_stream quotes."""
+    out = {key: quote.get(key) for key in L1_KEYS}
+    for key in ("bid_size", "ask_size"):
+        out[key] = int(out[key]) if out[key] is not None else None
+    out.update(source="Schwab", trade_time_ms=quote.get("trade_time_ms"), volume=quote.get("volume"),
+               delayed=bool(quote.get("delayed")), asset_type=quote.get("asset_type"))
     return out
 
 

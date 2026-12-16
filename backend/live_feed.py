@@ -94,3 +94,92 @@ class LiveFeed:
                 self.status = "disconnected"
                 logger.warning("Could not record Webull snapshot (%s).", type(error).__name__)
                 await asyncio.sleep(15)
+
+
+# --------------------------------------------------------------------------- opt-in stream wiring
+# Stream modules (backend/webull_stream.py, backend/schwab_stream.py) each expose make_transport() returning a
+# webull.StreamTransport or None. They are imported lazily so the app starts without them.
+
+STREAM_MODULES = {"webull": "webull_stream", "schwab": "schwab_stream"}
+
+
+async def make_transport(venue):
+    """Build the venue's stream transport, or None when the module is absent, unconfigured or unauthorized."""
+    import importlib
+    import inspect
+    try:
+        module = importlib.import_module(f"{__package__}.{STREAM_MODULES[venue]}")
+        transport = await asyncio.to_thread(module.make_transport)
+        if inspect.isawaitable(transport):
+            transport = await transport
+    except Exception as error:
+        logger.warning("%s stream unavailable (%s); using REST polling.", venue.title(), type(error).__name__)
+        return None
+    if transport is None:
+        logger.warning("%s stream is not configured or not authorized; using REST polling.", venue.title())
+    return transport
+
+
+class L1StreamShim:
+    """Present flat L1 stream messages (e.g. Schwab: symbol/bid/ask/last/quote_time_ms) in the Webull raw shape
+    that WebullStreamAdapter normalizes. Webull-shaped messages pass through unchanged."""
+
+    def __init__(self, transport):
+        self.transport = transport
+
+    async def connect(self):
+        await self.transport.connect()
+
+    async def disconnect(self):
+        await self.transport.disconnect()
+
+    async def subscribe(self, symbols):
+        await self.transport.subscribe(symbols)
+
+    async def unsubscribe(self, symbols):
+        await self.transport.unsubscribe(symbols)
+
+    async def receive(self, timeout):
+        return to_webull_raw(await self.transport.receive(timeout))
+
+
+def to_webull_raw(message):
+    if not isinstance(message, dict) or "last_trade_time" in message or "basic" in message:
+        return message
+    quote_time = message.get("quote_time_ms") or message.get("quote_time")
+    last = message.get("last") if message.get("last") is not None else message.get("price")
+    raw = {key: message[key] for key in ("bid", "ask", "bid_size", "ask_size", "volume") if message.get(key) is not None}
+    raw.update(symbol=message.get("symbol") or message.get("id"), price=last,
+               last_trade_time=message.get("trade_time_ms") or message.get("time") or quote_time)
+    if quote_time is not None:
+        raw["quote_time"] = quote_time
+    return raw
+
+
+async def schwab_fallback(symbols):
+    """REST fallback for the Schwab stream: Schwab quotes normalized to the Webull L1 contract. Never raises
+    (WebullStreamAdapter only tolerates WebullError/OSError from its fallback)."""
+    from . import schwab
+    from .webull import normalize_stream_message
+    try:
+        quotes = await schwab.get_client().quotes(list(symbols))
+    except Exception as error:
+        logger.warning("Schwab REST fallback failed (%s).", type(error).__name__)
+        return {}
+    out = {}
+    for symbol, quote in quotes.items():
+        try:
+            out[symbol] = {**normalize_stream_message(to_webull_raw(quote), quote.get("recv_ts_ms")), "feed": "schwab"}
+        except Exception:
+            continue
+    return out
+
+
+async def make_stream_adapter(venue, **options):
+    """WebullStreamAdapter over the venue's transport (Schwab via L1StreamShim + Schwab REST fallback), or None."""
+    transport = await make_transport(venue)
+    if transport is None:
+        return None
+    if venue == "schwab":
+        return WebullStreamAdapter(L1StreamShim(transport), fallback=schwab_fallback, **options)
+    return WebullStreamAdapter(transport, **options)

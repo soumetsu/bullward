@@ -2,6 +2,10 @@
 
 Updated: 2026-12-15
 
+## Wave 5 (uncommitted on main)
+
+Wave 4 committed (`6a931f3`, not pushed). Uncommitted: Webull SDK stream transport (`webull_stream.py`, live connect times out: no MQTT CONNACK), Schwab streamer (`schwab_stream.py`), feed comparison (`feed_compare.py`, `GET /api/feeds/compare`, `scripts/compare_feeds.py`), opt-in `INVEST_WEBULL_STREAM`/`INVEST_SCHWAB_STREAM`, SDK pins in requirements. 357 backend + 61 frontend tests and SmokeTest pass. Open: owner must finish Schwab login (paste the redirected URL into the app within ~30 s), then run `python -m scripts.compare_feeds --symbols AAPL,SPY --seconds 60 --options` in market hours; diagnose Webull MQTT timeout; approve `websockets>=14,<18` in requirements; owner wants workers off OpenAI/codex (use claude/antigravity); clarify whether app OpenAI calls should move to Claude.
+
 ## Wave 4 (uncommitted on main, pending owner review)
 
 Main pushed at `270121a`. Uncommitted: `backend/schwab.py` (OAuth paste flow, status/authorize/login routes, chains with Greeks, order builders, live sends gated by `SCHWAB_LIVE_ORDERS=1` + confirm + kill switch), pooled/batched Webull polling with stream adapter and per-symbol order fences and OCO/OTOCO builders, chart-image run option (schema v4), 5m/15m/1h engine intervals, walk-forward ranking in the strategy picker, Schwab status chip in the UI. 296 backend + 61 frontend tests and SmokeTest pass. Open: restart services to see changes; Schwab login not done (needs owner browser login); Webull SDK approval; wire Schwab keep-fresh/aclose and any order preview route in `main.py`; decisions.py ask_openai still urllib; backend/frontend servers still run old code.

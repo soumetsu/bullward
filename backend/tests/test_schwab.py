@@ -345,6 +345,59 @@ NOW = datetime(2026, 12, 16, 10, 0, tzinfo=EASTERN)
 CALL = "SPY261218C00600000"
 
 
+STREAMER_INFO = {"streamerSocketUrl": "wss://streamer.example.invalid/ws", "schwabClientCustomerId": "CUST-1234",
+                 "schwabClientCorrelId": "CORR-5678", "schwabClientChannel": "N9", "schwabClientFunctionId": "APIAPP"}
+
+
+class StreamHelperTests(SchwabCase):
+    def test_streamer_info_from_user_preference(self):
+        for body in ({"accounts": [{"accountNumber": "123"}], "streamerInfo": [STREAMER_INFO]},
+                     [{"streamerInfo": [dict(STREAMER_INFO, extra="ignored")]}]):
+            handler = Handler({"/trader/v1/userPreference": httpx.Response(200, json=body)})
+            info = asyncio.run(self.logged_in(handler).streamer_info())
+            self.assertEqual(info, STREAMER_INFO)
+            self.assertEqual(handler.requests[0].headers["Authorization"], f"Bearer {ACCESS}")
+
+    def test_streamer_info_validation(self):
+        bad = ({"streamerInfo": []}, {"streamerInfo": [dict(STREAMER_INFO, schwabClientChannel="")]},
+               {"streamerInfo": [dict(STREAMER_INFO, streamerSocketUrl="ws://plain.invalid")]}, ["nope"])
+        for body in bad:
+            handler = Handler({"/trader/v1/userPreference": httpx.Response(200, json=body)})
+            with self.assertRaises(schwab.SchwabError):
+                asyncio.run(self.logged_in(handler).streamer_info())
+
+    def test_streamer_info_requires_login_without_network(self):
+        handler = Handler({})
+        with self.assertRaises(schwab.SchwabError) as ctx:
+            asyncio.run(self.client(handler).streamer_info())
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertEqual(handler.requests, [])
+
+    def test_level_one_quotes_shape(self):
+        quotes = {"AAPL": {"assetMainType": "EQUITY", "symbol": "AAPL", "realtime": True,
+                           "quote": {"bidPrice": 199.5, "askPrice": 199.6, "bidSize": 3.0, "askSize": 4,
+                                     "lastPrice": 199.55, "quoteTime": 1_800_000_000_005,
+                                     "tradeTime": 1_800_000_000_000, "totalVolume": 1234}}}
+        handler = Handler({"/marketdata/v1/quotes": httpx.Response(200, json=quotes)})
+        got = asyncio.run(self.logged_in(handler).level_one_quotes(["aapl"]))["AAPL"]
+        for key in schwab.L1_KEYS:
+            self.assertIn(key, got)
+        self.assertEqual((got["symbol"], got["bid"], got["ask"], got["bid_size"], got["ask_size"], got["last"],
+                          got["quote_time_ms"], got["trade_time_ms"], got["volume"], got["delayed"]),
+                         ("AAPL", 199.5, 199.6, 3, 4, 199.55, 1_800_000_000_005, 1_800_000_000_000, 1234, False))
+        self.assertIsInstance(got["bid_size"], int)
+        self.assertIsInstance(got["recv_ts_ms"], int)
+
+    def test_access_expiry_and_invalidate(self):
+        client = self.logged_in(access_left=900)
+        self.assertEqual(client.access_expires_at(), self.clock.now + 900)
+        client.invalidate_access()
+        self.assertIsNone(client.access_expires_at())
+        # In-memory only (like request()'s 401 path); the token file is untouched until the refresh writes it.
+        self.assertEqual(self.client().access_expires_at(), self.clock.now + 900)
+        self.assertNoSecrets(repr(client))
+
+
 class BuilderTests(unittest.TestCase):
     def test_single_option(self):
         order = schwab.build_single_option(CALL, "BUY_TO_OPEN", 2, 5.155, now=NOW)

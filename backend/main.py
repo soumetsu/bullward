@@ -26,7 +26,7 @@ from .decisions import (
 )
 from .database import BARS, migrate_database
 from .indicators import IndicatorRequest, calculate_indicators
-from .live_feed import LiveFeed, SYMBOL
+from .live_feed import LiveFeed, SYMBOL, make_stream_adapter
 from .market_bars import Session, merge_minutes
 from .overview import coverage, market_session
 from .webull import check_paper
@@ -38,7 +38,7 @@ from .paper_automation import (
     AutomationAnalysis, AutomationStart, active_run, analyze_candle, automation_state, claim_candle, run_exit_engine,
     start_automation, stop_automation, stop_previous_runs, strategy_options,
 )
-from . import news, presence
+from . import feed_compare, news, presence, schwab
 from .replay import recorded_symbols, replay_step
 from .timeframes import aggregate_candles
 from .voice import VoiceConnectionError, VoiceRequest, decision_voice_summary, exchange_voice_offer
@@ -121,10 +121,19 @@ async def lifespan(app):
     paper_database = database.with_name(database.name + ".paper-bars.sqlite3")
     await asyncio.to_thread(migrate_database, database)
     await asyncio.to_thread(migrate_database, paper_database, BARS)
-    app.state.feed = LiveFeed(database)
-    app.state.paper_feed = LiveFeed(paper_database)
     tasks = []
     enabled = os.environ.get("INVEST_LIVE_FEED", "1") != "0"
+    # Opt-in streaming for the default feed (default off: REST polling). Webull wins when both are requested.
+    stream, stream_venue = None, None
+    if enabled:
+        for venue, flag in (("webull", "INVEST_WEBULL_STREAM"), ("schwab", "INVEST_SCHWAB_STREAM")):
+            if stream is None and os.environ.get(flag) == "1":
+                stream = await make_stream_adapter(venue)
+                stream_venue = venue if stream is not None else None
+    app.state.stream_venue = stream_venue
+    app.state.feed = LiveFeed(database, stream=stream)
+    app.state.paper_feed = LiveFeed(paper_database)
+    schwab_stop = asyncio.Event()
     app.state.live_enabled = enabled
     app.state.chart_feeds = {}
     app.state.order_views = {}
@@ -142,9 +151,13 @@ async def lifespan(app):
             # Tier 1 entries: each completed candle of every enabled live run is claimed here, not in the browser.
             asyncio.create_task(EntryEngine(database, app.state.source_label).run()),
         ]
+        if os.environ.get("INVEST_SCHWAB_STREAM") == "1":
+            # Keep the 30-minute Schwab access token ahead of expiry while streaming (no-op until authorized).
+            tasks.append(asyncio.create_task(schwab.get_client().keep_fresh(schwab_stop)))
     try:
         yield
     finally:
+        schwab_stop.set()
         for task in tasks:
             task.cancel()
         for task in tasks:
@@ -152,6 +165,8 @@ async def lifespan(app):
                 await task
         with suppress(Exception):
             await news.aclose()
+        with suppress(Exception):
+            await schwab.get_client().aclose()
 
 
 app = FastAPI(title="Project 4 Invest API", lifespan=lifespan)
@@ -164,6 +179,29 @@ app.include_router(option_routes.router)
 @app.get("/api/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+_feed_compare_lock = asyncio.Lock()
+
+
+@app.get("/api/feeds/compare")
+async def compare_feeds(
+    request: Request,
+    symbols: Annotated[str, Query(min_length=1, max_length=200)] = "AAPL,SPY",
+    seconds: Annotated[float, Query(ge=feed_compare.MIN_SECONDS, le=feed_compare.MAX_SECONDS)] = 30,
+    options: bool = False,
+):
+    """Read-only side-by-side sample of every configured feed. One run at a time; never blocks the loop."""
+    require_local_dashboard(request)
+    try:
+        parsed = feed_compare.parse_symbols(symbols)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+    if _feed_compare_lock.locked():
+        raise HTTPException(409, "A feed comparison is already running.")
+    async with _feed_compare_lock:
+        result = await feed_compare.compare_feeds(parsed, seconds, options=options)
+    return {**result, "markdown": feed_compare.render_markdown(result)}
 
 
 @app.get("/api/benchmarks")
