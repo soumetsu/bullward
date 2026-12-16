@@ -57,6 +57,7 @@ def quotes(db, codes):
         except webull.WebullError:
             data=webull._market_request(QUOTES,params,paper=True)
             source="Webull sandbox"
+        received=int(time.time()*1000)
         with transaction(db) as c:
             for q in data:
                 code=q["symbol"]
@@ -68,12 +69,24 @@ def quotes(db, codes):
                     c.execute("DELETE FROM option_iv WHERE code=? AND t NOT IN (SELECT t FROM option_iv WHERE code=? ORDER BY t DESC LIMIT 48)",(code,code))
                 history=[r[0] for r in c.execute("SELECT iv FROM option_iv WHERE code=? ORDER BY t",(code,))]
                 rows[code]=dict(contract(code),source=source,history=history,time=t,delay=q.get("delay_minutes"),
-                    **{k:q.get(k) for k in ("ask","bid","price","change","delta","volume","open_interest","imp_vol")})
+                    **{k:q.get(k) for k in ("ask","bid","price","change","delta","volume","open_interest","imp_vol")},
+                    **level1(q,t,received))
     return rows
 
 
+def _first(q,*names):
+    return next((q[n] for n in names if q.get(n) is not None),None)
+
+
+def level1(q,t,received):
+    """Level 1 fields the Tier 1 gates read (bid/ask sizes, last trade, quote and receipt times)."""
+    return dict(bid_size=_first(q,"bid_size","bid_volume","bid_qty"),ask_size=_first(q,"ask_size","ask_volume","ask_qty"),
+                last=_first(q,"last","last_price","price"),quote_time_ms=t or None,recv_ts_ms=received)
+
+
 def chain(db,symbol,expiry=None,count=10,center=None):
-    spot=webull.snapshot(symbol)["price"]
+    snap=webull.snapshot(symbol)
+    spot,spot_time=snap["price"],snap.get("time")
     width=max(5,spot*.025)
     near=listed(symbol,strike_price_gte=str(max(0,int(spot-width))),strike_price_lte=str(int(spot+width)),
                 start_date=today().isoformat(),end_date=(today()+timedelta(days=90)).isoformat())
@@ -85,7 +98,7 @@ def chain(db,symbol,expiry=None,count=10,center=None):
     strikes=sorted({r["strike"] for r in rows if r["expiry"]==expiry},key=lambda v:abs(v-(center or spot)))[:count]
     selected=[r for r in rows if r["expiry"]==expiry and r["strike"] in strikes]
     data=quotes(db,[r["symbol"] for r in selected])
-    return dict(spot=spot,dates=dates,expiry=expiry,contracts=[data.get(r["symbol"],r) for r in selected])
+    return dict(spot=spot,spot_time=spot_time,dates=dates,expiry=expiry,contracts=[data.get(r["symbol"],r) for r in selected])
 
 
 def executable(q,side):

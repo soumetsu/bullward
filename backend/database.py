@@ -8,7 +8,7 @@ import time
 
 PRIMARY = "primary"
 BARS = "bars"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 BUSY_TIMEOUT_MS = 30_000
 
 
@@ -217,8 +217,52 @@ def _migrate_primary_v1(connection):
     )
 
 
-PRIMARY_MIGRATIONS = {1: _migrate_primary_v1}
-BARS_MIGRATIONS = {1: _migrate_bars_v1}
+# Version 2: server-side automation settings, latest strategy signal per symbol and
+# Tier 1 managed positions (exit plan, high-water mark, exit routing state).
+AUTOMATION_V2_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS automation_run_settings (
+        run TEXT PRIMARY KEY REFERENCES paper_automation_runs(id),
+        strategy TEXT NOT NULL, ignore_news INTEGER NOT NULL DEFAULT 1,
+        supervisor INTEGER NOT NULL DEFAULT 0, allow_0dte INTEGER NOT NULL DEFAULT 0,
+        risk_overrides TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(risk_overrides))
+    )""",
+    """CREATE TABLE IF NOT EXISTS automation_signals (
+        run TEXT NOT NULL REFERENCES paper_automation_runs(id), symbol TEXT NOT NULL,
+        candle TEXT NOT NULL, signal INTEGER NOT NULL,
+        signal_json TEXT NOT NULL CHECK (json_valid(signal_json)),
+        PRIMARY KEY (run, symbol)
+    )""",
+    """CREATE TABLE IF NOT EXISTS automation_positions (
+        id TEXT PRIMARY KEY, run TEXT NOT NULL REFERENCES paper_automation_runs(id),
+        book TEXT NOT NULL, symbol TEXT NOT NULL, code TEXT NOT NULL,
+        instrument TEXT NOT NULL CHECK (instrument IN ('stock', 'option')),
+        venue TEXT NOT NULL CHECK (venue IN ('local', 'webull')),
+        quantity INTEGER NOT NULL CHECK (quantity >= 0), entry_price TEXT NOT NULL,
+        exit_plan TEXT NOT NULL CHECK (json_valid(exit_plan)), high_water REAL,
+        sizing TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(sizing)),
+        gates TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(gates)),
+        entry_job TEXT, entry_order INTEGER, entry_ref TEXT,
+        created_at TEXT NOT NULL, opened_at TEXT, last_bar TEXT,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'open', 'exiting', 'closed', 'cancelled', 'error')),
+        exit_reason TEXT, exit_order INTEGER, exit_ref TEXT, exit_attempts INTEGER NOT NULL DEFAULT 0,
+        exit_at TEXT, exit_price TEXT, closed_at TEXT, note TEXT
+    )""",
+    """CREATE INDEX IF NOT EXISTS automation_positions_active
+       ON automation_positions(status, run)""",
+)
+
+
+def _migrate_primary_v2(connection):
+    for statement in AUTOMATION_V2_SCHEMA:
+        connection.execute(statement)
+
+
+def _migrate_bars_v2(connection):
+    """The bars database has no automation state."""
+
+
+PRIMARY_MIGRATIONS = {1: _migrate_primary_v1, 2: _migrate_primary_v2}
+BARS_MIGRATIONS = {1: _migrate_bars_v1, 2: _migrate_bars_v2}
 
 
 def _schema_kind(connection):

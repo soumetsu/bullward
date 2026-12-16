@@ -6,6 +6,11 @@ import { postJson, requestJson, patchJson } from '../api'
 import FrozenChartCapture from './FrozenChartCapture.vue'
 import PaperAccount from './PaperAccount.vue'
 import StockIcon from './StockIcon.vue'
+import AutomationAdvanced from './AutomationAdvanced.vue'
+import AutomationInsights from './AutomationInsights.vue'
+import {
+  BUILTIN_MODES, COMBINED_PREFIX, buildRiskOverrides, buildStartPayload, normalizeAutomationOptions, resolveStrategyChoice,
+} from '../automationOptions'
 const props=defineProps({profile:Object,portfolio:Object,portfolios:Array})
 const emit=defineEmits(['select','changed'])
 const tickers=ref(new URLSearchParams(location.search).get('symbol') || 'SPY')
@@ -17,14 +22,37 @@ function addList(event) {
   if(list) append(list.rows.map(r=>r.symbol))
   event.target.value=''
 }
-const strategies = [
-  {id:'sma', name:'⭐ SMA crossover', help:'Recommended starting point. Buy when the short average crosses above the long average. Sell on the reverse crossing.'},
-  {id:'ema', name:'EMA crossover', help:'Exponential averages weight recent closes more heavily. Buy when the short EMA crosses above the long EMA. Sell on the reverse crossing.'},
-  {id:'rsi', name:'RSI recovery', help:'Buy when 14-period RSI rises back above 30. Sell when it falls back below 70. Needs 16 completed candles.'},
-  {id:'macd', name:'MACD crossover', help:'Buy when MACD crosses above its signal line. Sell when it crosses below. Uses 12, 26 and 9 periods and needs 35 completed candles.'},
-  {id:'openai', name:'✦ OpenAI + SMA', help:'OpenAI reviews the chart and account against the SMA crossover rules.'},
-]
+const strategies = BUILTIN_MODES
 const mode=ref('sma'), short=ref(2), long=ref(3), lists=ref([]), state=ref(null)
+// Wave 2 engine settings. The backend evaluates signals, gates, sizing and exits; the page only sends choices.
+const engineOptions=ref(normalizeAutomationOptions(null)), optionsError=ref('')
+const combined=ref(''), ignoreNews=ref(true), supervisor=ref(false), riskValues=ref({})
+let ignoreNewsTouched=false
+const choice=computed({
+  get:()=>combined.value?COMBINED_PREFIX+combined.value:mode.value,
+  set:value=>{
+    const next=resolveStrategyChoice(value)
+    mode.value=next.mode
+    combined.value=next.strategy||''
+    short.value=mode.value==='ema'?9:2
+    long.value=mode.value==='ema'?21:3
+  },
+})
+const strategyHelp=computed(()=>combined.value
+  ? (engineOptions.value.combined.find(s=>s.name===combined.value)?.description||'Server-side combined signal.')+' Evaluated deterministically by the backend engine.'
+  : strategies.find(s=>s.id===mode.value)?.help||engineOptions.value.modeHelp[mode.value]||'')
+const riskCheck=computed(()=>buildRiskOverrides(riskValues.value,engineOptions.value.riskDefaults))
+const riskInvalid=computed(()=>Object.keys(riskCheck.value.errors).length>0)
+async function loadEngineOptions(){
+  try {
+    const next=normalizeAutomationOptions(await requestJson('/api/automation/options'))
+    engineOptions.value=next
+    optionsError.value=''
+    if(!ignoreNewsTouched)ignoreNews.value=next.ignoreNewsDefault
+    riskValues.value={...next.riskDefaults,...riskCheck.value.overrides}
+    if(combined.value&&!next.combined.some(s=>s.name===combined.value))choice.value='sma'
+  } catch(e) { optionsError.value='Engine options unavailable. Combined strategies and advanced thresholds are hidden. '+e.message }
+}
 const error=ref(''), busy=ref(false), renderer=ref(null), feeds=ref({})
 const active=computed(()=>!!state.value?.run.enabled)
 const options=ref(false), previous=ref(null)
@@ -52,8 +80,13 @@ function restore(){
   short.value=saved.short
   long.value=saved.long
   options.value=saved.mixed?'both':saved.options
+  combined.value=saved.strategy&&engineOptions.value.combined.some(s=>s.name===saved.strategy)?saved.strategy:''
+  if(combined.value)mode.value='sma'
+  if(typeof saved.ignore_news==='boolean'){ignoreNews.value=saved.ignore_news;ignoreNewsTouched=true}
+  if(typeof saved.supervisor==='boolean')supervisor.value=saved.supervisor
+  if(saved.risk_overrides&&typeof saved.risk_overrides==='object')riskValues.value={...engineOptions.value.riskDefaults,...saved.risk_overrides}
 }
-watch(()=>props.portfolio.id,()=>{options.value=false;if(props.portfolio.webull)mode.value='openai'},{immediate:true})
+watch(()=>props.portfolio.id,()=>{options.value=false;if(props.portfolio.webull){mode.value='openai';combined.value=''}},{immediate:true})
 const savingRisk=ref(false)
 const riskHelp={
   conservative:'Buy one share only when this ticker has no open position.',
@@ -135,9 +168,12 @@ async function start() {
   busy.value=true
   error.value=''
   try {
-    const result=await postJson(base+'start',{symbol:symbols.value[0],symbols:symbols.value,
-      webull_paper:!!props.portfolio.webull,options:mode.value==="openai"&&!!options.value,mixed:mode.value==="openai"&&options.value==="both",mode:mode.value,short:short.value,long:long.value,interval:'1m',book:props.portfolio.id})
-    previous.value={symbols:[...symbols.value],mode:mode.value,short:short.value,long:long.value,options:!!options.value,mixed:options.value==='both'}
+    const riskOverrides=riskCheck.value.overrides
+    const result=await postJson(base+'start',buildStartPayload({symbol:symbols.value[0],symbols:symbols.value,
+      webull_paper:!!props.portfolio.webull,options:mode.value==="openai"&&!!options.value,mixed:mode.value==="openai"&&options.value==="both",mode:mode.value,short:short.value,long:long.value,interval:'1m',book:props.portfolio.id},
+      {strategy:combined.value||null,ignoreNews:ignoreNews.value,supervisor:supervisor.value,riskOverrides}))
+    previous.value={symbols:[...symbols.value],mode:mode.value,short:short.value,long:long.value,options:!!options.value,mixed:options.value==='both',
+      strategy:combined.value||null,ignore_news:ignoreNews.value,supervisor:supervisor.value,risk_overrides:{...riskOverrides}}
     const id=result.run.id
     if(disposed) return await postJson(base+id+'/stop',{})
     state.value=result
@@ -198,6 +234,7 @@ function leave() {
 }
 onMounted(async()=>{
   window.addEventListener('pagehide',leave)
+  loadEngineOptions()
   try { lists.value=await requestJson('/api/profiles/'+props.profile.id+'/watchlists') }
   catch(e) { error.value=e.message }
 })
@@ -214,10 +251,22 @@ onBeforeUnmount(()=>{closedRead?.abort();window.removeEventListener('pagehide',l
     <fieldset :disabled="active || busy || savingRisk" class="tool-form">
       <label><span><img v-if="portfolio.webull" class="webull-logo" src="/webull.png" alt="Webull">Paper portfolio</span><select :value="portfolio.id" @change="state=null;$emit('select',$event.target.value)">
         <option v-for="p in portfolios" :key="p.id" :value="p.id">{{ p.name }}</option></select></label>
-      <label>Strategy<select v-model="mode" @change="short=mode==='ema'?9:2; long=mode==='ema'?21:3"><option v-for="s in strategies" :key="s.id" :disabled="portfolio.webull&&s.id!=='openai'" :value="s.id">{{ s.name }}</option></select></label>
-      <label v-if="!['rsi','macd'].includes(mode)">Short {{ mode==='ema' ? 'EMA' : 'SMA' }}<input type="number" min="1" v-model.number="short"></label>
-      <label v-if="!['rsi','macd'].includes(mode)">Long {{ mode==='ema' ? 'EMA' : 'SMA' }}<input type="number" min="2" v-model.number="long"></label>
+      <label>Strategy<select v-model="choice" data-testid="automation-strategy">
+        <option v-for="s in strategies" :key="s.id" :disabled="portfolio.webull&&s.id!=='openai'" :value="s.id">{{ s.name }}</option>
+        <optgroup v-if="engineOptions.combined.length" label="Combined signals · server engine">
+          <option v-for="s in engineOptions.combined" :key="s.id" :disabled="portfolio.webull" :value="s.id">{{ s.label }}</option>
+        </optgroup></select></label>
+      <label v-if="!combined && !['rsi','macd'].includes(mode)">Short {{ mode==='ema' ? 'EMA' : 'SMA' }}<input type="number" min="1" v-model.number="short"></label>
+      <label v-if="!combined && !['rsi','macd'].includes(mode)">Long {{ mode==='ema' ? 'EMA' : 'SMA' }}<input type="number" min="2" v-model.number="long"></label>
     </fieldset>
+    <fieldset :disabled="active || busy" class="tool-form engine-toggles">
+      <label class="toggle"><input type="checkbox" v-model="ignoreNews" data-testid="automation-ignore-news" @change="ignoreNewsTouched=true">
+        <span>Ignore news<small>{{ ignoreNews ? 'Decisions use price data only.' : engineOptions.newsAvailable ? 'The backend adds recent Massive headlines to AI review context.' : 'News is not configured on the backend, so runs behave as if news is ignored.' }}</small></span></label>
+      <label class="toggle"><input type="checkbox" v-model="supervisor" data-testid="automation-supervisor">
+        <span>AI supervisor<small>{{ supervisor ? 'Adds asynchronous regime, strategy and catalyst review. It never sits in the order path. May make paid model calls.' : 'Off. No supervisor model calls.' }}</small></span></label>
+    </fieldset>
+    <p v-if="optionsError" class="options-note">{{ optionsError }}</p>
+    <AutomationAdvanced v-model="riskValues" :defaults="engineOptions.riskDefaults" :loaded="engineOptions.loaded && Object.keys(engineOptions.riskDefaults).length>0" :disabled="active || busy"/>
     <div v-if="mode==='openai'" class="risk-settings">
       <label>OpenAI risk<select :value="portfolio.risk_level" :disabled="savingRisk || busy" @change="setRisk">
         <option value="conservative">Conservative</option><option value="balanced">Balanced</option>
@@ -257,14 +306,14 @@ onBeforeUnmount(()=>{closedRead?.abort();window.removeEventListener('pagehide',l
       </div>
     </fieldset>
     <small>⭐ Recommended for getting started · ✦ Uses OpenAI</small>
-    <p>{{ strategies.find(s=>s.id===mode).help }}</p>
+    <p>{{ strategyHelp }}</p>
     <p v-if="mode==='openai'">Up to two paid model calls per symbol per completed minute use your backend API key. Stop to end new requests.</p>
     <p v-else>No model calls. Sell signals only apply to shares held in this portfolio.</p>
     <p v-if="!portfolio.webull && !(mode==='openai' && options)">Orders wait for a later eligible trade. Starting replaces any active run for this portfolio. Stopping cancels its pending automated orders.</p>
     <p v-if="mode==='openai'">On restart, the AI reviews the last outcome and available intervening candles for each ticker. Missed signals are never replayed.</p>
     <div class="automation-actions">
     <button v-if="previous&&!active" :disabled="busy" @click="restore">Restore last settings</button>
-    <button class="primary-action" :disabled="active || busy || savingRisk || !symbols.length || symbols.length>30 || invalid.length || short<1 || long<=short" @click="start">{{portfolio.webull?'Start Webull paper automation':'Start automation'}}</button>
+    <button class="primary-action" :disabled="active || busy || savingRisk || !symbols.length || symbols.length>30 || invalid.length || short<1 || long<=short || riskInvalid" @click="start">{{portfolio.webull?'Start Webull paper automation':'Start automation'}}</button>
     <button :disabled="!active || busy" @click="stop">Stop automation</button>
     <button v-if="!portfolio.webull" :disabled="busy" @click="liquidate">Liquidate AI positions…</button>
     <small v-else>Close Webull positions individually. Broker history may omit manual trades.</small>
@@ -273,7 +322,8 @@ onBeforeUnmount(()=>{closedRead?.abort();window.removeEventListener('pagehide',l
     <p v-if="error" role="alert">{{ error }}</p>
     <p v-for="s in symbols" :key="s"><a target="_blank" rel="noopener" :href="'/?source=live&session=RTH&symbol='+encodeURIComponent(s)">{{ s }} ↗</a> {{ active ? feeds[s] : '' }}</p>
   </section>
-  <section v-if="state" class="panel tool-panel"><details open><summary><strong>Latest decisions · {{ state.run.strategy.split('-')[0].toUpperCase() }}</strong></summary>
+  <section v-if="state" class="panel tool-panel"><details open><summary><strong>Latest decisions · {{ String(state.run.strategy||mode).split('-')[0].toUpperCase() }}</strong></summary>
+    <AutomationInsights :state="state" :symbols="state.run.symbols ?? symbols"/>
     <p>{{ portfolio.name }} · Available cash {{ Number(state.account.cash).toLocaleString('en-US',{style:'currency',currency:'USD'}) }}</p>
     <p v-if="!state.jobs.length">Waiting for a newly completed candle.</p>
     <div class="table-scroll"><table><thead><tr><th>Candle UTC</th><th>Stock</th><th>Signal</th><th>Decision</th><th>Outcome</th></tr></thead>
@@ -358,6 +408,11 @@ onBeforeUnmount(()=>{closedRead?.abort();window.removeEventListener('pagehide',l
 </template>
 <style scoped>
 .ticker-editor { flex:1 0 100%; min-width:0; }
+.engine-toggles { display:flex; flex-wrap:wrap; gap:14px 28px; margin-block:14px; }
+.engine-toggles .toggle { display:flex; align-items:flex-start; gap:9px; flex:1 1 260px; }
+.engine-toggles .toggle input { width:18px; height:18px; margin-top:2px; }
+.engine-toggles .toggle small { display:block; margin-top:3px; }
+.options-note { font-size:13px; }
 .risk-settings { display:flex; flex-wrap:wrap; align-items:center; gap:16px; padding:14px; background:#65897615; border-radius:8px; }
 .risk-settings label { display:grid; gap:5px; }
 .risk-settings div { flex:1 1 260px; }

@@ -1,5 +1,6 @@
 <script setup>
 import MarketTrend from './MarketTrend.vue'
+import NewsPanel from './NewsPanel.vue'
 import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
 import { postJson, requestJson } from '../api'
 import { dayChange, money } from '../portfolioFormatting'
@@ -7,7 +8,7 @@ import { chartHref, routeHref } from '../routes'
 
 const props = defineProps({
   technical: Boolean, market: Object, profile: Object, portfolios: Array, holdings: Array,
-  sessions: Object, labels: Object, resume: Boolean, engineTelemetry: Object,
+  sessions: Object, labels: Object, resume: Boolean, engineTelemetry: Object, symbol: String,
 })
 const emit = defineEmits(['select', 'refresh-telemetry'])
 const expanded = ref(false)
@@ -192,6 +193,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
         </div>
         <small>Charts show up to 30 daily FRED readings. Percentages compare the latest quote with its previous close or daily reading. Daily releases can lag.</small>
       </section>
+      <NewsPanel :symbol="symbol || ranked[0]?.symbol || ''" :choices="[symbol, ...ranked.map(h => h.symbol)].filter(Boolean)" />
       <section class="panel holdings" aria-labelledby="holdings-heading">
         <div class="line"><h2 id="holdings-heading">Holdings across all paper portfolios</h2>
           <a :href="liveHref">Open live chart →</a></div>

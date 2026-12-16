@@ -1167,3 +1167,10 @@ The frontend production build passed. The focused workstation browser check on t
 ## Prompt 64 · Live chart background
 
 The frontend build passed with npm.cmd --prefix frontend run build. Git diff check passed with line ending notices. Source inspection confirmed that only replay playback activates the tint. No browser check was performed.
+
+## Wave 2 · server-side exits, strategies, Massive news UI (2026-12-15)
+
+- `python3 -m unittest discover -s backend/tests -t .` (PYTHONPATH=.bullward-local/python): 135 tests OK. pytest is not installed.
+- `node --test --test-isolation=none frontend/src/*.test.js`: 37 pass, 0 fail. `vite build`: succeeded.
+- SmokeTest `python -B -m scripts.smoke_test --workstation`: first run FAILED (strategy help text for `ema` was replaced by the backend description). Fixed by preferring built-in help in `AutomationDesk.vue`. Second run FAILED (`delete_portfolio` hit a FOREIGN KEY error on the new `automation_*` tables). Fixed in `backend/workspace.py`. Third run PASSED (3 fills, $1,025 cash, $25 realized, 7 automation captures).
+- Not verified: real Massive news in the UI, live Webull quote fields, 0DTE flatten against a real clock. Entries still rely on browser-posted candles; only exits run server-side.

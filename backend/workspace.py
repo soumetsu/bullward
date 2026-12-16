@@ -250,7 +250,8 @@ def delete_portfolio(db_path, profile_id, book):
                 raise ValueError("Stop automation before deleting this portfolio.")
             if "scanner_log" in tables:
                 db.execute("DELETE FROM scanner_log WHERE job IN (SELECT id FROM paper_automation_jobs WHERE book=?)", (book,))
-            for table, key in (("scanner_runs","id"), ("run_symbols","run")):
+            for table, key in (("scanner_runs","id"), ("run_symbols","run"), ("automation_run_settings","run"),
+                               ("automation_signals","run"), ("automation_positions","run")):
                 if table in tables:
                     db.execute(f"DELETE FROM {table} WHERE {key} IN (SELECT id FROM paper_automation_runs WHERE book=?)", (book,))
             db.execute("DELETE FROM paper_automation_jobs WHERE book=?", (book,))

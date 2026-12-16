@@ -15,8 +15,14 @@ def settings(c,book):
     members=c.execute("SELECT ticker,mode FROM run_symbols WHERE run=? ORDER BY rowid",(run,)).fetchall()
     def has(table):
         return exists(c,table) and bool(c.execute(f"SELECT 1 FROM {table} WHERE run=?",(run,)).fetchone())
-    return dict(symbols=[m[0] for m in members],mode=members[0][1],short=row["short_window"],
+    result=dict(symbols=[m[0] for m in members],mode=members[0][1],short=row["short_window"],
                 long=row["long_window"],options=has("option_runs"),mixed=has("mixed_runs"))
+    if exists(c,"automation_run_settings"):
+        saved=c.execute("SELECT * FROM automation_run_settings WHERE run=?",(run,)).fetchone()
+        if saved:
+            result.update(strategy=saved["strategy"],ignore_news=bool(saved["ignore_news"]),
+                          supervisor=bool(saved["supervisor"]),risk_overrides=json.loads(saved["risk_overrides"]))
+    return result
 
 
 def previous(c,run,symbol):

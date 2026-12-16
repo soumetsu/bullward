@@ -34,9 +34,10 @@ from .paper import cancel_manual, closed_positions, fill_paused_order
 from .observations import DEFAULT_DB_PATH
 from .paper import watched_symbols, LIVE_BOOK, advance_replay_account, execute_action, paper_state, process_live_account, replay_account_cursor
 from .paper_automation import (
-    AutomationAnalysis, AutomationStart, analyze_candle, automation_state, claim_candle,
-    start_automation, stop_automation, stop_previous_runs,
+    AutomationAnalysis, AutomationStart, analyze_candle, automation_state, claim_candle, run_exit_engine,
+    start_automation, stop_automation, stop_previous_runs, strategy_options,
 )
+from . import news
 from .replay import recorded_symbols, replay_step
 from .timeframes import aggregate_candles
 from .voice import VoiceConnectionError, VoiceRequest, decision_voice_summary, exchange_voice_offer
@@ -120,6 +121,8 @@ async def lifespan(app):
             asyncio.create_task(app.state.feed.run_bars()),
             asyncio.create_task(app.state.paper_feed.run_bars(paper=True)),
             asyncio.create_task(watch_paper_account(database)),
+            # Tier 1 exits (stops, targets, trailing, time cutoffs, 0DTE flatten) run here, not in the browser.
+            asyncio.create_task(run_exit_engine(database)),
         ]
     try:
         yield
@@ -129,6 +132,8 @@ async def lifespan(app):
         for task in tasks:
             with suppress(asyncio.CancelledError):
                 await task
+        with suppress(Exception):
+            await news.aclose()
 
 
 app = FastAPI(title="Project 4 Invest API", lifespan=lifespan)
@@ -435,6 +440,28 @@ def freeze_decision_snapshot(selection: SnapshotRequest):
         return create_snapshot(app.state.feed.db_path, selection, app.state.source_label)
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.get("/api/news")
+async def market_news(
+    symbol: Annotated[str | None, Query(pattern=r"^[A-Za-z][A-Za-z0-9.\-]{0,15}$")] = None,
+    limit: Annotated[int, Query(ge=1, le=20)] = 8,
+):
+    """Massive news on the pooled async client. A missing key or outage is a status, never an HTTP error."""
+    try:
+        result = await news.fetch_news(symbol, limit=limit)
+    except Exception:
+        result = {"status": "error", "scope": "ticker" if symbol else "market",
+                  "ticker": symbol.upper() if symbol else None, "items": [], "error": "unavailable",
+                  "fetched_at": datetime.now(UTC).isoformat()}
+    if result.get("status") == "unconfigured":
+        result = dict(result, status="unavailable", items=[])
+    return result
+
+
+@app.get("/api/automation/options")
+def automation_options():
+    return strategy_options()
 
 
 @app.post("/api/paper/automation/start", status_code=201)

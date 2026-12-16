@@ -691,7 +691,7 @@ onBeforeUnmount(() => {
     <p v-if="invalidRoute" class="notice route-notice" role="status">{{ invalidRoute }} <a :href="dashboardHref">Open Dashboard</a></p>
     <p v-if="workspaceError" role="alert">Workspace unavailable. {{ workspaceError }} <button @click="refreshWorkspace()">Retry</button></p>
     <Overview :holdings="workspace?.holdings" :technical="technical" :market="workspace?.market" :profile="profile" :portfolios="portfolios"
-              :sessions="sessions" :labels="feedLabels" :resume="!!restored" :engine-telemetry="engineTelemetry"
+              :sessions="sessions" :labels="feedLabels" :resume="!!restored" :engine-telemetry="engineTelemetry" :symbol="symbol"
               @select="selectPortfolio" @refresh-telemetry="refreshEngineTelemetry" />
   </main>
   <main v-else-if="voice"><DecisionVoice /></main>

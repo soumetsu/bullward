@@ -2,6 +2,10 @@
 
 Updated: 2026-12-15
 
+## Wave 2 · wired (uncommitted on main, pending owner review)
+
+Backend: Level 1 option quote fields and spot_time, strategy signals, server-side exit engine with 0DTE flatten, `/api/news`, `/api/automation/options`, schema v2. Frontend: NewsPanel in Overview, strategy/Ignore news/supervisor/Advanced settings in AutomationDesk. Checks: 135 backend tests, 37 frontend tests, build, SmokeTest all pass (after two fixes). Worktrees `wave2-backend`, `wave2-frontend` and Wave 1 worktrees remain. Open: entries are still driven by browser candle POSTs and chart capture (violates the server-side invariant); stock entry gates are `evaluated:false`; real-key news UI and 0DTE clock untested.
+
 ## Wave 1 · combo signals, risk exits, AI supervisor + Massive news (uncommitted, in child worktrees)
 
 Date: 2026-12-15. Phase 0: `engine-wal` and `ui-telemetry` hold nothing unmerged (already in `main`; only stale docs differ); left in place. Worktrees under `/home/henry/orca/workspaces/bullward/`: `combo-signals` (indicators.py, test_signals.py), `risk-exits` (risk.py, option_strategy.py, test_risk_exits.py), `ai-supervisor-news` (news.py, decisions.py, scanner.py, assistant_prompt.md, tests). Combined overlay on `main`: 102 unittests pass (pytest not installed). Blockers: owner approval to add `httpx` to `backend/requirements.txt`; review of risk thresholds (quote age 30s/5s 0DTE, stops 35%/25%). Next: Wave 2 wiring (option_chain L1 fields and spot_time, paper_automation exits/flatten/strategies/ignore_news, Overview.vue news, AutomationDesk.vue toggle, SmokeTest), after merging the three worktrees.
