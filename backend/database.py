@@ -8,7 +8,7 @@ import time
 
 PRIMARY = "primary"
 BARS = "bars"
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 BUSY_TIMEOUT_MS = 30_000
 
 
@@ -330,12 +330,79 @@ def _migrate_bars_v5(connection):
     """History lives in the primary database only."""
 
 
+# Version 6: per-horizon exit profiles. A run may carry a horizon (scalp, intraday, swing), an ExitProfile as JSON
+# and the strategy-gate acknowledgement; a managed position carries its live exits.ExitState (stop, remaining
+# quantity, scale-outs, break-even) as JSON. All nullable: runs and positions without a profile keep the fixed
+# ExitPlan behaviour.
+def _migrate_primary_v6(connection):
+    for name, declaration in (
+        ("horizon", "TEXT CHECK (horizon IS NULL OR horizon IN ('scalp', 'intraday', 'swing'))"),
+        ("exit_profile", "TEXT CHECK (exit_profile IS NULL OR json_valid(exit_profile))"),
+        ("gate_acknowledged", "INTEGER CHECK (gate_acknowledged IS NULL OR gate_acknowledged IN (0, 1))"),
+    ):
+        _add_column(connection, "automation_run_settings", name, declaration)
+    _add_column(connection, "automation_positions", "exit_state",
+                "TEXT CHECK (exit_state IS NULL OR json_valid(exit_state))")
+
+
+def _migrate_bars_v6(connection):
+    """The bars database has no automation state."""
+
+
+# Version 7: Wave 7 strategy recommendations. A sweep run is recorded once; its scorecards are kept as the latest
+# result per (symbol, horizon, interval, strategy) with the full scorecard JSON plus the compact out-of-sample inputs
+# (per-fold net, optional per-trade net P&L) so a changed pass bar or tax rate re-scores on read without a new sweep.
+# The pass bar and tax rate the owner chose live in a single-row settings table. Reads are bounded by the
+# (horizon, symbol, passed, rank) index; nothing here scans history.
+RECOMMEND_V7_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS strategy_sweeps (
+        id TEXT PRIMARY KEY, generated_at TEXT NOT NULL, finished_at TEXT NOT NULL,
+        horizons TEXT NOT NULL CHECK (json_valid(horizons)), symbols TEXT NOT NULL CHECK (json_valid(symbols)),
+        config_hash TEXT, fetch INTEGER NOT NULL DEFAULT 0 CHECK (fetch IN (0, 1)),
+        pass_bar TEXT NOT NULL CHECK (json_valid(pass_bar)), tax_rate REAL NOT NULL,
+        summary TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(summary))
+    )""",
+    """CREATE INDEX IF NOT EXISTS strategy_sweeps_generated ON strategy_sweeps(generated_at)""",
+    """CREATE TABLE IF NOT EXISTS strategy_scorecards (
+        symbol TEXT NOT NULL, horizon TEXT NOT NULL CHECK (horizon IN ('scalp', 'intraday', 'swing')),
+        interval TEXT NOT NULL, strategy TEXT NOT NULL,
+        sweep_id TEXT NOT NULL REFERENCES strategy_sweeps(id),
+        generated_at TEXT NOT NULL, passed INTEGER NOT NULL CHECK (passed IN (0, 1)), rank INTEGER,
+        expectancy_after_tax REAL, fold_fraction REAL, deflated_t REAL,
+        scorecard TEXT NOT NULL CHECK (json_valid(scorecard)),
+        oos_pnls TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(oos_pnls)),
+        fold_net TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(fold_net)),
+        detail TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(detail)),
+        PRIMARY KEY (symbol, horizon, interval, strategy)
+    )""",
+    """CREATE INDEX IF NOT EXISTS strategy_scorecards_lookup
+       ON strategy_scorecards(horizon, symbol, passed, rank)""",
+    """CREATE INDEX IF NOT EXISTS strategy_scorecards_generated ON strategy_scorecards(horizon, generated_at)""",
+    """CREATE TABLE IF NOT EXISTS strategy_gate_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        pass_bar TEXT NOT NULL CHECK (json_valid(pass_bar)), tax_rate REAL NOT NULL,
+        updated_at TEXT NOT NULL
+    )""",
+)
+
+
+def _migrate_primary_v7(connection):
+    for statement in RECOMMEND_V7_SCHEMA:
+        connection.execute(statement)
+
+
+def _migrate_bars_v7(connection):
+    """Recommendations live in the primary database only."""
+
+
 PRIMARY_MIGRATIONS = {
     1: _migrate_primary_v1,
     2: _migrate_primary_v2,
     3: _migrate_primary_v3,
     4: _migrate_primary_v4,
     5: _migrate_primary_v5,
+    6: _migrate_primary_v6,
+    7: _migrate_primary_v7,
 }
 BARS_MIGRATIONS = {
     1: _migrate_bars_v1,
@@ -343,6 +410,8 @@ BARS_MIGRATIONS = {
     3: _migrate_bars_v3,
     4: _migrate_bars_v4,
     5: _migrate_bars_v5,
+    6: _migrate_bars_v6,
+    7: _migrate_bars_v7,
 }
 
 

@@ -1,10 +1,18 @@
 <script setup>
-import { computed, onMounted, reactive, ref, shallowRef } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef } from 'vue'
 import { postJson, requestJson } from '../api'
 import {
   COST_FIELDS, RISK_FIELDS, buildRequest, equityGeometry, metricRows, money, planSummary, pollJob,
   strategyOptions, tone, validateForm,
 } from '../backtestView'
+import Scorecard from './Scorecard.vue'
+import {
+  HORIZON_LIST,
+  buildComparisonRows,
+  extractComparisonSymbols,
+  fetchRecommendations,
+  intervalLabel,
+} from '../horizons'
 
 const recordings = ref([])
 const recording = ref(null)
@@ -32,12 +40,64 @@ const trades = computed(() => {
 const utc = value => value?.slice(0, 19).replace('T', ' ') ?? '—'
 const price = value => value === null || value === undefined ? '—' : Number(value).toFixed(4)
 
+// Side-by-side scorecard comparison across horizons from /api/recommendations
+const comparisonPayloads = ref([])
+const comparisonLoading = ref(false)
+const comparisonHorizon = ref('all')
+const comparisonSymbol = ref('all')
+const comparisonSort = ref('net_after_tax')
+const comparisonIncludeFailing = ref(true)
+const inspectedIds = ref(new Set())
+let comparisonAbort = null
+
+const comparisonAvailable = computed(() => comparisonPayloads.value.some(p => p?.available))
+const comparisonSymbols = computed(() => extractComparisonSymbols(comparisonPayloads.value))
+const comparisonRows = computed(() => buildComparisonRows(comparisonPayloads.value, {
+  horizon: comparisonHorizon.value,
+  symbol: comparisonSymbol.value,
+  includeFailing: comparisonIncludeFailing.value,
+  sortBy: comparisonSort.value,
+}))
+const inspectedRows = computed(() => comparisonRows.value.filter(row => inspectedIds.value.has(row.id)))
+
+function toggleInspect(id) {
+  const next = new Set(inspectedIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  inspectedIds.value = next
+}
+
+async function loadComparison() {
+  comparisonAbort?.abort()
+  const controller = new AbortController()
+  comparisonAbort = controller
+  comparisonLoading.value = true
+  try {
+    const results = await Promise.all(
+      HORIZON_LIST.map(h => fetchRecommendations({ horizon: h.id }, globalThis.fetch, { signal: controller.signal })),
+    )
+    if (!controller.signal.aborted) {
+      comparisonPayloads.value = results
+    }
+  } catch (cause) {
+    if (cause?.name !== 'AbortError') {
+      comparisonPayloads.value = []
+    }
+  } finally {
+    if (comparisonAbort === controller) {
+      comparisonAbort = null
+      comparisonLoading.value = false
+    }
+  }
+}
+
 function dates() {
   start.value = recording.value.first_receipt.slice(0, 10)
   end.value = recording.value.last_receipt.slice(0, 10)
 }
 
 onMounted(async () => {
+  loadComparison()
   try {
     const [symbols, choices] = await Promise.all([
       requestJson('/api/replay/symbols'), requestJson('/api/backtest/strategies'),
@@ -50,6 +110,7 @@ onMounted(async () => {
     else error.value = 'Record a session before running a backtest.'
   } catch (cause) { error.value = cause.message }
 })
+onBeforeUnmount(() => { comparisonAbort?.abort() })
 
 async function run() {
   error.value = ''
@@ -194,6 +255,106 @@ async function run() {
       </div>
     </details>
   </section>
+
+  <section class="panel tool-panel comparison-section" data-testid="scorecard-comparison" aria-labelledby="comparison-heading">
+    <div class="comparison-head">
+      <div>
+        <h2 id="comparison-heading">Strategy scorecard comparison</h2>
+        <p class="muted">Compare validated scorecards side by side across horizons and symbols returned by recommendations.</p>
+      </div>
+      <button type="button" class="quiet" :disabled="comparisonLoading" @click="loadComparison">
+        {{ comparisonLoading ? 'Loading…' : 'Reload scorecards' }}
+      </button>
+    </div>
+
+    <p v-if="comparisonLoading && !comparisonAvailable" class="muted">Checking strategy scorecards…</p>
+    <p v-else-if="!comparisonAvailable" class="comparison-empty" data-testid="comparison-unavailable">
+      Recommendations are not available yet.
+    </p>
+    <template v-else>
+      <div class="tool-form comparison-filters">
+        <label>Horizon
+          <select v-model="comparisonHorizon" aria-label="Filter comparison by horizon">
+            <option value="all">All horizons</option>
+            <option v-for="h in HORIZON_LIST" :key="h.id" :value="h.id">{{ h.label }} ({{ h.intervalText }})</option>
+          </select>
+        </label>
+        <label>Symbol
+          <select v-model="comparisonSymbol" aria-label="Filter comparison by symbol">
+            <option value="all">All symbols</option>
+            <option v-for="sym in comparisonSymbols" :key="sym" :value="sym">{{ sym }}</option>
+          </select>
+        </label>
+        <label>Sort by
+          <select v-model="comparisonSort" aria-label="Sort comparison rows">
+            <option value="net_after_tax">Net after tax (highest)</option>
+            <option value="profit_factor">Profit factor (highest)</option>
+            <option value="drawdown">Max drawdown (lowest)</option>
+            <option value="trades">Trades (most)</option>
+            <option value="symbol">Symbol (A–Z)</option>
+          </select>
+        </label>
+        <label class="check">
+          <input v-model="comparisonIncludeFailing" type="checkbox">
+          Include failing candidates
+        </label>
+      </div>
+
+      <p v-if="!comparisonRows.length" class="comparison-empty" data-testid="comparison-empty">
+        No scorecards match the selected filters.
+      </p>
+      <div v-else class="table-scroll">
+        <table class="comparison-table" aria-label="Strategy scorecard comparison">
+          <thead>
+            <tr>
+              <th>Status</th>
+              <th>Symbol</th>
+              <th>Horizon</th>
+              <th>Strategy</th>
+              <th>Net after tax</th>
+              <th>Profit factor</th>
+              <th>Drawdown</th>
+              <th>Trades</th>
+              <th>Folds positive</th>
+              <th>Details</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in comparisonRows" :key="row.id" :class="{ selected: inspectedIds.has(row.id) }">
+              <td>
+                <span class="cmp-badge" :class="row.passed ? 'passed' : 'failed'">
+                  <span aria-hidden="true">{{ row.passed ? '✓' : '✗' }}</span>
+                  {{ row.passed ? 'PASS' : 'FAIL' }}
+                </span>
+              </td>
+              <td><strong>{{ row.symbol }}</strong></td>
+              <td>{{ row.horizonLabel }} <small>({{ intervalLabel(row.interval) }})</small></td>
+              <td>{{ row.strategy }}</td>
+              <td :class="row.netTone">{{ row.netAfterTaxText }}</td>
+              <td>{{ row.profitFactorText }}</td>
+              <td>{{ row.maxDrawdownText }}</td>
+              <td>{{ row.tradesText }}</td>
+              <td>{{ row.foldsText }}</td>
+              <td>
+                <button
+                  type="button"
+                  class="quiet"
+                  :aria-expanded="inspectedIds.has(row.id)"
+                  @click="toggleInspect(row.id)"
+                >
+                  {{ inspectedIds.has(row.id) ? 'Hide' : 'Compare card' }}
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div v-if="inspectedRows.length" class="comparison-cards" aria-label="Selected scorecards side by side">
+        <Scorecard v-for="row in inspectedRows" :key="row.id" :scorecard="row.scorecard" compact />
+      </div>
+    </template>
+  </section>
 </template>
 
 <style scoped>
@@ -216,6 +377,16 @@ input[type=number] { width: 7rem; }
 .equity-curve polyline.falling { stroke: #b91c1c; }
 .equity-curve .baseline { stroke: #94a3b8; stroke-dasharray: 4 4; vector-effect: non-scaling-stroke; }
 .link-button { margin-top: 8px; background: transparent; border: 0; border-bottom: 1px solid currentColor; border-radius: 0; color: #2563eb; padding: 2px 0; }
+.comparison-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.comparison-head h2 { margin: 0; }
+.comparison-head p { margin: 4px 0 0; }
+.comparison-filters { margin-bottom: 12px; }
+.comparison-empty { margin: 6px 0 0; font-size: 13px; color: #536a5e; }
+.comparison-table th:nth-child(-n+4), .comparison-table td:nth-child(-n+4) { text-align: left; }
+.cmp-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 700; letter-spacing: 0.4px; }
+.cmp-badge.passed { background: #ecfdf3; border: 1px solid #86efac; color: #14532d; }
+.cmp-badge.failed { background: #fef2f2; border: 1px solid #fca5a5; color: #991b1b; }
+.comparison-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; margin-top: 14px; }
 :global([data-theme=dark] #app .ai-plan) { background: #17130a; border-color: #5c4a1a; border-left-color: #d4a72c; }
 :global([data-theme=dark] #app .equity-curve svg) { background: #0a0a0a; border-color: #262626; }
 :global([data-theme=dark] #app .equity-curve polyline.rising) { stroke: #4ade80; }

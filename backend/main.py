@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, Path as Path_, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
 from .candles import load_observed_minutes
@@ -38,7 +38,7 @@ from .paper_automation import (
     AutomationAnalysis, AutomationStart, active_run, analyze_candle, automation_state, claim_candle, run_exit_engine,
     start_automation, stop_automation, stop_previous_runs, strategy_options,
 )
-from . import data_source, feed_compare, news, presence, schwab
+from . import data_source, feed_compare, horizons, news, presence, recommend, schwab
 from .replay import recorded_symbols, replay_step
 from .timeframes import aggregate_candles
 from .voice import VoiceConnectionError, VoiceRequest, decision_voice_summary, exchange_voice_offer
@@ -175,6 +175,8 @@ async def lifespan(app):
     finally:
         data_source.get_resolver().bind_loop(None)
         schwab_stop.set()
+        with suppress(Exception):
+            await recommend.REFRESH.shutdown()
         for task in tasks:
             task.cancel()
         for task in tasks:
@@ -636,6 +638,65 @@ async def market_news(
     if result.get("status") == "unconfigured":
         result = dict(result, status="unavailable", items=[])
     return result
+
+
+# --------------------------------------------------------------------------- Wave 7 recommendations
+
+def _recommend_db():
+    return app.state.feed.db_path
+
+
+@app.get("/api/horizons")
+def horizon_catalog():
+    return horizons.horizon_catalog()
+
+
+@app.get("/api/recommendations")
+def read_recommendations(
+    horizon: Annotated[str, Query(min_length=1, max_length=16)] = "intraday",
+    symbol: Annotated[str | None, Query(max_length=16)] = None,
+):
+    """Stored walk-forward scorecards re-scored against the current pass bar and tax rate (bounded, indexed)."""
+    try:
+        return recommend.load_recommendations(_recommend_db(), horizon, symbol)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from None
+
+
+@app.get("/api/strategy-gate")
+def read_strategy_gate():
+    gate, tax_rate = recommend.get_gate(_recommend_db())
+    return recommend.gate_settings_payload(gate, tax_rate)
+
+
+@app.put("/api/strategy-gate")
+def write_strategy_gate(request: Request, body: Annotated[dict, Body()]):
+    require_local_dashboard(request)
+    try:
+        return recommend.set_gate(_recommend_db(), body)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from None
+
+
+@app.post("/api/recommendations/refresh", status_code=202)
+async def refresh_recommendations(request: Request, body: Annotated[dict | None, Body()] = None):
+    """Start a background sweep (cached history only unless {"fetch": true}); one refresh runs at a time."""
+    require_local_dashboard(request)
+    try:
+        selection = recommend.parse_refresh(body)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from None
+    job, reused = recommend.REFRESH.start(_recommend_db(), selection)
+    return {"job_id": job["job_id"], "status": job["status"], "reused": reused,
+            "horizons": job["horizons"], "symbols": job["symbols"], "fetch": job["fetch"]}
+
+
+@app.get("/api/recommendations/jobs/{job_id}")
+def read_recommendation_job(job_id: Annotated[str, Path_(max_length=64)]):
+    job = recommend.REFRESH.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Unknown or expired refresh job.")
+    return job
 
 
 @app.get("/api/automation/options")

@@ -225,8 +225,8 @@ class CacheTests(HistoryCase):
         migrate_database(path)
         migrate_database(bars_path, BARS)
         with closing(sqlite3.connect(path)) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 5)
-            self.assertEqual(connection.execute("SELECT version FROM schema_metadata").fetchone()[0], 5)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], database.SCHEMA_VERSION)
+            self.assertEqual(connection.execute("SELECT version FROM schema_metadata").fetchone()[0], database.SCHEMA_VERSION)
             names = {r[0] for r in connection.execute("SELECT name FROM sqlite_master")}
             self.assertTrue({"history_bars", "history_coverage", "history_bars_source_time"} <= names)
             self.assertEqual(connection.execute("SELECT level FROM paper_risk").fetchone()[0], "balanced")
@@ -235,7 +235,7 @@ class CacheTests(HistoryCase):
                 "AND ts_ms >= 1 AND ts_ms < 2"))
             self.assertIn("USING", plan)  # indexed, never a full scan
         with closing(sqlite3.connect(bars_path)) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 5)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], database.SCHEMA_VERSION)
             self.assertIsNone(connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE name='history_bars'").fetchone())
 

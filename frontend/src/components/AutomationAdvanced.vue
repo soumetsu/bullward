@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { buildRiskOverrides, fractionHint, riskFields } from '../automationOptions'
 import { MAX_THRESHOLD, MIN_THRESHOLD, THRESHOLD_EVENT, DEFAULT_THRESHOLD, readThreshold, writeThreshold } from '../welcomeBack'
+import StrategyGateSettings from './StrategyGateSettings.vue'
 
 const props = defineProps({
   defaults: { type: Object, default: () => ({}) },
@@ -11,7 +12,7 @@ const props = defineProps({
   newsMode: { type: String, default: 'auto' },
   newsAvailable: Boolean,
 })
-const emit = defineEmits(['update:modelValue', 'update:newsMode'])
+const emit = defineEmits(['update:modelValue', 'update:newsMode', 'gate-saved'])
 
 const groups = computed(() => riskFields(props.defaults))
 const check = computed(() => buildRiskOverrides(props.modelValue, props.defaults))
@@ -56,6 +57,7 @@ function reset() {
       </fieldset>
       <button type="button" :disabled="disabled || !changed && !Object.keys(check.errors).length" @click="reset">Reset to defaults</button>
     </template>
+    <StrategyGateSettings :disabled="disabled" @saved="emit('gate-saved', $event)" />
     <fieldset class="risk-group" :disabled="disabled" data-testid="automation-news-mode">
       <legend>News</legend>
       <label :class="{ changed: newsMode === 'off' }">

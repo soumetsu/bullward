@@ -237,12 +237,26 @@ export function buildRiskOverrides(values, defaults) {
 /** Adds the engine fields to the start payload. News defaults to automatic; chart_image is opt-in OpenAI-only. */
 export function buildStartPayload(base, {
   strategy = null, newsMode, ignoreNews, supervisor = false, chartImage, interval, riskOverrides = {},
+  horizon, gateAcknowledged, exitProfile,
 } = {}) {
   const payload = { ...base, news_mode: normalizeNewsMode(newsMode, ignoreNews), supervisor: supervisor === true }
-  if (interval !== undefined) payload.interval = normalizeAutomationInterval(interval)
+  if (interval !== undefined) {
+    const rawInterval = typeof interval === 'string' ? interval.trim().toLowerCase() : ''
+    payload.interval = rawInterval === '1d' ? '1d' : normalizeAutomationInterval(interval)
+  }
   if (chartImage !== undefined) payload.chart_image = payload.mode === 'openai' && chartImage === true
   if (strategy) payload.strategy = strategy
   if (riskOverrides && Object.keys(riskOverrides).length) payload.risk_overrides = { ...riskOverrides }
+  if (typeof horizon === 'string' && ['scalp', 'intraday', 'swing'].includes(horizon.trim().toLowerCase())) {
+    payload.horizon = horizon.trim().toLowerCase()
+  }
+  if (typeof gateAcknowledged === 'boolean') payload.gate_acknowledged = gateAcknowledged
+  if (exitProfile && typeof exitProfile === 'object' && !Array.isArray(exitProfile) && Object.keys(exitProfile).length) {
+    const profileHorizon = typeof exitProfile.horizon === 'string' ? exitProfile.horizon.trim().toLowerCase() : ''
+    if (!profileHorizon || !payload.horizon || profileHorizon === payload.horizon) {
+      payload.exit_profile = { ...exitProfile }
+    }
+  }
   return payload
 }
 

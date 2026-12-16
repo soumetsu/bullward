@@ -917,6 +917,18 @@ async function checkListsAndDesk() {
   assert.equal(await evaluate(()=>document.querySelectorAll('.ticker-actions .stock-icon').length),2)
   assert.match(await evaluate(()=>document.querySelector('.return-rate').innerText),/\.\d{2}%$/)
   assert.equal(await evaluate(()=>document.querySelectorAll('.return-rate').length),2)
+  await wait('unvalidated gate banner blocks Start automation until acknowledged', () => {
+    const banner = document.querySelector('[data-testid="failing-strategy-banner"]')
+    const warning = document.querySelector('#start-gate-warning')
+    const box = document.querySelector('[data-testid="gate-acknowledge-checkbox"]')
+    const startBtn = [...document.querySelectorAll('button')].find(item => item.innerText.trim() === 'Start automation')
+    if (!banner || !warning || !box || !startBtn) return false
+    if (warning.getAttribute('role') !== 'alert' || warning.contains(box)) return false
+    if (!startBtn.disabled || startBtn.getAttribute('aria-describedby') !== 'start-gate-warning') return false
+    if (!warning.innerText.includes('SPY') || !warning.innerText.includes('MSFT')) return false
+    box.click()
+    return true
+  })
   await button('Start automation')
   await text('main [role=status]','(AUTO TRADING) · Running')
   await button('Stop automation')

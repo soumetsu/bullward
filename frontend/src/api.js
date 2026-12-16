@@ -32,3 +32,12 @@ export function patchJson(url, data) {
     body: JSON.stringify(data),
   })
 }
+
+export function putJson(url, data, signal) {
+  return requestJson(url, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+    signal,
+  })
+}

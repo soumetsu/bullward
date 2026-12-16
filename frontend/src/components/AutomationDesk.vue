@@ -8,10 +8,28 @@ import StockIcon from './StockIcon.vue'
 import AutomationAdvanced from './AutomationAdvanced.vue'
 import AutomationInsights from './AutomationInsights.vue'
 import SchwabStatus from './SchwabStatus.vue'
+import HorizonPicker from './HorizonPicker.vue'
+import Recommendations from './Recommendations.vue'
 import {
   AUTOMATION_INTERVALS, BUILTIN_MODES, COMBINED_PREFIX, buildRiskOverrides, buildStartPayload,
   normalizeAutomationInterval, normalizeAutomationOptions, normalizeNewsMode, resolveStrategyChoice, riskLevelHelp,
 } from '../automationOptions'
+import {
+  DEFAULT_HORIZON,
+  applyRecommendationToSelection,
+  createLatestRequestController,
+  evaluateStartGate,
+  fetchRecommendations,
+  formatExitProfile,
+  formatParams,
+  getHorizon,
+  horizonForInterval,
+  normalizeHorizon,
+  normalizeStrategyAlias,
+  pollRecommendationJob,
+  triggerRecommendationsRefresh,
+  unavailableRecommendations,
+} from '../horizons'
 const props=defineProps({profile:Object,portfolio:Object,portfolios:Array})
 const emit=defineEmits(['select','changed'])
 const tickers=ref(new URLSearchParams(location.search).get('symbol') || 'SPY')
@@ -24,8 +42,32 @@ function addList(event) {
   event.target.value=''
 }
 const strategies = BUILTIN_MODES
-const intervalChoices = computed(() =>
-  AUTOMATION_INTERVALS.filter(item => engineOptions.value.intervals.includes(item.value)))
+const horizon = ref(horizonForInterval('1m') || DEFAULT_HORIZON)
+const recommendations = ref(unavailableRecommendations(DEFAULT_HORIZON))
+const recommendationsBySymbol = ref({})
+const recommendationsKnownAvailable = ref(false)
+const recommendationsLoading = ref(false)
+const recommendationsRefreshing = ref(false)
+const recommendationsRefreshError = ref('')
+const selectedRecommendation = ref(null)
+const selectedParams = ref({})
+const selectedExitProfile = ref({})
+const gateAcknowledged = ref(false)
+const validSymbols = computed(() => symbols.value.filter(s => !invalid.value.includes(s)))
+const validSymbolsKey = computed(() => validSymbols.value.join(','))
+const primarySymbol = computed(() => symbols.value[0] || '')
+const combinedChoices = computed(() => {
+  const base = engineOptions.value.combined
+  if (!combined.value || base.some(s => s.name === combined.value)) return base
+  return [...base, { id: COMBINED_PREFIX + combined.value, name: combined.value, label: combined.value, description: 'Recommended strategy from scorecard.' }]
+})
+const intervalChoices = computed(() => {
+  const base = AUTOMATION_INTERVALS.filter(item => engineOptions.value.intervals.includes(item.value))
+  if (horizon.value === 'swing' || interval.value === '1d' || engineOptions.value.intervals.includes('1d')) {
+    return [...base, { value: '1d', label: '1 day' }]
+  }
+  return base
+})
 const mode=ref('sma'), interval=ref('1m'), short=ref(2), long=ref(3), lists=ref([]), state=ref(null)
 // Wave 2 engine settings. The backend evaluates signals, gates, sizing and exits; the page only sends choices.
 const engineOptions=ref(normalizeAutomationOptions(null)), optionsError=ref('')
@@ -41,7 +83,164 @@ const choice=computed({
     combined.value=next.strategy||''
     short.value=mode.value==='ema'?9:2
     long.value=mode.value==='ema'?21:3
+    gateAcknowledged.value=false
+    if (selectedRecommendation.value && normalizeStrategyAlias(selectedRecommendation.value.strategy) !== normalizeStrategyAlias(combined.value || mode.value)) {
+      selectedRecommendation.value = null
+      selectedParams.value = {}
+      selectedExitProfile.value = {}
+    }
   },
+})
+const appliedConfigSummary = computed(() => {
+  const parts = []
+  const exitText = formatExitProfile(selectedExitProfile.value)
+  const paramsText = formatParams(selectedParams.value)
+  if (exitText) parts.push(`Exit profile: ${exitText}`)
+  if (paramsText) parts.push(`Scorecard params (informational): ${paramsText}`)
+  return parts.join(' · ')
+})
+const startGate = computed(() => evaluateStartGate({
+  loading: recommendationsLoading.value,
+  recommendations: recommendations.value,
+  recommendationsBySymbol: recommendationsBySymbol.value,
+  endpointAvailable: recommendationsKnownAvailable.value,
+  selectedItem: selectedRecommendation.value,
+  mode: mode.value,
+  combined: combined.value,
+  symbol: primarySymbol.value,
+  symbols: validSymbols.value,
+  interval: interval.value,
+  horizon: horizon.value,
+  acknowledged: gateAcknowledged.value,
+}))
+const recReadTracker = createLatestRequestController(flag => { recommendationsLoading.value = flag })
+const recRefreshTracker = createLatestRequestController(flag => { recommendationsRefreshing.value = flag })
+async function loadRecommendations() {
+  const controller = recReadTracker.begin()
+  const targetHorizon = horizon.value
+  const targetSymbols = validSymbols.value.length ? [...validSymbols.value] : ['']
+  try {
+    const fetched = await Promise.all(
+      targetSymbols.map(sym =>
+        fetchRecommendations(
+          { horizon: targetHorizon, symbol: sym },
+          globalThis.fetch,
+          { signal: controller.signal },
+        ).then(payload => [sym, payload]),
+      ),
+    )
+    if (!recReadTracker.isCurrent(controller)) return
+    const bySym = {}
+    let anyAvailable = false
+    for (const [sym, payload] of fetched) {
+      if (sym) bySym[sym] = payload
+      if (payload.available) anyAvailable = true
+    }
+    recommendationsBySymbol.value = bySym
+    recommendations.value = fetched[0]?.[1] ?? unavailableRecommendations(targetHorizon)
+    if (anyAvailable) recommendationsKnownAvailable.value = true
+  } catch (e) {
+    if (e?.name !== 'AbortError' && recReadTracker.isCurrent(controller)) {
+      recommendationsBySymbol.value = {}
+      recommendations.value = unavailableRecommendations(targetHorizon)
+    }
+  } finally {
+    recReadTracker.finish(controller)
+  }
+}
+function onGateSaved() {
+  gateAcknowledged.value = false
+  loadRecommendations()
+}
+async function refreshRecommendations() {
+  if (recommendationsRefreshing.value) return
+  const controller = recRefreshTracker.begin()
+  recommendationsRefreshError.value = ''
+  try {
+    const started = await triggerRecommendationsRefresh(
+      { horizon: horizon.value, symbol: primarySymbol.value },
+      globalThis.fetch,
+      { signal: controller.signal },
+    )
+    if (!recRefreshTracker.isCurrent(controller)) return
+    if (!started.ok) {
+      if (started.unavailable) {
+        recommendations.value = unavailableRecommendations(horizon.value, started.error)
+      } else {
+        recommendationsRefreshError.value = started.error
+      }
+      return
+    }
+    await pollRecommendationJob(started.jobId, globalThis.fetch, { signal: controller.signal })
+    if (recRefreshTracker.isCurrent(controller)) {
+      await loadRecommendations()
+    }
+  } catch (e) {
+    if (e?.name !== 'AbortError' && recRefreshTracker.isCurrent(controller)) {
+      recommendationsRefreshError.value = e.message || 'Could not refresh recommendations.'
+    }
+  } finally {
+    recRefreshTracker.finish(controller)
+  }
+}
+function onHorizonChange(nextHorizon) {
+  const normalized = normalizeHorizon(nextHorizon)
+  if (normalized === horizon.value) return
+  horizon.value = normalized
+  interval.value = getHorizon(normalized).defaultInterval
+  selectedRecommendation.value = null
+  selectedParams.value = {}
+  selectedExitProfile.value = {}
+  gateAcknowledged.value = false
+}
+function selectRecommendation(item) {
+  const applied = applyRecommendationToSelection(item, engineOptions.value.riskDefaults)
+  horizon.value = applied.horizon
+  mode.value = applied.mode
+  combined.value = applied.combined
+  short.value = applied.short
+  long.value = applied.long
+  interval.value = applied.interval
+  selectedParams.value = applied.params
+  selectedExitProfile.value = applied.exitProfile
+  if (Object.keys(applied.riskUpdates).length) {
+    riskValues.value = { ...riskValues.value, ...applied.riskUpdates }
+  }
+  selectedRecommendation.value = item
+  gateAcknowledged.value = false
+}
+function clearAppliedConfig() {
+  selectedRecommendation.value = null
+  selectedParams.value = {}
+  selectedExitProfile.value = {}
+  gateAcknowledged.value = false
+}
+// A run's horizon and candle interval must agree (the backend rejects a mismatch), so the interval leads.
+watch(interval, value => {
+  const matching = horizonForInterval(value)
+  if (matching && matching !== horizon.value) {
+    horizon.value = matching
+    clearAppliedConfig()
+    return
+  }
+  if (
+    (selectedRecommendation.value || Object.keys(selectedExitProfile.value).length || Object.keys(selectedParams.value).length) &&
+    selectedRecommendation.value?.interval?.toLowerCase() !== String(value || '').toLowerCase()
+  ) {
+    clearAppliedConfig()
+  }
+})
+watch(primarySymbol, (next, prev) => {
+  if (prev && next !== prev) {
+    clearAppliedConfig()
+  }
+})
+watch([horizon, validSymbolsKey], () => {
+  gateAcknowledged.value = false
+  loadRecommendations()
+}, { immediate: true })
+watch([interval, short, long], () => {
+  gateAcknowledged.value = false
 })
 const strategyHelp=computed(()=>combined.value
   ? (engineOptions.value.combined.find(s=>s.name===combined.value)?.description||'Server-side combined signal.')+' Evaluated deterministically by the backend engine.'
@@ -80,9 +279,17 @@ watch(()=>props.portfolio.id,async book=>{
 },{immediate:true})
 function restore(){
   const saved=previous.value
+  clearAppliedConfig()
   tickers.value=saved.symbols.join(', ')
   mode.value=saved.mode
-  if(saved.interval)interval.value=normalizeAutomationInterval(saved.interval)
+  if(saved.horizon)horizon.value=normalizeHorizon(saved.horizon)
+  if(saved.interval){
+    interval.value=saved.interval==='1d'?'1d':normalizeAutomationInterval(saved.interval)
+    if(!saved.horizon){
+      const matched=horizonForInterval(interval.value)
+      if(matched)horizon.value=matched
+    }
+  }
   short.value=saved.short
   long.value=saved.long
   options.value=saved.mixed?'both':saved.options
@@ -92,6 +299,7 @@ function restore(){
   if(typeof saved.supervisor==='boolean')supervisor.value=saved.supervisor
   if(typeof saved.chart_image==='boolean')chartImage.value=saved.chart_image
   if(saved.risk_overrides&&typeof saved.risk_overrides==='object')riskValues.value={...engineOptions.value.riskDefaults,...saved.risk_overrides}
+  gateAcknowledged.value=false
 }
 watch(()=>props.portfolio.id,()=>{options.value=false;if(props.portfolio.webull){mode.value='openai';combined.value=''}},{immediate:true})
 const savingRisk=ref(false)
@@ -142,12 +350,13 @@ async function start() {
   error.value=''
   try {
     const riskOverrides=riskCheck.value.overrides
-    const runInterval=normalizeAutomationInterval(interval.value)
+    const runInterval=interval.value==='1d'?'1d':normalizeAutomationInterval(interval.value)
     const sendChartImage=mode.value==='openai'&&chartImage.value===true
     const result=await postJson(base+'start',buildStartPayload({symbol:symbols.value[0],symbols:symbols.value,
       webull_paper:!!props.portfolio.webull,options:mode.value==="openai"&&!!options.value,mixed:mode.value==="openai"&&options.value==="both",mode:mode.value,short:short.value,long:long.value,interval:runInterval,book:props.portfolio.id},
-      {strategy:combined.value||null,newsMode:newsMode.value,supervisor:supervisor.value,chartImage:sendChartImage,interval:runInterval,riskOverrides}))
-    previous.value={symbols:[...symbols.value],mode:mode.value,interval:runInterval,short:short.value,long:long.value,options:!!options.value,mixed:options.value==='both',
+      {strategy:combined.value||null,newsMode:newsMode.value,supervisor:supervisor.value,chartImage:sendChartImage,interval:runInterval,riskOverrides,
+        horizon:horizon.value,gateAcknowledged:startGate.value.gateAcknowledgedForPayload,exitProfile:selectedExitProfile.value}))
+    previous.value={symbols:[...symbols.value],mode:mode.value,horizon:horizon.value,interval:runInterval,short:short.value,long:long.value,options:!!options.value,mixed:options.value==='both',
       strategy:combined.value||null,news_mode:newsMode.value,ignore_news:newsMode.value==='off',supervisor:supervisor.value,chart_image:sendChartImage,risk_overrides:{...riskOverrides}}
     if(disposed) return
     observe(result)
@@ -203,7 +412,7 @@ onMounted(async()=>{
   catch(e) { error.value=e.message }
 })
 // Leaving the page does not stop a run: the backend keeps trading until Stop.
-onBeforeUnmount(()=>{closedRead?.abort();disposed=true;stopPolling()})
+onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracker.abort();disposed=true;stopPolling()})
 </script>
 <template>
   <div class="page-heading"><div><span class="eyebrow">Simulation · Regular session</span><h1>Paper Trade automation</h1>
@@ -213,13 +422,14 @@ onBeforeUnmount(()=>{closedRead?.abort();disposed=true;stopPolling()})
     </strong></div>
   <SchwabStatus mode="compact"/>
   <section class="panel tool-panel">
+    <HorizonPicker :model-value="horizon" :disabled="active || busy || savingRisk" @update:model-value="onHorizonChange" />
     <fieldset :disabled="active || busy || savingRisk" class="tool-form">
       <label><span><img v-if="portfolio.webull" class="webull-logo" src="/webull.png" alt="Webull">Paper portfolio</span><select :value="portfolio.id" @change="observe(null);$emit('select',$event.target.value)">
         <option v-for="p in portfolios" :key="p.id" :value="p.id">{{ p.name }}</option></select></label>
       <label>Strategy<select v-model="choice" data-testid="automation-strategy">
         <option v-for="s in strategies" :key="s.id" :disabled="portfolio.webull&&s.id!=='openai'" :value="s.id">{{ s.name }}</option>
-        <optgroup v-if="engineOptions.combined.length" label="Combined signals · server engine">
-          <option v-for="s in engineOptions.combined" :key="s.id" :disabled="portfolio.webull" :value="s.id">{{ s.label }}</option>
+        <optgroup v-if="combinedChoices.length" label="Combined signals · server engine">
+          <option v-for="s in combinedChoices" :key="s.id" :disabled="portfolio.webull" :value="s.id">{{ s.label }}</option>
         </optgroup></select></label>
       <label>Candle interval<select v-model="interval" data-testid="automation-interval">
         <option v-for="item in intervalChoices" :key="item.value" :value="item.value">{{ item.label }}</option>
@@ -227,6 +437,22 @@ onBeforeUnmount(()=>{closedRead?.abort();disposed=true;stopPolling()})
       <label v-if="!combined && !['rsi','macd'].includes(mode)">Short {{ mode==='ema' ? 'EMA' : 'SMA' }}<input type="number" min="1" v-model.number="short"></label>
       <label v-if="!combined && !['rsi','macd'].includes(mode)">Long {{ mode==='ema' ? 'EMA' : 'SMA' }}<input type="number" min="2" v-model.number="long"></label>
     </fieldset>
+    <p v-if="appliedConfigSummary" class="applied-config" data-testid="applied-recommendation-config">
+      <span><strong>Applied scorecard config:</strong> {{ appliedConfigSummary }}</span>
+      <button type="button" class="quiet" :disabled="active || busy" @click="clearAppliedConfig">Clear</button>
+    </p>
+    <Recommendations
+      :horizon="horizon"
+      :symbol="primarySymbol"
+      :recommendations="recommendations"
+      :loading="recommendationsLoading"
+      :refreshing="recommendationsRefreshing"
+      :refresh-error="recommendationsRefreshError"
+      :selected-id="selectedRecommendation?.id || ''"
+      :disabled="active || busy || savingRisk || portfolio.webull"
+      @select="selectRecommendation"
+      @refresh="refreshRecommendations"
+    />
     <fieldset :disabled="active || busy" class="tool-form engine-toggles">
       <label class="toggle"><input type="checkbox" v-model="supervisor" data-testid="automation-supervisor">
         <span>AI supervisor<small>{{ supervisor ? 'Adds asynchronous regime, strategy and catalyst review. It never sits in the order path. May make paid model calls.' : 'Off. No supervisor model calls.' }}</small></span></label>
@@ -236,7 +462,7 @@ onBeforeUnmount(()=>{closedRead?.abort();disposed=true;stopPolling()})
       </label>
     </fieldset>
     <p v-if="optionsError" class="options-note">{{ optionsError }}</p>
-    <AutomationAdvanced v-model="riskValues" :news-mode="newsMode" :news-available="engineOptions.newsAvailable" @update:news-mode="setNewsMode" :defaults="engineOptions.riskDefaults" :loaded="engineOptions.loaded && Object.keys(engineOptions.riskDefaults).length>0" :disabled="active || busy"/>
+    <AutomationAdvanced v-model="riskValues" :news-mode="newsMode" :news-available="engineOptions.newsAvailable" @update:news-mode="setNewsMode" @gate-saved="onGateSaved" :defaults="engineOptions.riskDefaults" :loaded="engineOptions.loaded && Object.keys(engineOptions.riskDefaults).length>0" :disabled="active || busy"/>
     <div class="risk-settings">
       <label>Risk per entry<select data-testid="automation-risk-level" :value="portfolio.risk_level" :disabled="savingRisk || busy" @change="setRisk">
         <option value="conservative">Conservative</option><option value="balanced">Balanced</option>
@@ -281,9 +507,27 @@ onBeforeUnmount(()=>{closedRead?.abort();disposed=true;stopPolling()})
     <p v-else>No model calls. Entries are risk-sized from portfolio equity. A sell signal closes the position the engine manages for that ticker, or the shares held when nothing is managed.</p>
     <p v-if="!portfolio.webull && !(mode==='openai' && options)">Orders wait for a later eligible trade. Starting replaces any active run for this portfolio. Stopping cancels its pending automated orders.</p>
     <p v-if="mode==='openai'">On restart, the AI reviews the last outcome and available intervening candles for each ticker. Missed signals are never replayed.</p>
+    <div v-if="startGate.showFailingBanner" class="gate-warning-banner" data-testid="failing-strategy-banner">
+      <div id="start-gate-warning" role="alert">
+        <div class="gate-warning-head">
+          <strong><span aria-hidden="true">⚠</span> {{ startGate.bannerTitle }}</strong>
+        </div>
+        <p>{{ startGate.bannerReason }}</p>
+        <ul v-if="startGate.failingChecks.length" class="gate-failing-checks" aria-label="Failing validation checks">
+          <li v-for="check in startGate.failingChecks" :key="check.symbol ? `${check.symbol}:${check.name}` : check.name">
+            <span aria-hidden="true">✗</span> <strong>Fail</strong><template v-if="check.symbol"> · {{ check.symbol }}</template> · {{ check.label }}: <span class="numeric">{{ check.valueText }}</span> (bar {{ check.thresholdText }})
+          </li>
+        </ul>
+      </div>
+      <label class="gate-confirm-label">
+        <input type="checkbox" v-model="gateAcknowledged" :disabled="active || busy" data-testid="gate-acknowledge-checkbox">
+        <span>I understand this strategy did not pass the validation bar and want to start paper automation anyway.</span>
+      </label>
+    </div>
+    <p v-else-if="!startGate.canStart && startGate.bannerReason" id="start-gate-warning" class="options-note" role="status">{{ startGate.bannerReason }}</p>
     <div class="automation-actions">
     <button v-if="previous&&!active" :disabled="busy" @click="restore">Restore last settings</button>
-    <button class="primary-action" :disabled="active || busy || savingRisk || !symbols.length || symbols.length>30 || invalid.length || short<1 || long<=short || riskInvalid" @click="start">{{portfolio.webull?'Start Webull paper automation':'Start automation'}}</button>
+    <button class="primary-action" :disabled="active || busy || savingRisk || !symbols.length || symbols.length>30 || invalid.length || short<1 || long<=short || riskInvalid || !startGate.canStart" :aria-describedby="!startGate.canStart && startGate.bannerReason ? 'start-gate-warning' : undefined" @click="start">{{portfolio.webull?'Start Webull paper automation':'Start automation'}}</button>
     <button :disabled="!active || busy" @click="stop">Stop automation</button>
     <button v-if="!portfolio.webull" :disabled="busy" @click="liquidate">Liquidate AI positions…</button>
     <small v-else>Close Webull positions individually. Broker history may omit manual trades.</small>
@@ -383,6 +627,13 @@ onBeforeUnmount(()=>{closedRead?.abort();disposed=true;stopPolling()})
 .engine-toggles .toggle input { width:18px; height:18px; margin-top:2px; }
 .engine-toggles .toggle small { display:block; margin-top:3px; }
 .options-note { font-size:13px; }
+.applied-config { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin:10px 0 0; padding:8px 12px; border:1px solid #bfd3c6; border-radius:6px; background:#eef6f1; font-size:13px; }
+.gate-warning-banner { margin:14px 0; padding:12px 14px; border:2px solid #dc2626; border-left-width:6px; border-radius:8px; background:#fef2f2; color:#7f1d1d; }
+.gate-warning-head { font-size:14px; margin-bottom:4px; }
+.gate-warning-banner p { margin:4px 0 8px; font-size:13px; color:#7f1d1d; }
+.gate-failing-checks { margin:0 0 10px; padding-left:18px; font-size:13px; display:grid; gap:4px; }
+.gate-confirm-label { display:flex; align-items:flex-start; gap:8px; font-size:13px; font-weight:600; cursor:pointer; }
+.gate-confirm-label input { width:18px; height:18px; margin-top:2px; flex:none; }
 .risk-settings { display:flex; flex-wrap:wrap; align-items:center; gap:16px; padding:14px; background:#65897615; border-radius:8px; }
 .risk-settings label { display:grid; gap:5px; }
 .risk-settings div { flex:1 1 260px; }

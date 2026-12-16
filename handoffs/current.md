@@ -2,9 +2,13 @@
 
 Updated: 2026-12-16
 
-## Wave 6 (committed on main, not pushed)
+## Wave 7 (committed on main, not pushed)
 
-History data (Schwab + Massive, cached, cross-checked), Schwab-first quotes and options with Webull fallback, local Schwab order preview (no sends), pytest and coverage tooling, and 11 review fixes. 505 pytest, 473 unittest, 61 frontend tests, build and SmokeTest pass. Servers on 8001/5175 predate Wave 6: restart the backend to see it. Next: Wave 7 (strategy lab, recommender, scorecard UI, exit lab) per the approved plan; Wave 8 analyzer, replay/soak, wide E2E; Wave 9 live verification at market open. Open items are listed under Wave 6 in `docs/verification.md`. Workers: claude and antigravity only.
+Exit profiles per horizon, execution delay, 35% tax, scorecards with the pass bar, walk-forward sweeps, recommender API (schema v6 and v7), horizon picker and red failing banner in the UI, review fixes. 714 pytest, 682 unittest, 80 frontend tests, SmokeTest pass. Backend on 8001 predates Wave 7 (restart to see it). Next: Wave 8 (analyzer, replay/soak harness, wide E2E), run the real six-symbol sweep (needs Schwab or Massive history calls; announce first), Wave 9 live verification at market open. Open items under Wave 7 in `docs/verification.md`. Workers: claude (opus 5.5 high for trading logic), codex (gpt-5.6-sol), antigravity; Fable needs credits.
+
+## Wave 6 (committed `daf3bcc`, not pushed)
+
+History data (Schwab + Massive, cached, cross-checked), Schwab-first quotes and options with Webull fallback, local Schwab order preview (no sends), pytest and coverage tooling, 11 review fixes.
 
 ## Schwab connected and compared (2026-12-16)
 

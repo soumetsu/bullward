@@ -12,6 +12,17 @@ Two layers share one request:
   Strategy signals come from the deterministic indicators registry; ``strategy="ai"``
   asks the Tier 2 strategy picker for a plan from pre-start data only, then executes
   the plan with zero model calls inside the bar loop.
+
+Wave 7 additions (all optional; defaults reproduce earlier results exactly):
+
+* ``interval_minutes`` also accepts 30, 60 and 390 (one regular session, the daily bar).
+* ``horizon`` ("scalp", "intraday", "swing"; see backend/horizons.py) supplies the default
+  execution delay. ``exec_delay_ms`` converts order latency into extra adverse price movement
+  on every market fill, estimated from the last completed bar's range (never favorable).
+* ``exit_profile`` (a backend/exits.py ExitProfile dict) replaces the ATR stop/target rules.
+* ``tax_rate`` adds the flat after-tax figures from backend/tax.py to the report metrics.
+* ``plan`` may carry precomputed causal ``votes``/``atrs`` and a ``trade_from`` warmup index so
+  walk-forward sweeps reuse indicator series without re-deciding on earlier bars.
 """
 
 import argparse
@@ -35,6 +46,21 @@ from .timeframes import EASTERN, session_bounds
 
 MINUTE = timedelta(minutes=1)
 STRATEGY_PATTERN = r"^[A-Za-z_+ ]{2,64}$"
+DAILY_MINUTES = 390  # one regular session; interval_minutes=390 means daily bars
+HORIZON_NAMES = ("scalp", "intraday", "swing")
+# Default order latency by horizon (milliseconds). Kept here so backtest.py has no import cycle;
+# backend/horizons.py documents and re-exports the same values.
+HORIZON_EXEC_DELAY_MS = {"scalp": 2000, "intraday": 1000, "swing": 1000}
+# Expected adverse move over a delay d inside a bar of length T, as a fraction of that bar's
+# High-Low range: DELAY_RANGE_FRACTION x sqrt(min(1, d / T)) (random-walk scaling).
+DELAY_RANGE_FRACTION = 0.5
+
+
+def periods_per_year(interval_minutes):
+    """Bars per year for annualizing Sharpe/Sortino: 252 sessions x bars per session."""
+    if interval_minutes >= DAILY_MINUTES:
+        return 252
+    return 252 * math.ceil(DAILY_MINUTES / interval_minutes)
 
 
 class BacktestRequest(BaseModel, extra="forbid"):
@@ -49,7 +75,7 @@ class BacktestRequest(BaseModel, extra="forbid"):
     strategy: str = Field(default="sma", pattern=STRATEGY_PATTERN)
     strategy_settings: dict[str, dict[str, int | float]] | None = None
     bar_source: Literal["auto", "observations", "webull_bars"] = "auto"
-    interval_minutes: Literal[1, 5, 15] = 1
+    interval_minutes: Literal[1, 5, 15, 30, 60, 390] = 1
     starting_equity: float = Field(default=10_000, gt=0, le=1e9)
     risk_pct: float = Field(default=0.005, gt=0, le=0.05)
     atr_period: int = Field(default=14, ge=2, le=100)
@@ -71,6 +97,11 @@ class BacktestRequest(BaseModel, extra="forbid"):
     flatten_time: str = Field(default="15:30", pattern=r"^\d{2}:\d{2}$")
     flatten_eod: bool = True
     train_days: int = Field(default=5, ge=1, le=30)
+    # Wave 7 (optional, additive). None keeps the earlier behaviour exactly.
+    horizon: Literal["scalp", "intraday", "swing"] | None = None
+    exec_delay_ms: int | None = Field(default=None, ge=0, le=600_000)
+    exit_profile: dict | None = None
+    tax_rate: float | None = Field(default=None, ge=0, le=0.8)
 
     @field_validator("flatten_time")
     @classmethod
@@ -511,9 +542,32 @@ def aggregate(bars, interval, sessions=None):
 # ---------------------------------------------------------------------------
 # Deterministic bar engine (Tier 1: zero model calls, zero network).
 
+def effective_delay_ms(request):
+    """Explicit exec_delay_ms wins; otherwise the horizon default; otherwise 0 (legacy behaviour)."""
+    if request.exec_delay_ms is not None:
+        return int(request.exec_delay_ms)
+    return HORIZON_EXEC_DELAY_MS.get(request.horizon, 0) if request.horizon else 0
+
+
+def delay_adverse(bar, delay_ms, interval_minutes):
+    """Extra adverse price movement (>= 0) for a market order delayed by ``delay_ms``.
+
+    Estimated from a COMPLETED bar's High-Low range (never the fill bar's future path), scaled by
+    sqrt(delay / bar length) and capped at DELAY_RANGE_FRACTION of the range. Never favorable."""
+    if not delay_ms or bar is None:
+        return 0.0
+    span = max(0.0, float(bar["high"]) - float(bar["low"]))
+    bar_ms = interval_minutes * 60_000
+    return DELAY_RANGE_FRACTION * span * math.sqrt(min(1.0, delay_ms / bar_ms))
+
+
 class _Costs:
     def __init__(self, request):
         self.r = request
+        self.delay_ms = effective_delay_ms(request)
+
+    def delay(self, estimate_bar):
+        return delay_adverse(estimate_bar, self.delay_ms, self.r.interval_minutes)
 
     def half_spread(self, price, quote_bar):
         bid, ask = (quote_bar or {}).get("bid"), (quote_bar or {}).get("ask")
@@ -536,18 +590,21 @@ class _Costs:
 
 
 def _fill(costs, side, reference, quantity, quote_bar, *, limit=False):
-    """Fill one side. Market orders cross half the spread and slip; limits fill at the limit."""
+    """Fill one side. Market orders cross half the spread, slip and pay the latency move; limits fill
+    at the limit. ``quote_bar`` is the last completed bar (spread and delay estimates)."""
     half, quote = costs.half_spread(reference, quote_bar)
     if limit:
-        half = slip = 0.0
+        half = slip = delay = 0.0
     else:
         slip = costs.slippage(reference)
+        delay = costs.delay(quote_bar)
     sign = 1 if side == "buy" else -1
-    price = reference + sign * (half + slip)
+    price = reference + sign * (half + slip + delay)
     multiplier = costs.r.multiplier
     return {
         "side": side, "reference": reference, "price": price, "quantity": quantity,
         "spread_cost": half * quantity * multiplier, "slippage_cost": slip * quantity * multiplier,
+        "delay_cost": delay * quantity * multiplier,
         "commission": costs.commission(quantity), "fees": costs.regulatory(quantity, price, side == "sell"),
         "quote": quote,
     }
@@ -568,8 +625,23 @@ def _flatten_at(moment, request):
     return local.timetz().replace(tzinfo=None) >= clock_time(hour, minute)
 
 
+def load_exit_profile(value):
+    """None, or a validated backend/exits.py ExitProfile from a dict/ExitProfile."""
+    if value is None:
+        return None
+    from . import exits
+    return exits.ExitProfile.from_dict(value).validated()
+
+
+STOP_REASONS = ("stop_loss", "trailing_stop", "break_even_stop")
+LIMIT_REASONS = ("take_profit", "scale_out")
+
+
 def simulate_bars(bars, request, plan=None):
-    """Walk completed bars. Decide on bar i's close; act no earlier than bar i+1's open."""
+    """Walk completed bars. Decide on bar i's close; act no earlier than bar i+1's open.
+
+    With an exit profile (request.exit_profile or plan["exit_profile"]) the ATR stop/target and
+    signal-exit rules are replaced by backend/exits.py evaluate() per completed bar."""
     costs = _Costs(request)
     plan = plan or {}
     risk = {"risk_pct": request.risk_pct, "stop_atr": request.stop_atr, "target_atr": request.target_atr,
@@ -579,12 +651,34 @@ def simulate_bars(bars, request, plan=None):
     settings_by_strategy = plan.get("settings") or {}
     names = [primary] + [name for name in schedule.values() if name not in (primary, "flat")]
     series, resolved = {}, {}
+    precomputed = plan.get("votes") or {}
     for name in dict.fromkeys(names):
         supplied = settings_by_strategy.get(name, request.strategy_settings if name == request.strategy else None)
-        canonical, settings, votes = signal_series(name, bars, supplied, short=request.short, long=request.long)
+        if name in precomputed:
+            # Causal votes computed once over a longer series by the caller (each vote uses bars[:i+1]).
+            votes = list(precomputed[name])
+            if len(votes) != len(bars):
+                raise ValueError("Precomputed votes must match the bars.")
+            canonical, spec = resolve_strategy(name)
+            settings = clamp_settings(spec["components"], supplied)
+        else:
+            canonical, settings, votes = signal_series(name, bars, supplied, short=request.short, long=request.long)
         series[name], resolved[name] = votes, {"strategy": canonical, "settings": settings}
     regimes = regime_series(bars) if schedule else ["unknown"] * len(bars)
-    atrs = atr_series(bars, request.atr_period)
+    atrs = list(plan["atrs"]) if plan.get("atrs") is not None else atr_series(bars, request.atr_period)
+    if len(atrs) != len(bars):
+        raise ValueError("Precomputed ATR values must match the bars.")
+    # Bars before trade_from only warm indicators up: no decisions, fills or equity points there.
+    trade_from = max(0, int(plan.get("trade_from") or 0))
+    profile = load_exit_profile(plan.get("exit_profile", request.exit_profile))
+    if profile is not None and profile.regime_exit and not schedule:
+        regimes = list(plan["regimes"]) if plan.get("regimes") is not None else regime_series(bars)
+    if profile is not None:
+        from . import exits
+    # An explicit exit profile owns session flattening. In particular, swing profiles with
+    # flatten="none" must not inherit BacktestRequest.flatten_eod's legacy True default.
+    flatten_eod = request.flatten_eod if profile is None else profile.flatten in ("session_close", "zero_dte")
+    bar_minutes = timedelta(minutes=request.interval_minutes)
     multiplier = request.multiplier
     sessions = {}
     times = [_parse(bar["timestamp"]) for bar in bars]
@@ -595,6 +689,8 @@ def simulate_bars(bars, request, plan=None):
     pending = None   # {"action": "enter"/"exit", "direction", "signal_index", "reason"}
     trades, curve, skipped = [], [], []
     totals = {"spread_cost": 0.0, "slippage_cost": 0.0, "commission": 0.0, "fees": 0.0}
+    if costs.delay_ms:
+        totals["delay_cost"] = 0.0
     quote_counts = {"recorded": 0, "assumed": 0}
 
     def book(fill):
@@ -610,35 +706,51 @@ def simulate_bars(bars, request, plan=None):
         if atr is None or atr <= 0:
             skipped.append({"time": bar["timestamp"], "reason": "ATR is still warming up."})
             return
-        stop_distance = risk["stop_atr"] * atr
+        stop_distance = (profile.stop_atr if profile is not None else risk["stop_atr"]) * atr
         equity = cash
         quantity = position_size(equity, risk["risk_pct"], stop_distance, costs.slippage(reference), multiplier,
                                  reference, cash * request.max_position_pct)
         if quantity < 1:
             skipped.append({"time": bar["timestamp"], "reason": "Risk sizing rounds below one unit."})
             return
+        state = None
+        if profile is not None:
+            try:
+                state = exits.open_state(profile, "long" if direction > 0 else "short", reference, quantity, atr)
+            except ValueError as error:
+                skipped.append({"time": bar["timestamp"], "reason": f"Exit profile rejected the entry: {error}"})
+                return
         fill = _fill(costs, "buy" if direction > 0 else "sell", reference, quantity, bars[signal_index])
         book(fill)
         cash -= direction * fill["price"] * quantity * multiplier + fill["commission"] + fill["fees"]
-        target = reference + direction * risk["target_atr"] * atr if risk["target_atr"] > 0 else None
-        position = {"direction": direction, "quantity": quantity, "entry": fill, "index": index,
-                    "stop": reference - direction * stop_distance, "target": target,
+        if state is not None:
+            stop, target = state.stop, state.target
+        else:
+            stop = reference - direction * stop_distance
+            target = reference + direction * risk["target_atr"] * atr if risk["target_atr"] > 0 else None
+        position = {"direction": direction, "quantity": quantity, "original_quantity": quantity, "entry": fill,
+                    "index": index, "stop": stop, "target": target,
                     "risk": stop_distance * quantity * multiplier, "time": bar["timestamp"],
-                    "strategy": active_name(signal_index), "regime": regimes[signal_index]}
+                    "strategy": active_name(signal_index), "regime": regimes[signal_index], "exit_state": state,
+                    "closed_legs": []}
 
-    def close_position(index, reference, reason, *, limit=False, quote_bar=None):
+    def close_position(index, reference, reason, *, limit=False, quote_bar=None, units=None):
         nonlocal cash, position
-        direction, quantity = position["direction"], position["quantity"]
+        direction = position["direction"]
+        quantity = position["quantity"] if units is None else min(units, position["quantity"])
+        # Entry costs are charged pro rata when a partial (scale-out) closes part of the position.
+        share = quantity / position["original_quantity"]
         fill = _fill(costs, "sell" if direction > 0 else "buy", reference, quantity,
                      quote_bar if quote_bar is not None else bars[max(index - 1, 0)], limit=limit)
         book(fill)
         cash += direction * fill["price"] * quantity * multiplier - fill["commission"] - fill["fees"]
         entry = position["entry"]
         gross = direction * (reference - entry["reference"]) * quantity * multiplier
-        trade_costs = sum(entry[key] + fill[key] for key in totals)
+        trade_costs = sum(entry[key] * share + fill[key] for key in totals)
         net = direction * (fill["price"] - entry["price"]) * quantity * multiplier - (
-            entry["commission"] + entry["fees"] + fill["commission"] + fill["fees"])
-        trades.append({
+            entry["commission"] * share + entry["fees"] * share + fill["commission"] + fill["fees"])
+        trade_risk = position["risk"] * share
+        leg = {
             "entry_time": position["time"], "exit_time": bars[index]["timestamp"],
             "direction": "long" if direction > 0 else "short", "quantity": quantity,
             "entry_reference": round(entry["reference"], 6), "entry_price": round(entry["price"], 6),
@@ -647,11 +759,72 @@ def simulate_bars(bars, request, plan=None):
             "target": round(position["target"], 6) if position["target"] is not None else None,
             "exit_reason": reason, "bars_held": index - position["index"] + 1,
             "gross_pnl": round(gross, 6), "costs": round(trade_costs, 6), "net_pnl": round(net, 6),
-            "risk": round(position["risk"], 6),
-            "r_multiple": round(net / position["risk"], 6) if position["risk"] > 0 else None,
+            "risk": round(trade_risk, 6),
+            "r_multiple": round(net / trade_risk, 6) if trade_risk > 0 else None,
             "strategy": position["strategy"], "regime": position["regime"],
-        })
-        position = None
+        }
+        if quantity >= position["quantity"]:
+            legs = position["closed_legs"] + [leg]
+            trade = dict(leg)
+            trade.update(
+                quantity=sum(item["quantity"] for item in legs),
+                gross_pnl=round(sum(item["gross_pnl"] for item in legs), 6),
+                costs=round(sum(item["costs"] for item in legs), 6),
+                net_pnl=round(sum(item["net_pnl"] for item in legs), 6),
+                risk=round(sum(item["risk"] for item in legs), 6),
+                legs=legs,
+            )
+            trade["r_multiple"] = round(trade["net_pnl"] / trade["risk"], 6) if trade["risk"] > 0 else None
+            trades.append(trade)
+            position = None
+        else:
+            position["closed_legs"].append(leg)
+            position["quantity"] -= quantity
+
+    def apply_profile(index, bar, bounds, vote):
+        """Run exits.evaluate on this completed bar and book its actions."""
+        nonlocal pending
+        state, direction = position["exit_state"], position["direction"]
+        moment = times[index]
+        closes_at = moment + bar_minutes
+        if bounds:
+            closes_at = min(closes_at, bounds[1])
+        regime = regimes[index]
+        entry = position["entry"]
+        per_unit = 2 * abs(entry["price"] - entry["reference"]) + 2 * (
+            entry["commission"] + entry["fees"]) / max(position["original_quantity"], 1) / multiplier
+        ctx = {"now": closes_at, "atr": atrs[index], "signal_flipped": vote == -direction,
+               "regime_ok": None if regime == "unknown" else regime == "trend",
+               "session_close": bounds[1] if bounds and flatten_eod else None,
+               "cost_allowance_per_unit": per_unit}
+        actions = exits.evaluate(profile, state, bar, ctx)
+        applied = []
+        for action in actions:
+            if position is None:
+                break
+            if action.kind == "reduce":
+                units = int(action.quantity or 0)
+                if units >= 1:
+                    close_position(index, action.price, "scale_out", limit=True, units=units)
+                    applied.append(action)
+            elif action.kind == "exit":
+                if action.reason in LIMIT_REASONS:
+                    close_position(index, action.price, action.reason, limit=True)
+                elif action.reason in STOP_REASONS:
+                    gap = index != position["index"] and action.price == bar["open"]
+                    close_position(index, action.price, action.reason + ("_gap" if gap else ""))
+                elif action.reason in ("signal_reversal", "regime_exit"):
+                    # These facts become known only at this completed bar's close. Queue the market
+                    # exit so it crosses costs at the next bar's open, like the legacy signal path.
+                    pending = {"action": "exit", "direction": 0, "signal_index": index,
+                               "reason": action.reason}
+                else:
+                    close_position(index, action.price, action.reason, quote_bar=bar)
+            else:
+                applied.append(action)
+        if position is not None:
+            new_state = exits.apply_actions(profile, state, bar, applied)
+            position["exit_state"], position["stop"] = new_state, new_state.stop
 
     def active_name(index):
         if not schedule:
@@ -659,13 +832,15 @@ def simulate_bars(bars, request, plan=None):
         return schedule.get(regimes[index], primary)
 
     for index, bar in enumerate(bars):
+        if index < trade_from:
+            continue
         moment = times[index]
         bounds = _session(moment, sessions)
         last_in_session = index + 1 == len(bars) or day[index + 1] != day[index]
         session_end = bounds and moment + timedelta(minutes=request.interval_minutes) >= bounds[1]
         flatten = request.zero_dte and _flatten_at(moment, request)
-        new_session = index > 0 and day[index] != day[index - 1]
-        if pending and new_session and request.flatten_eod:
+        new_session = index > trade_from and day[index] != day[index - 1]
+        if pending and new_session and flatten_eod:
             skipped.append({"time": bar["timestamp"], "reason": "Signal expired at the session close."})
             pending = None
 
@@ -684,8 +859,13 @@ def simulate_bars(bars, request, plan=None):
         if position and flatten:
             close_position(index, bar["open"], "0dte_flatten")
 
+        name = active_name(index)
+        vote = 0 if name == "flat" else series[name][index]
+
         # 3. Gap through stop/target at the open, then intrabar High/Low (stop wins ties).
-        if position:
+        if position and profile is not None:
+            apply_profile(index, bar, bounds, vote)
+        elif position:
             direction, stop, target = position["direction"], position["stop"], position["target"]
             half, _ = costs.half_spread(bar["open"], bars[index - 1] if index else bar)
             entered_here = position["index"] == index
@@ -702,9 +882,10 @@ def simulate_bars(bars, request, plan=None):
                     close_position(index, target, "target", limit=True)
 
         # 4. Time exits at this bar's close.
-        if position and request.max_hold_bars and index - position["index"] + 1 >= request.max_hold_bars:
+        if (position and profile is None and request.max_hold_bars
+                and index - position["index"] + 1 >= request.max_hold_bars):
             close_position(index, bar["close"], "max_hold", quote_bar=bar)
-        if position and last_in_session and request.flatten_eod:
+        if position and last_in_session and flatten_eod:
             close_position(index, bar["close"], "session_close" if session_end else "end_of_data", quote_bar=bar)
         if position and index + 1 == len(bars):
             close_position(index, bar["close"], "end_of_test", quote_bar=bar)
@@ -714,11 +895,11 @@ def simulate_bars(bars, request, plan=None):
         curve.append({"time": bar["timestamp"], "equity": mark})
 
         # 6. Decide on this completed bar for the next open.
-        name = active_name(index)
-        vote = 0 if name == "flat" else series[name][index]
-        if last_in_session and request.flatten_eod or index + 1 == len(bars):
+        if last_in_session and flatten_eod or index + 1 == len(bars):
             continue
-        if position:
+        if position and profile is not None:
+            pass  # the exit profile owns every exit (signal reversal included)
+        elif position:
             if vote == -position["direction"]:
                 reverse = request.allow_short or vote > 0
                 pending = {"action": "reverse" if reverse else "exit", "direction": vote,
@@ -742,6 +923,9 @@ def _mean(values):
 
 def ratio_metrics(equities, periods_per_year):
     """Per-bar simple returns, annualized Sharpe and Sortino (risk-free rate 0)."""
+    if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+           for value in equities):
+        return None, None
     returns = [b / a - 1 for a, b in zip(equities, equities[1:]) if a > 0]
     if len(returns) < 2:
         return None, None
@@ -756,6 +940,9 @@ def ratio_metrics(equities, periods_per_year):
 
 
 def max_drawdown(equities):
+    if not equities or any(isinstance(value, bool) or not isinstance(value, (int, float))
+                           or not math.isfinite(value) for value in equities):
+        return math.inf, math.inf
     peak, worst, worst_pct = None, 0.0, 0.0
     for value in equities:
         peak = value if peak is None or value > peak else peak
@@ -777,7 +964,7 @@ def summarize(trades, curve, totals, starting_equity, interval_minutes=1):
     losses = [trade["net_pnl"] for trade in trades if trade["net_pnl"] < 0]
     r_values = [trade["r_multiple"] for trade in trades if trade["r_multiple"] is not None]
     drawdown, drawdown_pct = max_drawdown(equities)
-    sharpe, sortino = ratio_metrics(equities, 252 * 390 / interval_minutes)
+    sharpe, sortino = ratio_metrics(equities, periods_per_year(interval_minutes))
     return {
         "starting_equity": starting_equity, "ending_equity": ending,
         "net_pnl": net, "gross_pnl": gross, "total_costs": total_costs,
@@ -833,6 +1020,22 @@ def run_engine(bars, request, plan=None):
     result = simulate_bars(bars, request, plan)
     metrics = summarize(result["trades"], result["curve"], result["totals"],
                         float(request.starting_equity), request.interval_minutes)
+    assumptions = list(ASSUMPTIONS)
+    delay_ms = effective_delay_ms(request)
+    if delay_ms:
+        assumptions.append(f"Execution delay {delay_ms} ms: every market fill also pays an adverse move of "
+                           f"{DELAY_RANGE_FRACTION:g} x the last completed bar's High-Low range x "
+                           "sqrt(delay / bar length), never favorable.")
+    if (plan or {}).get("exit_profile", request.exit_profile) is not None:
+        assumptions.append("Exits follow the exit profile (backend/exits.py): a gap through the stop fills at the "
+                           "open, an intrabar stop wins over targets, targets and scale-outs fill as limits, "
+                           "trailing and break-even stops apply from the next bar. No event calendar is replayed.")
+    if request.tax_rate is not None:
+        from .tax import after_tax
+        taxed = after_tax([trade["net_pnl"] for trade in result["trades"]], request.tax_rate)
+        metrics.update(tax_rate=request.tax_rate, tax=taxed["tax"], net_pnl_after_tax=taxed["after_tax"])
+        assumptions.append(f"Tax: flat {request.tax_rate:.0%} of the period's net realized gain; losses offset "
+                           "gains in the period; no credit when the net is negative.")
     peak, curve = None, []
     for point in result["curve"]:
         peak = point["equity"] if peak is None or point["equity"] > peak else peak
@@ -846,7 +1049,7 @@ def run_engine(bars, request, plan=None):
         "fills_by_quote": result["quote_counts"],
         "metrics": metrics, "trades": result["trades"], "skipped": result["skipped"][:200],
         "skipped_count": len(result["skipped"]), "equity_curve": _thin(curve),
-        "assumptions": ASSUMPTIONS,
+        "assumptions": assumptions,
         "settings": {key: getattr(request, key) for key in (
             "risk_pct", "atr_period", "stop_atr", "target_atr", "half_spread_bps", "min_half_spread",
             "slippage_bps", "commission_per_share", "commission_per_contract", "sec_fee_per_million",
@@ -930,7 +1133,7 @@ def main():
     parser.add_argument("--through-id", type=int)
     parser.add_argument("--strategy", default="sma", help="sma, a registry signal or combo (e.g. MACD+RSI), or ai")
     parser.add_argument("--bar-source", default="auto", choices=["auto", "observations", "webull_bars"])
-    parser.add_argument("--interval-minutes", type=int, default=1, choices=[1, 5, 15])
+    parser.add_argument("--interval-minutes", type=int, default=1, choices=[1, 5, 15, 30, 60, 390])
     parser.add_argument("--starting-equity", type=float, default=10_000)
     parser.add_argument("--risk-pct", type=float, default=0.005)
     parser.add_argument("--stop-atr", type=float, default=1.5)

@@ -7,10 +7,16 @@ regime-to-strategy schedule, risk and stop/target multiples, rationale). The pla
 validated and clamped against the registry and bounds; on any failure or a missing key the
 best deterministic in-sample candidate is used instead. The bar loop in backtest.py then
 runs the plan with zero model calls.
+
+Scorecard grounding (Wave 7, optional): callers may pass the walk-forward scorecards from
+backend/sweep.py. The model then sees which (strategy, horizon) rows passed the out-of-sample
+pass bar, but it only suggests which candidates to try: ``apply_gate`` annotates every candidate
+with its scorecard verdict, moves a passing candidate to the front when one exists, and never marks
+a failing result as passing. Without scorecards the flow is unchanged.
 """
 
 import asyncio
-from datetime import UTC, timedelta
+from datetime import UTC, datetime, timedelta
 import json
 import logging
 import math
@@ -244,11 +250,15 @@ def _pick_train_variant(name, variants, train_bars, base):
     return best_variant
 
 
-def walk_forward_ranking(bars, request, *, max_folds=MAX_FOLDS):
-    """Rank registry strategies by out-of-sample cost-aware metrics across rolling pre-start folds."""
+def walk_forward_ranking(bars, request, *, max_folds=MAX_FOLDS, scorecards=None):
+    """Rank registry strategies by out-of-sample cost-aware metrics across rolling pre-start folds.
+
+    With ``scorecards`` each ranking entry also carries ``gate`` (the matching scorecard verdict or
+    None when no scorecard covers it); the ranking order itself is unchanged."""
     folds = walk_forward_folds(bars, max_folds=max_folds)
     if not folds:
         return {"folds": [], "ranking": []}
+    verdicts = scorecard_index(scorecards, request) if scorecards is not None else None
     base = request.model_copy(update={"strategy": "RSI+EMA+VWAP", "strategy_settings": None})
     ranking = []
     for name, variants in _grouped_grid():
@@ -328,6 +338,9 @@ def walk_forward_ranking(bars, request, *, max_folds=MAX_FOLDS):
             "fold_metrics": fold_metrics,
         })
     ranking.sort(key=lambda item: (-item["oos_score"], item["strategy"]))
+    if verdicts is not None:
+        for item in ranking:
+            item["gate"] = verdicts.get(_family(item["strategy"]))
     fold_summary = [
         {key: fold[key] for key in ("fold", "train_bars", "test_bars", "train_start", "train_end", "test_start", "test_end")}
         for fold in folds
@@ -367,6 +380,117 @@ def training_snapshot(db_path, request):
         snapshot["walk_forward"] = walk_forward_ranking(bars, request)
         snapshot["grid"] = grid_scores(bars, request)
     return snapshot
+
+
+# ---------------------------------------------------------------------------
+# Scorecard grounding (Tier 2 suggestions only; the pass bar is never overridden).
+
+SCORECARD_NOTE = ("`scorecards` are honest walk-forward results (out-of-sample, after costs and tax) for this "
+                  "symbol. Prefer strategies whose scorecard passed; a failed scorecard cannot be made to pass by "
+                  "your choice. If none passed, say so in the rationale.")
+MAX_GROUNDING_ROWS = 12
+
+
+def _family(name):
+    try:
+        canonical, _ = resolve_strategy(str(name))
+    except ValueError:
+        return str(name)
+    return "sma_cross" if canonical == "sma" else canonical
+
+
+def _matches(card, request):
+    if str(card.get("symbol", "")).upper() != request.symbol.upper():
+        return False
+    horizon = getattr(request, "horizon", None)
+    if horizon is not None and card.get("horizon") != horizon:
+        return False
+    interval = {1: "1m", 5: "5m", 15: "15m", 30: "30m", 60: "1h", 390: "1d"}.get(
+        getattr(request, "interval_minutes", None)
+    )
+    if interval is None or card.get("interval") != interval:
+        return False
+    end = (card.get("period") or {}).get("end")
+    if end is not None:
+        try:
+            end_at = datetime.fromisoformat(str(end).replace("Z", "+00:00"))
+            start_at = request.start
+            if end_at.tzinfo is None or start_at.tzinfo is None or end_at > start_at:
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def _verdict_key(verdict):
+    value = verdict["net_pnl_after_tax"]
+    return verdict["passed"], value if value is not None else float("-inf")
+
+
+def scorecard_index(scorecards, request):
+    """{strategy family: verdict} for the request's symbol (and horizon when set). A family counts as
+    passing when any of its matching scorecards passed; the best such scorecard is kept."""
+    verdicts = {}
+    for card in scorecards or []:
+        if not isinstance(card, dict) or not _matches(card, request):
+            continue
+        family = _family(card.get("strategy"))
+        metrics = card.get("metrics") or {}
+        verdict = {"passed": card.get("passed") is True, "horizon": card.get("horizon"),
+                   "interval": card.get("interval"), "net_pnl_after_tax": metrics.get("net_pnl_after_tax"),
+                   "trades": metrics.get("trades"),
+                   "failed_checks": [c.get("name") for c in card.get("checks") or [] if not c.get("ok")]}
+        current = verdicts.get(family)
+        if current is None or _verdict_key(verdict) > _verdict_key(current):
+            verdicts[family] = verdict
+    return verdicts
+
+
+def scorecard_grounding(scorecards, request, *, limit=MAX_GROUNDING_ROWS):
+    """Compact, anonymized scorecard rows for the model payload (no symbol names or dates)."""
+    rows = []
+    for card in scorecards or []:
+        if not isinstance(card, dict) or not _matches(card, request):
+            continue
+        metrics = card.get("metrics") or {}
+        rows.append({"strategy": _family(card.get("strategy")), "horizon": card.get("horizon"),
+                     "interval": card.get("interval"), "passed": card.get("passed") is True,
+                     "failed_checks": [c.get("name") for c in card.get("checks") or [] if not c.get("ok")],
+                     "metrics": {key: metrics.get(key) for key in (
+                         "net_pnl_after_tax", "profit_factor", "max_drawdown_pct", "trades", "win_rate",
+                         "expectancy_r", "folds_total", "folds_positive", "trials")}})
+    rows.sort(key=lambda row: (not row["passed"], -(row["metrics"]["net_pnl_after_tax"] or 0.0), row["strategy"]))
+    return {"none_pass": not any(row["passed"] for row in rows), "rows": rows[:limit], "note": SCORECARD_NOTE}
+
+
+def apply_gate(plan, scorecards, request):
+    """Annotate plan candidates with their scorecard verdicts. A passing candidate (if any) becomes the
+    primary; nothing is ever marked as passing unless its scorecard passed."""
+    verdicts = scorecard_index(scorecards, request)
+    candidates = plan.get("candidates") or []
+    for candidate in candidates:
+        verdict = verdicts.get(_family(candidate["strategy"]))
+        candidate["scorecard_passed"] = verdict["passed"] if verdict else None
+        candidate["scorecard"] = verdict
+    passing = [c for c in candidates if c.get("scorecard_passed")]
+    adjustments = plan.setdefault("adjustments", [])
+    if passing and candidates[0] is not passing[0]:
+        candidates.remove(passing[0])
+        candidates.insert(0, passing[0])
+        adjustments.append(f"Moved {passing[0]['strategy']} first because its walk-forward scorecard passed.")
+        plan["primary"] = passing[0]["strategy"]
+        plan.setdefault("settings", {})[passing[0]["strategy"]] = passing[0]["settings"]
+    any_pass = any(v["passed"] for v in verdicts.values())
+    if not any_pass:
+        note = "No strategy passed the walk-forward pass bar for this symbol; this plan is unvalidated."
+    elif passing:
+        note = "The primary strategy passed the walk-forward pass bar."
+    else:
+        note = "Some strategies passed the bar, but none of this plan's candidates did."
+    plan["gate"] = {"none_pass": not any_pass,
+                    "primary_passed": bool(candidates and candidates[0].get("scorecard_passed")),
+                    "passing_strategies": sorted(f for f, v in verdicts.items() if v["passed"]), "note": note}
+    return plan
 
 
 # ---------------------------------------------------------------------------
@@ -590,10 +714,11 @@ async def _ask_openai(payload):
         return model, response.output_text
 
 
-def model_payload(snapshot, request):
-    """Everything the model may see: pre-start, anonymized, plus the allowed choices and bounds."""
+def model_payload(snapshot, request, scorecards=None):
+    """Everything the model may see: pre-start, anonymized, plus the allowed choices and bounds.
+    ``scorecards`` (optional) adds compact walk-forward scorecard rows as grounding."""
     wf = snapshot.get("walk_forward") or {}
-    return {
+    payload = {
         "instrument": "anonymized US equity, regular session",
         "bar_minutes": request.interval_minutes,
         "training_features": snapshot["features"],
@@ -616,10 +741,19 @@ def model_payload(snapshot, request):
                        "commission_per_share": request.commission_per_share},
         "regimes": list(REGIMES),
     }
+    if scorecards is not None:
+        payload["scorecards"] = scorecard_grounding(scorecards, request)
+    return payload
 
 
-async def choose_plan(snapshot, request, *, ask=None):
-    """Ask the model for a plan; validate it; fall back deterministically on any problem."""
+async def choose_plan(snapshot, request, *, ask=None, scorecards=None):
+    """Ask the model for a plan; validate it; fall back deterministically on any problem.
+    With ``scorecards`` the plan is annotated by ``apply_gate`` (the model never overrides the gate)."""
+    plan = await _choose_plan(snapshot, request, ask=ask, scorecards=scorecards)
+    return apply_gate(plan, scorecards, request) if scorecards is not None else plan
+
+
+async def _choose_plan(snapshot, request, *, ask=None, scorecards=None):
     if ask is None:
         if not _api_key():
             return fallback_plan(snapshot, request, "No OpenAI key is configured.")
@@ -628,8 +762,9 @@ async def choose_plan(snapshot, request, *, ask=None):
     if not has_ranking:
         return fallback_plan(snapshot, request, "Not enough pre-start bars for a walk-forward plan.")
     try:
-        model, raw = await asyncio.wait_for(ask(model_payload(snapshot, request)),
-                                            timeout=MODEL_TIMEOUT_SECONDS + 15)
+        payload = model_payload(snapshot, request) if scorecards is None else \
+            model_payload(snapshot, request, scorecards)
+        model, raw = await asyncio.wait_for(ask(payload), timeout=MODEL_TIMEOUT_SECONDS + 15)
         plan = validate_plan(raw, snapshot, request)
     except Exception as error:  # noqa: BLE001 - never let the model path break a backtest
         # Class name only: provider messages can echo key fragments.
@@ -639,9 +774,9 @@ async def choose_plan(snapshot, request, *, ask=None):
     return plan
 
 
-async def plan_for(db_path, request, *, ask=None):
+async def plan_for(db_path, request, *, ask=None, scorecards=None):
     snapshot = await asyncio.to_thread(training_snapshot, db_path, request)
-    plan = await choose_plan(snapshot, request, ask=ask)
+    plan = await choose_plan(snapshot, request, ask=ask, scorecards=scorecards)
     wf = snapshot.get("walk_forward") or {}
     plan["training"] = {
         "window": snapshot["window"],

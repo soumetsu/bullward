@@ -266,3 +266,33 @@ test('interval and chart_image helpers enforce multi-timeframe choices and OpenA
   assert.equal(insights.interval, '15m')
   assert.equal(insights.chartImage, true)
 })
+
+test('buildStartPayload supports Wave 7 documented fields and omits undocumented params or mismatched exit_profile', () => {
+  const base = { symbols: ['SPY'], mode: 'sma', short: 5, long: 20 }
+  const passed = buildStartPayload(base, {
+    horizon: 'swing',
+    interval: '1d',
+    gateAcknowledged: false,
+    exitProfile: { horizon: 'swing', stop_atr: 2, target_atr: 4 },
+    params: { short: 5, long: 20 },
+  })
+  assert.equal(passed.horizon, 'swing')
+  assert.equal(passed.interval, '1d')
+  assert.equal(passed.gate_acknowledged, false)
+  assert.deepEqual(passed.exit_profile, { horizon: 'swing', stop_atr: 2, target_atr: 4 })
+  assert.equal('params' in passed, false)
+
+  // Stale exit_profile from another horizon must never be sent (would cause HTTP 422).
+  const mismatched = buildStartPayload(base, {
+    horizon: 'scalp',
+    interval: '1m',
+    exitProfile: { horizon: 'swing', stop_atr: 2, target_atr: 4 },
+  })
+  assert.equal(mismatched.horizon, 'scalp')
+  assert.equal('exit_profile' in mismatched, false)
+
+  const acknowledged = buildStartPayload(base, { horizon: 'scalp', gateAcknowledged: true })
+  assert.equal(acknowledged.horizon, 'scalp')
+  assert.equal(acknowledged.gate_acknowledged, true)
+  assert.equal('exit_profile' in acknowledged, false)
+})
