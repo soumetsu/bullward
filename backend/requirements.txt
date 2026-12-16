@@ -4,3 +4,4 @@ yfinance==1.8.0
 exchange-calendars==4.13.4
 openai-agents==0.26.0
 openai==3.52.0
+httpx2==2.18.1

@@ -1,11 +1,15 @@
 """Completed-candle indicator registry and saved configurations."""
 
 from collections import deque
+from collections.abc import Mapping, Sequence
 from contextlib import closing
+from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from fractions import Fraction
+import math
 import sqlite3
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, FiniteFloat, StringConstraints
 from .timeframes import EASTERN, INTERVAL_MINUTES, session_bounds
@@ -236,6 +240,604 @@ def trading_signal(mode, closes, short, long):
     direction = "up" if before <= lower < now else "down" if before >= upper > now else None
     return {"crossover": direction, "ready": True, "previous": before, "current": now,
             "explanation": f"{label} moved from {before:.6g} to {now:.6g}. Buy above {lower} or sell below {upper} on a crossing."}
+
+
+# The composable signal API below is deliberately independent of persistence and
+# networking.  Every output at index i is calculated from bars[:i + 1] only.
+
+
+@dataclass(frozen=True)
+class _SignalBar:
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float | None
+    timestamp: Any
+    ended: bool
+
+
+def _setting(settings, name, default):
+    if settings is None:
+        return default
+    if not isinstance(settings, Mapping):
+        raise TypeError("Signal settings must be a mapping.")
+    return settings.get(name, default)
+
+
+def _positive_int(settings, name, default):
+    value = _setting(settings, name, default)
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer.")
+    return value
+
+
+def _number(settings, name, default):
+    value = _setting(settings, name, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number.")
+    return float(value)
+
+
+def _bar_value(bar, name, default=None):
+    if isinstance(bar, Mapping):
+        return bar.get(name, default)
+    return getattr(bar, name, default)
+
+
+def _normalize_signal_bars(bars):
+    if isinstance(bars, (str, bytes)) or not isinstance(bars, Sequence):
+        raise TypeError("bars must be a sequence of mappings or candle objects.")
+    normalized = []
+    for index, bar in enumerate(bars):
+        close = _bar_value(bar, "close")
+        if close is None:
+            raise ValueError(f"Bar {index} is missing close.")
+        raw = {
+            "close": close,
+            "open": _bar_value(bar, "open", close),
+            "high": _bar_value(bar, "high", close),
+            "low": _bar_value(bar, "low", close),
+        }
+        try:
+            prices = {key: float(value) for key, value in raw.items()}
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"Bar {index} contains a non-numeric price.") from error
+        if not all(math.isfinite(value) for value in prices.values()):
+            raise ValueError(f"Bar {index} contains a non-finite price.")
+        if prices["high"] < prices["low"]:
+            raise ValueError(f"Bar {index} high must not be below low.")
+        raw_volume = _bar_value(bar, "volume")
+        try:
+            volume = None if raw_volume is None else float(raw_volume)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"Bar {index} contains non-numeric volume.") from error
+        if volume is not None and (not math.isfinite(volume) or volume < 0):
+            raise ValueError(f"Bar {index} volume must be finite and non-negative.")
+        normalized.append(_SignalBar(
+            open=prices["open"], high=prices["high"], low=prices["low"],
+            close=prices["close"], volume=volume,
+            timestamp=_bar_value(bar, "timestamp"), ended=bool(_bar_value(bar, "ended", True)),
+        ))
+    return normalized
+
+
+def _point(signal, strength, reason, *, ready=True, value=None, regime=None, confidence=None):
+    if signal not in (-1, 0, 1):
+        raise ValueError("Signal votes must be -1, 0, or 1.")
+    strength = min(1.0, max(0.0, float(strength)))
+    confidence = strength if confidence is None else min(1.0, max(0.0, float(confidence)))
+    result = {
+        "signal": signal,
+        "confidence": confidence if ready else 0.0,
+        "strength": strength if ready else 0.0,
+        "ready": bool(ready),
+        "reason": reason,
+        "value": value,
+    }
+    if regime is not None:
+        result["regime"] = regime
+    return result
+
+
+def _warmup(label, count, required):
+    return _point(0, 0, f"{label} needs {required} completed bars; {count} available.", ready=False)
+
+
+def _incomplete(label):
+    return _point(0, 0, f"{label} ignores the incomplete bar.", ready=False)
+
+
+def _attach_bar(points, bars):
+    return [
+        {"index": index, "timestamp": bar.timestamp, **point}
+        for index, (bar, point) in enumerate(zip(bars, points, strict=True))
+    ]
+
+
+def rsi_signal(bars, settings=None):
+    """Return a directional Wilder RSI vote for every bar."""
+    bars = _normalize_signal_bars(bars)
+    period = _positive_int(settings, "period", 14)
+    bullish = _number(settings, "bullish", 55)
+    bearish = _number(settings, "bearish", 45)
+    if not 0 <= bearish < bullish <= 100:
+        raise ValueError("RSI thresholds must satisfy 0 <= bearish < bullish <= 100.")
+    readings = list(rsi([bar.close if bar.ended else None for bar in bars], period))
+    completed = 0
+    points = []
+    for bar, reading in zip(bars, readings, strict=True):
+        if not bar.ended:
+            points.append(_incomplete("RSI"))
+            continue
+        completed += 1
+        if reading is None:
+            points.append(_warmup("RSI", completed, period + 1))
+            continue
+        signal = 1 if reading >= bullish else -1 if reading <= bearish else 0
+        strength = abs(reading - 50) / 50
+        zone = "bullish" if signal > 0 else "bearish" if signal < 0 else "neutral"
+        points.append(_point(
+            signal, strength, f"RSI({period}) is {reading:.2f}, in the {zone} zone.",
+            value=reading, confidence=min(1, abs(reading - 50) / 25),
+        ))
+    return _attach_bar(points, bars)
+
+
+def _moving_average_cross_signal(bars, settings, kind):
+    bars = _normalize_signal_bars(bars)
+    short = _positive_int(settings, "short", 9 if kind == "EMA" else 20)
+    long = _positive_int(settings, "long", 21 if kind == "EMA" else 50)
+    if short >= long:
+        raise ValueError("The short window must be smaller than the long window.")
+    closes = [bar.close if bar.ended else None for bar in bars]
+    if kind == "EMA":
+        short_values, long_values = list(ema(closes, short)), list(ema(closes, long))
+    else:
+        short_mean, long_mean = RollingMean(short), RollingMean(long)
+        short_values, long_values = [], []
+        for close in closes:
+            if close is None:
+                short_values.append(None)
+                long_values.append(None)
+            else:
+                value = Fraction(str(close))
+                short_values.append(short_mean.add(value))
+                long_values.append(long_mean.add(value))
+    completed = 0
+    points = []
+    for bar, short_value, long_value in zip(bars, short_values, long_values, strict=True):
+        if not bar.ended:
+            points.append(_incomplete(f"{kind} cross"))
+            continue
+        completed += 1
+        if long_value is None:
+            points.append(_warmup(f"{kind} cross", completed, long))
+            continue
+        short_value, long_value = float(short_value), float(long_value)
+        signal = 1 if short_value > long_value else -1 if short_value < long_value else 0
+        gap = abs(short_value - long_value) / max(abs(bar.close), 1e-12)
+        direction = "above" if signal > 0 else "below" if signal < 0 else "equal to"
+        points.append(_point(
+            signal, min(1, gap * 100),
+            f"{kind}({short}) is {direction} {kind}({long}) ({short_value:.4g} vs {long_value:.4g}).",
+            value={"short": short_value, "long": long_value},
+            confidence=min(1, gap * 200),
+        ))
+    return _attach_bar(points, bars)
+
+
+def ema_cross_signal(bars, settings=None):
+    return _moving_average_cross_signal(bars, settings, "EMA")
+
+
+def sma_cross_signal(bars, settings=None):
+    return _moving_average_cross_signal(bars, settings, "SMA")
+
+
+def _session_key(timestamp):
+    if timestamp is None:
+        return None
+    if isinstance(timestamp, datetime):
+        point = timestamp
+    elif isinstance(timestamp, str):
+        try:
+            point = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        except ValueError as error:
+            raise ValueError("Signal bar timestamps must be ISO-8601 values.") from error
+    else:
+        raise ValueError("Signal bar timestamps must be datetimes or ISO-8601 strings.")
+    return point.astimezone(EASTERN).date() if point.utcoffset() is not None else point.date()
+
+
+def vwap_signal(bars, settings=None):
+    """Compare each close with same-session typical-price VWAP."""
+    bars = _normalize_signal_bars(bars)
+    deadband = _number(settings, "deadband", 0)
+    if deadband < 0:
+        raise ValueError("deadband must be non-negative.")
+    session = object()
+    weighted = volume = 0.0
+    points = []
+    for bar in bars:
+        key = _session_key(bar.timestamp)
+        if key != session:
+            session, weighted, volume = key, 0.0, 0.0
+        if not bar.ended:
+            points.append(_incomplete("VWAP"))
+            continue
+        if bar.volume is None:
+            points.append(_point(0, 0, "VWAP needs volume for the current bar.", ready=False))
+            continue
+        typical = (bar.high + bar.low + bar.close) / 3
+        weighted += typical * bar.volume
+        volume += bar.volume
+        if volume <= 0:
+            points.append(_point(0, 0, "VWAP needs positive cumulative session volume.", ready=False))
+            continue
+        value = weighted / volume
+        gap = (bar.close - value) / max(abs(value), 1e-12)
+        signal = 1 if gap > deadband else -1 if gap < -deadband else 0
+        position = "above" if signal > 0 else "below" if signal < 0 else "at"
+        points.append(_point(
+            signal, min(1, abs(gap) * 100),
+            f"Close {bar.close:.4g} is {position} session VWAP {value:.4g}.",
+            value=value, confidence=min(1, abs(gap) * 200),
+        ))
+    return _attach_bar(points, bars)
+
+
+def macd_signal(bars, settings=None):
+    bars = _normalize_signal_bars(bars)
+    fast = _positive_int(settings, "fast", 12)
+    slow = _positive_int(settings, "slow", 26)
+    signal_period = _positive_int(settings, "signal", 9)
+    if fast >= slow:
+        raise ValueError("MACD fast must be smaller than slow.")
+    closes = [bar.close if bar.ended else None for bar in bars]
+    fast_values, slow_values = list(ema(closes, fast)), list(ema(closes, slow))
+    line = [a - b if a is not None and b is not None else None for a, b in zip(fast_values, slow_values)]
+    signal_values = list(ema(line, signal_period))
+    completed = 0
+    required = slow + signal_period - 1
+    points = []
+    for bar, macd_value, signal_value in zip(bars, line, signal_values, strict=True):
+        if not bar.ended:
+            points.append(_incomplete("MACD"))
+            continue
+        completed += 1
+        if signal_value is None:
+            points.append(_warmup("MACD", completed, required))
+            continue
+        histogram = macd_value - signal_value
+        vote = 1 if histogram > 0 else -1 if histogram < 0 else 0
+        scale = max(abs(macd_value), abs(signal_value), abs(bar.close) * 0.001, 1e-12)
+        strength = min(1, abs(histogram) / scale)
+        direction = "positive" if vote > 0 else "negative" if vote < 0 else "flat"
+        points.append(_point(
+            vote, strength, f"MACD histogram is {direction} at {histogram:.4g}.",
+            value={"macd": macd_value, "signal": signal_value, "histogram": histogram},
+            confidence=min(1, strength * 1.5),
+        ))
+    return _attach_bar(points, bars)
+
+
+def orb_signal(bars, settings=None):
+    """Vote when price is outside the first N completed bars' range."""
+    bars = _normalize_signal_bars(bars)
+    opening_bars = _positive_int(settings, "opening_bars", 15)
+    session = object()
+    count = 0
+    range_high = range_low = None
+    points = []
+    for bar in bars:
+        key = _session_key(bar.timestamp)
+        if key != session:
+            session, count, range_high, range_low = key, 0, None, None
+        if not bar.ended:
+            points.append(_incomplete("ORB"))
+            continue
+        if count < opening_bars:
+            count += 1
+            range_high = bar.high if range_high is None else max(range_high, bar.high)
+            range_low = bar.low if range_low is None else min(range_low, bar.low)
+            points.append(_warmup("ORB", count, opening_bars + 1))
+            continue
+        vote = 1 if bar.close > range_high else -1 if bar.close < range_low else 0
+        width = max(range_high - range_low, 1e-12)
+        distance = bar.close - range_high if vote > 0 else range_low - bar.close if vote < 0 else 0
+        strength = min(1, max(0, distance) / width)
+        state = "above" if vote > 0 else "below" if vote < 0 else "inside"
+        points.append(_point(
+            vote, strength, f"Close is {state} opening range {range_low:.4g}-{range_high:.4g}.",
+            value={"high": range_high, "low": range_low},
+            confidence=min(1, strength * 2),
+        ))
+    return _attach_bar(points, bars)
+
+
+def adx_signal(bars, settings=None):
+    """Return Wilder ADX trend direction, with explicit trend/range regime."""
+    bars = _normalize_signal_bars(bars)
+    period = _positive_int(settings, "period", 14)
+    threshold = _number(settings, "threshold", 22)
+    if not 0 <= threshold <= 100:
+        raise ValueError("ADX threshold must be between 0 and 100.")
+    points = []
+    previous = None
+    tr_values, plus_values, minus_values = deque(), deque(), deque()
+    smooth_tr = smooth_plus = smooth_minus = None
+    dx_seed = []
+    adx_value = None
+    completed = 0
+    for bar in bars:
+        if not bar.ended:
+            points.append(_incomplete("ADX"))
+            continue
+        completed += 1
+        if previous is None:
+            previous = bar
+            points.append(_warmup("ADX", completed, 2 * period))
+            continue
+        upward = bar.high - previous.high
+        downward = previous.low - bar.low
+        plus_dm = upward if upward > downward and upward > 0 else 0.0
+        minus_dm = downward if downward > upward and downward > 0 else 0.0
+        true_range = max(bar.high - bar.low, abs(bar.high - previous.close), abs(bar.low - previous.close))
+        previous = bar
+        if smooth_tr is None:
+            tr_values.append(true_range)
+            plus_values.append(plus_dm)
+            minus_values.append(minus_dm)
+            if len(tr_values) < period:
+                points.append(_warmup("ADX", completed, 2 * period))
+                continue
+            smooth_tr, smooth_plus, smooth_minus = sum(tr_values), sum(plus_values), sum(minus_values)
+        else:
+            smooth_tr = smooth_tr - smooth_tr / period + true_range
+            smooth_plus = smooth_plus - smooth_plus / period + plus_dm
+            smooth_minus = smooth_minus - smooth_minus / period + minus_dm
+        plus_di = 100 * smooth_plus / smooth_tr if smooth_tr else 0.0
+        minus_di = 100 * smooth_minus / smooth_tr if smooth_tr else 0.0
+        total_di = plus_di + minus_di
+        dx = 100 * abs(plus_di - minus_di) / total_di if total_di else 0.0
+        if adx_value is None:
+            dx_seed.append(dx)
+            if len(dx_seed) < period:
+                points.append(_warmup("ADX", completed, 2 * period))
+                continue
+            adx_value = sum(dx_seed) / period
+        else:
+            adx_value = ((period - 1) * adx_value + dx) / period
+        regime = "trend" if adx_value >= threshold else "range"
+        vote = 0
+        if regime == "trend":
+            vote = 1 if plus_di > minus_di else -1 if minus_di > plus_di else 0
+        strength = adx_value / 100
+        direction = "+DI" if vote > 0 else "-DI" if vote < 0 else "neither direction"
+        points.append(_point(
+            vote, strength, f"ADX({period}) is {adx_value:.2f}: {regime}; {direction} leads.",
+            value={"adx": adx_value, "plus_di": plus_di, "minus_di": minus_di},
+            regime=regime, confidence=min(1, abs(adx_value - threshold) / max(100 - threshold, threshold, 1)),
+        ))
+    return _attach_bar(points, bars)
+
+
+SIGNAL_REGISTRY = {
+    "rsi": rsi_signal,
+    "ema_cross": ema_cross_signal,
+    "vwap": vwap_signal,
+    "macd": macd_signal,
+    "orb": orb_signal,
+    "adx": adx_signal,
+    "sma_cross": sma_cross_signal,
+}
+
+_SIGNAL_ALIASES = {
+    "ema": "ema_cross", "ema_cross": "ema_cross", "emacross": "ema_cross",
+    "sma": "sma_cross", "sma_cross": "sma_cross", "smacross": "sma_cross",
+    "rsi": "rsi", "vwap": "vwap", "macd": "macd", "orb": "orb", "adx": "adx",
+}
+
+
+def _signal_name(name):
+    if not isinstance(name, str):
+        raise TypeError("Signal names must be strings.")
+    key = name.strip().lower().replace("-", "_").replace(" ", "_")
+    try:
+        return _SIGNAL_ALIASES[key]
+    except KeyError as error:
+        raise ValueError(f"Unknown signal '{name}'.") from error
+
+
+def list_signals():
+    """List canonical names accepted by evaluate_signal()."""
+    return list(SIGNAL_REGISTRY)
+
+
+def evaluate_signal(name, bars, settings=None):
+    """Evaluate one registered signal and return one vote per input bar."""
+    canonical = _signal_name(name)
+    if settings is not None and not isinstance(settings, Mapping):
+        raise TypeError("Signal settings must be a mapping.")
+    return SIGNAL_REGISTRY[canonical](bars, settings)
+
+
+STRATEGY_REGISTRY = {
+    "RSI+EMA+VWAP": {
+        "components": ["rsi", "ema_cross", "vwap"],
+        "agreement": "weighted_vote", "threshold": 0.5,
+    },
+    "MACD+RSI": {
+        "components": ["macd", "rsi"],
+        "agreement": "all_agree", "threshold": 1.0,
+    },
+    "ORB+VWAP": {
+        "components": ["orb", "vwap"],
+        "agreement": "all_agree", "threshold": 1.0,
+    },
+    "RSI+ADX": {
+        "components": ["rsi", "adx"],
+        "agreement": "all_agree", "threshold": 1.0,
+        "regime_filter": {"component": "adx", "allow": ["trend"]},
+    },
+}
+
+
+def list_strategies():
+    """Return detached descriptions of the built-in combined strategies."""
+    return [{"name": name, **deepcopy(spec)} for name, spec in STRATEGY_REGISTRY.items()]
+
+
+def _registered_strategy_name(name):
+    compact = name.upper().replace(" ", "").replace("_CROSS", "")
+    for registered in STRATEGY_REGISTRY:
+        if registered.replace(" ", "") == compact:
+            return registered
+    return None
+
+
+def _resolve_strategy_spec(name_or_spec):
+    if isinstance(name_or_spec, str):
+        registered = _registered_strategy_name(name_or_spec)
+        if registered:
+            return registered, deepcopy(STRATEGY_REGISTRY[registered])
+        if "+" not in name_or_spec:
+            raise ValueError(f"Unknown strategy '{name_or_spec}'.")
+        components = [_signal_name(part) for part in name_or_spec.split("+")]
+        return name_or_spec, {"components": components, "agreement": "weighted_vote", "threshold": 0.5}
+    if not isinstance(name_or_spec, Mapping):
+        raise TypeError("Strategy must be a registered name or a mapping specification.")
+    supplied = deepcopy(dict(name_or_spec))
+    name = supplied.pop("name", "custom")
+    registered = _registered_strategy_name(name) if isinstance(name, str) else None
+    spec = deepcopy(STRATEGY_REGISTRY[registered]) if registered else {}
+    spec.update(supplied)
+    return registered or str(name), spec
+
+
+def _component_specs(spec):
+    raw_components = spec.get("components", spec.get("signals"))
+    if not isinstance(raw_components, Sequence) or isinstance(raw_components, (str, bytes)) or not raw_components:
+        raise ValueError("Strategy components must be a non-empty sequence.")
+    global_settings = spec.get("settings", {})
+    if not isinstance(global_settings, Mapping):
+        raise TypeError("Strategy settings must be a mapping by component name.")
+    global_settings = {_signal_name(name): settings for name, settings in global_settings.items()}
+    raw_weights = spec.get("weights", {})
+    if not isinstance(raw_weights, (Mapping, Sequence)) or isinstance(raw_weights, (str, bytes)):
+        raise TypeError("Strategy weights must be a mapping or sequence.")
+    if isinstance(raw_weights, Mapping):
+        raw_weights = {_signal_name(name): weight for name, weight in raw_weights.items()}
+    components = []
+    seen = set()
+    for index, item in enumerate(raw_components):
+        if isinstance(item, str):
+            name, local_settings, local_weight = _signal_name(item), None, None
+        elif isinstance(item, Mapping):
+            name = _signal_name(item.get("name"))
+            local_settings = item.get("settings")
+            local_weight = item.get("weight")
+        else:
+            raise TypeError("Each strategy component must be a name or mapping.")
+        if name in seen:
+            raise ValueError(f"Strategy component '{name}' is duplicated.")
+        seen.add(name)
+        settings = local_settings if local_settings is not None else global_settings.get(name, {})
+        if not isinstance(settings, Mapping):
+            raise TypeError(f"Settings for '{name}' must be a mapping.")
+        if local_weight is not None:
+            weight = local_weight
+        elif isinstance(raw_weights, Mapping):
+            weight = raw_weights.get(name, 1)
+        else:
+            weight = raw_weights[index] if index < len(raw_weights) else 1
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight <= 0:
+            raise ValueError(f"Weight for '{name}' must be a positive finite number.")
+        components.append({"name": name, "settings": dict(settings), "weight": float(weight)})
+    return components
+
+
+def evaluate_strategy(name_or_spec, bars):
+    """Evaluate a named/spec strategy at the latest bar using deterministic votes."""
+    strategy_name, spec = _resolve_strategy_spec(name_or_spec)
+    components = _component_specs(spec)
+    agreement = spec.get("agreement", spec.get("mode", spec.get("method", "weighted_vote")))
+    if agreement not in ("all_agree", "weighted_vote"):
+        raise ValueError("agreement must be 'all_agree' or 'weighted_vote'.")
+    threshold = spec.get("agreement_threshold", spec.get("threshold", 1.0 if agreement == "all_agree" else 0.5))
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold):
+        raise ValueError("Strategy threshold must be a finite number.")
+    threshold = float(threshold)
+    if not 0 < threshold <= 1:
+        raise ValueError("Strategy threshold must be in (0, 1].")
+
+    normalized = _normalize_signal_bars(bars)
+    votes = {}
+    for component in components:
+        series = SIGNAL_REGISTRY[component["name"]](normalized, component["settings"])
+        vote = series[-1] if series else _point(0, 0, "No bars were provided.", ready=False)
+        votes[component["name"]] = {**vote, "weight": component["weight"]}
+
+    ready = bool(normalized) and all(vote["ready"] for vote in votes.values())
+    total_weight = sum(vote["weight"] for vote in votes.values())
+    score = sum(vote["weight"] * vote["signal"] for vote in votes.values()) / total_weight if ready else 0.0
+    regime = votes.get("adx", {}).get("regime", "unknown")
+    reasons = [f"{name}: {vote['reason']}" for name, vote in votes.items()]
+
+    filter_spec = spec.get("regime_filter")
+    blocked = False
+    if filter_spec:
+        if filter_spec is True:
+            filter_spec = {"component": "adx", "allow": ["trend"]}
+        if not isinstance(filter_spec, Mapping):
+            raise TypeError("regime_filter must be a mapping or true.")
+        component_name = _signal_name(filter_spec.get("component", "adx"))
+        allowed = filter_spec.get("allow", ["trend"])
+        if isinstance(allowed, str):
+            allowed = [allowed]
+        if not isinstance(allowed, Sequence) or not allowed:
+            raise TypeError("regime_filter allow must be a non-empty sequence.")
+        if component_name not in votes:
+            raise ValueError("The regime filter component must also be a strategy component.")
+        component_regime = votes[component_name].get("regime", "unknown")
+        if component_regime not in allowed:
+            blocked = True
+            reasons.append(f"Regime filter blocked the strategy: {component_regime} is not in {list(allowed)}.")
+
+    signal = 0
+    if ready and not blocked:
+        component_votes = [vote["signal"] for vote in votes.values()]
+        if agreement == "all_agree":
+            if component_votes and all(vote == component_votes[0] and vote != 0 for vote in component_votes):
+                signal = component_votes[0]
+            else:
+                reasons.append("All-agree mode found a neutral or conflicting component.")
+        elif abs(score) >= threshold:
+            signal = 1 if score > 0 else -1
+        else:
+            reasons.append(f"Weighted score {score:.3f} did not reach threshold {threshold:.3f}.")
+    elif not ready:
+        reasons.append("Strategy is warming up because at least one component is not ready.")
+
+    aligned = [vote for vote in votes.values() if signal and vote["signal"] == signal]
+    confidence = (
+        sum(vote["confidence"] * vote["weight"] for vote in aligned) / sum(vote["weight"] for vote in aligned)
+        if aligned else 0.0
+    )
+    return {
+        "strategy": strategy_name,
+        "signal": signal,
+        "score": score,
+        "confidence": confidence,
+        "ready": ready,
+        "agreement": agreement,
+        "threshold": threshold,
+        "regime": regime,
+        "bar_count": len(normalized),
+        "votes": votes,
+        "reasons": reasons,
+    }
 
 
 def configured_series(item, candles, closes, interval):

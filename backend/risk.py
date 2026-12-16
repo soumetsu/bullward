@@ -1,4 +1,9 @@
-"""Portfolio preferences for future OpenAI paper automation snapshots."""
+"""Portfolio preferences plus the Tier 1 deterministic risk layer (gates, sizing, exits)."""
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, date, datetime, time as dtime
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR
+from math import isfinite
+from zoneinfo import ZoneInfo
 
 POLICIES = {
     "conservative": "Buy one share only when flat. Prefer waiting when evidence is mixed.",
@@ -25,3 +30,471 @@ def apply_policy(facts, level):
         facts["sell_size"] *= 3
     if level != "balanced" and facts["account"]:
         facts["sell_size"] = min(facts["sell_size"], max(1, facts["account"]["shares"]))
+
+
+# ---------------------------------------------------------------------------
+# Tier 1 deterministic risk layer: NBBO/liquidity entry gates, dollar-risk
+# sizing, 0DTE session rules and explicit exit plans. Pure functions only: no
+# I/O, no LLM calls, no wall-clock reads unless the caller omits ``now``.
+# ---------------------------------------------------------------------------
+
+EASTERN = ZoneInfo("America/New_York")
+OPTION_MULTIPLIER = 100
+STOCK_MULTIPLIER = 1
+
+ZERO_DTE_ENTRY_CUTOFF = dtime(15, 30)
+ZERO_DTE_FLATTEN_START = dtime(15, 30)
+ZERO_DTE_FLATTEN_DEADLINE = dtime(15, 45)
+
+# Fraction of equity risked per trade for each existing risk level.
+RISK_PCT = {"conservative": 0.005, "balanced": 0.01, "aggressive": 0.015}
+
+
+@dataclass(frozen=True)
+class LiquidityLimits:
+    """Entry gate thresholds. A minimum of 0 disables that gate."""
+    max_spread_abs: float = 0.50          # ask - bid, price units
+    max_spread_pct: float = 0.10          # (ask - bid) / mid
+    min_bid_size: int = 1
+    min_ask_size: int = 1
+    min_volume: int = 100
+    min_open_interest: int = 500
+    max_quote_age_ms: int = 30_000        # now - quote_time_ms
+    max_future_skew_ms: int = 2_000       # quote stamped ahead of our clock
+    max_feed_latency_ms: int = 5_000      # recv_ts_ms - quote_time_ms
+    max_spot_skew_ms: int = 10_000        # |option quote_time - spot time|
+    require_spot_sync: bool = True
+    allow_delayed: bool = False           # any delay_minutes > 0 is rejected
+
+
+OPTION_LIMITS = LiquidityLimits()
+ZERO_DTE_LIMITS = LiquidityLimits(max_spread_abs=0.10, max_spread_pct=0.05, min_bid_size=10, min_ask_size=10,
+                                  min_volume=1_000, min_open_interest=1_000, max_quote_age_ms=5_000,
+                                  max_future_skew_ms=1_000, max_feed_latency_ms=2_000, max_spot_skew_ms=3_000)
+STOCK_LIMITS = LiquidityLimits(max_spread_abs=0.05, max_spread_pct=0.0005, min_bid_size=1, min_ask_size=1,
+                               min_volume=0, min_open_interest=0, max_quote_age_ms=5_000,
+                               require_spot_sync=False)
+
+
+@dataclass(frozen=True)
+class Reject:
+    code: str
+    message: str
+
+
+@dataclass(frozen=True)
+class GateResult:
+    ok: bool
+    reasons: tuple = ()
+    metrics: dict = field(default_factory=dict)
+
+    def to_dict(self):
+        return {"ok": self.ok, "reasons": [asdict(r) for r in self.reasons], "metrics": dict(self.metrics)}
+
+    @property
+    def codes(self):
+        return tuple(r.code for r in self.reasons)
+
+
+def _num(value):
+    """Finite float or None for missing/invalid input."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(str(value))
+    except (TypeError, ValueError):
+        return None
+    return out if isfinite(out) else None
+
+
+def _dec(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return out if out.is_finite() else None
+
+
+def _quote_field(quote, *names):
+    for name in names:
+        if quote.get(name) is not None:
+            return quote.get(name)
+    return None
+
+
+def quote_time_ms(quote):
+    """Exchange/quote timestamp in epoch ms. Accepts ``quote_time_ms``, ``quote_time`` or ``time``."""
+    value = _num(_quote_field(quote, "quote_time_ms", "quote_time", "time"))
+    return int(value) if value and value > 0 else None
+
+
+def to_ms(moment):
+    """Epoch ms from an aware datetime or a number. Naive datetimes are rejected as ambiguous."""
+    if isinstance(moment, datetime):
+        if moment.tzinfo is None:
+            raise ValueError("Use a timezone-aware datetime.")
+        return int(moment.timestamp() * 1000)
+    value = _num(moment)
+    if value is None:
+        raise ValueError("Invalid timestamp.")
+    return int(value)
+
+
+def to_eastern(moment=None):
+    if moment is None:
+        return datetime.now(EASTERN)
+    if isinstance(moment, datetime):
+        if moment.tzinfo is None:
+            raise ValueError("Use a timezone-aware datetime.")
+        return moment.astimezone(EASTERN)
+    return datetime.fromtimestamp(to_ms(moment) / 1000, UTC).astimezone(EASTERN)
+
+
+def check_spread(quote, limits=OPTION_LIMITS):
+    bid, ask = _num(quote.get("bid")), _num(quote.get("ask"))
+    metrics = {"bid": bid, "ask": ask}
+    if bid is None or ask is None or bid <= 0 or ask <= 0:
+        return [Reject("one_sided_quote", "Quote needs a positive bid and ask.")], metrics
+    if ask < bid:
+        return [Reject("crossed_quote", f"Crossed quote: bid {bid} above ask {ask}.")], metrics
+    spread = round(ask - bid, 10)
+    mid = (ask + bid) / 2
+    pct = spread / mid
+    metrics.update(spread=spread, mid=round(mid, 10), spread_pct=round(pct, 6))
+    out = []
+    if spread > limits.max_spread_abs + 1e-9:
+        out.append(Reject("spread_abs_too_wide", f"Spread {spread:.4f} exceeds {limits.max_spread_abs:.4f}."))
+    if pct > limits.max_spread_pct + 1e-12:
+        out.append(Reject("spread_pct_too_wide", f"Spread {pct:.2%} of mid exceeds {limits.max_spread_pct:.2%}."))
+    return out, metrics
+
+
+def check_sizes(quote, limits=OPTION_LIMITS):
+    out, metrics = [], {}
+    for side, minimum in (("bid", limits.min_bid_size), ("ask", limits.min_ask_size)):
+        size = _num(quote.get(f"{side}_size"))
+        metrics[f"{side}_size"] = size
+        if minimum <= 0:
+            continue
+        if size is None:
+            out.append(Reject(f"missing_{side}_size", f"Quote has no {side} size."))
+        elif size < minimum:
+            out.append(Reject(f"{side}_size_too_small", f"{side.capitalize()} size {size:g} is below {minimum}."))
+    return out, metrics
+
+
+def check_activity(quote, limits=OPTION_LIMITS):
+    out, metrics = [], {}
+    for key, minimum, label in (("volume", limits.min_volume, "Volume"),
+                                ("open_interest", limits.min_open_interest, "Open interest")):
+        value = _num(quote.get(key))
+        metrics[key] = value
+        if minimum <= 0:
+            continue
+        if value is None:
+            out.append(Reject(f"missing_{key}", f"{label} is unavailable."))
+        elif value < minimum:
+            out.append(Reject(f"{key}_too_low", f"{label} {value:g} is below {minimum}."))
+    return out, metrics
+
+
+def check_quote_age(quote, now, limits=OPTION_LIMITS):
+    """Reject missing, stale, future-stamped or delayed-feed quotes."""
+    now_ms = to_ms(now)
+    stamp = quote_time_ms(quote)
+    recv = _num(quote.get("recv_ts_ms"))
+    delay = _num(_quote_field(quote, "delay_minutes", "delay")) or 0
+    metrics = {"quote_time_ms": stamp, "recv_ts_ms": int(recv) if recv else None, "delay_minutes": delay}
+    out = []
+    if delay > 0 and not limits.allow_delayed:
+        out.append(Reject("delayed_quote", f"Quote is delayed {delay:g} minutes."))
+    if stamp is None:
+        out.append(Reject("missing_quote_time", "Quote has no timestamp."))
+        return out, metrics
+    age = now_ms - stamp
+    metrics["quote_age_ms"] = age
+    if age > limits.max_quote_age_ms:
+        out.append(Reject("stale_quote", f"Quote is {age / 1000:.1f}s old; limit {limits.max_quote_age_ms / 1000:g}s."))
+    elif -age > limits.max_future_skew_ms:
+        out.append(Reject("quote_time_in_future", f"Quote is stamped {-age / 1000:.1f}s ahead of the clock."))
+    if recv:
+        latency = int(recv) - stamp
+        metrics["feed_latency_ms"] = latency
+        if latency > limits.max_feed_latency_ms:
+            out.append(Reject("delayed_feed", f"Quote arrived {latency / 1000:.1f}s after its timestamp."))
+        if now_ms - int(recv) > limits.max_quote_age_ms:
+            out.append(Reject("stale_receipt", "Quote was received too long ago."))
+    return out, metrics
+
+
+def check_spot_sync(quote, spot_time_ms, limits=OPTION_LIMITS):
+    """Option quote and underlying spot must be stamped close together (no delayed option vs live spot)."""
+    stamp = quote_time_ms(quote)
+    spot = _num(spot_time_ms)
+    metrics = {"spot_time_ms": int(spot) if spot else None}
+    if not limits.require_spot_sync:
+        return [], metrics
+    if not spot or spot <= 0:
+        return [Reject("missing_spot_time", "Underlying spot has no timestamp.")], metrics
+    if stamp is None:
+        return [Reject("missing_quote_time", "Quote has no timestamp.")], metrics
+    skew = abs(stamp - int(spot))
+    metrics["spot_skew_ms"] = skew
+    if skew > limits.max_spot_skew_ms:
+        return [Reject("spot_option_desync",
+                       f"Option and spot timestamps differ by {skew / 1000:.1f}s; limit {limits.max_spot_skew_ms / 1000:g}s.")], metrics
+    return [], metrics
+
+
+def entry_gates(quote, *, now, spot_time_ms=None, limits=OPTION_LIMITS):
+    """Run every NBBO/liquidity/freshness gate and collect all reject reasons."""
+    reasons, metrics = [], {}
+    seen = set()
+    for check in (lambda: check_spread(quote, limits), lambda: check_sizes(quote, limits),
+                  lambda: check_activity(quote, limits), lambda: check_quote_age(quote, now, limits),
+                  lambda: check_spot_sync(quote, spot_time_ms, limits)):
+        rejects, values = check()
+        metrics.update(values)
+        for r in rejects:
+            if r.code not in seen:
+                seen.add(r.code)
+                reasons.append(r)
+    return GateResult(not reasons, tuple(reasons), metrics)
+
+
+# --- Sizing ----------------------------------------------------------------
+
+def position_size(equity, risk_pct, stop_distance, slippage=0, multiplier=STOCK_MULTIPLIER):
+    """floor((Equity * RiskPct) / ((StopDist + Slippage) * Multiplier)); 0 for any invalid input."""
+    e, r, s, slip, m = (_dec(v) for v in (equity, risk_pct, stop_distance, slippage, multiplier))
+    if None in (e, r, s, slip, m) or e <= 0 or r <= 0 or r > 1 or s <= 0 or slip < 0 or m <= 0:
+        return 0
+    qty = ((e * r) / ((s + slip) * m)).to_integral_value(rounding=ROUND_FLOOR)
+    return max(0, int(qty))
+
+
+def option_contracts(equity, risk_pct, premium, stop_pct, slippage=0):
+    """Contracts for a long option whose stop is ``stop_pct`` of premium (multiplier 100)."""
+    p, sp = _dec(premium), _dec(stop_pct)
+    if p is None or sp is None or p <= 0 or sp <= 0 or sp > 1:
+        return 0
+    return position_size(equity, risk_pct, p * sp, slippage, OPTION_MULTIPLIER)
+
+
+def average_true_range(highs, lows, closes, period=14):
+    """Wilder ATR. None when there is not enough valid data."""
+    if period <= 0 or not (len(highs) == len(lows) == len(closes)) or len(closes) < period + 1:
+        return None
+    ranges = []
+    for i in range(1, len(closes)):
+        h, l, pc = _num(highs[i]), _num(lows[i]), _num(closes[i - 1])
+        if None in (h, l, pc) or h < l:
+            return None
+        ranges.append(max(h - l, abs(h - pc), abs(l - pc)))
+    atr = sum(ranges[:period]) / period
+    for tr in ranges[period:]:
+        atr = (atr * (period - 1) + tr) / period
+    return atr
+
+
+def atr_stop_distance(atr, multiple=1.5):
+    a, k = _num(atr), _num(multiple)
+    if a is None or k is None or a <= 0 or k <= 0:
+        return 0.0
+    return a * k
+
+
+# --- 0DTE session rules ----------------------------------------------------
+
+def _expiry_date(expiry):
+    if isinstance(expiry, datetime):
+        return to_eastern(expiry).date()
+    if isinstance(expiry, date):
+        return expiry
+    return date.fromisoformat(str(expiry)[:10])
+
+
+def is_zero_dte(expiry, now=None):
+    return _expiry_date(expiry) == to_eastern(now).date()
+
+
+def zero_dte_phase(now=None):
+    """'open' before 15:30 ET, 'flatten' in [15:30, 15:45), 'deadline_passed' from 15:45 ET."""
+    t = to_eastern(now).time()
+    if t >= ZERO_DTE_FLATTEN_DEADLINE:
+        return "deadline_passed"
+    if t >= ZERO_DTE_FLATTEN_START:
+        return "flatten"
+    return "open"
+
+
+def zero_dte_entry_allowed(now=None, cutoff=ZERO_DTE_ENTRY_CUTOFF):
+    return to_eastern(now).time() < cutoff
+
+
+def flatten_time(expiry):
+    """Aware ET datetime of the mandatory flatten start on the expiry date (DST-aware)."""
+    return datetime.combine(_expiry_date(expiry), ZERO_DTE_FLATTEN_START, EASTERN)
+
+
+def flatten_deadline(expiry):
+    return datetime.combine(_expiry_date(expiry), ZERO_DTE_FLATTEN_DEADLINE, EASTERN)
+
+
+def expiry_gate(expiry, now=None, cutoff=ZERO_DTE_ENTRY_CUTOFF):
+    """Reject expired contracts and 0DTE entries at/after the cutoff."""
+    today = to_eastern(now).date()
+    exp = _expiry_date(expiry)
+    if exp < today:
+        return [Reject("expired_contract", "Contract has expired.")]
+    if exp == today and not zero_dte_entry_allowed(now, cutoff):
+        return [Reject("zero_dte_after_cutoff", f"No new 0DTE entries at or after {cutoff.strftime('%H:%M')} ET.")]
+    return []
+
+
+# --- Exit plans ------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ExitPlan:
+    side: str                      # "long" or "short"
+    entry_price: float
+    stop_loss: float
+    take_profit: float | None = None
+    trail_distance: float | None = None
+    time_cutoff: datetime | None = None
+    zero_dte: bool = False
+
+    def to_dict(self):
+        out = asdict(self)
+        out["time_cutoff"] = self.time_cutoff.isoformat() if self.time_cutoff else None
+        return out
+
+    @classmethod
+    def from_dict(cls, data):
+        data = dict(data)
+        if data.get("time_cutoff"):
+            data["time_cutoff"] = datetime.fromisoformat(data["time_cutoff"])
+        return cls(**data)
+
+
+@dataclass(frozen=True)
+class ExitDecision:
+    action: str                    # "hold" or "exit"
+    reason: str | None = None      # stop_loss, trailing_stop, take_profit, time_cutoff, zero_dte_flatten
+    price: float | None = None
+    high_water: float | None = None
+    active_stop: float | None = None
+
+    def to_dict(self):
+        return asdict(self)
+
+
+def build_exit_plan(entry_price, *, side="long", stop_distance=None, stop_pct=None, take_profit=None,
+                    take_profit_r=None, take_profit_pct=None, trail_distance=None, trail_pct=None,
+                    time_cutoff=None, expiry=None, now=None, tick=0.01):
+    """Explicit hard stop, optional take-profit and trailing stop, plus a time cutoff.
+
+    Exactly one of stop_distance / stop_pct is required. When ``expiry`` is given the
+    cutoff is the 15:30 ET flatten on the expiry date (the earlier of that and
+    ``time_cutoff``).
+    """
+    if side not in ("long", "short"):
+        raise ValueError("side must be 'long' or 'short'.")
+    entry = _num(entry_price)
+    if entry is None or entry <= 0:
+        raise ValueError("Entry price must be positive.")
+    if (stop_distance is None) == (stop_pct is None):
+        raise ValueError("Give exactly one of stop_distance or stop_pct.")
+    dist = _num(stop_distance) if stop_distance is not None else (_num(stop_pct) or 0) * entry
+    if dist is None or dist <= 0 or (side == "long" and dist >= entry):
+        raise ValueError("Stop distance must be positive and leave a positive stop price.")
+    sign = 1 if side == "long" else -1
+    stop = round(entry - sign * dist, 10)
+    if side == "long":
+        stop = max(stop, tick)
+    targets = [v for v in (take_profit,
+                           None if take_profit_r is None else entry + sign * dist * float(take_profit_r),
+                           None if take_profit_pct is None else entry * (1 + sign * float(take_profit_pct)))
+               if v is not None]
+    if len(targets) > 1:
+        raise ValueError("Give at most one take-profit rule.")
+    tp = round(float(targets[0]), 10) if targets else None
+    if tp is not None and (tp - entry) * sign <= 0:
+        raise ValueError("Take-profit must be beyond the entry price.")
+    if trail_distance is not None and trail_pct is not None:
+        raise ValueError("Give at most one trailing rule.")
+    trail = _num(trail_distance) if trail_distance is not None else (
+        entry * _num(trail_pct) if trail_pct is not None and _num(trail_pct) is not None else None)
+    if trail is not None and trail <= 0:
+        raise ValueError("Trailing distance must be positive.")
+    cutoff = to_eastern(time_cutoff) if time_cutoff is not None else None
+    zero = False
+    if expiry is not None:
+        expiry_cut = flatten_time(expiry)
+        cutoff = min(cutoff, expiry_cut) if cutoff else expiry_cut
+        zero = is_zero_dte(expiry, now) if now is not None else False
+    return ExitPlan(side, entry, stop, tp, trail, cutoff, zero)
+
+
+def _bar_prices(bar, side):
+    """(open, high, low, close) from an OHLC bar, or from a quote marked at the exit side."""
+    if any(bar.get(k) is not None for k in ("high", "low")):
+        o, h, l, c = (_num(bar.get(k)) for k in ("open", "high", "low", "close"))
+        h = h if h is not None else c
+        l = l if l is not None else c
+        c = c if c is not None else (h if side == "short" else l)
+        return o, h, l, c
+    # Quote: longs exit at the bid, shorts at the ask (fall back to last).
+    mark = _num(bar.get("bid" if side == "long" else "ask"))
+    if mark is None or mark <= 0:
+        mark = _num(_quote_field(bar, "last", "price", "close"))
+    return None, mark, mark, mark
+
+
+def _bar_time(bar):
+    for key in ("timestamp", "time", "quote_time_ms", "t"):
+        value = bar.get(key)
+        if value is None:
+            continue
+        if isinstance(value, datetime):
+            return value
+        if isinstance(value, str) and not value.replace(".", "").isdigit():
+            return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return datetime.fromtimestamp(to_ms(value) / 1000, UTC)
+    return None
+
+
+def evaluate_exit(plan, bar, *, now=None, high_water=None):
+    """Evaluate an open position against one bar or quote. Pure and deterministic.
+
+    Order: hard/trailing stop (intrabar Low for longs, High for shorts) -> take-profit ->
+    time cutoff. A bar touching both stop and target exits at the stop (conservative).
+    The trailing stop uses the high-water mark from *previous* bars only; the returned
+    ``high_water`` includes this bar and should be stored for the next call.
+    """
+    if isinstance(plan, dict):
+        plan = ExitPlan.from_dict(plan)
+    long = plan.side == "long"
+    o, h, l, c = _bar_prices(bar, plan.side)
+    if h is None or l is None:
+        return ExitDecision("hold", "no_price", None, high_water, plan.stop_loss)
+    prior = _num(high_water)
+    if prior is None:
+        prior = plan.entry_price
+    stop, reason = plan.stop_loss, "stop_loss"
+    if plan.trail_distance:
+        trail = prior - plan.trail_distance if long else prior + plan.trail_distance
+        if (long and trail > stop) or (not long and trail < stop):
+            stop, reason = trail, "trailing_stop"
+    new_water = max(prior, h) if long else min(prior, l)
+    if (long and l <= stop) or (not long and h >= stop):
+        gap = o is not None and ((long and o < stop) or (not long and o > stop))
+        return ExitDecision("exit", reason, o if gap else stop, new_water, stop)
+    if plan.take_profit is not None and ((long and h >= plan.take_profit) or (not long and l <= plan.take_profit)):
+        return ExitDecision("exit", "take_profit", plan.take_profit, new_water, stop)
+    moment = now if now is not None else _bar_time(bar)
+    if plan.time_cutoff is not None and moment is not None and to_ms(moment) >= to_ms(plan.time_cutoff):
+        return ExitDecision("exit", "zero_dte_flatten" if plan.zero_dte else "time_cutoff", c, new_water, stop)
+    return ExitDecision("hold", None, None, new_water, stop)

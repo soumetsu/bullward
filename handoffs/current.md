@@ -2,6 +2,10 @@
 
 Updated: 2026-12-15
 
+## Wave 1 · combo signals, risk exits, AI supervisor + Massive news (uncommitted, in child worktrees)
+
+Date: 2026-12-15. Phase 0: `engine-wal` and `ui-telemetry` hold nothing unmerged (already in `main`; only stale docs differ); left in place. Worktrees under `/home/henry/orca/workspaces/bullward/`: `combo-signals` (indicators.py, test_signals.py), `risk-exits` (risk.py, option_strategy.py, test_risk_exits.py), `ai-supervisor-news` (news.py, decisions.py, scanner.py, assistant_prompt.md, tests). Combined overlay on `main`: 102 unittests pass (pytest not installed). Blockers: owner approval to add `httpx` to `backend/requirements.txt`; review of risk thresholds (quote age 30s/5s 0DTE, stops 35%/25%). Next: Wave 2 wiring (option_chain L1 fields and spot_time, paper_automation exits/flatten/strategies/ignore_news, Overview.vue news, AutomationDesk.vue toggle, SmokeTest), after merging the three worktrees.
+
 ## Prompt 73 · Published main and restored services
 
 Bullward is a paper trading workstation in `/home/henry/orca/bullward`. Local `main` and `origin/main` are synced. FastAPI is on `127.0.0.1:8001` and Vite is on `127.0.0.1:5175`. Worker worktrees and `prompts/BIG.md` are preserved.
