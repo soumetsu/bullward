@@ -309,6 +309,23 @@ def build_notes(summary, facts):
     return notes
 
 
+def schwab_reminder():
+    """A note when the Schwab refresh token is near or past its fixed 7-day life; reads the local token only."""
+    try:
+        from . import schwab
+        status = schwab.get_client().status()
+    except Exception:  # noqa: BLE001 - a reminder must never break the summary
+        return None
+    state, days = status.get("state"), status.get("refresh_days_left")
+    if state == "expired":
+        return {"severity": "bad", "text": "Your Schwab login has expired. Open Technical and log in again to restore Schwab data."}
+    if state == "expiring" and isinstance(days, (int, float)):
+        hours = max(1, int(days * 24))
+        return {"severity": "warn", "text": f"Your Schwab login expires in about {hours} hour{'s' if hours != 1 else ''}. "
+                                            "Open Technical and log in again (about 20 seconds)."}
+    return None
+
+
 def welcome_back(db_path, profile_id, threshold_minutes=DEFAULT_THRESHOLD_MINUTES, *, now=None):
     """Summary of the away window, ``away`` true only past the threshold with activity or an active run."""
     threshold = clamp_threshold(threshold_minutes)
@@ -328,7 +345,11 @@ def welcome_back(db_path, profile_id, threshold_minutes=DEFAULT_THRESHOLD_MINUTE
             return _empty(threshold, since=stamp(seen), until=stamp(until), away_minutes=away_minutes)
         since = max(seen, until - MAX_WINDOW)
         summary, facts = _summarize(connection, profile_id, since, until, threshold)
+    active = bool(facts["activity"] or facts["active_runs"] or facts["errors"])
+    reminder = schwab_reminder()
     summary.update(since=stamp(seen), until=stamp(until), away_minutes=away_minutes, truncated=since > seen,
-                   away=bool(facts["activity"] or facts["active_runs"] or facts["errors"]))
-    summary["notes"] = build_notes(summary, facts) if summary["away"] else []
+                   away=active or reminder is not None)
+    summary["notes"] = build_notes(summary, facts) if active else []
+    if reminder:
+        summary["notes"].append(reminder)
     return summary

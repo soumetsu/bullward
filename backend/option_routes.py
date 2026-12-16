@@ -58,12 +58,19 @@ def schwab_status():
 
 
 @router.get("/schwab/login")
-def schwab_login(request:Request):
-    """Redirect to Schwab's login page; keeps the client id out of JSON responses."""
+async def schwab_login(request:Request):
+    """Redirect to Schwab's login page; keeps the client id out of JSON responses.
+
+    Also opens a one-shot loopback listener so the redirect is caught automatically (the browser shows a
+    one-time certificate warning for 127.0.0.1). The paste endpoint remains as a fallback."""
     from .main import require_local_dashboard
+    from . import schwab_callback
     require_local_dashboard(request)
     try:
-        return RedirectResponse(schwab.get_client().authorize_url(),status_code=307)
+        client=schwab.get_client()
+        url=client.authorize_url()
+        schwab_callback.start(client,schwab.callback_url())
+        return RedirectResponse(url,status_code=307)
     except schwab.SchwabError as e:
         raise HTTPException(503,str(e)) from None
 

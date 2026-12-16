@@ -34,6 +34,9 @@ class PresenceCase(unittest.TestCase):
             c.execute("INSERT INTO observations (source, ticker, source_time_ms, received_at_utc, source_message_json)"
                       " VALUES ('test', 'AAPL', 1, ?, '{}')", (stamp(NOW),))
         self.orders = 0
+        self.reminder = patch.object(presence, "schwab_reminder", return_value=None)
+        self.reminder.start()
+        self.addCleanup(self.reminder.stop)
 
     def tearDown(self):
         self.directory.cleanup()
@@ -98,6 +101,38 @@ class PresenceCase(unittest.TestCase):
                          VALUES (?, ?, ?, 'AAPL', 'AAPL', ?, 'local', ?, ?, '{}', ?, ?, ?, ?, ?)""",
                       (f"{reason}-{minutes_ago}-{status}", run_id, book, instrument, quantity, entry, closed, status,
                        reason, price, closed if status == "closed" else None))
+
+
+class SchwabReminderTests(PresenceCase):
+    def fake_status(self, state, days):
+        client = type("Client", (), {"status": lambda self: {"state": state, "refresh_days_left": days}})()
+        return patch("backend.schwab.get_client", return_value=client)
+
+    def test_reminder_text_by_state(self):
+        self.reminder.stop()
+        try:
+            with self.fake_status("expiring", 0.5):
+                note = presence.schwab_reminder()
+            self.assertEqual(note["severity"], "warn")
+            self.assertIn("about 12 hours", note["text"])
+            with self.fake_status("expired", 0):
+                self.assertEqual(presence.schwab_reminder()["severity"], "bad")
+            for state in ("ok", "needs_login", "unconfigured"):
+                with self.fake_status(state, 5):
+                    self.assertIsNone(presence.schwab_reminder())
+            with patch("backend.schwab.get_client", side_effect=RuntimeError("boom")):
+                self.assertIsNone(presence.schwab_reminder())
+        finally:
+            self.reminder.start()
+
+    def test_reminder_opens_window_without_other_activity_and_is_appended(self):
+        self.seen(120)
+        self.assertFalse(self.summary()["away"])
+        note = {"severity": "warn", "text": "Your Schwab login expires in about 5 hours."}
+        with patch.object(presence, "schwab_reminder", return_value=note):
+            got = self.summary()
+        self.assertTrue(got["away"])
+        self.assertEqual(got["notes"], [note])
 
 
 class ThresholdTests(PresenceCase):

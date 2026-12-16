@@ -2,6 +2,10 @@
 
 Updated: 2026-12-15
 
+## Schwab connected and compared (2026-12-16)
+
+Wave 5 committed (`5e85108`), follow-up uncommitted until approved: Schwab loopback login listener (`schwab_callback.py`), expiry reminder in Welcome back, comparison results in `docs/verification.md`. Schwab is authorized (refresh expires 2026-12-23; weekly re-login, about 20 s via Technical). Schwab stream and option chains are real-time; Webull options are 15-minute sandbox; Webull MQTT stream still times out. Servers: backend/frontend run from `main` (backend on 8001 restarted on the listener code). Open: Webull option-data subscription and API access; Schwab size units; make Schwab the default option source; `websockets` requirement approval; follow-ups on `recv_ts_ms` stamping and observation labels.
+
 ## Wave 5 (uncommitted on main)
 
 Wave 4 committed (`6a931f3`, not pushed). Uncommitted: Webull SDK stream transport (`webull_stream.py`, live connect times out: no MQTT CONNACK), Schwab streamer (`schwab_stream.py`), feed comparison (`feed_compare.py`, `GET /api/feeds/compare`, `scripts/compare_feeds.py`), opt-in `INVEST_WEBULL_STREAM`/`INVEST_SCHWAB_STREAM`, SDK pins in requirements. 357 backend + 61 frontend tests and SmokeTest pass. Open: owner must finish Schwab login (paste the redirected URL into the app within ~30 s), then run `python -m scripts.compare_feeds --symbols AAPL,SPY --seconds 60 --options` in market hours; diagnose Webull MQTT timeout; approve `websockets>=14,<18` in requirements; owner wants workers off OpenAI/codex (use claude/antigravity); clarify whether app OpenAI calls should move to Claude.
