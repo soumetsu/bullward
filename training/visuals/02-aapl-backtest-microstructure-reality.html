@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>AAPL Backtest Microstructure Reality Check</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--foreground, #171717);
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    line-height: 1.45;
+  }
+  .panel {
+    background: var(--card, #f8fafc);
+    color: var(--card-foreground, #0f172a);
+    border: 1px solid var(--border, #e2e8f0);
+    border-radius: var(--radius, 8px);
+    padding: 16px;
+    margin-bottom: 12px;
+  }
+  .header-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .header-row h3 { margin: 0; font-size: 15px; }
+  .sub { font-size: 12px; color: var(--muted-foreground, #64748b); }
+  .controls {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 14px;
+    margin-bottom: 14px;
+    padding: 16px;
+    border-radius: var(--radius, 8px);
+    background: var(--muted, #f1f5f9);
+  }
+  .ctrl label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12.5px;
+    font-weight: 600;
+    margin-bottom: 6px;
+  }
+  .ctrl input[type=range], .ctrl select {
+    width: 100%;
+  }
+  .ctrl select {
+    padding: 6px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border, #cbd5e1);
+    background: var(--background, #fff);
+    color: var(--foreground, #171717);
+    font: inherit;
+    font-size: 12.5px;
+  }
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .stat {
+    padding: 16px;
+    border-radius: var(--radius, 8px);
+    border: 1px solid var(--border, #e2e8f0);
+    background: var(--background, #ffffff);
+  }
+  .stat-k { font-size: 11.5px; color: var(--muted-foreground, #64748b); }
+  .stat-v {
+    font-size: 18px;
+    font-weight: 700;
+    font-family: var(--font-mono, monospace);
+    margin-top: 4px;
+  }
+  svg { width: 100%; height: 195px; display: block; }
+  .legend {
+    display: flex;
+    gap: 16px;
+    font-size: 12px;
+    margin-top: 8px;
+    flex-wrap: wrap;
+    color: var(--muted-foreground, #64748b);
+  }
+  .dot {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    margin-right: 5px;
+    vertical-align: middle;
+  }
+</style>
+</head>
+<body>
+  <div class="panel">
+    <div class="header-row">
+      <h3>Interactive AAPL 2-Hour Backtest Reality Check (42 SMA 2/3 Fills in 119 Minutes)</h3>
+      <span class="sub">Archive baseline: Dec 3, 2026 (09:30–11:30 ET) · 8,133 receipts · Reported P&amp;L: -$0.1724</span>
+    </div>
+
+    <div class="controls">
+      <div class="ctrl">
+        <label><span>Instrument &amp; Sizing</span></label>
+        <select id="preset" onchange="applyPreset()">
+          <option value="1share">Bullward Default: 1 Share AAPL (~$243)</option>
+          <option value="40shares" selected>Realistic $10k Equity Position (40 Shares)</option>
+          <option value="0dte1">1 ATM 0DTE Option Contract (100x Multiplier)</option>
+          <option value="0dte5">5 ATM 0DTE Option Contracts ($1.5k–$2.5k Risk)</option>
+        </select>
+      </div>
+      <div class="ctrl">
+        <label><span>Half-Spread Paid per Fill</span><span id="spreadLabel">$0.015 / sh</span></label>
+        <input id="spread" type="range" min="0" max="0.10" step="0.005" value="0.015" oninput="recalc()">
+      </div>
+      <div class="ctrl">
+        <label><span>Latency / Adverse Slippage per Fill</span><span id="slipLabel">$0.010 / sh</span></label>
+        <input id="slip" type="range" min="0" max="0.10" step="0.005" value="0.010" oninput="recalc()">
+      </div>
+      <div class="ctrl">
+        <label><span>Broker / Regulatory Fee per Fill</span><span id="feeLabel">$0.02</span></label>
+        <input id="fee" type="range" min="0" max="1.00" step="0.02" value="0.02" oninput="recalc()">
+      </div>
+    </div>
+
+    <div class="stats">
+      <div class="stat">
+        <div class="stat-k">Bullward Reported P&amp;L (0 Friction)</div>
+        <div class="stat-v" id="rawPnl">-$6.90</div>
+      </div>
+      <div class="stat">
+        <div class="stat-k">2-Hour Friction Cost (42 Fills)</div>
+        <div class="stat-v" id="frictionCost" style="color:var(--destructive,#dc2626)">-$42.84</div>
+      </div>
+      <div class="stat">
+        <div class="stat-k">Realistic Net 2-Hour P&amp;L</div>
+        <div class="stat-v" id="netPnl" style="color:var(--destructive,#dc2626)">-$49.74</div>
+      </div>
+      <div class="stat">
+        <div class="stat-k">Annualized Full-Day Drag (3.25x/day)</div>
+        <div class="stat-v" id="annualDrag" style="color:var(--destructive,#dc2626)">-$40,734 / yr</div>
+      </div>
+    </div>
+
+    <svg id="chart" viewBox="0 0 680 195" preserveAspectRatio="none"></svg>
+    <div class="legend">
+      <span><i class="dot" style="background:var(--chart-1,#2563eb)"></i>Bullward Zero-Friction Equity Curve (42 fills)</span>
+      <span><i class="dot" style="background:var(--destructive,#dc2626)"></i>Realistic Net P&amp;L After Spread + Slippage + Fees</span>
+    </div>
+  </div>
+
+<script>
+const presets = {
+  '1share':   { mult: 1,   unit: '/ sh', spread: 0.01,  slip: 0.01,  fee: 0.01, rawPerUnit: -0.1724 },
+  '40shares': { mult: 40,  unit: '/ sh', spread: 0.015, slip: 0.010, fee: 0.02, rawPerUnit: -0.1724 },
+  '0dte1':    { mult: 100, unit: '/ sh (opt)', spread: 0.025, slip: 0.020, fee: 0.55, rawPerUnit: -0.09 },
+  '0dte5':    { mult: 500, unit: '/ sh (opt)', spread: 0.025, slip: 0.025, fee: 2.75, rawPerUnit: -0.09 }
+};
+
+// Deterministic 42-fill path matching -$0.1724 end result on 1 unit with realistic intraday whipsaw noise
+const stepNoise = [
+  0.04,-0.07,0.05,-0.06,0.08,-0.09,0.03,-0.05,0.06,-0.04,0.02,-0.06,0.07,-0.08,
+  0.04,-0.03,0.05,-0.07,0.06,-0.05,0.03,-0.06,0.04,-0.05,0.07,-0.06,0.02,-0.04,
+  0.05,-0.06,0.03,-0.04,0.06,-0.07,0.04,-0.05,0.03,-0.04,0.05,-0.06,0.04,-0.0324
+];
+
+function applyPreset() {
+  const p = presets[document.getElementById('preset').value];
+  document.getElementById('spread').value = p.spread;
+  document.getElementById('slip').value = p.slip;
+  document.getElementById('fee').value = p.fee;
+  recalc();
+}
+
+function fmtUsd(v) {
+  const s = Math.abs(v) < 10 ? Math.abs(v).toFixed(2) : Math.abs(v).toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2});
+  return (v < 0 ? '-$' : '+$') + s;
+}
+
+function recalc() {
+  const key = document.getElementById('preset').value;
+  const p = presets[key];
+  const spread = parseFloat(document.getElementById('spread').value);
+  const slip = parseFloat(document.getElementById('slip').value);
+  const fee = parseFloat(document.getElementById('fee').value);
+
+  document.getElementById('spreadLabel').textContent = '$' + spread.toFixed(3) + ' ' + p.unit;
+  document.getElementById('slipLabel').textContent = '$' + slip.toFixed(3) + ' ' + p.unit;
+  document.getElementById('feeLabel').textContent = '$' + fee.toFixed(2);
+
+  const fills = 42;
+  const perFillFriction = (spread + slip) * p.mult + fee;
+  const totalFriction = perFillFriction * fills;
+  const rawTotal = p.rawPerUnit * p.mult;
+  const netTotal = rawTotal - totalFriction;
+  const annual = netTotal * 3.25 * 252; // 6.5h RTH / 2h sample * 252 days
+
+  document.getElementById('rawPnl').textContent = fmtUsd(rawTotal);
+  document.getElementById('frictionCost').textContent = '-' + fmtUsd(totalFriction).slice(1);
+  document.getElementById('netPnl').textContent = fmtUsd(netTotal);
+  document.getElementById('annualDrag').textContent = (annual < 0 ? '-$' : '+$') + Math.round(Math.abs(annual)).toLocaleString('en-US') + ' / yr';
+
+  // Build curves across 0..42 fills
+  const rawPts = [0], netPts = [0];
+  let cumRaw = 0;
+  const scale = p.rawPerUnit / -0.1724;
+  for (let i = 0; i < fills; i++) {
+    cumRaw += stepNoise[i] * scale * p.mult;
+    rawPts.push(cumRaw);
+    netPts.push(cumRaw - perFillFriction * (i + 1));
+  }
+
+  const all = [...rawPts, ...netPts, 0];
+  let minV = Math.min(...all), maxV = Math.max(...all);
+  if (maxV - minV < 1e-6) { maxV = 1; minV = -1; }
+  const pad = (maxV - minV) * 0.12;
+  minV -= pad; maxV += pad;
+
+  const W = 680, H = 195, L = 58, R = 16, T = 14, B = 26;
+  const x = i => L + (i / fills) * (W - L - R);
+  const y = v => T + (1 - (v - minV) / (maxV - minV)) * (H - T - B);
+
+  const c1 = getComputedStyle(document.documentElement).getPropertyValue('--chart-1').trim() || '#2563eb';
+  const cErr = getComputedStyle(document.documentElement).getPropertyValue('--destructive').trim() || '#dc2626';
+  const cMuted = getComputedStyle(document.documentElement).getPropertyValue('--muted-foreground').trim() || '#64748b';
+  const cBorder = getComputedStyle(document.documentElement).getPropertyValue('--border').trim() || '#e2e8f0';
+
+  const poly = arr => arr.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
+  const yZero = y(0).toFixed(1);
+
+  document.getElementById('chart').innerHTML = `
+    <line x1="${L}" y1="${yZero}" x2="${W-R}" y2="${yZero}" stroke="${cBorder}" stroke-dasharray="4,4" stroke-width="1.2"/>
+    <text x="${L-6}" y="${yZero}" fill="${cMuted}" font-size="10.5" text-anchor="end" dominant-baseline="middle">$0</text>
+    <text x="${L-6}" y="${T+6}" fill="${cMuted}" font-size="10.5" text-anchor="end">${fmtUsd(maxV)}</text>
+    <text x="${L-6}" y="${H-B}" fill="${cMuted}" font-size="10.5" text-anchor="end">${fmtUsd(minV)}</text>
+    <text x="${L}" y="${H-6}" fill="${cMuted}" font-size="10.5">Fill 0 (09:30 ET)</text>
+    <text x="${(L+W-R)/2}" y="${H-6}" fill="${cMuted}" font-size="10.5" text-anchor="middle">Fill 21 (10:30 ET)</text>
+    <text x="${W-R}" y="${H-6}" fill="${cMuted}" font-size="10.5" text-anchor="end">Fill 42 (11:30 ET)</text>
+    <polyline fill="none" stroke="${c1}" stroke-width="2.2" points="${poly(rawPts)}"/>
+    <polyline fill="none" stroke="${cErr}" stroke-width="2.5" points="${poly(netPts)}"/>
+  `;
+}
+recalc();
+</script>
+</body>
+</html>

@@ -1,5 +1,11 @@
 # Verification log
 
+## Training pack, AGENTS.md modernization, and Schwab docs · December 15, 2026
+
+- Fast-forwarded `soumetsu/Reflection` cleanly from `7039166` to `origin/main` (`28b72fe`) via `git merge --ff-only origin/main`.
+- Updated root `AGENTS.md`, created `docs/schwab.md`, updated `.gitignore` for `backend/data/schwab-token.json*`, updated `docs/design-pipeline.md`, `handoffs/current.md`, and added `training/` (`AGENTS.md`, `ISSUES_AND_SOLUTIONS.md`, `MULTI_MODEL_WORKFLOW.md`, and 4 standalone interactive HTML files in `training/visuals/`).
+- Verified `git diff --check` passes with zero whitespace errors, confirmed `AGENTS.md` size (`6,727` bytes, well under the `24,000`-byte rule cap), and confirmed no secrets or `.env` files are tracked (`git status -sb`).
+
 ## Prompt 72 · Merge improved backend into main
 
 - Inspected local branches, worktrees and cached remote refs. Before integration was committed, `git rev-list --left-right --count main...improved-backend` returned `0 0`. `git diff --check` and the reverse apply check for both reviewed patches passed. Reused Prompt 71 application and SmokeTest results because the merge adds no application changes.

@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Bullward Architecture Comparison</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--foreground, #171717);
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    line-height: 1.45;
+  }
+  .tabs {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 14px;
+    flex-wrap: wrap;
+  }
+  .tab-btn {
+    padding: 8px 14px;
+    border-radius: var(--radius, 8px);
+    border: 1px solid var(--border, #e2e8f0);
+    background: var(--card, #f8fafc);
+    color: var(--card-foreground, #0f172a);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s, border-color 0.15s;
+  }
+  .tab-btn:hover {
+    background: var(--accent, #e2e8f0);
+    color: var(--accent-foreground, #0f172a);
+  }
+  .tab-btn.active {
+    background: var(--primary, #2563eb);
+    color: var(--primary-foreground, #ffffff);
+    border-color: var(--primary, #2563eb);
+  }
+  .view { display: none; }
+  .view.active { display: block; }
+  .grid-two {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 14px;
+  }
+  .panel {
+    background: var(--card, #f8fafc);
+    color: var(--card-foreground, #0f172a);
+    border: 1px solid var(--border, #e2e8f0);
+    border-radius: var(--radius, 8px);
+    padding: 16px;
+    margin-bottom: 14px;
+  }
+  .panel h3 {
+    margin: 0 0 10px 0;
+    font-size: 15px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .badge {
+    font-size: 11px;
+    font-family: var(--font-mono, monospace);
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-weight: 600;
+  }
+  .badge-warn {
+    background: color-mix(in srgb, var(--destructive, #dc2626) 16%, transparent);
+    color: var(--destructive, #dc2626);
+  }
+  .badge-ok {
+    background: color-mix(in srgb, var(--chart-2, #16a34a) 18%, transparent);
+    color: var(--chart-2, #16a34a);
+  }
+  .flow {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .step {
+    padding: 12px 14px;
+    border-radius: var(--radius, 8px);
+    background: var(--muted, #f1f5f9);
+    border-left: 3px solid var(--chart-1, #2563eb);
+    font-size: 13px;
+  }
+  .step.bottleneck {
+    border-left-color: var(--destructive, #dc2626);
+  }
+  .step.fast {
+    border-left-color: var(--chart-2, #16a34a);
+  }
+  .step.meta {
+    border-left-color: var(--chart-4, #9333ea);
+  }
+  .step-title {
+    font-weight: 700;
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 4px;
+  }
+  .mono {
+    font-family: var(--font-mono, monospace);
+    font-size: 11.5px;
+    color: var(--muted-foreground, #64748b);
+  }
+  .metrics {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px;
+    margin-top: 12px;
+  }
+  .metric-box {
+    padding: 16px;
+    border-radius: var(--radius, 8px);
+    background: var(--card, #f8fafc);
+    border: 1px solid var(--border, #e2e8f0);
+  }
+  .metric-label {
+    font-size: 11.5px;
+    color: var(--muted-foreground, #64748b);
+  }
+  .metric-val {
+    font-size: 18px;
+    font-weight: 700;
+    font-family: var(--font-mono, monospace);
+    margin-top: 4px;
+  }
+</style>
+</head>
+<body>
+  <div class="tabs">
+    <button class="tab-btn active" onclick="showTab('current', this)">Current Architecture (Prompts 1–65)</button>
+    <button class="tab-btn" onclick="showTab('target', this)">Target Multi-Horizon Fast + Slow Engine</button>
+  </div>
+
+  <div id="view-current" class="view active">
+    <div class="panel">
+      <h3>
+        <span>Browser-Driven Serial Loop (AutomationDesk.vue &rarr; FastAPI)</span>
+        <span class="badge badge-warn">Incompatible with 0DTE &amp; Scalping</span>
+      </h3>
+      <div class="flow">
+        <div class="step bottleneck">
+          <div class="step-title"><span>1. Single-Ticker REST Polling &amp; Stripped Quotes</span><span class="mono">webull.py:58–80 · live_feed.py:60</span></div>
+          <div>Polls <code>/market-data/stocks/snapshots/list</code> 1 symbol at a time every 1–5s over fresh <code>HTTPSConnection</code>s; strips <code>bid</code>, <code>ask</code>, and sizes. Options chain uses 15-min delayed sandbox quotes against real-time spot.</div>
+        </div>
+        <div class="step bottleneck">
+          <div class="step-title"><span>2. Browser Tab Owns the Trading Loop</span><span class="mono">AutomationDesk.vue:105–187</span></div>
+          <div>Opens up to 30 concurrent browser WebSockets (<code>/api/candles/live</code>). Closing or navigating away fires <code>pagehide &rarr; /stop</code>, killing the bot.</div>
+        </div>
+        <div class="step bottleneck">
+          <div class="step-title"><span>3. Serial JS Promise Queue + Hidden PNG Screenshot</span><span class="mono">AutomationDesk.vue:121, 97</span></div>
+          <div>All 30 tickers share one serial JS promise chain (<code>queue = queue.then(...)</code>) rendering an offscreen Lightweight Charts PNG per completed 1m candle.</div>
+        </div>
+        <div class="step bottleneck">
+          <div class="step-title"><span>4. Up to 3 Synchronous Paid LLM Calls in the Hot Path</span><span class="mono">scanner.py:28 · decisions.py:515, 550</span></div>
+          <div>Scanner (<code>gpt-4.1-mini</code> checking JSON Python already knows) + Vision Analyst + Vision Reviewer (<code>gpt-6-luna</code>, 20s timeout each). Across 30 tickers at minute close: 4–15s &times; 30 = <strong>2 to 7.5 min queue delay</strong> &rarr; breaches <code>MAX_DECISION_AGE = 5m</code>!</div>
+        </div>
+        <div class="step bottleneck">
+          <div class="step-title"><span>5. Naive Execution &amp; Zero Intrabar Risk Protection</span><span class="mono">option_strategy.py:44 · venues.py:286</span></div>
+          <div>Hardcodes <code>expiry &gt; today()</code> (bans 0DTE), buys 1 share / 1 ATM contract regardless of price or spread, blocks ALL tickers if <code>open_orders &gt; 0</code>, and has <strong>no stop-loss, take-profit, trailing stop, or theta/time cutoff</strong>.</div>
+        </div>
+      </div>
+    </div>
+    <div class="metrics">
+      <div class="metric-box"><div class="metric-label">30-Ticker Signal-to-Order Latency</div><div class="metric-val" style="color:var(--destructive,#dc2626)">4s – 450s</div></div>
+      <div class="metric-box"><div class="metric-label">Paid LLM Calls (30 Tickers, RTH)</div><div class="metric-val" style="color:var(--destructive,#dc2626)">Up to 23,400/day</div></div>
+      <div class="metric-box"><div class="metric-label">0DTE &amp; Intrabar OCO Stops</div><div class="metric-val" style="color:var(--destructive,#dc2626)">Blocked / None</div></div>
+      <div class="metric-box"><div class="metric-label">2027 Calendar Cliff</div><div class="metric-val" style="color:var(--destructive,#dc2626)">Breaks Jan 1, 2027</div></div>
+    </div>
+  </div>
+
+  <div id="view-target" class="view">
+    <div class="grid-two">
+      <div class="panel">
+        <h3>
+          <span>Tier 1: Sub-Second Deterministic Fast Path</span>
+          <span class="badge badge-ok">&lt; 50 ms Hot Path</span>
+        </h3>
+        <div class="flow">
+          <div class="step fast">
+            <div class="step-title"><span>Streaming Event Bus (Server Daemon)</span><span class="mono">Webull gRPC/MQTT + Schwab WS</span></div>
+            <div>Persistent server-side asyncio engine (browser is pure UI observer). Ingests real-time Level 1 NBBO <code>bid/ask/size</code>, trades, and OPRA option Greeks.</div>
+          </div>
+          <div class="step fast">
+            <div class="step-title"><span>Microstructure &amp; Liquidity Gate</span><span class="mono">Pre-Signal Filter</span></div>
+            <div>Rejects trades if spread <code>(ask - bid)/mid &gt; max_spread_pct</code>, quote age &gt; 2s, stock/option timestamp skew &gt; 1s, or option Volume/OI below threshold.</div>
+          </div>
+          <div class="step fast">
+            <div class="step-title"><span>Multi-Horizon Strategy Sleeves</span><span class="mono">0DTE · Scalp · Intraday · Swing</span></div>
+            <div>Pure Python/NumPy ring buffers compute 1m/5m/15m/1h/1D signals, VWAP bands, Opening Range Breakouts, ATR, and IV Rank / Delta selection in &lt;2 ms.</div>
+          </div>
+          <div class="step fast">
+            <div class="step-title"><span>Volatility Risk Sizer &amp; OCO Exit Manager</span><span class="mono">Portfolio Heat &amp; Bracket Loop</span></div>
+            <div>Sizes by <code>(Account_Equity &times; Risk%) / Stop_Distance</code>, enforces max portfolio delta/heat, submits mid-pegged limits + OCO hard stop, trailing stop, and 15:45 ET 0DTE flatten.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h3>
+          <span>Tier 2: Asynchronous AI Supervisor (Slow Path)</span>
+          <span class="badge badge-ok">Out-of-Band · Zero Latency</span>
+        </h3>
+        <div class="flow">
+          <div class="step meta">
+            <div class="step-title"><span>Market Regime &amp; Volatility Classifier</span><span class="mono">Every 5–15 min · Structured JSON</span></div>
+            <div>Evaluates SPY/QQQ/VIX structure, breadth, and intraday ATR expansion to write <code>regime_state</code> (e.g., <em>Trend-Up</em>, <em>Mean-Reverting Chop</em>, <em>High-Vol Event</em>) into memory/SQLite.</div>
+          </div>
+          <div class="step meta">
+            <div class="step-title"><span>Catalyst, Earnings &amp; Macro Veto</span><span class="mono">Pre-Session &amp; Event Triggered</span></div>
+            <div>Flags FOMC/CPI windows, earnings within 48h, or abnormal news risk — tightening max position risk or disabling 0DTE/swing sleeves automatically.</div>
+          </div>
+          <div class="step meta">
+            <div class="step-title"><span>Swing &amp; Multi-Leg Structure Advisor</span><span class="mono">1h / Daily Horizon</span></div>
+            <div>For slower swing setups, compares equity vs. vertical debit/credit spreads based on IV Percentile and skew, staging human-confirmable or risk-bounded tickets.</div>
+          </div>
+          <div class="step meta">
+            <div class="step-title"><span>Post-Trade Slippage &amp; Attribution Auditor</span><span class="mono">End-of-Trade / Daily</span></div>
+            <div>Explains fills, slippage vs. mid, and drawdown drivers in Chart Chat / Gemini Voice without ever sitting between a 0DTE stop trigger and the broker API.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="metrics">
+      <div class="metric-box"><div class="metric-label">Fast-Path Tick-to-Order Latency</div><div class="metric-val" style="color:var(--chart-2,#16a34a)">15ms – 80ms</div></div>
+      <div class="metric-box"><div class="metric-label">Paid LLM Calls (30 Tickers, RTH)</div><div class="metric-val" style="color:var(--chart-2,#16a34a)">~30–80/day (-99.6%)</div></div>
+      <div class="metric-box"><div class="metric-label">0DTE &amp; Multi-Leg OCO Support</div><div class="metric-val" style="color:var(--chart-2,#16a34a)">First-Class</div></div>
+      <div class="metric-box"><div class="metric-label">Tab Close / Browser Crash Impact</div><div class="metric-val" style="color:var(--chart-2,#16a34a)">Zero (Server Daemon)</div></div>
+    </div>
+  </div>
+
+<script>
+function showTab(name, btn) {
+  document.querySelectorAll('.view').forEach(el => el.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
+  document.getElementById('view-' + name).classList.add('active');
+  btn.classList.add('active');
+}
+</script>
+</body>
+</html>

@@ -2,6 +2,10 @@
 
 Updated: 2026-12-15
 
+## Training pack, AGENTS.md modernization, and Schwab docs · December 15, 2026
+
+Synced `soumetsu/Reflection` with `origin/main` (`28b72fe`), modernized root `AGENTS.md` (portable repo-relative paths, two-tier fast/slow `TradingEngine` invariants, microstructure/risk/backtest standards, and Orca multi-model rules), added `docs/schwab.md` (OAuth callback URLs `https://127.0.0.1:8182` & `https://127.0.0.1`, token lifecycle), added `backend/data/schwab-token.json*` to `.gitignore`, updated `docs/design-pipeline.md` and `docs/verification.md`, and committed `training/` (`AGENTS.md`, `ISSUES_AND_SOLUTIONS.md`, `MULTI_MODEL_WORKFLOW.md`, and 4 standalone HTML visuals in `training/visuals/`). Next: implement the server-side `TradingEngine`, Webull MQTT/gRPC streaming, Schwab API adapter, and upgraded `backtest.py` on `main`.
+
 ## Prompt 72 · Main integration
 
 Prompts 66–72 are the reviewed scope for the local fast-forward from `improved-backend` to `main`. The starting commit and cached `origin/main` were `7039166`. The worker branches and worktrees are preserved. The separately created `prompts/BIG.md` is outside the merge scope. This is local branch work.

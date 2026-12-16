@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Broker and Market Data Stack Matrix</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--foreground, #171717);
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    line-height: 1.45;
+  }
+  .panel {
+    background: var(--card, #f8fafc);
+    color: var(--card-foreground, #0f172a);
+    border: 1px solid var(--border, #e2e8f0);
+    border-radius: var(--radius, 8px);
+    padding: 16px;
+    margin-bottom: 12px;
+  }
+  .filters {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .f-btn {
+    padding: 6px 12px;
+    border-radius: var(--radius, 8px);
+    border: 1px solid var(--border, #e2e8f0);
+    background: var(--background, #fff);
+    color: var(--foreground, #171717);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .f-btn:hover {
+    background: var(--accent, #e2e8f0);
+    color: var(--accent-foreground, #0f172a);
+  }
+  .f-btn.active {
+    background: var(--primary, #2563eb);
+    color: var(--primary-foreground, #ffffff);
+    border-color: var(--primary, #2563eb);
+  }
+  .table-wrap { overflow-x: auto; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+  th, td {
+    text-align: left;
+    padding: 10px 10px;
+    border-bottom: 1px solid var(--border, #e2e8f0);
+    vertical-align: top;
+  }
+  th {
+    font-size: 11.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: var(--muted-foreground, #64748b);
+    background: var(--muted, #f1f5f9);
+  }
+  .pill {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    font-family: var(--font-mono, monospace);
+  }
+  .good { background: color-mix(in srgb, var(--chart-2, #16a34a) 16%, transparent); color: var(--chart-2, #16a34a); }
+  .mid  { background: color-mix(in srgb, var(--chart-3, #d97706) 16%, transparent); color: var(--chart-3, #d97706); }
+  .bad  { background: color-mix(in srgb, var(--destructive, #dc2626) 15%, transparent); color: var(--destructive, #dc2626); }
+</style>
+</head>
+<body>
+  <div class="panel">
+    <div class="filters">
+      <button class="f-btn active" onclick="filterRows('all', this)">All Providers (7)</button>
+      <button class="f-btn" onclick="filterRows('owned', this)">Your Current / Planned Brokers</button>
+      <button class="f-btn" onclick="filterRows('0dte', this)">Best for 0DTE &amp; Live OPRA Options</button>
+      <button class="f-btn" onclick="filterRows('data', this)">Dedicated Backtest &amp; Tick Feeds</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Provider</th>
+            <th>API / Data Cost</th>
+            <th>Stock Stream</th>
+            <th>Real-Time OPRA Options &amp; Greeks</th>
+            <th>Multi-Leg &amp; OCO Brackets</th>
+            <th>Paper / Sandbox</th>
+            <th>Best Role in Bullward</th>
+          </tr>
+        </thead>
+        <tbody id="rows">
+          <tr data-tags="owned">
+            <td><strong>Webull OpenAPI</strong><br><span style="color:var(--muted-foreground,#64748b)">Paid Dev + Premium</span></td>
+            <td><span class="pill mid">Already Paid</span><br>OPRA OpenAPI tier separate from app</td>
+            <td><span class="pill good">gRPC / MQTT</span><br>(Bullward only uses REST 5s poll)</td>
+            <td><span class="pill bad">403 Prod / 15m Delay Sandbox</span><br>unless OPRA API entitlement active</td>
+            <td><span class="pill mid">Supported in v2/v3</span><br>(Bullward only sends 1-leg DAY)</td>
+            <td><span class="pill mid">PaperTrade API</span><br>(15m delayed option quotes)</td>
+            <td>Primary equity execution &amp; streaming once upgraded from REST to Webull SDK gRPC/MQTT</td>
+          </tr>
+          <tr data-tags="owned 0dte">
+            <td><strong>Charles Schwab API</strong><br><span style="color:var(--muted-foreground,#64748b)">Retail Trader API</span></td>
+            <td><span class="pill good">$0 / mo</span><br>with retail Schwab account</td>
+            <td><span class="pill good">WebSocket L1/L2</span><br>NBBO bid/ask + book</td>
+            <td><span class="pill good">Real-Time OPRA + Greeks</span><br>Free for non-pro retail</td>
+            <td><span class="pill good">Full OCO / OTOCO</span><br>1-to-4 leg spreads &amp; brackets</td>
+            <td><span class="pill bad">No Paper API</span><br>(ToS paperMoney is GUI-only)</td>
+            <td><strong>Top pick</strong> for $0 real-time OPRA 0DTE chains/Greeks + live multi-leg/OCO execution (7-day OAuth refresh)</td>
+          </tr>
+          <tr data-tags="0dte">
+            <td><strong>Tradier Brokerage</strong><br><span style="color:var(--muted-foreground,#64748b)">Options-first REST/WS</span></td>
+            <td><span class="pill good">$0–$10 / mo</span><br>Pro $10/mo commission-free</td>
+            <td><span class="pill good">WebSocket</span><br>Real-time trades &amp; quotes</td>
+            <td><span class="pill good">Real-Time OPRA + ORATS Greeks</span></td>
+            <td><span class="pill good">Native Multi-Leg</span><br>&amp; OTOCO brackets</td>
+            <td><span class="pill mid">Sandbox API</span><br>(15m delayed sandbox quotes)</td>
+            <td>Cleanest REST/WebSocket options API if you ever want a zero-OAuth-headache options venue</td>
+          </tr>
+          <tr data-tags="0dte">
+            <td><strong>Tastytrade API</strong><br><span style="color:var(--muted-foreground,#64748b)">Open Options API</span></td>
+            <td><span class="pill good">$0 / mo</span><br>with funded account</td>
+            <td><span class="pill good">DXLink WS</span><br>Real-time NBBO</td>
+            <td><span class="pill good">Real-Time OPRA + dxFeed Greeks</span><br>IV Rank &amp; theoreticals</td>
+            <td><span class="pill good">Native Spreads</span><br>Rolls, brackets, 0DTE</td>
+            <td><span class="pill mid">Cert Sandbox</span><br>(limited symbol liquidity)</td>
+            <td>Strongest options-native alternative to Schwab (built specifically for 0DTE &amp; multi-leg Greeks)</td>
+          </tr>
+          <tr data-tags="0dte">
+            <td><strong>Interactive Brokers</strong><br><span style="color:var(--muted-foreground,#64748b)">TWS / Client Portal</span></td>
+            <td><span class="pill mid">~$4.50–$14 / mo</span><br>waived w/ commissions</td>
+            <td><span class="pill good">Sub-second</span><br>SmartRouted NBBO</td>
+            <td><span class="pill good">Full OPRA + Model Greeks</span></td>
+            <td><span class="pill good">Institutional</span><br>Server OCO, trailing, algos</td>
+            <td><span class="pill good">Best Paper Engine</span><br>Mirrors live order book</td>
+            <td>Gold standard when graduating to serious live capital, cross-asset margin, &amp; realistic paper fills</td>
+          </tr>
+          <tr data-tags="0dte data">
+            <td><strong>ThetaData</strong><br><span style="color:var(--muted-foreground,#64748b)">Options Data Feed</span></td>
+            <td><span class="pill mid">$40–$80 / mo</span><br>Value / Standard OPRA</td>
+            <td><span class="pill mid">Equities Add-on</span></td>
+            <td><span class="pill good">Real-Time + Multi-Year Tick NBBO</span><br>1s/1m historical option chains</td>
+            <td><span class="pill bad">Data Only</span></td>
+            <td><span class="pill good">Historical Replay</span><br>True NBBO bid/ask backtests</td>
+            <td>Solves the <strong>0DTE options backtesting</strong> gap (historical 1-sec/1-min option bid/ask &amp; Greeks!)</td>
+          </tr>
+          <tr data-tags="0dte data">
+            <td><strong>Polygon.io (Massive)</strong><br><span style="color:var(--muted-foreground,#64748b)">Stocks + Options Feed</span></td>
+            <td><span class="pill mid">$29–$199 / mo</span><br>per asset tier</td>
+            <td><span class="pill good">WebSocket</span><br>Trades, NBBO quotes, aggs</td>
+            <td><span class="pill good">Full OPRA WS + Historical</span></td>
+            <td><span class="pill bad">Data Only</span></td>
+            <td><span class="pill good">Historical NBBO</span><br>Multi-year tick/minute</td>
+            <td>Clean unified market-data backbone if decoupling data ingestion from Webull/Schwab execution</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+<script>
+function filterRows(tag, btn) {
+  document.querySelectorAll('.f-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  document.querySelectorAll('#rows tr').forEach(tr => {
+    const tags = tr.getAttribute('data-tags') || '';
+    tr.style.display = (tag === 'all' || tags.split(' ').includes(tag)) ? '' : 'none';
+  });
+}
+</script>
+</body>
+</html>

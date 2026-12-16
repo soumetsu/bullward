@@ -224,16 +224,16 @@ AI assistance, options workflows, and automation may be added to Python applicat
 - `prompts/`: major prompts used to guide project work.
 - `handoffs/`: current state and instructions for resuming work.
 
-## What exists today
+## What exists today (synced with `main` @ `28b72fe`)
 
-The Vue workspace has a Yahoo Finance dashboard, recorded-session replay, configurable indicators, and simulated orders with P&L history. The Vite proxy carries HTTP and WebSocket traffic. Lightweight Charts 5.2.1 displays price with aligned volume, while the inspector and table show exact values. The Yahoo Finance receipt command and one-minute calculator remain available in the terminal. The workspace also supports saved chart analysis, paper automation, and GPT-Live discussion of one saved decision. Option chains, IV, and alerts remain future work. User-stated direction is in `docs/user_preferences.md`.
+The Vue 3 + Vite workspace (`frontend/src/routes.js`, `EngineStatus.vue`, Lightweight Charts 5.2.1) connects to FastAPI (`backend/main.py`) and centralized SQLite WAL storage (`backend/database.py`) with multi-year `exchange_calendars` session bounds (`backend/timeframes.py`). It supports Webull live/PaperTrade charts, recorded Yahoo/Webull replay, configurable indicators (SMA, EMA, RSI, MACD, VWAP, rolling range), local and Webull-linked paper portfolios, manual/automated stock & option tickets, OpenAI chart analysis/chat, and Gemini Live voice.
+
+See `training/ISSUES_AND_SOLUTIONS.md` for the full backend/algorithmic audit and target two-tier `TradingEngine` architecture, `docs/webull.md` for Webull OpenAPI details, `docs/schwab.md` for Charles Schwab Trader API OAuth configuration, and `docs/user_preferences.md` for owner-stated product goals.
 
 ## Open design decisions
 
-- Which live market-data and options/IV sources will be used?
-- What strategy, execution scope, and order rules should the bot follow?
-- What alert criteria, notification channels, and stop-loss/take-profit suggestion rules should be used?
-- What IV history and option-chain layout should be implemented once actual data is available?
+- Server-side `TradingEngine` migration (moving execution out of `AutomationDesk.vue`), Webull MQTT/gRPC streaming, and Charles Schwab OPRA + OCO bracket integration.
+- Multi-horizon strategy rules (0DTE options, intraday momentum, multi-day swing spreads), NBBO liquidity/spread gates, ATR/risk sizing, and realistic spread/slippage backtesting.
 
 ## Chart detail rendering (Prompt 17)
 

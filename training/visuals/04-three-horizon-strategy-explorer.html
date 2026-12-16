@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Three-Horizon Strategy Blueprint Explorer</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--foreground, #171717);
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    line-height: 1.45;
+  }
+  .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .t-btn {
+    padding: 8px 14px;
+    border-radius: var(--radius, 8px);
+    border: 1px solid var(--border, #e2e8f0);
+    background: var(--card, #f8fafc);
+    color: var(--card-foreground, #0f172a);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .t-btn:hover { background: var(--accent, #e2e8f0); color: var(--accent-foreground, #0f172a); }
+  .t-btn.active {
+    background: var(--primary, #2563eb);
+    color: var(--primary-foreground, #fff);
+    border-color: var(--primary, #2563eb);
+  }
+  .card {
+    display: none;
+    background: var(--card, #f8fafc);
+    color: var(--card-foreground, #0f172a);
+    border: 1px solid var(--border, #e2e8f0);
+    border-radius: var(--radius, 8px);
+    padding: 16px;
+  }
+  .card.active { display: block; }
+  .cols {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .box {
+    padding: 16px;
+    border-radius: var(--radius, 8px);
+    background: var(--muted, #f1f5f9);
+    font-size: 12.5px;
+  }
+  .box h4 {
+    margin: 0 0 8px 0;
+    font-size: 13px;
+    color: var(--foreground, #171717);
+  }
+  .box ul { margin: 0; padding-left: 16px; }
+  .box li { margin-bottom: 4px; }
+  .timeline {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+    gap: 8px;
+  }
+  .tl-item {
+    padding: 16px;
+    border-radius: var(--radius, 8px);
+    border: 1px solid var(--border, #e2e8f0);
+    background: var(--background, #fff);
+    font-size: 12px;
+  }
+  .tl-time {
+    font-family: var(--font-mono, monospace);
+    font-weight: 700;
+    font-size: 11.5px;
+    color: var(--chart-1, #2563eb);
+    margin-bottom: 4px;
+  }
+</style>
+</head>
+<body>
+  <div class="tabs">
+    <button class="t-btn active" onclick="pick(0, this)">Example 1: 0DTE Options ORB + VWAP Scalp (SPY)</button>
+    <button class="t-btn" onclick="pick(1, this)">Example 2: Intraday Equity Momentum + ATR Risk (NVDA / AAPL)</button>
+    <button class="t-btn" onclick="pick(2, this)">Example 3: Multi-Day Swing Vertical Spread (1h / Daily Watchlist)</button>
+  </div>
+
+  <div class="card active" id="ex-0">
+    <div class="cols">
+      <div class="box">
+        <h4>Liquidity &amp; Microstructure Gate</h4>
+        <ul>
+          <li>Underlying: <code>SPY / QQQ / NVDA</code> (0DTE daily/weekly)</li>
+          <li>Option Spread: <code>(Ask - Bid) / Mid &le; 2.5%</code></li>
+          <li>Contract Liquidity: <code>OI &ge; 2,500</code>, <code>Vol &ge; 1,000</code></li>
+          <li>Quote Sync: <code>|t_opt - t_spot| &le; 1.0s</code> (Zero 15m delay!)</li>
+        </ul>
+      </div>
+      <div class="box">
+        <h4>Deterministic Entry &amp; Strike Selection</h4>
+        <ul>
+          <li>15m Opening Range (09:30–09:45 ET) breakout + price &gt; Session VWAP</li>
+          <li>1m Volume &ge; 1.8&times; 20-bar median + Async AI Regime = <code>TREND_UP</code></li>
+          <li>Contract: 0DTE Call with <code>0.38 &le; &Delta; &le; 0.48</code>, avoiding sub-$0.40 lottery gamma traps</li>
+        </ul>
+      </div>
+      <div class="box">
+        <h4>Position Sizing &amp; OCO / Time Exits</h4>
+        <ul>
+          <li>Account: $10,000 Cash (T+1 settled, no PDT cap!) · Max risk 1.5% ($150)</li>
+          <li>Stop at -25% option premium (-$0.50/sh = -$50/contract) &rarr; <strong>3 contracts</strong></li>
+          <li>Server OCO: Hard stop <code>$1.50</code>, Scale 2/3 at <code>+30% ($2.60)</code>, trail 1/3, hard flatten <code>15:30 ET</code></li>
+        </ul>
+      </div>
+    </div>
+    <div class="timeline">
+      <div class="tl-item"><div class="tl-time">09:45:00 ET</div>15m ORB High locked at SPY $598.40; Async AI sets <code>TREND_UP</code> (no FOMC/CPI).</div>
+      <div class="tl-item"><div class="tl-time">09:52:04.120 ET</div>SPY breaks $598.45 on 2.3&times; RVOL above VWAP ($597.80). Liquidity gate passes in 4 ms.</div>
+      <div class="tl-item"><div class="tl-time">09:52:04.165 ET</div>Mid-pegged BUY 3&times; SPY 0DTE 599C (Bid $1.98 / Ask $2.02 &rarr; filled $2.01; 0.43 &Delta;).</div>
+      <div class="tl-item"><div class="tl-time">09:59:18 ET</div>SPY hits $599.85; 599C reaches $2.64. Scale out 2 contracts at $2.63 (+$124), stop moved to $2.05.</div>
+      <div class="tl-item"><div class="tl-time">10:08:41 ET</div>Remaining 1 contract stopped on trailing underlying 1m EMA9/VWAP pullback at $2.88 (+$87; Net +$207.70).</div>
+    </div>
+  </div>
+
+  <div class="card" id="ex-1">
+    <div class="cols">
+      <div class="box">
+        <h4>Why It Beats Bullward's SMA(2,3)</h4>
+        <ul>
+          <li>Replaces 42 random 1m crossovers/2h with <strong>2–4 high-RVOL setups/day</strong></li>
+          <li>Multi-timeframe alignment: 15m EMA(9)&gt;EMA(21) + 5m ADX(14)&gt;22 + 1m VWAP pullback/reclaim</li>
+          <li>NBBO Spread Gate: <code>Ask - Bid &le; 0.15 &times; ATR(14, 1m)</code></li>
+        </ul>
+      </div>
+      <div class="box">
+        <h4>ATR Volatility Position Sizing</h4>
+        <ul>
+          <li>Account: $25,000 · Risk per trade: 0.50% = <strong>$125 max loss</strong></li>
+          <li>NVDA at $142.00, 5m ATR = $0.62 &rarr; Stop = <code>1.5 &times; ATR = $0.93</code> ($141.07)</li>
+          <li>Shares = <code>floor($125 / ($0.93 + $0.04 slip)) = 128 shares</code> ($18,176 notional)</li>
+        </ul>
+      </div>
+      <div class="box">
+        <h4>Bracket Execution &amp; Expectancy</h4>
+        <ul>
+          <li>Entry: Marketable limit capped at <code>Ask + $0.02</code></li>
+          <li>Target 1 (1.5R = $143.40): Sell 64 shares, move stop to breakeven</li>
+          <li>Target 2: Chandelier trail <code>Highest_High - 2.0 &times; ATR</code>; flatten 15:55 ET</li>
+        </ul>
+      </div>
+    </div>
+    <div class="timeline">
+      <div class="tl-item"><div class="tl-time">10:15:00 ET</div>NVDA 15m trend bullish; pulls back to Session VWAP ($141.85) on declining 1m volume.</div>
+      <div class="tl-item"><div class="tl-time">10:18:00 ET</div>1m reclaim candle closes $142.00 on 2.1&times; RVOL; spread $0.02 (&le; $0.09 gate).</div>
+      <div class="tl-item"><div class="tl-time">10:18:00.045 ET</div>BUY 128 NVDA @ $142.01 (incl. $0.01 slip) + Server OCO Stop @ $141.07 / Limit1 @ $143.40.</div>
+      <div class="tl-item"><div class="tl-time">10:42:11 ET</div>Limit1 fills 64 sh @ $143.40 (+$88.96); remaining 64 sh stop raised to $142.01.</div>
+      <div class="tl-item"><div class="tl-time">11:19:03 ET</div>Trailing 2-ATR stop exits final 64 sh @ $144.12 (+$135.04; Net +$223.62 after fees/slip).</div>
+    </div>
+  </div>
+
+  <div class="card" id="ex-2">
+    <div class="cols">
+      <div class="box">
+        <h4>Multi-Day Regime &amp; IV-Rank Routing</h4>
+        <ul>
+          <li>Scans 30-ticker watchlist on 1h &amp; Daily closes (survives overnight/restarts in SQLite!)</li>
+          <li>Daily close &gt; SMA(50) &amp; pull-back to EMA(21) with RSI(14) turning up from 40–48</li>
+          <li><strong>IV Rank Router</strong>: IVR &lt; 35% &rarr; Bull Call Debit Spread; IVR &gt; 55% &rarr; Bull Put Credit Spread</li>
+        </ul>
+      </div>
+      <div class="box">
+        <h4>Async AI Catalyst &amp; Correlation Gate</h4>
+        <ul>
+          <li>AI Supervisor runs once on 1h candidate (not 90&times;/min!): checks earnings date &gt; 14d away &amp; sector correlation</li>
+          <li>Enforces portfolio cap: &le; 2 positions per GICS sector, total portfolio open risk &le; 6%</li>
+        </ul>
+      </div>
+      <div class="box">
+        <h4>Defined-Risk Multi-Leg Spread Math</h4>
+        <ul>
+          <li>MSFT @ $445, 32 DTE, IVR 28% &rarr; Buy 445C ($12.40) / Sell 460C ($6.10) = <strong>$6.30 net debit</strong></li>
+          <li>Max loss = $630/spread, Max profit = $870 (+138%); no overnight margin blowup!</li>
+          <li>Auto-exit at +50% max profit ($10.65 credit), -45% debit stop, or 14 DTE roll/close</li>
+        </ul>
+      </div>
+    </div>
+    <div class="timeline">
+      <div class="tl-item"><div class="tl-time">Day 1 · 15:45 ET</div>Daily scanner flags MSFT EMA(21) bounce; IVR = 28%, Earnings 39 days out.</div>
+      <div class="tl-item"><div class="tl-time">Day 1 · 15:46 ET</div>AI Supervisor approves tech sector budget; Schwab/Webull 2-leg combo limit staged at $6.28 mid, walks to $6.30 fill.</div>
+      <div class="tl-item"><div class="tl-time">Days 2–5</div>Server daemon persists position across restarts; marks spread mid daily &amp; tracks portfolio beta-weighted &Delta;.</div>
+      <div class="tl-item"><div class="tl-time">Day 6 · 11:10 ET</div>MSFT rallies to $458.20; 445/460C spread mid reaches $10.70 (+$4.40 / +69.8% return on risk).</div>
+      <div class="tl-item"><div class="tl-time">Day 6 · 11:10 ET</div>GTC/server profit target closes 2-leg combo as one atomic net-credit limit @ $10.66 (+$434.70 net).</div>
+    </div>
+  </div>
+
+<script>
+function pick(idx, btn) {
+  document.querySelectorAll('.card').forEach(c => c.classList.remove('active'));
+  document.querySelectorAll('.t-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('ex-' + idx).classList.add('active');
+  btn.classList.add('active');
+}
+</script>
+</body>
+</html>

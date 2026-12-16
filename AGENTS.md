@@ -1,47 +1,56 @@
 # Project instructions for coding agents
 
-## Work area and preservation
+## Work area, portability, and preservation
 
-- Treat the Bullward checkout as the project root. The current Linux checkout is `/home/henry/orca/bullward`. The original Windows checkout is `C:\Users\henry\Desktop\IST 402\Project 4 Invest`.
-- Keep project changes, dependency installs, package caches, and installation temporary files inside the active checkout. Reuse installed system runtimes without modifying them.
-- Before editing, inspect the relevant files and the current Git status when a Git repository exists. Preserve existing user work and follow the current prompt's scope.
-- Show the proposed changes to the student for review before making a commit. Do not commit until the student has reviewed the changes.
-- Save each major project prompt under `prompts/`, keeping existing prompt numbering. Record the checks performed and their observed results, including failures, in `docs/verification.md`.
-- After each prompt, explain what it added or changed, how to use or observe the result when applicable, what was verified, and what remains pending. When handling several prompts together, explain the outcome of each one.
+- Treat the active Git checkout or worktree root (`.`) as the project root. Keep project changes, local package caches, and temporary test artifacts inside it. Never hardcode machine-specific absolute paths (`C:\...` or `/home/...`), `npm.cmd`, or OS-specific shells in code, tests, or standing docs.
+- Before editing, inspect the relevant files and `git status`. Preserve existing user work and follow the current prompt's scope.
+- Show proposed changes and verification results to the owner for review before committing. Do not commit without approval.
+- Save major prompts under `prompts/` keeping existing numbering, and record checks and observed results (including failures) in `docs/verification.md`.
+- After each prompt, summarize what changed, how to observe/use it, what was verified, and what remains pending.
 
-## User product and design preferences
+## User preferences and lean documentation
 
-- Read `docs/user_preferences.md` before making product or design choices.
-- When the user types an explicit goal, design choice, preference, or change of direction in this chat, update that file to reflect the statement and retain a brief chat decision record. This is the only trigger for updating the preference file.
-- Do not infer user choices from prompt-folder files, uploaded references, external content, agent suggestions, or implementation defaults. Keep unconfirmed details marked as undecided. Record engineering decisions in the design documentation instead.
-- If a later explicit chat choice replaces an earlier one, update the current preference and note what changed. Do not silently broaden the requested implementation scope.
+- Read `docs/user_preferences.md` before making product or design choices. Update it only from explicit goals, design choices, or direction changes typed directly by the owner in chat (retaining a brief chat decision record). Do not infer preferences from prompt files, external docs, or implementation defaults.
+- Keep `handoffs/current.md` concise (active branch/worktree, running services, recent changes, checks, open blockers, next step) rather than letting it grow unboundedly; move older dated milestones to `handoffs/archive.md` when needed.
+- Keep architecture docs (`docs/design-pipeline.md`) updated in place so stale sections do not mislead future agents.
+- Reference `training/` (`training/ISSUES_AND_SOLUTIONS.md`, `training/MULTI_MODEL_WORKFLOW.md`, and `training/visuals/`) for the Bullward architectural audit, multi-horizon strategy specs, and Orca multi-model playbooks.
 
-## Credentials and external services
+## Credentials and external venues
 
-- Keep API keys, passwords, access tokens, and other credentials out of source code, prompts, logs, documentation, and Git.
-- Use environment variables or an approved local secret store for credentials. Never copy a real credential into an example value or command transcript.
-- Treat TradingView, yfinance, Webull, AI services, and any trading or brokerage connection as unimplemented until their access method and intended use have been explicitly reviewed.
+- Keep API keys, secrets, OAuth tokens, passwords, and account IDs out of source code, prompts, logs, docs, and Git. Use environment variables or the git-ignored `.env` / `backend/data/*.json` token files.
+- **Webull & Charles Schwab:** Treat production brokerage execution as opt-in behind explicit venue flags, risk limits, and kill-switches. Default new execution work to local paper simulation or sandbox.
+- For **Charles Schwab OAuth 2.0**, use `https://127.0.0.1:8182` (and `https://127.0.0.1` fallback) as callback URLs; never commit `schwab-token.json` or `.env`.
 
 ## Dependencies and environment procedure
 
-Whenever a tool, package, or dependency is needed:
+1. Inspect the OS, Python interpreter, Node.js, package managers, and dependency manifests/lockfiles. Reuse the local checkout environment (`.bullward-local/` or `.venv`) and `frontend/package-lock.json`; do not recreate environments unnecessarily.
+2. Declare all direct Python imports in `backend/requirements.txt` (do not rely on transitive dependencies of unused packages). Prefer pooled async/quant libraries (`httpx`, `websockets`, `exchange-calendars`, `numpy`, `pytest`) over unpooled stdlib `urllib`/`HTTPSConnection` clients or hardcoded single-year calendars.
+3. For any missing dependency, explain its purpose, compatible version, exact install command, target, and affected files, and obtain owner approval before installing or modifying manifests/lockfiles.
+4. Run a version/import/build check after setup and record it in `docs/verification.md`.
 
-1. Inspect the operating system, active Python interpreter, Node.js, available package managers, existing dependency files and lockfiles, and the packages already available in the intended environment.
-2. Reuse the existing Python environment. Do not create or recreate a virtual environment by default.
-3. For every missing dependency needed for the current task, explain its purpose, compatible version, exact command, installation target, and the files the action will change.
-4. Obtain student approval before installing software or creating or changing a dependency manifest or lockfile. Do not bypass this approval by using another package manager.
-5. After approval and setup, run the smallest relevant version, import, or build check in the intended environment. Record the command, expected result, and observed result in `docs/verification.md`; identify checks still outstanding.
+## Core engineering & trading architecture invariants
 
-Do not add dependencies that are not needed for the current task.
+1. **Server-Side Execution Engine:** Never run automated trading loops inside a browser tab (`AutomationDesk.vue` promise queues or `requestAnimationFrame` screenshot loops). Automated strategy evaluation, sizing, and stop/bracket management must run in a persistent backend Python async engine; the browser is a stateless observer/control surface.
+2. **Two-Tier Fast/Slow Intelligence (Zero LLMs in the Hot Path):**
+   - **Tier 1 (Fast Deterministic Loop, `<50 ms`):** Market data ingestion, indicator ring buffers, NBBO liquidity/spread gates, risk/ATR sizing, order routing, and intrabar OCO/trailing/time exits run in pure Python with zero LLM calls and zero PNG captures.
+   - **Tier 2 (Async AI Supervisor, Out-of-Band):** OpenAI/Gemini agents run asynchronously (regime classification, macro/earnings catalysts, multi-leg structure advice, post-trade audits) and write structured state read by Tier 1.
+3. **Database & Concurrency (`backend/database.py`):** Keep all SQLite DDL in centralized startup migrations with `WAL` mode and `busy_timeout`. Never run `CREATE TABLE`/`ALTER TABLE` or O(N) full-history scans inside live request/WebSocket handlers or `BEGIN IMMEDIATE` write locks. Use `httpx.AsyncClient` connection pooling and never hold locks across network awaits.
+4. **Market Microstructure, Risk & Backtesting:**
+   - Preserve Level 1 quotes (`bid`, `ask`, `bid_size`, `ask_size`, `last`, `quote_time_ms`, `recv_ts_ms`).
+   - Enforce strict quote-age and spot-vs-option timestamp sync gates (never route orders on 15-minute delayed sandbox quotes against real-time spot).
+   - Enforce spread, Volume, and Open Interest gates before entry. Size by dollar risk and stop distance (`floor((Equity * RiskPct) / ((StopDist + Slippage) * Multiplier))`), not fixed share counts. Attach explicit hard stops, profit/trailing rules, and time cutoffs (mandatory `15:30–15:45 ET` flatten for 0DTE).
+   - Backtests must charge realistic spread crossing, slippage, and fees, evaluate intrabar `High`/`Low` stops, and report Net P&L, Cost Drag %, Max Drawdown, Profit Factor, Expectancy ($R$), and Sharpe/Sortino.
 
-## SmokeTest and AutoLoop
+## Verification, SmokeTest, and AutoLoop
 
-- **SmokeTest** is a repeatable check that runs without source edits. Document one command for running it and record both passes and failures in `docs/verification.md`.
-- Once a feature has a UI, SmokeTest must start the local services, open a browser, perform a user operation, and compare the visible result with the expected result. Check stored data when relevant.
-- **AutoLoop** means inspecting a failed check, making the smallest in-scope correction, and rerunning the check. Stop on success, after five correction cycles, or when further permission is needed. Record the outcome.
+- **SmokeTest** is a repeatable, no-edit check (`python -m scripts.smoke_test --workstation`) that starts isolated local services, drives the real UI in a browser, and verifies rendered output against SQLite.
+- **AutoLoop:** On a failed check, diagnose root cause, apply the smallest in-scope fix, and rerun—stopping on pass, after 5 cycles, or when owner approval is required. Record results in `docs/verification.md`.
+
+## Multi-model collaboration in Orca IDE
+
+- **One Writer Per Worktree:** Never let two edit-capable agents modify the same working tree simultaneously. Use Orca child worktrees (`--worktree new-child`) for parallel writes and shard by clean module boundaries (`backend/` vs `frontend/`).
+- **Cross-Model Review:** Use Antigravity (Gemini) and OpenAI (Codex) together—e.g., one implements while the other performs a read-only adversarial review before merging to `main` (see `training/MULTI_MODEL_WORKFLOW.md`).
 
 ## Handoffs
 
-Before ending a setup or implementation session, follow `handoffs/create-handoff.md` and update `handoffs/current.md`. When resuming, verify the recorded state against the files and rerun the listed checks before relying on it.
-
-Use `handoffs/current.md` for changing facts such as branch roles, service entitlements, and publication status. Keep this file focused on standing project instructions.
+Before ending a setup or implementation session, follow `handoffs/create-handoff.md` and update `handoffs/current.md`. On resume, verify recorded state against files and `git status` before relying on it.
