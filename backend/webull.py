@@ -1,17 +1,26 @@
 """Read US stock snapshots and historical candles from Webull OpenAPI."""
 
 import argparse
+import asyncio
+import atexit
 import base64
+from concurrent.futures import Future
 from datetime import UTC, datetime
 import hmac
 from hashlib import sha256
-from http.client import HTTPSConnection, HTTPException
 import json
 from math import isfinite
 from pathlib import Path
+from queue import Queue
 import re
-from urllib.parse import quote, urlencode
+from threading import Event, RLock, Thread
+import time
+from typing import Awaitable, Callable, Protocol
+from urllib.parse import quote
 from uuid import uuid4
+from weakref import WeakKeyDictionary
+
+import httpx2 as httpx
 
 from .observations import DEFAULT_DB_PATH, initialize_database, record_observation
 from .settings import setting
@@ -21,6 +30,11 @@ HOST = "api.webull.com"
 PAPER_HOST = "api.sandbox.webull.com"
 SNAPSHOTS = "/market-data/stocks/snapshots/list"
 BARS = "/market-data/stocks/bars/list"
+STREAM_SUBSCRIBE = "/market-data/streaming/subscribe"
+STREAM_UNSUBSCRIBE = "/market-data/streaming/unsubscribe"
+HTTP_TIMEOUT = httpx.Timeout(4.0, connect=2.0)
+HTTP_LIMITS = httpx.Limits(max_connections=12, max_keepalive_connections=8, keepalive_expiry=30.0)
+MAX_BATCH_SIZE = 100
 ERRORS = {
     "unconfigured": "Set WEBULL_API_KEY and WEBULL_API_SECRET locally.",
     "unauthorized": "Webull rejected authentication. Check the OpenAPI credentials and UTC clock.",
@@ -42,6 +56,162 @@ class WebullError(Exception):
         super().__init__(ERRORS[status] + suffix)
 
 
+class StreamUnavailable(RuntimeError):
+    """The optional streaming transport is disconnected or stale."""
+
+
+class StreamTransport(Protocol):
+    """Thin boundary around Webull MQTT (or a deterministic test transport)."""
+
+    async def connect(self) -> None: ...
+    async def disconnect(self) -> None: ...
+    async def subscribe(self, symbols: tuple[str, ...]) -> None: ...
+    async def unsubscribe(self, symbols: tuple[str, ...]) -> None: ...
+    async def receive(self, timeout: float) -> dict: ...
+
+
+_client: httpx.AsyncClient | None = None
+
+
+class _HttpPool:
+    """Own one event loop so sync callers can safely reuse one AsyncClient pool."""
+
+    def __init__(self):
+        self._lock = RLock()
+        self._ready = Event()
+        self._loop = None
+        self._thread = None
+        self._transport = None
+        self._jobs = Queue()
+
+    def _start(self):
+        with self._lock:
+            if self._loop is not None and self._thread and self._thread.is_alive():
+                return self._loop
+            self._ready.clear()
+
+            def serve():
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                with self._lock:
+                    self._loop = loop
+                self._ready.set()
+                while True:
+                    job = self._jobs.get()
+                    if job is None:
+                        break
+                    coroutine, future = job
+                    if future.set_running_or_notify_cancel():
+                        try:
+                            future.set_result(loop.run_until_complete(coroutine))
+                        except BaseException as error:
+                            future.set_exception(error)
+                loop.close()
+
+            self._thread = Thread(target=serve, name="webull-httpx", daemon=True)
+            self._thread.start()
+        self._ready.wait()
+        return self._loop
+
+    async def client(self):
+        global _client
+        if _client is None:
+            _client = httpx.AsyncClient(timeout=HTTP_TIMEOUT, limits=HTTP_LIMITS,
+                                        follow_redirects=False, transport=self._transport,
+                                        trust_env=False)
+        return _client
+
+    def submit(self, coroutine):
+        self._start()
+        future = Future()
+        self._jobs.put((coroutine, future))
+        return future
+
+    def run(self, coroutine):
+        return self.submit(coroutine).result()
+
+    async def await_result(self, coroutine):
+        if self._loop is not None and asyncio.get_running_loop() is self._loop:
+            return await coroutine
+        future = self.submit(coroutine)
+        while not future.done():
+            await asyncio.sleep(0.001)
+        return future.result()
+
+    def install_transport(self, transport):
+        async def replace():
+            global _client
+            if _client is not None:
+                await _client.aclose()
+            _client = None
+            self._transport = transport
+
+        self.run(replace())
+
+    def close(self):
+        global _client
+        with self._lock:
+            loop, thread = self._loop, self._thread
+        if loop is None or not thread or not thread.is_alive():
+            _client = None
+            return
+
+        async def shutdown():
+            global _client
+            if _client is not None:
+                await _client.aclose()
+                _client = None
+
+        self.run(shutdown())
+        self._jobs.put(None)
+        thread.join(timeout=5)
+        with self._lock:
+            self._loop = None
+            self._thread = None
+
+    async def aclose(self):
+        global _client
+        with self._lock:
+            loop, thread = self._loop, self._thread
+        if loop is None or not thread or not thread.is_alive():
+            _client = None
+            return
+
+        async def shutdown():
+            global _client
+            if _client is not None:
+                await _client.aclose()
+                _client = None
+
+        await self.await_result(shutdown())
+        self._jobs.put(None)
+        while thread.is_alive():
+            await asyncio.sleep(0.001)
+        with self._lock:
+            self._loop = None
+            self._thread = None
+
+
+_http_pool = _HttpPool()
+
+
+def install_http_transport(transport=None):
+    """Test hook: replace the pooled client's transport (e.g. MockTransport)."""
+    _http_pool.install_transport(transport)
+
+
+def close_http_client():
+    """Close the pooled AsyncClient and its private compatibility loop."""
+    _http_pool.close()
+
+
+async def aclose_http_client():
+    await _http_pool.aclose()
+
+
+atexit.register(close_http_client)
+
+
 def signed_headers(path, params, key, secret, timestamp, nonce, body=None, *, host=HOST):
     headers = {
         "host": host, "x-app-key": key, "x-timestamp": timestamp,
@@ -55,7 +225,17 @@ def signed_headers(path, params, key, secret, timestamp, nonce, body=None, *, ho
     return {**headers, "x-signature": base64.b64encode(signature).decode(), "x-version": "v3"}
 
 
-def normalize_snapshot(rows, ticker):
+def _number(row, *keys, integer=False):
+    for key in keys:
+        if row.get(key) not in (None, ""):
+            value = int(str(row[key])) if integer else float(str(row[key]))
+            if (not integer and not isfinite(value)) or value < 0:
+                raise ValueError
+            return value
+    return None
+
+
+def normalize_snapshot(rows, ticker, recv_ts_ms=None):
     if not isinstance(rows, list):
         raise WebullError("invalid")
     matches = [row for row in rows if isinstance(row, dict) and row.get("symbol") == ticker]
@@ -65,22 +245,33 @@ def normalize_snapshot(rows, ticker):
         raise WebullError("invalid")
     row = matches[0]
     try:
-        price = float(str(row["price"]))
-        millis = int(str(row["last_trade_time"]))
+        price = float(str(row.get("last") if row.get("last") is not None else row["price"]))
+        millis = int(str(row.get("last_trade_time", row.get("time"))))
         if not isfinite(price) or price <= 0 or millis < 1_000_000_000_000:
             raise ValueError
         datetime.fromtimestamp(millis / 1000, UTC)
-    except (KeyError, ValueError, OverflowError, OSError):
+        bid = _number(row, "bid", "bid_price")
+        ask = _number(row, "ask", "ask_price")
+        bid_size = _number(row, "bid_size", integer=True)
+        ask_size = _number(row, "ask_size", integer=True)
+        quote_time = _number(row, "quote_time_ms", "quote_time", integer=True) or millis
+        if quote_time < 1_000_000_000_000 or (bid is not None and bid <= 0) or (ask is not None and ask <= 0):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
         raise WebullError("invalid") from None
-    # Keep only trade fields. A changing bid with an unchanged trade isn't a new trade.
-    message = {"id": ticker, "price": price, "time": millis, "kind": "stock_snapshot"}
+    received = int(time.time() * 1000) if recv_ts_ms is None else int(recv_ts_ms)
+    message = {
+        "id": ticker, "price": price, "time": millis, "kind": "stock_snapshot",
+        "bid": bid, "ask": ask, "bid_size": bid_size, "ask_size": ask_size,
+        "last": price, "quote_time_ms": quote_time, "recv_ts_ms": received,
+    }
     volume = str(row.get("volume", ""))
     if volume.isascii() and volume.isdecimal() and len(volume) <= 19:
         message["day_volume"] = int(volume)
     return message
 
 
-def _market_request(path, params, body=None, *, paper=False):
+async def _market_request_in_pool(path, params, body=None, *, paper=False):
     host, prefix = (PAPER_HOST, "WEBULL_PAPER_") if paper else (HOST, "WEBULL_")
     key, secret = setting(prefix + "API_KEY"), setting(prefix + "API_SECRET")
     if not key or not secret:
@@ -89,38 +280,122 @@ def _market_request(path, params, body=None, *, paper=False):
                              datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), uuid4().hex, body, host=host)
     if token := setting(prefix + "ACCESS_TOKEN"):
         headers["x-access-token"] = token
-    # A fixed HTTPS destination and no redirects keep signed headers on the Webull host.
-    connection = HTTPSConnection(host, timeout=10)
     try:
-        if body is None:
-            connection.request("GET", path + ("?" + urlencode(params) if params else ""), headers=headers)
-        else:
+        client = await _http_pool.client()
+        if body is not None:
             headers["Content-Type"] = "application/json"
-            connection.request("POST", path, body=body, headers=headers)
-        response = connection.getresponse()
-        if response.status != 200:
-            detail = response.read(8192).lower()
-            if response.status == 401 and b"x-access-token" in detail:
+        response = await client.request("GET" if body is None else "POST", f"https://{host}{path}",
+                                        params=params if body is None else None, content=body, headers=headers)
+        if response.status_code != 200:
+            detail = response.content[:8192].lower()
+            if response.status_code == 401 and b"x-access-token" in detail:
                 raise WebullError("token", 401)
-            if response.status == 403 and b"market_data_not_subscribed" in detail:
+            if response.status_code == 403 and b"market_data_not_subscribed" in detail:
                 raise WebullError("subscription", 403)
             status = {401: "unauthorized", 403: "forbidden", 429: "limited"}.get(
-                response.status, "unavailable" if response.status >= 500 else "invalid")
-            raise WebullError(status, response.status)
-        rows = json.loads(response.read(1_000_000))
-    except (OSError, HTTPException):
+                response.status_code, "unavailable" if response.status_code >= 500 else "invalid")
+            raise WebullError(status, response.status_code)
+        if len(response.content) > 1_000_000:
+            raise WebullError("invalid")
+        rows = response.json()
+    except httpx.HTTPError:
         raise WebullError("unavailable") from None
     except (ValueError, UnicodeError):
         raise WebullError("invalid") from None
-    finally:
-        connection.close()
     return rows
 
 
+async def market_request_async(path, params, body=None, *, paper=False):
+    return await _http_pool.await_result(_market_request_in_pool(path, params, body, paper=paper))
+
+
+def _market_request(path, params, body=None, *, paper=False):
+    """Compatibility wrapper for existing synchronous callers."""
+    return _http_pool.run(_market_request_in_pool(path, params, body, paper=paper))
+
+
+def _symbols(tickers):
+    result = tuple(dict.fromkeys(ticker.strip().upper() for ticker in tickers))
+    if not result or any(not re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,15}", ticker) for ticker in result):
+        raise ValueError("Supply one or more US stock symbols.")
+    return result
+
+
+async def snapshots_async(tickers, *, batch_size=MAX_BATCH_SIZE, concurrency=4):
+    """Fetch normalized Level 1 snapshots in Webull-supported symbol batches."""
+    symbols = _symbols(tickers)
+    if not 1 <= batch_size <= MAX_BATCH_SIZE or concurrency < 1:
+        raise ValueError("Invalid batching limits.")
+    semaphore = asyncio.Semaphore(concurrency)
+    received = int(time.time() * 1000)
+
+    async def fetch(batch):
+        async with semaphore:
+            rows = await market_request_async(SNAPSHOTS, {"category": "US_STOCK", "symbols": ",".join(batch)})
+        return {ticker: normalize_snapshot(rows, ticker, received) for ticker in batch}
+
+    groups = [symbols[index:index + batch_size] for index in range(0, len(symbols), batch_size)]
+    merged = {}
+    for result in await asyncio.gather(*(fetch(group) for group in groups)):
+        merged.update(result)
+    return {ticker: merged[ticker] for ticker in symbols}
+
+
+def snapshots(tickers, *, batch_size=MAX_BATCH_SIZE, concurrency=4):
+    return _http_pool.run(snapshots_async(tickers, batch_size=batch_size, concurrency=concurrency))
+
+
+class _SnapshotBatcher:
+    """Coalesce concurrent single-symbol feed polls into one REST snapshot batch."""
+
+    def __init__(self):
+        self.pending = {}
+        self.flush_task = None
+
+    async def get(self, ticker):
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        self.pending.setdefault(ticker, []).append(future)
+        if self.flush_task is None:
+            self.flush_task = loop.create_task(self.flush())
+        return await future
+
+    async def flush(self):
+        await asyncio.sleep(0.002)
+        pending, self.pending = self.pending, {}
+        self.flush_task = None
+        try:
+            quotes = await snapshots_async(tuple(pending))
+        except BaseException as error:
+            for futures in pending.values():
+                for future in futures:
+                    if not future.done():
+                        future.set_exception(error)
+            return
+        for ticker, futures in pending.items():
+            for future in futures:
+                if not future.done():
+                    future.set_result(quotes[ticker])
+
+
+_snapshot_batchers = WeakKeyDictionary()
+_snapshot_batchers_lock = RLock()
+
+
+def _snapshot_batcher():
+    loop = asyncio.get_running_loop()
+    with _snapshot_batchers_lock:
+        return _snapshot_batchers.setdefault(loop, _SnapshotBatcher())
+
+
 def snapshot(ticker):
-    if not re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,15}", ticker):
-        raise ValueError("Supply one US stock symbol.")
-    return normalize_snapshot(_market_request(SNAPSHOTS, {"category": "US_STOCK", "symbols": ticker}), ticker)
+    ticker = _symbols((ticker,))[0]
+    return snapshots((ticker,))[ticker]
+
+
+async def snapshot_async(ticker):
+    ticker = _symbols((ticker,))[0]
+    return await _snapshot_batcher().get(ticker)
 
 
 def stock_minutes(ticker, session, count=1200, *, paper=False):
@@ -138,6 +413,113 @@ def stock_minutes(ticker, session, count=1200, *, paper=False):
             if isinstance(rows, list) and rows:
                 return rows
     raise WebullError("empty")
+
+
+def normalize_stream_message(row, recv_ts_ms=None):
+    """Normalize a decoded MQTT QUOTE/SNAPSHOT/TICK merge into the L1 contract."""
+    if not isinstance(row, dict):
+        raise WebullError("invalid")
+    basic = row.get("basic") if isinstance(row.get("basic"), dict) else {}
+    ticker = row.get("symbol") or basic.get("symbol") or row.get("id")
+    if not ticker:
+        raise WebullError("invalid")
+    merged = dict(row)
+    merged["symbol"] = ticker
+    if "price" not in merged and "last" in merged:
+        merged["price"] = merged["last"]
+    if "last_trade_time" not in merged:
+        merged["last_trade_time"] = merged.get("trade_time") or merged.get("time") or basic.get("timestamp")
+    asks, bids = merged.get("asks") or (), merged.get("bids") or ()
+    if asks and isinstance(asks[0], dict):
+        merged.setdefault("ask", asks[0].get("price"))
+        merged.setdefault("ask_size", asks[0].get("size"))
+    if bids and isinstance(bids[0], dict):
+        merged.setdefault("bid", bids[0].get("price"))
+        merged.setdefault("bid_size", bids[0].get("size"))
+    return normalize_snapshot([merged], ticker, recv_ts_ms)
+
+
+class WebullStreamAdapter:
+    """Reconnectable Webull stream with heartbeat checks and REST fallback."""
+
+    def __init__(self, transport: StreamTransport, *, heartbeat_seconds=20.0, stale_after=45.0,
+                 max_backoff=30.0, clock=time.monotonic, sleep=asyncio.sleep,
+                 fallback=snapshots_async):
+        if heartbeat_seconds <= 0 or stale_after < heartbeat_seconds or max_backoff <= 0:
+            raise ValueError("Invalid streaming timing configuration.")
+        self.transport = transport
+        self.heartbeat_seconds = heartbeat_seconds
+        self.stale_after = stale_after
+        self.max_backoff = max_backoff
+        self.clock = clock
+        self.sleep = sleep
+        self.fallback = fallback
+        self.symbols = set()
+        self.connected = False
+        self.mode = "disconnected"
+        self.last_message_at = None
+
+    async def subscribe(self, symbol):
+        ticker = _symbols((symbol,))[0]
+        added = ticker not in self.symbols
+        self.symbols.add(ticker)
+        if added and self.connected:
+            await self.transport.subscribe((ticker,))
+
+    async def unsubscribe(self, symbol):
+        ticker = _symbols((symbol,))[0]
+        removed = ticker in self.symbols
+        self.symbols.discard(ticker)
+        if removed and self.connected:
+            await self.transport.unsubscribe((ticker,))
+
+    async def _fallback(self, on_quote):
+        if not self.symbols:
+            return
+        self.mode = "polling"
+        try:
+            quotes = await self.fallback(tuple(sorted(self.symbols)))
+        except (WebullError, OSError):
+            return
+        for quote in quotes.values():
+            await on_quote(quote)
+
+    async def run(self, on_quote: Callable[[dict], Awaitable[None]]):
+        backoff = 1.0
+        while True:
+            try:
+                await self.transport.connect()
+                self.connected = True
+                self.mode = "streaming"
+                self.last_message_at = self.clock()
+                if self.symbols:
+                    await self.transport.subscribe(tuple(sorted(self.symbols)))
+                backoff = 1.0
+                while True:
+                    try:
+                        raw = await self.transport.receive(self.heartbeat_seconds)
+                    except TimeoutError:
+                        if self.clock() - self.last_message_at >= self.stale_after:
+                            raise StreamUnavailable("Webull stream heartbeat is stale.")
+                        continue
+                    quote = normalize_stream_message(raw, int(time.time() * 1000))
+                    self.last_message_at = self.clock()
+                    self.mode = "streaming"
+                    await on_quote(quote)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.connected = False
+                await self._fallback(on_quote)
+                await self.sleep(backoff)
+                backoff = min(self.max_backoff, backoff * 2)
+            finally:
+                if self.connected:
+                    self.connected = False
+                try:
+                    await self.transport.disconnect()
+                except Exception:
+                    pass
 
 
 def check_paper():

@@ -1,11 +1,15 @@
 """Server-side entry engine for live paper automation runs.
 
-The browser no longer relays candles. A backend task (main.py lifespan) finds each newly completed candle of every
-enabled live run symbol in the local candle store (snapshot observations and stored Webull minute bars) and calls
-the existing ``claim_candle`` path. The unique job per (book, strategy, symbol, interval, candle) keeps it
-idempotent, so a duplicate POST from an old page is harmless. Deterministic strategies finish inside
-``claim_candle`` with no image and no model call. OpenAI runs then go through ``analyze_candle`` with structured
-frozen facts only: there is no server-side chart renderer, so no PNG is sent (see docs gap in the run report).
+The browser no longer relays candles. A backend task (main.py lifespan) aggregates completed one-minute
+bars from the local candle store (snapshot observations and stored Webull minute bars) using
+``timeframes.aggregate_candles`` into the run's configured interval (1m, 5m, 15m, 1h), claims each newly
+completed ET regular-session bucket via ``claim_candle``, and runs OpenAI reviews asynchronously.
+
+The unique job per (book, strategy, symbol, interval, candle) keeps claims idempotent, so a duplicate
+POST from an old page or a backend restart is harmless. Deterministic strategies finish inside
+``claim_candle`` with no image and no model call. OpenAI runs go through ``analyze_candle_async``:
+structured frozen facts by default, or an optional server-rendered PNG when ``chart_image`` is opted in
+and ``chart_render.rendered_evidence`` matches the facts.
 
 Replay runs stay browser-stepped: their clock is the replay cursor, not wall time.
 """
@@ -13,21 +17,26 @@ Replay runs stay browser-stepped: their clock is the replay cursor, not wall tim
 import asyncio
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from itertools import groupby
+import json
 import logging
+import math
 import sqlite3
 
 from . import paper_automation as pa
 from .decisions import SnapshotRequest, request_decision
 from .observations import SOURCE
-from .paper import MAX_DECISION_AGE, has_automation
-from .timeframes import INTERVAL_MINUTES, trading_bounds
+from .paper import MAX_DECISION_AGE, has_automation, stamp
+from .timeframes import INTERVAL_MINUTES, aggregate_candles, trading_bounds
 from . import venues
 
 logger = logging.getLogger(__name__)
 PASS_SECONDS = 2.0
 MAX_ATTEMPTS = 3
 ANALYSIS_CONCURRENCY = 4
+SUPPORTED_INTERVALS = ("1m", "5m", "15m", "1h")
 _FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+_MINUTE = timedelta(minutes=1)
 
 
 def _reader(db_path):
@@ -53,6 +62,8 @@ def active_runs(db_path):
 
 def _bucket(minute, interval):
     """(start, end) of the regular-session candle containing ``minute``, or None outside the session."""
+    if interval not in INTERVAL_MINUTES:
+        return None
     session = trading_bounds(minute, "RTH")
     if session is None or not session[0] <= minute < session[1]:
         return None
@@ -64,42 +75,114 @@ def _bucket(minute, interval):
     return start, min(start + duration, closed)
 
 
-def due_candles(reader, run, symbol, now):
-    """Candle starts that completed by ``now``, end after the run started, are still fresh enough to trade
-    (MAX_DECISION_AGE) and have no job yet. Bounded index range reads only, never a full-history scan."""
-    interval = run["interval"]
-    lower = now - MAX_DECISION_AGE - timedelta(minutes=INTERVAL_MINUTES[interval])
-    minutes = {datetime.fromtimestamp(row[0] * 60, UTC) for row in reader.execute(
-        """SELECT DISTINCT source_time_ms / 60000 FROM observations
-           WHERE ticker = ? AND source_time_ms >= ? AND source_time_ms < ? AND source = ?""",
-        (symbol, int(lower.timestamp() * 1000), int(now.timestamp() * 1000), SOURCE))}
+def _completed_minutes(reader, symbol, lower, now):
+    """Bounded index read of completed regular-session 1m bars in [lower, now). Never scans full history."""
+    now_utc = now.astimezone(UTC)
+    lower_utc = lower.astimezone(UTC).replace(second=0, microsecond=0)
+    cutoff_iso = stamp(now_utc)
+    # Only minutes whose 1m bar has fully closed by ``now`` (minute + 1m <= now).
+    latest_closed = now_utc.replace(second=0, microsecond=0)
+    if latest_closed <= lower_utc:
+        return []
+    combined = {}
+    rows = reader.execute(
+        """WITH windowed AS (
+               SELECT id, source_time_ms, received_at_utc, source_message_json, revision_of_id
+               FROM observations
+               WHERE ticker = ? AND source_time_ms >= ? AND source_time_ms < ?
+                 AND source = ? AND received_at_utc <= ?
+           )
+           SELECT source_time_ms, source_message_json FROM windowed
+           WHERE id NOT IN (SELECT revision_of_id FROM windowed WHERE revision_of_id IS NOT NULL)
+           ORDER BY source_time_ms, received_at_utc, id""",
+        (symbol, int(lower_utc.timestamp() * 1000), int(latest_closed.timestamp() * 1000), SOURCE, cutoff_iso),
+    )
+    for minute_index, group in groupby(rows, key=lambda row: row[0] // 60_000):
+        prices = []
+        for _, payload in group:
+            try:
+                price = float(json.loads(payload)["price"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if math.isfinite(price) and price > 0:
+                prices.append(price)
+        if not prices:
+            continue
+        start = datetime.fromtimestamp(minute_index * 60, UTC)
+        if start + _MINUTE > now_utc:
+            continue
+        ts = start.strftime(_FORMAT)
+        combined[ts] = {
+            "session": "RTH", "ended": True,
+            "candle": {"timestamp": ts, "open": prices[0], "high": max(prices),
+                       "low": min(prices), "close": prices[-1], "volume": None},
+        }
     if venues.exists(reader, "webull_bars"):
-        minutes.update(datetime.fromisoformat(row[0]) for row in reader.execute(
-            """SELECT DISTINCT minute FROM webull_bars WHERE symbol = ? AND session = 'RTH'
-               AND minute >= ? AND minute < ?""", (symbol, lower.strftime(_FORMAT), now.strftime(_FORMAT))))
+        for row in reader.execute(
+            """SELECT minute, open, high, low, close, volume FROM webull_bars
+               WHERE symbol = ? AND session = 'RTH' AND minute >= ? AND minute < ? AND acquired <= ?
+               ORDER BY minute, acquired""",
+            (symbol, lower_utc.strftime(_FORMAT), latest_closed.strftime(_FORMAT), cutoff_iso),
+        ):
+            start = datetime.fromisoformat(row[0]).astimezone(UTC)
+            if start + _MINUTE > now_utc:
+                continue
+            ts = start.strftime(_FORMAT)
+            combined[ts] = {
+                "session": "RTH", "ended": True,
+                "candle": {"timestamp": ts, "open": row[1], "high": row[2],
+                           "low": row[3], "close": row[4], "volume": row[5]},
+            }
+    return [combined[key] for key in sorted(combined)]
+
+
+def due_candles(reader, run, symbol, now):
+    """Completed aligned bucket starts in ET regular session that ended by ``now``, end after the run
+    started, are still within MAX_DECISION_AGE, and have no job yet. Bounded index range reads only."""
+    interval = run["interval"]
+    if interval not in INTERVAL_MINUTES:
+        return []
+    now_utc = now.astimezone(UTC)
+    lower = (now_utc - MAX_DECISION_AGE - timedelta(minutes=INTERVAL_MINUTES[interval])).replace(
+        second=0, microsecond=0,
+    )
+    minutes = _completed_minutes(reader, symbol, lower, now_utc)
+    if not minutes:
+        return []
     handled = {row[0] for row in reader.execute(
         """SELECT candle FROM paper_automation_jobs WHERE book = ? AND strategy = ? AND symbol = ?
            AND interval = ? AND candle >= ?""",
         (run["book"], run["strategy"], symbol, interval, lower.strftime(_FORMAT)))}
-    started = datetime.fromisoformat(run["started_at"])
-    due = set()
-    for minute in minutes:
-        bounds = _bucket(minute, interval)
-        if not bounds:
+    started = datetime.fromisoformat(run["started_at"]).astimezone(UTC)
+    due = []
+    for item in aggregate_candles(minutes, interval, now_utc):
+        if not item["ended"]:
             continue
-        start, end = bounds
-        if end <= now and end > started and now - end <= MAX_DECISION_AGE and start.strftime(_FORMAT) not in handled:
-            due.add(start)
-    return sorted(due)
+        candle = item["candle"]["timestamp"]
+        if candle in handled:
+            continue
+        start = datetime.fromisoformat(candle).astimezone(UTC)
+        bounds = _bucket(start, interval)
+        if not bounds or bounds[0] != start:
+            continue
+        _, end = bounds
+        if end <= now_utc and end > started and now_utc - end <= MAX_DECISION_AGE:
+            due.append(start)
+    return due
 
 
 def awaiting_analysis(reader, run, symbol, now):
     """Jobs claimed for this run symbol that still need the OpenAI review (fresh candles only)."""
-    lower = (now - MAX_DECISION_AGE - timedelta(minutes=INTERVAL_MINUTES[run["interval"]])).strftime(_FORMAT)
-    return [dict(row) for row in reader.execute(
+    interval = run["interval"]
+    if interval not in INTERVAL_MINUTES:
+        return []
+    now_utc = now.astimezone(UTC)
+    lower = (now_utc - MAX_DECISION_AGE - timedelta(minutes=INTERVAL_MINUTES[interval])).strftime(_FORMAT)
+    rows = reader.execute(
         """SELECT id, run_id, cutoff FROM paper_automation_jobs WHERE book = ? AND strategy = ? AND symbol = ?
            AND interval = ? AND candle >= ? AND status = 'awaiting_capture' AND run_id = ?""",
-        (run["book"], run["strategy"], symbol, run["interval"], lower, run["id"]))]
+        (run["book"], run["strategy"], symbol, interval, lower, run["id"]))
+    return [dict(row) for row in rows if now_utc - datetime.fromisoformat(row["cutoff"]).astimezone(UTC) <= MAX_DECISION_AGE]
 
 
 class EntryEngine:
@@ -153,9 +236,17 @@ class EntryEngine:
         return events, awaiting
 
     def analyze(self, run_id, job_id):
-        """OpenAI review with structured frozen facts. Model calls happen outside any database transaction."""
+        """OpenAI review (sync entry point). Model calls happen outside any database transaction."""
         try:
             return pa.analyze_candle(self.db_path, run_id, job_id, pa.AutomationAnalysis(), self.decide)
+        except ValueError as error:
+            logger.warning("Entry analysis for job %s ended: %s", job_id, error)
+            return None
+
+    async def analyze_async(self, run_id, job_id):
+        """Async OpenAI review: server chart rendering and news relevance run on pooled async helpers."""
+        try:
+            return await pa.analyze_candle_async(self.db_path, run_id, job_id, pa.AutomationAnalysis(), self.decide)
         except ValueError as error:
             logger.warning("Entry analysis for job %s ended: %s", job_id, error)
             return None
@@ -168,7 +259,7 @@ class EntryEngine:
         async def review(job):
             try:
                 async with limit:
-                    await asyncio.to_thread(self.analyze, job["run_id"], job["id"])
+                    await self.analyze_async(job["run_id"], job["id"])
             finally:
                 self.analyzing.discard(job["id"])
 

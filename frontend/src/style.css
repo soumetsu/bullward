@@ -304,3 +304,19 @@ tr.selected { background: #edf6f0; }
 [data-theme=dark] #app .welcome-card .tone-good { color: #4ade80; }
 [data-theme=dark] #app .welcome-card .tone-warn { color: #fbbf24; }
 [data-theme=dark] #app .welcome-card .tone-bad { color: #f87171; }
+
+/* Charles Schwab OAuth status & server capture badge: light/dark parity. */
+.capture-badge { display: inline-block; margin-left: 6px; padding: 1px 7px; border: 1px solid #bfd3c6; border-radius: 999px; font-size: 11px; font-weight: 600; color: #265946; background: #eef6f1; vertical-align: middle; }
+[data-theme=dark] #app .capture-badge { background: #14261f; border-color: #2c5e4a; color: #86efac; }
+[data-theme=dark] #app .schwab-meta div, [data-theme=dark] #app .schwab-auth { border-color: #262626; }
+[data-theme=dark] #app .schwab-chip { background: #171717; border-color: #3a3a3a; color: #d4d4d4; }
+[data-theme=dark] #app .schwab-chip.good { background: #052e16; border-color: #166534; color: #86efac; }
+[data-theme=dark] #app .schwab-chip.warn { background: #2a1f05; border-color: #854d0e; color: #fcd34d; }
+[data-theme=dark] #app .schwab-chip.bad { background: #2a0d0d; border-color: #7f1d1d; color: #fca5a5; }
+[data-theme=dark] #app .schwab-compact { background: #0d0d0d; border-color: #2e2e2e; }
+[data-theme=dark] #app .schwab-compact.warn { background: #1c1504; border-color: #854d0e; }
+[data-theme=dark] #app .schwab-compact.bad { background: #1f0a0a; border-color: #7f1d1d; }
+[data-theme=dark] #app .schwab-compact-text, [data-theme=dark] #app .schwab-detail { color: #b8b8b8; }
+[data-theme=dark] #app .schwab-form input { background: #121212; border-color: #3a3a3a; color: #f0f0f0; }
+[data-theme=dark] #app .schwab-connect { background: #15803d; color: #ffffff; }
+[data-theme=dark] #app .schwab-connect:hover { background: #166534; color: #ffffff; }

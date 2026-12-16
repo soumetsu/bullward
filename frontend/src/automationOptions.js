@@ -20,6 +20,19 @@ export const COMBINED_PREFIX = 'combined:'
 /** Combined server strategies are deterministic; they run under the no-model SMA mode slot. */
 export const COMBINED_BASE_MODE = 'sma'
 
+export const AUTOMATION_INTERVALS = Object.freeze([
+  { value: '1m', label: '1 minute' },
+  { value: '5m', label: '5 minutes' },
+  { value: '15m', label: '15 minutes' },
+  { value: '1h', label: '1 hour' },
+])
+const INTERVAL_SET = new Set(AUTOMATION_INTERVALS.map(item => item.value))
+
+export function normalizeAutomationInterval(value) {
+  const key = typeof value === 'string' ? value.trim().toLowerCase() : ''
+  return INTERVAL_SET.has(key) ? key : '1m'
+}
+
 function text(value, max = 240) {
   return typeof value === 'string' ? value.trim().slice(0, max) : ''
 }
@@ -54,11 +67,18 @@ export function normalizeAutomationOptions(data) {
     if (!/^[A-Za-z0-9_]{1,64}$/.test(key)) continue
     if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) riskDefaults[key] = value
   }
+  const rawIntervals = Array.isArray(source.intervals)
+    ? source.intervals.map(v => typeof v === 'string' ? v.trim().toLowerCase() : '').filter(v => INTERVAL_SET.has(v))
+    : []
+  const intervals = rawIntervals.length ? [...new Set(rawIntervals)] : AUTOMATION_INTERVALS.map(i => i.value)
   return {
     loaded: Boolean(data && typeof data === 'object'),
     combined,
     modeHelp,
     riskDefaults,
+    intervals,
+    intervalDefault: normalizeAutomationInterval(source.interval_default),
+    chartImageDefault: source.chart_image_default === true,
     newsAvailable: source.news_available === true,
     newsModeDefault: normalizeNewsMode(source.news_mode_default, source.ignore_news_default),
     ignoreNewsDefault: normalizeNewsMode(source.news_mode_default, source.ignore_news_default) === 'off',
@@ -214,9 +234,13 @@ export function buildRiskOverrides(values, defaults) {
   return { overrides, errors }
 }
 
-/** Adds the engine fields to the start payload. News defaults to automatic; the legacy ignoreNews flag maps true->off. */
-export function buildStartPayload(base, { strategy = null, newsMode, ignoreNews, supervisor = false, riskOverrides = {} } = {}) {
+/** Adds the engine fields to the start payload. News defaults to automatic; chart_image is opt-in OpenAI-only. */
+export function buildStartPayload(base, {
+  strategy = null, newsMode, ignoreNews, supervisor = false, chartImage, interval, riskOverrides = {},
+} = {}) {
   const payload = { ...base, news_mode: normalizeNewsMode(newsMode, ignoreNews), supervisor: supervisor === true }
+  if (interval !== undefined) payload.interval = normalizeAutomationInterval(interval)
+  if (chartImage !== undefined) payload.chart_image = payload.mode === 'openai' && chartImage === true
   if (strategy) payload.strategy = strategy
   if (riskOverrides && Object.keys(riskOverrides).length) payload.risk_overrides = { ...riskOverrides }
   return payload
@@ -385,6 +409,8 @@ export function collectRunInsights(state, symbols = []) {
   const overrides = pick('risk_overrides')
   return {
     strategy: text(pick('strategy'), 80),
+    interval: text(pick('interval'), 10),
+    chartImage: typeof pick('chart_image') === 'boolean' ? pick('chart_image') : null,
     ignoreNews: typeof pick('ignore_news') === 'boolean' ? pick('ignore_news') : null,
     newsMode: pick('news_mode') === 'auto' || pick('news_mode') === 'off' ? pick('news_mode')
       : typeof pick('ignore_news') === 'boolean' ? normalizeNewsMode(null, pick('ignore_news')) : null,

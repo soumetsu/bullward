@@ -1192,3 +1192,9 @@ The frontend build passed with npm.cmd --prefix frontend run build. Git diff che
 - Coordinator re-verification on `main` with all worker files overlaid: 229 backend unittests OK, 55 frontend node tests pass, `vite build` OK, `scripts.check_backtest` PASS, `--workstation` SmokeTest exit 0. Earlier in the wave each worker also ran the SmokeTest on its own.
 - Real-data note from the backtest worker: AAPL SMA 2/3 lost about 14% net over 298 trades with cost drag 431% (costs dominate).
 - Not verified: the AI strategy picker and news relevance judge against a real model (all tests mock the model); the server-side renderer is not yet wired into `analyze_candle`; 0DTE backtest uses underlying bars as a proxy.
+
+## Wave 4 · Schwab client, fast Webull path, engine polish (2026-12-16)
+
+- Workers `feat-schwab-api`, `feat-webull-fast`, `feat-engine-polish` merged by file copy into `main` (no overlapping files). Coordinator verification on the combined tree: 296 backend unittests OK, 61 frontend node tests pass, `vite build` OK, `scripts.check_backtest` PASS, `--workstation` SmokeTest exit 0. No secret values from the environment were found in tracked or untracked repo files; `backend/data/schwab-token.json` is git-ignored and absent.
+- Schema v4 adds `automation_run_settings.chart_image` (explicit run option, default off).
+- Not verified: Schwab OAuth and chains against the real API (no token exists; order JSON follows published examples, never sent), the Webull streaming transport (needs `webull-openapi-python-sdk==3.1.3`, not installed), the chart-image path with a real model, 5m/15m/1h engine claims on a live feed. The Webull worker once saw `test_chart_render` hang at Python 3.14 thread shutdown in its own run; it did not reproduce in the combined run.

@@ -1,6 +1,7 @@
 <script setup>
 import MarketTrend from './MarketTrend.vue'
 import NewsPanel from './NewsPanel.vue'
+import SchwabStatus from './SchwabStatus.vue'
 import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
 import { postJson, requestJson } from '../api'
 import { dayChange, money } from '../portfolioFormatting'
@@ -162,6 +163,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
             <div><dt>Checked</dt><dd>{{ time(paperResult.checked_at) }}</dd></div>
           </dl>
         </section>
+        <SchwabStatus mode="panel" />
         <section class="panel">
           <h2>Workstation</h2>
           <dl>
@@ -175,6 +177,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
       </template>
     </template>
     <template v-else>
+      <SchwabStatus mode="compact" />
       <section aria-labelledby="markets-heading" class="panel markets">
         <div class="line"><h2 id="markets-heading">Markets</h2><a :href="technicalHref">Service details</a></div>
         <p v-if="!benchmarks && !failed" role="status">Loading market prices…</p>

@@ -7,9 +7,10 @@ import PaperAccount from './PaperAccount.vue'
 import StockIcon from './StockIcon.vue'
 import AutomationAdvanced from './AutomationAdvanced.vue'
 import AutomationInsights from './AutomationInsights.vue'
+import SchwabStatus from './SchwabStatus.vue'
 import {
-  BUILTIN_MODES, COMBINED_PREFIX, buildRiskOverrides, buildStartPayload, normalizeAutomationOptions, normalizeNewsMode,
-  resolveStrategyChoice, riskLevelHelp,
+  AUTOMATION_INTERVALS, BUILTIN_MODES, COMBINED_PREFIX, buildRiskOverrides, buildStartPayload,
+  normalizeAutomationInterval, normalizeAutomationOptions, normalizeNewsMode, resolveStrategyChoice, riskLevelHelp,
 } from '../automationOptions'
 const props=defineProps({profile:Object,portfolio:Object,portfolios:Array})
 const emit=defineEmits(['select','changed'])
@@ -23,11 +24,13 @@ function addList(event) {
   event.target.value=''
 }
 const strategies = BUILTIN_MODES
-const mode=ref('sma'), short=ref(2), long=ref(3), lists=ref([]), state=ref(null)
+const intervalChoices = computed(() =>
+  AUTOMATION_INTERVALS.filter(item => engineOptions.value.intervals.includes(item.value)))
+const mode=ref('sma'), interval=ref('1m'), short=ref(2), long=ref(3), lists=ref([]), state=ref(null)
 // Wave 2 engine settings. The backend evaluates signals, gates, sizing and exits; the page only sends choices.
 const engineOptions=ref(normalizeAutomationOptions(null)), optionsError=ref('')
 // News is decided automatically by the backend (auto). "off" is an override inside Advanced settings only.
-const combined=ref(''), newsMode=ref('auto'), supervisor=ref(false), riskValues=ref({})
+const combined=ref(''), newsMode=ref('auto'), supervisor=ref(false), chartImage=ref(false), riskValues=ref({})
 let newsModeTouched=false
 function setNewsMode(value){ newsMode.value=normalizeNewsMode(value); newsModeTouched=true }
 const choice=computed({
@@ -79,6 +82,7 @@ function restore(){
   const saved=previous.value
   tickers.value=saved.symbols.join(', ')
   mode.value=saved.mode
+  if(saved.interval)interval.value=normalizeAutomationInterval(saved.interval)
   short.value=saved.short
   long.value=saved.long
   options.value=saved.mixed?'both':saved.options
@@ -86,6 +90,7 @@ function restore(){
   if(combined.value)mode.value='sma'
   if(saved.news_mode||typeof saved.ignore_news==='boolean'){newsMode.value=normalizeNewsMode(saved.news_mode,saved.ignore_news);newsModeTouched=true}
   if(typeof saved.supervisor==='boolean')supervisor.value=saved.supervisor
+  if(typeof saved.chart_image==='boolean')chartImage.value=saved.chart_image
   if(saved.risk_overrides&&typeof saved.risk_overrides==='object')riskValues.value={...engineOptions.value.riskDefaults,...saved.risk_overrides}
 }
 watch(()=>props.portfolio.id,()=>{options.value=false;if(props.portfolio.webull){mode.value='openai';combined.value=''}},{immediate:true})
@@ -137,11 +142,13 @@ async function start() {
   error.value=''
   try {
     const riskOverrides=riskCheck.value.overrides
+    const runInterval=normalizeAutomationInterval(interval.value)
+    const sendChartImage=mode.value==='openai'&&chartImage.value===true
     const result=await postJson(base+'start',buildStartPayload({symbol:symbols.value[0],symbols:symbols.value,
-      webull_paper:!!props.portfolio.webull,options:mode.value==="openai"&&!!options.value,mixed:mode.value==="openai"&&options.value==="both",mode:mode.value,short:short.value,long:long.value,interval:'1m',book:props.portfolio.id},
-      {strategy:combined.value||null,newsMode:newsMode.value,supervisor:supervisor.value,riskOverrides}))
-    previous.value={symbols:[...symbols.value],mode:mode.value,short:short.value,long:long.value,options:!!options.value,mixed:options.value==='both',
-      strategy:combined.value||null,news_mode:newsMode.value,ignore_news:newsMode.value==='off',supervisor:supervisor.value,risk_overrides:{...riskOverrides}}
+      webull_paper:!!props.portfolio.webull,options:mode.value==="openai"&&!!options.value,mixed:mode.value==="openai"&&options.value==="both",mode:mode.value,short:short.value,long:long.value,interval:runInterval,book:props.portfolio.id},
+      {strategy:combined.value||null,newsMode:newsMode.value,supervisor:supervisor.value,chartImage:sendChartImage,interval:runInterval,riskOverrides}))
+    previous.value={symbols:[...symbols.value],mode:mode.value,interval:runInterval,short:short.value,long:long.value,options:!!options.value,mixed:options.value==='both',
+      strategy:combined.value||null,news_mode:newsMode.value,ignore_news:newsMode.value==='off',supervisor:supervisor.value,chart_image:sendChartImage,risk_overrides:{...riskOverrides}}
     if(disposed) return
     observe(result)
     emit('changed')
@@ -200,10 +207,11 @@ onBeforeUnmount(()=>{closedRead?.abort();disposed=true;stopPolling()})
 </script>
 <template>
   <div class="page-heading"><div><span class="eyebrow">Simulation · Regular session</span><h1>Paper Trade automation</h1>
-    <p>The backend runs automation on each completed one-minute candle, sharing the portfolio cash. Closing this page does not stop it.</p></div>
+    <p>The backend runs automation on each completed candle for the selected interval, sharing the portfolio cash. Closing this page does not stop it.</p></div>
     <strong role="status" class="auto-label" :class="{running: active || portfolio.automated_symbols?.length}">
       (AUTO TRADING) · {{ active ? 'Running' : portfolio.automated_symbols?.length ? 'Running in another view' : 'Stopped' }}
     </strong></div>
+  <SchwabStatus mode="compact"/>
   <section class="panel tool-panel">
     <fieldset :disabled="active || busy || savingRisk" class="tool-form">
       <label><span><img v-if="portfolio.webull" class="webull-logo" src="/webull.png" alt="Webull">Paper portfolio</span><select :value="portfolio.id" @change="observe(null);$emit('select',$event.target.value)">
@@ -213,12 +221,19 @@ onBeforeUnmount(()=>{closedRead?.abort();disposed=true;stopPolling()})
         <optgroup v-if="engineOptions.combined.length" label="Combined signals · server engine">
           <option v-for="s in engineOptions.combined" :key="s.id" :disabled="portfolio.webull" :value="s.id">{{ s.label }}</option>
         </optgroup></select></label>
+      <label>Candle interval<select v-model="interval" data-testid="automation-interval">
+        <option v-for="item in intervalChoices" :key="item.value" :value="item.value">{{ item.label }}</option>
+      </select></label>
       <label v-if="!combined && !['rsi','macd'].includes(mode)">Short {{ mode==='ema' ? 'EMA' : 'SMA' }}<input type="number" min="1" v-model.number="short"></label>
       <label v-if="!combined && !['rsi','macd'].includes(mode)">Long {{ mode==='ema' ? 'EMA' : 'SMA' }}<input type="number" min="2" v-model.number="long"></label>
     </fieldset>
     <fieldset :disabled="active || busy" class="tool-form engine-toggles">
       <label class="toggle"><input type="checkbox" v-model="supervisor" data-testid="automation-supervisor">
         <span>AI supervisor<small>{{ supervisor ? 'Adds asynchronous regime, strategy and catalyst review. It never sits in the order path. May make paid model calls.' : 'Off. No supervisor model calls.' }}</small></span></label>
+      <label v-if="mode==='openai'" class="toggle" data-testid="automation-chart-image">
+        <input type="checkbox" v-model="chartImage">
+        <span>Chart image to OpenAI<small>{{ chartImage ? 'On. Renders a server-side chart PNG when drawn evidence matches frozen facts. Adds image token cost.' : 'Off (default). Sends structured frozen facts only to avoid extra image token cost.' }}</small></span>
+      </label>
     </fieldset>
     <p v-if="optionsError" class="options-note">{{ optionsError }}</p>
     <AutomationAdvanced v-model="riskValues" :news-mode="newsMode" :news-available="engineOptions.newsAvailable" @update:news-mode="setNewsMode" :defaults="engineOptions.riskDefaults" :loaded="engineOptions.loaded && Object.keys(engineOptions.riskDefaults).length>0" :disabled="active || busy"/>
@@ -283,7 +298,7 @@ onBeforeUnmount(()=>{closedRead?.abort();disposed=true;stopPolling()})
     <p v-if="!state.jobs.length">Waiting for a newly completed candle.</p>
     <div class="table-scroll"><table><thead><tr><th>Candle UTC</th><th>Stock</th><th>Signal</th><th>Decision</th><th>Outcome</th></tr></thead>
       <tbody><tr v-for="j in (more ? state.jobs : state.jobs.slice(0,5))" :key="j.id"><td>{{ j.candle }}</td><td>{{ j.symbol }}</td><td>{{ j.crossover || '—' }}</td>
-        <td>{{ j.proposal || j.action || '—' }} {{ j.verdict }}<details v-if="j.handoff"><summary>Restart handoff</summary>
+        <td>{{ j.proposal || j.action || '—' }} {{ j.verdict }}<span v-if="j.capture?.source === 'server'" class="capture-badge">Server chart</span><details v-if="j.handoff"><summary>Restart handoff</summary>
           Last cutoff {{j.handoff.last_cutoff}} · {{j.handoff.status}} · {{j.handoff.outcome}}
           <p>{{j.handoff.observed_minutes}} recorded minutes across {{j.handoff.elapsed_minutes}} elapsed · {{j.handoff.crossover_count}} crossovers
           <span v-if="j.handoff.change_percent!=null"> · {{j.handoff.change_percent}}%</span></p>{{j.handoff.coverage}}

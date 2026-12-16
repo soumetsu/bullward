@@ -8,7 +8,7 @@ import time
 
 PRIMARY = "primary"
 BARS = "bars"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 BUSY_TIMEOUT_MS = 30_000
 
 
@@ -286,8 +286,27 @@ def _migrate_bars_v3(connection):
     """The bars database has no profiles."""
 
 
-PRIMARY_MIGRATIONS = {1: _migrate_primary_v1, 2: _migrate_primary_v2, 3: _migrate_primary_v3}
-BARS_MIGRATIONS = {1: _migrate_bars_v1, 2: _migrate_bars_v2, 3: _migrate_bars_v3}
+# Version 4: explicit opt-in server-side chart rendering for headless OpenAI automation runs.
+def _migrate_primary_v4(connection):
+    _add_column(connection, "automation_run_settings", "chart_image", "INTEGER NOT NULL DEFAULT 0")
+
+
+def _migrate_bars_v4(connection):
+    """The bars database has no automation state."""
+
+
+PRIMARY_MIGRATIONS = {
+    1: _migrate_primary_v1,
+    2: _migrate_primary_v2,
+    3: _migrate_primary_v3,
+    4: _migrate_primary_v4,
+}
+BARS_MIGRATIONS = {
+    1: _migrate_bars_v1,
+    2: _migrate_bars_v2,
+    3: _migrate_bars_v3,
+    4: _migrate_bars_v4,
+}
 
 
 def _schema_kind(connection):

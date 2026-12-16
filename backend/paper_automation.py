@@ -2,9 +2,9 @@
 
 import asyncio
 from contextlib import closing
-from .decisions import get_snapshot
+from .decisions import authorizing_signal, get_snapshot, request_decision
 from .scanner import screen
-from . import venues, option_chain, option_strategy, run_handoff
+from . import chart_render, venues, option_chain, option_strategy, run_handoff
 from .risk import risk_level
 from datetime import UTC, datetime, timedelta
 import json
@@ -45,6 +45,8 @@ class AutomationStart(BaseModel):
     news_mode: Literal["auto", "off"] | None = None
     ignore_news: bool | None = None
     supervisor: bool = False
+    # Explicit opt-in for server-side chart rendering in headless OpenAI runs (adds image token cost).
+    chart_image: bool = False
     risk_overrides: dict[str, float] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -196,9 +198,14 @@ def start_automation(db_path, settings):
              int(bool(replay and test_mode))),
         )
         overrides = dict(settings.risk_overrides)
-        connection.execute("INSERT INTO automation_run_settings VALUES (?, ?, ?, ?, ?, ?)",
-                           (run_id, chosen, int(settings.news_mode == "off"), int(settings.supervisor),
-                            int(bool(overrides.get("allow_0dte"))), json.dumps(overrides)))
+        chart_image = int(bool(settings.chart_image and settings.mode == "openai"))
+        connection.execute(
+            """INSERT INTO automation_run_settings
+               (run, strategy, ignore_news, supervisor, allow_0dte, risk_overrides, chart_image)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (run_id, chosen, int(settings.news_mode == "off"), int(settings.supervisor),
+             int(bool(overrides.get("allow_0dte"))), json.dumps(overrides), chart_image),
+        )
     return automation_state(db_path, run_id)
 
 
@@ -437,47 +444,187 @@ def _apply_saved(db_path,run_id,job_id,decision_id):
                              sizing=entry["sizing"], gates=entry["gates"], order_id=order["id"])
 
 
-def analyze_candle(db_path, run_id, job_id, request, decide):
+def _job_mode(connection, run, symbol):
+    if venues.exists(connection, "run_symbols"):
+        row = connection.execute(
+            "SELECT mode FROM run_symbols WHERE run = ? AND ticker = ?", (run["id"], symbol),
+        ).fetchone()
+        if row:
+            return row[0]
+    return "openai" if run["strategy"] == STRATEGY_ID else None
+
+
+async def _render_server_capture(snapshot):
+    """Render a tagged server PNG only when rendered_evidence matches frozen facts; else None (facts only)."""
+    if not snapshot:
+        return None
+    evidence = chart_render.rendered_evidence(snapshot)
+    if not (evidence.get("readable") and evidence.get("matches_facts")):
+        return None
+    try:
+        return await chart_render.render_snapshot_capture_async(snapshot)
+    except ValueError:
+        return None
+
+
+def _mark_capture_source(db_path, decision_id, source):
+    """Record capture provenance (e.g. source='server') on the stored decision without touching decisions.py."""
+    with transaction(db_path) as connection:
+        row = connection.execute("SELECT decision_json FROM decisions WHERE id = ?", (decision_id,)).fetchone()
+        if not row:
+            return
+        decision = json.loads(row[0])
+        capture = decision.get("capture")
+        if isinstance(capture, dict):
+            capture["source"] = source
+            connection.execute("UPDATE decisions SET decision_json = ? WHERE id = ?",
+                               (json.dumps(decision), decision_id))
+
+
+async def _prewarm_news_async(snapshot):
+    """Evaluate news relevance over pooled async httpx2 clients before request_decision runs."""
+    if not snapshot or snapshot.get("missing"):
+        return
+    from . import news
+    stored = snapshot.get("ai_policy") or {}
+    mode = stored.get("news_mode") if stored.get("news_mode") in news.NEWS_MODES else news.resolve_news_mode(
+        None, None if stored.get("ignore_news") is None else bool(stored["ignore_news"]),
+    )
+    if mode != "auto":
+        return
+    facts = snapshot.get("facts") or {}
+    direction, _ = authorizing_signal(facts)
+    account = facts.get("account") or {}
+    context = {
+        "interval": facts.get("interval"),
+        "signal": direction or "none",
+        "position": "holding" if account.get("shares") else "flat",
+    }
+    await news.decision_news_async(facts.get("symbol"), news_mode="auto", context=context)
+
+
+def _begin_analysis(db_path, run_id, job_id, request):
     with transaction(db_path) as connection:
         run = _run(connection, run_id)
         job = _job(connection, run_id, job_id)
         if not run["enabled"] or job["status"] != "awaiting_capture":
-            return dict(job)
+            return dict(job), None
         if not request.image_url and request.capture_error:
-            # A browser reported a failed capture (replay page). Without one, the decision uses structured
-            # frozen facts only: the backend entry engine has no chart renderer.
             _skip(connection, job_id, request.capture_error)
-            return dict(_job(connection, run_id, job_id))
+            return dict(_job(connection, run_id, job_id)), None
         connection.execute("UPDATE paper_automation_jobs SET status = 'analyzing' WHERE id = ?", (job_id,))
         scan = _uses_scanner(connection, run_id)
+        cfg = _settings(connection, run_id)
+        mode = _job_mode(connection, run, job["symbol"])
+        want_chart = (
+            request.image_url is None and not request.capture_error
+            and mode == "openai" and bool(cfg and cfg.get("chart_image"))
+        )
+        return dict(job), {"scan": scan, "want_chart": want_chart, "mode": mode}
+
+
+def _record_scan_result(db_path, run_id, job_id, selected, evidence):
+    with transaction(db_path) as connection:
+        current = _job(connection, run_id, job_id)
+        stopped = not _run(connection, run_id)["enabled"] or current["status"] != "analyzing"
+        connection.execute("INSERT INTO scanner_log VALUES (?, ?)",
+                           (job_id, ("Late result after stop. " if stopped else "") + evidence))
+        if stopped:
+            return dict(current)
+        if not selected:
+            _skip(connection, job_id, evidence)
+            return dict(_job(connection, run_id, job_id))
+    return None
+
+
+def _call_decide(decide, db_path, snapshot_id, image_url):
+    if decide is request_decision:
+        from . import news
+        return decide(db_path, snapshot_id, image_url=image_url, news_judge=news.judge_relevance)
+    return decide(db_path, snapshot_id, image_url=image_url)
+
+
+def _fail_analysis(db_path, run_id, job_id, exc):
+    import traceback
+    frame = traceback.extract_tb(exc.__traceback__)[-1]
+    detail = f"Analysis interrupted ({type(exc).__name__} in {frame.name}, line {frame.lineno}). Check order history."
+    with transaction(db_path) as connection:
+        if _job(connection, run_id, job_id)["status"] == "analyzing":
+            _skip(connection, job_id, detail)
+    return detail
+
+
+def analyze_candle(db_path, run_id, job_id, request, decide):
+    job, state = _begin_analysis(db_path, run_id, job_id, request)
+    if state is None:
+        return job
     try:
-        if scan:
+        snapshot = None
+        if state["scan"]:
+            snapshot = get_snapshot(db_path, job["snapshot_id"])
             try:
-                selected, evidence = asyncio.run(screen(get_snapshot(db_path, job["snapshot_id"])))
+                selected, evidence = asyncio.run(screen(snapshot))
             except Exception:
                 selected, evidence = False, "Scanner unavailable or invalid reply. No chart review."
-            with transaction(db_path) as connection:
-                current = _job(connection, run_id, job_id)
-                stopped = not _run(connection, run_id)["enabled"] or current["status"] != "analyzing"
-                connection.execute("INSERT INTO scanner_log VALUES (?, ?)",
-                                   (job_id, ("Late result after stop. " if stopped else "") + evidence))
-                if stopped:
-                    return dict(current)
-                if not selected:
-                    _skip(connection, job_id, evidence)
-                    return dict(_job(connection, run_id, job_id))
-        decision = decide(db_path, job["snapshot_id"], image_url=request.image_url)
+            early = _record_scan_result(db_path, run_id, job_id, selected, evidence)
+            if early is not None:
+                return early
+        image_url = request.image_url
+        capture_source = None
+        if state["want_chart"]:
+            snapshot = snapshot or get_snapshot(db_path, job["snapshot_id"])
+            rendered = asyncio.run(_render_server_capture(snapshot))
+            if rendered:
+                image_url = rendered
+                capture_source = "server"
+        decision = _call_decide(decide, db_path, job["snapshot_id"], image_url)
+        if capture_source and isinstance(decision.get("capture"), dict):
+            _mark_capture_source(db_path, decision["id"], capture_source)
         apply_saved_decision(db_path, run_id, job_id, decision["id"])
     except Exception as exc:
-        import traceback
-        frame=traceback.extract_tb(exc.__traceback__)[-1]
-        detail=f"Analysis interrupted ({type(exc).__name__} in {frame.name}, line {frame.lineno}). Check order history."
-        with transaction(db_path) as connection:
-            if _job(connection, run_id, job_id)["status"] == "analyzing":
-                _skip(connection, job_id, detail)
-        raise ValueError(detail) from None
+        raise ValueError(_fail_analysis(db_path, run_id, job_id, exc)) from None
     with _reader(db_path) as connection:
         return dict(_job(connection, run_id, job_id))
+
+
+async def analyze_candle_async(db_path, run_id, job_id, request, decide):
+    """Async variant for EntryEngine: runs chart rendering and news relevance via pooled async httpx2."""
+    job, state = await asyncio.to_thread(_begin_analysis, db_path, run_id, job_id, request)
+    if state is None:
+        return job
+    try:
+        snapshot = None
+        if state["scan"]:
+            snapshot = await asyncio.to_thread(get_snapshot, db_path, job["snapshot_id"])
+            try:
+                selected, evidence = await screen(snapshot)
+            except Exception:
+                selected, evidence = False, "Scanner unavailable or invalid reply. No chart review."
+            early = await asyncio.to_thread(_record_scan_result, db_path, run_id, job_id, selected, evidence)
+            if early is not None:
+                return early
+        image_url = request.image_url
+        capture_source = None
+        if state["want_chart"]:
+            snapshot = snapshot or await asyncio.to_thread(get_snapshot, db_path, job["snapshot_id"])
+            rendered = await _render_server_capture(snapshot)
+            if rendered:
+                image_url = rendered
+                capture_source = "server"
+        if decide is request_decision:
+            snapshot = snapshot or await asyncio.to_thread(get_snapshot, db_path, job["snapshot_id"])
+            await _prewarm_news_async(snapshot)
+        decision = await asyncio.to_thread(_call_decide, decide, db_path, job["snapshot_id"], image_url)
+        if capture_source and isinstance(decision.get("capture"), dict):
+            await asyncio.to_thread(_mark_capture_source, db_path, decision["id"], capture_source)
+        await asyncio.to_thread(apply_saved_decision, db_path, run_id, job_id, decision["id"])
+    except Exception as exc:
+        detail = await asyncio.to_thread(_fail_analysis, db_path, run_id, job_id, exc)
+        raise ValueError(detail) from None
+    def _read_final():
+        with _reader(db_path) as connection:
+            return dict(_job(connection, run_id, job_id))
+    return await asyncio.to_thread(_read_final)
 
 
 def _uses_scanner(connection, run_id):
@@ -674,6 +821,8 @@ def strategy_options():
     return {"strategies": strategies, "risk_defaults": dict(RISK_DEFAULTS), "news_available": news.configured(),
             "news_modes": list(news.NEWS_MODES), "news_mode_default": news.DEFAULT_NEWS_MODE,
             "ignore_news_default": news.DEFAULT_NEWS_MODE == "off",
+            "chart_image_default": False,
+            "intervals": ["1m", "5m", "15m", "1h"], "interval_default": "1m",
             "risk_pct_by_level": dict(risk_rules.RISK_PCT)}
 
 
@@ -697,9 +846,11 @@ def _settings(connection, run_id):
     if not row:
         return None
     # The ignore_news column stores the news mode: 1 = off, 0 = auto.
+    chart_image = bool(row["chart_image"]) if "chart_image" in row.keys() else False
     return dict(strategy=row["strategy"], ignore_news=bool(row["ignore_news"]),
                 news_mode="off" if row["ignore_news"] else "auto", supervisor=bool(row["supervisor"]),
-                allow_0dte=bool(row["allow_0dte"]), risk_overrides=json.loads(row["risk_overrides"]))
+                allow_0dte=bool(row["allow_0dte"]), chart_image=chart_image,
+                risk_overrides=json.loads(row["risk_overrides"]))
 
 
 # --- Strategy signals -------------------------------------------------------
@@ -1383,12 +1534,14 @@ def _wave2_state(connection, run, latest_news=None):
             (positions if row["status"] in ACTIVE_POSITION else exits).append(item)
     if cfg:
         policy = dict(strategy=cfg["strategy"], news_mode=cfg["news_mode"], ignore_news=cfg["ignore_news"],
-                      supervisor=cfg["supervisor"], allow_0dte=cfg["allow_0dte"], risk_overrides=cfg["risk_overrides"])
+                      supervisor=cfg["supervisor"], allow_0dte=cfg["allow_0dte"],
+                      chart_image=cfg["chart_image"], risk_overrides=cfg["risk_overrides"])
     else:
         mode = members[0][1] if members else None
         legacy = news.resolve_news_mode(None, None)
         policy = dict(strategy="ai" if mode in ("openai", None) else mode, news_mode=legacy,
-                      ignore_news=legacy == "off", supervisor=False, allow_0dte=False, risk_overrides={})
+                      ignore_news=legacy == "off", supervisor=False, allow_0dte=False,
+                      chart_image=False, risk_overrides={})
     flatten = sorted(p["flatten_at"] for p in positions if p["flatten_at"] and p["status"] != "error")
     latest_news = latest_news or {}
     symbols = []

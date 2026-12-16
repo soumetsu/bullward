@@ -10,8 +10,33 @@ from uuid import uuid4
 from . import option_chain as options, webull
 from .paper import transaction, MAX_DECISION_AGE
 
-lock = RLock()
+lock = RLock()  # Compatibility name; used only for short local account-link mutations.
+_order_locks_guard = RLock()
+_order_locks = {}
+TERMINAL_ORDER_STATUSES = ("filled", "cancelled", "canceled", "rejected", "expired", "failed")
 now = lambda: datetime.now(UTC).isoformat()
+
+
+def order_key(code, option):
+    return ("OPTION" if option else "EQUITY", code)
+
+
+def symbol_order_lock(book, code, option):
+    """Serialize one instrument without blocking unrelated symbols in the account."""
+    key = (book, *order_key(code, option))
+    with _order_locks_guard:
+        return _order_locks.setdefault(key, RLock())
+
+
+def remote_order_open(data, code, option):
+    return list(order_key(code,option)) in data.get("open_order_keys",())
+
+
+def unresolved_ticket(connection, book, code):
+    placeholders=",".join("?" for _ in TERMINAL_ORDER_STATUSES)
+    return bool(connection.execute(
+        f"SELECT 1 FROM tickets WHERE book=? AND code=? AND status NOT IN ({placeholders})",
+        (book,code,*TERMINAL_ORDER_STATUSES)).fetchone())
 
 
 def option_baseline(c,book,cutoff):
@@ -71,9 +96,9 @@ def download(key,pending=()):
                             price=p["last_price"],value=p["market_value"],instrument=p["instrument_type"],source="Webull paper"))
     history=sandbox("orders/historical-orders/list",params)
     opened=sandbox("orders/open-orders/list",params)
-    groups={g.get("client_order_id"):g for g in history.get("data",[])}
+    groups={(g.get("client_combo_order_id") or g.get("client_order_id")):g for g in history.get("data",[])}
     for group in opened["data"]:
-        groups[group.get("client_order_id")]=group
+        groups[group.get("client_combo_order_id") or group.get("client_order_id")]=group
     for ref in pending:
         try:
             detail=sandbox("orders/get",dict(account_id=key,client_order_id=ref))
@@ -84,12 +109,21 @@ def download(key,pending=()):
     orders=[]
     for group in groups.values():
         for o in group["orders"]:
-            orders.append(dict(ref=o.get("client_order_id") or group.get("client_order_id"),code=o.get("option_symbol") or o["symbol"],side=o.get("side") or
+            orders.append(dict(ref=group.get("client_combo_order_id") or o.get("client_order_id") or group.get("client_order_id"),code=o.get("option_symbol") or o["symbol"],side=o.get("side") or
                 next(iter(o.get("legs") or [{}])).get("side","Order"),qty=o.get("total_quantity"),
                 price=o.get("filled_price"),submitted=o.get("place_time_at"),status=o["status"].lower()))
+    open_order_keys = []
+    for group in opened["data"]:
+        for order in group.get("orders") or (group,):
+            option_symbol = order.get("option_symbol")
+            symbol = option_symbol or order.get("symbol")
+            instrument = order.get("instrument_type") or ("OPTION" if option_symbol else "EQUITY")
+            if symbol and instrument in ("EQUITY", "OPTION"):
+                open_order_keys.append([instrument, symbol])
     return dict(cash=usd["cash_balance"],buying_power=usd["buying_power"],option_power=usd["option_buying_power"],
                 value=usd["net_liquidation_value"],day_change=usd["day_profit_loss"],gain_loss=usd["unrealized_profit_loss"],
-                position_details=details,broker_orders=orders,open_orders=len(opened["data"]),synced=now())
+                position_details=details,broker_orders=orders,open_orders=len(opened["data"]),
+                open_order_keys=open_order_keys,synced=now())
 
 
 def save(c,book,data):
@@ -107,9 +141,9 @@ def save(c,book,data):
 
 def link(db,profile):
     from .workspace import _add_portfolio,PortfolioSettings
+    key,fp=identity()
+    data=download(key)
     with lock:
-        key,fp=identity()
-        data=download(key)
         with transaction(db) as c:
             old=c.execute("SELECT book FROM sandbox_book WHERE fingerprint=?",(fp,)).fetchone()
             if old:
@@ -125,18 +159,17 @@ def link(db,profile):
 
 
 def refresh(db,book):
-    with lock:
-        key,fp=identity()
-        with transaction(db) as c:
-            if not linked(c,book) or linked(c,book)["fingerprint"]!=fp:
-                raise ValueError("Sandbox identity changed.")
-            pending=[r[0] for r in c.execute("SELECT id FROM tickets WHERE book=? AND status NOT IN ('filled','cancelled','canceled','rejected','expired','failed')",(book,))]
-        data=download(key,pending)
-        with transaction(db) as c:
-            if not linked(c,book) or linked(c,book)["fingerprint"]!=fp:
-                raise ValueError("Sandbox identity changed. Relink before trading.")
-            save(c,book,data)
-        return key,data
+    key,fp=identity()
+    with transaction(db) as c:
+        if not linked(c,book) or linked(c,book)["fingerprint"]!=fp:
+            raise ValueError("Sandbox identity changed.")
+        pending=[r[0] for r in c.execute("SELECT id FROM tickets WHERE book=? AND status NOT IN ('filled','cancelled','canceled','rejected','expired','failed')",(book,))]
+    data=download(key,pending)
+    with transaction(db) as c:
+        if not linked(c,book) or linked(c,book)["fingerprint"]!=fp:
+            raise ValueError("Sandbox identity changed. Relink before trading.")
+        save(c,book,data)
+    return key,data
 
 
 def decorate(c,p):
@@ -205,6 +238,60 @@ def payload(code,option,side,qty,price,ref):
     return order
 
 
+def _child_ref(ref, suffix):
+    if not isinstance(ref, str) or not ref:
+        raise ValueError("A client order reference is required.")
+    return ref[:32-len(suffix)] + suffix
+
+
+def _positive_price(value, name):
+    try:
+        price = D(str(value))
+    except Exception:
+        raise ValueError(f"Invalid {name}.") from None
+    if not price.is_finite() or price <= 0:
+        raise ValueError(f"Invalid {name}.")
+    return str(price)
+
+
+def oco_payload(code, side, qty, take_profit, stop_loss, ref):
+    """Build an equity OCO close payload without account identifiers or I/O."""
+    if side not in ("BUY", "SELL") or type(qty) is not int or qty < 1:
+        raise ValueError("Invalid OCO side or quantity.")
+    take = payload(code,False,side,qty,_positive_price(take_profit,"take-profit price"),_child_ref(ref,"-tp"))
+    take["combo_type"] = "OCO"
+    stop = payload(code,False,side,qty,_positive_price(stop_loss,"stop-loss price"),_child_ref(ref,"-sl"))
+    stop.update(combo_type="OCO",order_type="STOP_LOSS",stop_price=stop.pop("limit_price"))
+    return {"client_combo_order_id": ref[:32], "new_orders": [take, stop]}
+
+
+def otoco_payload(code, side, qty, entry, take_profit, stop_loss, ref):
+    """Build an equity entry plus server-side OCO exits without performing I/O."""
+    if side != "BUY" or type(qty) is not int or qty < 1:
+        raise ValueError("OTOCO currently supports long equity entries only.")
+    master = payload(code,False,side,qty,_positive_price(entry,"entry price"),_child_ref(ref,"-en"))
+    master["combo_type"] = "MASTER"
+    exits = oco_payload(code,"SELL",qty,take_profit,stop_loss,ref)["new_orders"]
+    for order in exits:
+        order["combo_type"] = "OTOCO"
+    return {"client_combo_order_id": ref[:32], "new_orders": [master, *exits]}
+
+
+def bracket_payload(code, option, side, qty, entry, ref, bracket):
+    """Validate and build an explicit OCO or OTOCO Webull paper payload."""
+    if option:
+        raise ValueError("Webull OCO/OTOCO brackets support equities only.")
+    if not isinstance(bracket, dict):
+        raise ValueError("Bracket settings must be an object.")
+    kind = str(bracket.get("kind", "OTOCO")).upper()
+    take_profit, stop_loss = bracket.get("take_profit"), bracket.get("stop_loss")
+    if kind == "OTOCO":
+        return otoco_payload(code,side,qty,entry,take_profit,stop_loss,ref)
+    if kind == "OCO":
+        return oco_payload(code,side,qty,take_profit,stop_loss,ref)
+    raise ValueError("Bracket kind must be OCO or OTOCO.")
+
+
 def check_job(c,job,book):
     if not job:
         return
@@ -214,10 +301,10 @@ def check_job(c,job,book):
         raise ValueError("Stopped or expired before submission.")
 
 
-def submit(db,book,code,option,side,qty,limit,ref,job=None):
+def submit(db,book,code,option,side,qty,limit,ref,job=None,bracket=None):
     if side not in ("BUY","SELL") or type(qty)!=int or qty<1 or not limit.is_finite() or limit<=0:
         raise ValueError("Invalid side, quantity or limit.")
-    with lock:
+    with symbol_order_lock(book,code,option):
         with transaction(db) as c:
             remote=bool(linked(c,book))
             if not c.execute("SELECT 1 FROM paper_portfolios WHERE id=?",(book,)).fetchone():
@@ -235,6 +322,8 @@ def submit(db,book,code,option,side,qty,limit,ref,job=None):
                 raise ValueError("No option quote.")
             price=options.executable(q,side)
         if not remote:
+            if bracket is not None:
+                raise ValueError("Webull brackets require a linked Webull paper account.")
             if not option:
                 raise ValueError("Use the local stock order ticket.")
             if (price>limit if side=="BUY" else price<limit):
@@ -264,13 +353,15 @@ def submit(db,book,code,option,side,qty,limit,ref,job=None):
         key,data=refresh(db,book)
         held=sum(D(str(x["shares"])) for x in data["position_details"] if x["symbol"]==code)
         power=min(D(data["cash"]),D(data["option_power" if option else "buying_power"]))
-        if data["open_orders"]:
-            raise ValueError("Resolve outstanding Webull orders before submitting another.")
+        if remote_order_open(data,code,option):
+            raise ValueError("Resolve the outstanding Webull order for this instrument before submitting another.")
         if side=="SELL" and held<qty:
             raise ValueError("Insufficient Webull holdings.")
         if side=="BUY" and power<limit*qty*(100 if option else 1):
             raise ValueError("Insufficient Webull paper buying power.")
-        body=json.dumps(dict(account_id=key,new_orders=[payload(code,option,side,qty,limit,ref)])).encode()
+        order_body = (bracket_payload(code,option,side,qty,limit,ref,bracket)
+                      if bracket is not None else {"new_orders":[payload(code,option,side,qty,limit,ref)]})
+        body=json.dumps(dict(account_id=key,**order_body),separators=(",", ":")).encode()
         preview=sandbox("orders/preview",{},body)
         if not isinstance(preview,dict) or "estimated_cost" not in preview:
             raise ValueError("Webull preview did not confirm estimated cost.")
@@ -278,8 +369,8 @@ def submit(db,book,code,option,side,qty,limit,ref,job=None):
             check_job(c,job,book)
             if not linked(c,book) or linked(c,book)["fingerprint"]!=sha256(key.encode()).hexdigest():
                 raise ValueError("The linked paper account changed.")
-            if c.execute("SELECT 1 FROM tickets WHERE book=? AND status NOT IN ('filled','cancelled','canceled','rejected','expired','failed')",(book,)).fetchone():
-                raise ValueError("Previous Webull submission is unresolved. Check sandbox history.")
+            if unresolved_ticket(c,book,code):
+                raise ValueError("Previous Webull submission for this instrument is unresolved. Check sandbox history.")
             c.execute("INSERT INTO tickets VALUES (?,?,?,?,?,?,?,?,?)",(ref,book,code,side,qty,str(limit),"unconfirmed",now(),job))
         # Durable fence before the one outbound attempt. Never retry an ambiguous submission.
         try:
@@ -289,4 +380,5 @@ def submit(db,book,code,option,side,qty,limit,ref,job=None):
             status="rejected" if e.http_status in (400,401,403,417) else "unconfirmed"
         with transaction(db) as c:
             c.execute("UPDATE tickets SET status=? WHERE id=?",(status,ref))
-        return status,f"Webull paper · {side} {qty} {code} limit {limit}. Check sandbox history."
+        label = " bracket" if bracket is not None else ""
+        return status,f"Webull paper · {side} {qty} {code}{label} limit {limit}. Check sandbox history."

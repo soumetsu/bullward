@@ -30,6 +30,9 @@ MODEL_SETTING = "BULLWARD_REASONING_MODEL"
 MODEL_TIMEOUT_SECONDS = 90
 MODEL_CACHE_SECONDS = 6 * 3600
 MIN_TRAINING_BARS = 60
+MAX_FOLDS = 4
+MIN_FOLD_BARS = 20
+MIN_OOS_TRADES = 3
 MAX_CANDIDATES = 5
 MAX_TEXT = 1200
 _model_cache = {"id": None, "at": 0.0}
@@ -81,8 +84,9 @@ INSTRUCTIONS = """You configure an intraday backtest for a paper-trading researc
 You only see data from BEFORE the test window. Symbols and dates are anonymized on purpose;
 do not guess them or use outside knowledge of later prices.
 Choose up to 5 ranked candidate strategies ONLY from `allowed_strategies`, with parameters
-inside `parameter_bounds` (component -> parameter -> min/max). Prefer robust settings over the
-single best in-sample score, penalize few trades, high cost drag and deep drawdowns, and use
+inside `parameter_bounds` (component -> parameter -> min/max). Prioritize `walk_forward_ranking`
+(out-of-sample cost-aware metrics rolled across prior train/test folds) over raw `in_sample_grid`
+scores; penalize few trades, high cost drag, fold-to-fold instability and deep drawdowns, and use
 the regime features. `regime_schedule` maps the ADX regime ("trend", "range") to one of your
 candidate strategies or "flat" (no new entries). `risk` must respect `risk_bounds`.
 Explain briefly in plain language. Output must match the JSON schema."""
@@ -146,6 +150,191 @@ def _score(metrics):
     return metrics["return_pct"] - 0.5 * metrics["max_drawdown_pct"]
 
 
+def _wf_score(metrics, fold_returns):
+    """Out-of-sample cost-aware walk-forward score: net return minus drawdown, instability and cost drag."""
+    if metrics["trades"] < MIN_OOS_TRADES:
+        return -1e9 + metrics["trades"]
+    if len(fold_returns) > 1:
+        mean = sum(fold_returns) / len(fold_returns)
+        fold_std = math.sqrt(sum((r - mean) ** 2 for r in fold_returns) / (len(fold_returns) - 1))
+    else:
+        fold_std = 0.0
+    drag = metrics.get("cost_drag_pct")
+    drag_penalty = 0.01 * min(drag, 200.0) if drag is not None and drag > 0 else 0.0
+    return metrics["return_pct"] - 0.5 * metrics["max_drawdown_pct"] - 0.25 * fold_std - drag_penalty
+
+
+def walk_forward_folds(bars, *, max_folds=MAX_FOLDS, min_fold_bars=MIN_FOLD_BARS):
+    """Roll expanding chronological (train, test) folds strictly inside pre-start ``bars``.
+
+    Guarantees train[-1]['timestamp'] < test[0]['timestamp'] for every fold and strictly disjoint,
+    increasing out-of-sample test windows. Uses session boundaries when >= 4 complete sessions exist,
+    otherwise contiguous chronological bar blocks.
+    """
+    if len(bars) < MIN_TRAINING_BARS or max_folds < 1:
+        return []
+    ordered = sorted(bars, key=lambda bar: bar["timestamp"])
+    sessions = []
+    current_day = None
+    for bar in ordered:
+        day = bar["timestamp"][:10]
+        if day != current_day:
+            sessions.append([])
+            current_day = day
+        sessions[-1].append(bar)
+
+    pairs = []
+    if len(sessions) >= 4 and all(len(s) >= min_fold_bars for s in sessions):
+        count = min(max_folds, len(sessions) - 1)
+        start_idx = len(sessions) - count
+        for idx in range(start_idx, len(sessions)):
+            train = [bar for session in sessions[:idx] for bar in session]
+            test = list(sessions[idx])
+            if train and test and train[-1]["timestamp"] < test[0]["timestamp"]:
+                pairs.append((train, test))
+    else:
+        target = min(max_folds, max(2, len(ordered) // max(min_fold_bars, 30) - 1))
+        max_possible = len(ordered) // min_fold_bars - 1
+        count = min(target, max_possible)
+        if count < 1:
+            return []
+        boundaries = [round(i * len(ordered) / (count + 1)) for i in range(count + 2)]
+        for idx in range(1, count + 1):
+            train = ordered[:boundaries[idx]]
+            test = ordered[boundaries[idx]:boundaries[idx + 1]]
+            if len(train) >= min_fold_bars and len(test) >= min_fold_bars and train[-1]["timestamp"] < test[0]["timestamp"]:
+                pairs.append((train, test))
+
+    return [
+        {
+            "fold": index + 1,
+            "train": train,
+            "test": test,
+            "train_bars": len(train),
+            "test_bars": len(test),
+            "train_start": train[0]["timestamp"],
+            "train_end": train[-1]["timestamp"],
+            "test_start": test[0]["timestamp"],
+            "test_end": test[-1]["timestamp"],
+        }
+        for index, (train, test) in enumerate(pairs)
+    ]
+
+
+def _grouped_grid():
+    grouped = {}
+    for name, settings in GRID:
+        grouped.setdefault(name, []).append(settings)
+    return list(grouped.items())
+
+
+def _pick_train_variant(name, variants, train_bars, base):
+    """Select the best parameter variant for ``name`` using ONLY ``train_bars`` (never test data)."""
+    if len(variants) == 1:
+        return variants[0]
+    best_variant, best_score = variants[0], None
+    for settings in variants:
+        try:
+            report = run_engine(train_bars, base, {"primary": name, "settings": {name: settings}})
+        except ValueError:
+            continue
+        score = _score(report["metrics"])
+        if best_score is None or score > best_score:
+            best_score, best_variant = score, settings
+    return best_variant
+
+
+def walk_forward_ranking(bars, request, *, max_folds=MAX_FOLDS):
+    """Rank registry strategies by out-of-sample cost-aware metrics across rolling pre-start folds."""
+    folds = walk_forward_folds(bars, max_folds=max_folds)
+    if not folds:
+        return {"folds": [], "ranking": []}
+    base = request.model_copy(update={"strategy": "RSI+EMA+VWAP", "strategy_settings": None})
+    ranking = []
+    for name, variants in _grouped_grid():
+        fold_metrics = []
+        fold_returns = []
+        all_trades = []
+        oos_net = 0.0
+        oos_gross = 0.0
+        oos_costs = 0.0
+        compounded = 1.0
+        worst_dd = 0.0
+        positive_folds = 0
+        resolved_settings = None
+        for fold in folds:
+            chosen = _pick_train_variant(name, variants, fold["train"], base)
+            try:
+                report = run_engine(fold["test"], base, {"primary": name, "settings": {name: chosen}})
+            except ValueError as error:
+                log.info("Walk-forward fold %s skipped for %s: %s", fold["fold"], name, error)
+                continue
+            metrics = report["metrics"]
+            resolved_settings = report["resolved"][name]["settings"]
+            all_trades.extend(report["trades"])
+            oos_net += metrics["net_pnl"]
+            oos_gross += metrics["gross_pnl"]
+            oos_costs += metrics["total_costs"]
+            compounded *= 1.0 + metrics["return_pct"] / 100.0
+            worst_dd = max(worst_dd, metrics["max_drawdown_pct"])
+            fold_returns.append(metrics["return_pct"])
+            if metrics["net_pnl"] > 0:
+                positive_folds += 1
+            fold_metrics.append({
+                "fold": fold["fold"],
+                "net_pnl": round(metrics["net_pnl"], 6),
+                "return_pct": round(metrics["return_pct"], 6),
+                "max_drawdown_pct": round(metrics["max_drawdown_pct"], 6),
+                "cost_drag_pct": metrics["cost_drag_pct"],
+                "trades": metrics["trades"],
+            })
+        if not fold_metrics:
+            continue
+        trades = len(all_trades)
+        wins = [trade["net_pnl"] for trade in all_trades if trade["net_pnl"] > 0]
+        losses = [trade["net_pnl"] for trade in all_trades if trade["net_pnl"] < 0]
+        r_values = [trade["r_multiple"] for trade in all_trades if trade.get("r_multiple") is not None]
+        oos_return_pct = (compounded - 1.0) * 100.0
+        oos_cost_drag = (oos_costs / abs(oos_gross) * 100.0) if oos_gross else None
+        oos_pf = (sum(wins) / -sum(losses)) if losses else None
+        oos_win_rate = (len(wins) / trades * 100.0) if trades else None
+        oos_expectancy_r = (sum(r_values) / len(r_values)) if r_values else None
+        agg = {
+            "net_pnl": round(oos_net, 6),
+            "gross_pnl": round(oos_gross, 6),
+            "total_costs": round(oos_costs, 6),
+            "return_pct": round(oos_return_pct, 6),
+            "max_drawdown_pct": round(worst_dd, 6),
+            "profit_factor": None if oos_pf is None else round(oos_pf, 6),
+            "win_rate": None if oos_win_rate is None else round(oos_win_rate, 6),
+            "expectancy_r": None if oos_expectancy_r is None else round(oos_expectancy_r, 6),
+            "cost_drag_pct": None if oos_cost_drag is None else round(oos_cost_drag, 6),
+            "trades": trades,
+        }
+        # Final settings for test-window execution are chosen strictly from pre-start bars.
+        final_variant = _pick_train_variant(name, variants, bars, base) if len(variants) > 1 else variants[0]
+        final_settings = clamp_settings(resolve_strategy(name)[1]["components"], final_variant) if final_variant else (
+            resolved_settings or clamp_settings(resolve_strategy(name)[1]["components"], {})
+        )
+        oos_score = round(_wf_score(agg, fold_returns), 6)
+        ranking.append({
+            "strategy": name,
+            "settings": final_settings,
+            "score": oos_score,
+            "oos_score": oos_score,
+            "folds_evaluated": len(fold_metrics),
+            "positive_folds": positive_folds,
+            "metrics": agg,
+            "fold_metrics": fold_metrics,
+        })
+    ranking.sort(key=lambda item: (-item["oos_score"], item["strategy"]))
+    fold_summary = [
+        {key: fold[key] for key in ("fold", "train_bars", "test_bars", "train_start", "train_end", "test_start", "test_end")}
+        for fold in folds
+    ]
+    return {"folds": fold_summary, "ranking": ranking}
+
+
 def grid_scores(bars, request):
     """Run the deterministic grid on training bars with the request's cost model."""
     results = []
@@ -173,8 +362,9 @@ def training_snapshot(db_path, request):
     snapshot = {"window": {"from": train_start.isoformat(), "before": train_end.isoformat(),
                            "first_bar": bars[0]["timestamp"] if bars else None,
                            "last_bar": bars[-1]["timestamp"] if bars else None},
-                "features": features(bars), "grid": []}
+                "features": features(bars), "grid": [], "walk_forward": {"folds": [], "ranking": []}}
     if len(bars) >= MIN_TRAINING_BARS:
+        snapshot["walk_forward"] = walk_forward_ranking(bars, request)
         snapshot["grid"] = grid_scores(bars, request)
     return snapshot
 
@@ -268,9 +458,14 @@ def validate_plan(raw, snapshot, request):
     scores = {}
     for item in snapshot.get("grid", []):
         scores.setdefault(item["strategy"], item)
+    oos_scores = {}
+    for item in (snapshot.get("walk_forward") or {}).get("ranking") or []:
+        oos_scores.setdefault(item["strategy"], item)
     for candidate in candidates:
         match = scores.get(candidate["strategy"])
         candidate["in_sample"] = match["metrics"] if match else None
+        oos = oos_scores.get(candidate["strategy"])
+        candidate["out_of_sample"] = oos["metrics"] if oos else None
     return {
         "primary": candidates[0]["strategy"],
         "settings": {candidate["strategy"]: candidate["settings"] for candidate in candidates},
@@ -280,23 +475,45 @@ def validate_plan(raw, snapshot, request):
 
 
 def fallback_plan(snapshot, request, reason):
+    wf = snapshot.get("walk_forward") or {}
+    wf_ranking = wf.get("ranking") or []
     grid = snapshot.get("grid") or []
-    best = grid[0] if grid else None
     risk = {key: _clamp(getattr(request, key), *RISK_BOUNDS[key]) for key in RISK_BOUNDS}
-    if best:
+    if wf_ranking:
+        best = wf_ranking[0]
+        name, settings = best["strategy"], best["settings"]
+        in_sample = next((item["metrics"] for item in grid if item["strategy"] == name), None)
+        folds = best.get("folds_evaluated") or len(wf.get("folds") or [])
+        rationale = (f"Deterministic walk-forward fallback: {name} ranked first out-of-sample "
+                     f"(score {best['oos_score']:.3f} across {folds} pre-start folds, cost-aware).")
+        candidate = {
+            "strategy": name, "settings": settings,
+            "rationale": f"Top out-of-sample walk-forward rank across {folds} pre-start folds.",
+            "out_of_sample": best["metrics"], "in_sample": in_sample,
+        }
+    elif grid:
+        best = grid[0]
         name, settings = best["strategy"], best["settings"]
         rationale = (f"Deterministic fallback: {name} had the best in-sample score "
                      f"({best['score']:.3f} = return% - 0.5 x drawdown%, min 3 trades) on pre-start data.")
+        candidate = {
+            "strategy": name, "settings": settings,
+            "rationale": "Best pre-start grid score.",
+            "in_sample": best["metrics"], "out_of_sample": None,
+        }
     else:
         name = "RSI+EMA+VWAP"
         settings = clamp_settings(resolve_strategy(name)[1]["components"], {})
         rationale = ("Deterministic fallback: not enough pre-start bars to score the grid, "
                      f"so the default registry strategy {name} is used.")
+        candidate = {
+            "strategy": name, "settings": settings,
+            "rationale": "Registry default.",
+            "in_sample": None, "out_of_sample": None,
+        }
     return {
         "primary": name, "settings": {name: settings},
-        "candidates": [{"strategy": name, "settings": settings,
-                        "rationale": "Best pre-start grid score." if best else "Registry default.",
-                        "in_sample": best["metrics"] if best else None}],
+        "candidates": [candidate],
         "regime_schedule": {}, "risk": risk, "rationale": rationale, "adjustments": [],
         "source": "fallback", "fallback_reason": reason,
     }
@@ -375,12 +592,21 @@ async def _ask_openai(payload):
 
 def model_payload(snapshot, request):
     """Everything the model may see: pre-start, anonymized, plus the allowed choices and bounds."""
+    wf = snapshot.get("walk_forward") or {}
     return {
         "instrument": "anonymized US equity, regular session",
         "bar_minutes": request.interval_minutes,
         "training_features": snapshot["features"],
+        "walk_forward_folds": [
+            {"fold": item["fold"], "train_bars": item["train_bars"], "test_bars": item["test_bars"]}
+            for item in wf.get("folds") or []
+        ],
+        "walk_forward_ranking": [
+            {key: item[key] for key in ("strategy", "settings", "oos_score", "folds_evaluated", "positive_folds", "metrics")}
+            for item in (wf.get("ranking") or [])[:12]
+        ],
         "in_sample_grid": [{key: item[key] for key in ("strategy", "settings", "score", "metrics")}
-                           for item in snapshot["grid"][:12]],
+                           for item in (snapshot.get("grid") or [])[:12]],
         "allowed_strategies": _allowed(),
         "parameter_bounds": {component: {key: {"type": kind, "min": low, "max": high, "default": default}
                                          for key, (kind, low, high, default) in params.items()}
@@ -398,7 +624,8 @@ async def choose_plan(snapshot, request, *, ask=None):
         if not _api_key():
             return fallback_plan(snapshot, request, "No OpenAI key is configured.")
         ask = _ask_openai
-    if not snapshot.get("grid"):
+    has_ranking = bool((snapshot.get("walk_forward") or {}).get("ranking") or snapshot.get("grid"))
+    if not has_ranking:
         return fallback_plan(snapshot, request, "Not enough pre-start bars for a walk-forward plan.")
     try:
         model, raw = await asyncio.wait_for(ask(model_payload(snapshot, request)),
@@ -415,7 +642,12 @@ async def choose_plan(snapshot, request, *, ask=None):
 async def plan_for(db_path, request, *, ask=None):
     snapshot = await asyncio.to_thread(training_snapshot, db_path, request)
     plan = await choose_plan(snapshot, request, ask=ask)
-    plan["training"] = {"window": snapshot["window"], "features": snapshot["features"],
-                        "grid": snapshot["grid"][:8]}
+    wf = snapshot.get("walk_forward") or {}
+    plan["training"] = {
+        "window": snapshot["window"],
+        "features": snapshot["features"],
+        "grid": snapshot["grid"][:8],
+        "walk_forward": {"folds": wf.get("folds") or [], "ranking": (wf.get("ranking") or [])[:8]},
+    }
     plan.setdefault("model", None)
     return plan

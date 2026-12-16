@@ -3,9 +3,11 @@ from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 from fastapi import APIRouter, Request, HTTPException, Query
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
-from . import option_chain, venues, webull
+from . import option_chain, schwab, venues, webull
 
 router=APIRouter(prefix="/api")
 
@@ -29,9 +31,52 @@ def link(profile:UUID,request:Request):
 
 
 @router.get("/options")
-def chain(request:Request,symbol:str=Query(pattern=r"^[A-Z][A-Z0-9.]{0,5}$"),expiry:date|None=None,
-          count:int=Query(10,ge=1,le=40),center:float|None=Query(None,gt=0,lt=100000)):
-    return checked(option_chain.chain,request.app.state.feed.db_path,symbol,expiry.isoformat() if expiry else None,count,center)
+async def chain(request:Request,symbol:str=Query(pattern=r"^[A-Z][A-Z0-9.]{0,5}$"),expiry:date|None=None,
+                count:int=Query(10,ge=1,le=40),center:float|None=Query(None,gt=0,lt=100000),
+                source:Literal["webull","schwab"]="webull"):
+    args=(request.app.state.feed.db_path,symbol,expiry.isoformat() if expiry else None,count,center)
+    if source=="schwab":
+        return await schwab_checked(option_chain.schwab_chain(*args))
+    return await run_in_threadpool(checked,option_chain.chain,*args)
+
+
+async def schwab_checked(awaitable):
+    try:
+        return await awaitable
+    except schwab.SchwabError as e:
+        raise HTTPException(e.status if e.status in (400,403,404,429) else 503,
+                            schwab.get_client().redact(str(e))) from None
+    except ValueError as e:
+        raise HTTPException(400,str(e)) from None
+    except Exception:
+        raise HTTPException(503,"Schwab data unavailable. Retry shortly.") from None
+
+
+@router.get("/schwab/status")
+def schwab_status():
+    return schwab.get_client().status()
+
+
+@router.get("/schwab/login")
+def schwab_login(request:Request):
+    """Redirect to Schwab's login page; keeps the client id out of JSON responses."""
+    from .main import require_local_dashboard
+    require_local_dashboard(request)
+    try:
+        return RedirectResponse(schwab.get_client().authorize_url(),status_code=307)
+    except schwab.SchwabError as e:
+        raise HTTPException(503,str(e)) from None
+
+
+class SchwabRedirect(BaseModel):
+    redirect_url: str=Field(min_length=10,max_length=4096)
+
+
+@router.post("/schwab/authorize")
+async def schwab_authorize(body:SchwabRedirect,request:Request):
+    from .main import require_local_dashboard
+    require_local_dashboard(request)
+    return await schwab_checked(schwab.get_client().authorize(body.redirect_url))
 
 
 class Ticket(BaseModel):

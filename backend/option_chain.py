@@ -101,6 +101,27 @@ def chain(db,symbol,expiry=None,count=10,center=None):
     return dict(spot=spot,spot_time=spot_time,dates=dates,expiry=expiry,contracts=[data.get(r["symbol"],r) for r in selected])
 
 
+def record_iv(db,rows):
+    """Store observed IV samples (same table and 48-sample cap as quotes()) and attach history."""
+    with transaction(db) as c:
+        for row in rows:
+            code,t,iv=row["symbol"],row.get("time") or 0,row.get("imp_vol")
+            if t and iv is not None:
+                c.execute("INSERT OR REPLACE INTO option_iv VALUES (?,?,?)",(code,t,float(iv)))
+                c.execute("DELETE FROM option_iv WHERE code=? AND t NOT IN (SELECT t FROM option_iv WHERE code=? ORDER BY t DESC LIMIT 48)",(code,code))
+            row["history"]=[r[0] for r in c.execute("SELECT iv FROM option_iv WHERE code=? ORDER BY t",(code,))]
+    return rows
+
+
+async def schwab_chain(db,symbol,expiry=None,count=10,center=None,client=None):
+    """Additive Schwab source (real-time OPRA with Greeks). Same shape as chain(); read-only."""
+    from starlette.concurrency import run_in_threadpool
+    from . import schwab
+    data=await (client or schwab.get_client()).chain(symbol,expiry,count,center,today=today())
+    await run_in_threadpool(record_iv,db,data["contracts"])
+    return data
+
+
 def executable(q,side):
     now=datetime.now(EASTERN)
     if q["expiry"]<now.date().isoformat() or (q["expiry"]==now.date().isoformat() and now.hour>=16):

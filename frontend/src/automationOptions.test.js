@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  AUTOMATION_INTERVALS,
   COMBINED_BASE_MODE,
   buildRiskOverrides,
   buildStartPayload,
@@ -8,6 +9,7 @@ import {
   flattenCountdown,
   fractionHint,
   limitLabel,
+  normalizeAutomationInterval,
   normalizeAutomationOptions,
   normalizeNewsMode,
   normalizeSizing,
@@ -235,4 +237,32 @@ test('signal helpers label and color engine votes', () => {
   assert.equal(signalTone('buy'), 'positive-change')
   assert.equal(signalTone('sell'), 'negative-change')
   assert.equal(signalTone('hold'), '')
+})
+
+test('interval and chart_image helpers enforce multi-timeframe choices and OpenAI opt-in', () => {
+  assert.deepEqual(AUTOMATION_INTERVALS.map(i => i.value), ['1m', '5m', '15m', '1h'])
+  assert.equal(normalizeAutomationInterval('5m'), '5m')
+  assert.equal(normalizeAutomationInterval('15M'), '15m')
+  assert.equal(normalizeAutomationInterval('1h'), '1h')
+  assert.equal(normalizeAutomationInterval('2h'), '1m')
+
+  const opts = normalizeAutomationOptions(null)
+  assert.deepEqual(opts.intervals, ['1m', '5m', '15m', '1h'])
+  assert.equal(opts.chartImageDefault, false)
+
+  const smaPayload = buildStartPayload({ symbols: ['SPY'], mode: 'sma', short: 2, long: 3 }, { interval: '15m', chartImage: true })
+  assert.equal(smaPayload.interval, '15m')
+  assert.equal(smaPayload.chart_image, false)
+
+  const aiDefault = buildStartPayload({ symbols: ['SPY'], mode: 'openai', short: 2, long: 3 }, { interval: '1h', chartImage: false })
+  assert.equal(aiDefault.interval, '1h')
+  assert.equal(aiDefault.chart_image, false)
+
+  const aiOptIn = buildStartPayload({ symbols: ['SPY'], mode: 'openai', short: 2, long: 3 }, { interval: '5m', chartImage: true })
+  assert.equal(aiOptIn.interval, '5m')
+  assert.equal(aiOptIn.chart_image, true)
+
+  const insights = collectRunInsights({ run: { id: 'r1', interval: '15m', chart_image: true, symbols: ['SPY'] } })
+  assert.equal(insights.interval, '15m')
+  assert.equal(insights.chartImage, true)
 })

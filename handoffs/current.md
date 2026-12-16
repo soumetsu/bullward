@@ -2,6 +2,10 @@
 
 Updated: 2026-12-15
 
+## Wave 4 (uncommitted on main, pending owner review)
+
+Main pushed at `270121a`. Uncommitted: `backend/schwab.py` (OAuth paste flow, status/authorize/login routes, chains with Greeks, order builders, live sends gated by `SCHWAB_LIVE_ORDERS=1` + confirm + kill switch), pooled/batched Webull polling with stream adapter and per-symbol order fences and OCO/OTOCO builders, chart-image run option (schema v4), 5m/15m/1h engine intervals, walk-forward ranking in the strategy picker, Schwab status chip in the UI. 296 backend + 61 frontend tests and SmokeTest pass. Open: restart services to see changes; Schwab login not done (needs owner browser login); Webull SDK approval; wire Schwab keep-fresh/aclose and any order preview route in `main.py`; decisions.py ask_openai still urllib; backend/frontend servers still run old code.
+
 ## Wave 3 (uncommitted on main, pending owner review)
 
 Pushed through `f20c7a1`. Uncommitted: automatic news relevance (`news_mode` auto/off) and risk-based sizing for all automation paths, cost-aware `backtest.py` + `strategy_picker.py` (AI picks strategy out of band, `BULLWARD_REASONING_MODEL`, default `gpt-6-luna`), new backtest endpoints and Backtest page, `chart_render.py` (Pillow 13.0.0). 229 backend + 55 frontend tests and SmokeTest pass. Open: wire renderer into `analyze_candle` (decision pending: always send image vs run setting), confirm backtest cost defaults, news judge still uses urllib `ask_openai`, replay runs keep fixed sizing, restart services to see changes. Next: Schwab adapter, live-feed verification at market open.
