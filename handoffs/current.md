@@ -4,7 +4,7 @@ Updated: 2026-12-17 (about 11:15 ET)
 
 ## Where things stand
 
-Branch `main`. Wave 9 is merged and tested; the owner approved committing and pushing it ("Yes, commit and push when ready"). If this file still says `92de179`, the commit has not landed yet: check `git log -1`. `prompts/BIG.md` is untracked and untouched. No Orca workers are active except idle finished ones (calib-history, live-verify, live-params can be reopened with `send`). Servers (mine): backend 8001 and Vite 5175 run the final Wave 9 code; schema is v8. Schwab is authorized; the refresh token expires 2026-12-23 ~14:02 ET (weekly re-login at `/api/schwab/login`).
+Branch `main` at `3ada8c0` (Wave 9, committed and pushed to `origin/main` on 2026-12-17 with owner approval). `prompts/BIG.md` stays untracked. `prompts/BIG.md` is untracked and untouched. No Orca workers are active except idle finished ones (calib-history, live-verify, live-params can be reopened with `send`). Servers (mine): backend 8001 and Vite 5175 run the final Wave 9 code; schema is v8. Schwab is authorized; the refresh token expires 2026-12-23 ~14:02 ET (weekly re-login at `/api/schwab/login`).
 
 ## Open-market live check (done 2026-12-17, paper only)
 
