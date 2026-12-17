@@ -83,6 +83,12 @@ PARAM_FAMILIES = {
         "fields": {},
         "ordered": (),
     },
+    "EMA+MACD+ADX": {
+        "component": None,
+        "aliases": ("ema+macd+adx",),
+        "fields": {},
+        "ordered": (),
+    },
 }
 
 

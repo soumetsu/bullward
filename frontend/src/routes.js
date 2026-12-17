@@ -17,13 +17,13 @@ export const TRADING_SESSIONS = Object.freeze({
   ALL: 'All sessions',
 })
 
-export const POPOUT_PANELS = Object.freeze(['chart', 'inspector', 'quote', 'order', 'setup', 'decisions', 'positions'])
+export const POPOUT_PANELS = Object.freeze(['chart', 'inspector', 'quote', 'order', 'setup', 'decisions', 'positions', 'blotter'])
 // Chart pop-outs share the chart page and its sessionStorage snapshot; the rest are self-loading panels.
 export const CHART_POPOUTS = Object.freeze(['chart', 'inspector', 'quote'])
 const POPOUTS_BY_VIEW = Object.freeze({
   live: new Set(['chart', 'inspector', 'quote', 'order']),
   replay: new Set(CHART_POPOUTS),
-  automation: new Set(['setup', 'decisions', 'positions']),
+  automation: new Set(['setup', 'decisions', 'positions', 'blotter']),
 })
 
 export const WORKSTATION_VIEWS = Object.freeze([

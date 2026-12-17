@@ -61,6 +61,8 @@ Source: the project owner's messages typed directly in this chat. These are stat
 
 ## Interface and information priorities
 
+- December 17, 2026 browser comments. Replace unavailable FRED dashboard market cards with existing live quote APIs and let the owner edit the section to show stock prices or paper portfolio values. Label the dashboard portfolio change “Daily,” including imported portfolios. Remove the Webull-paper-only OpenAI + SMA restriction so linked paper portfolios can use the other stock strategies and improved signals where the execution safeguards remain intact.
+
 - December 17, 2026. Add a "Long-term" choice (within a year or longer) to the Analyzer's Duration & trading horizon. Spread and ATR rules built for short trades must not drive the reasoning for longer holds; the backend analysis must reason differently for longer durations.
 
 - December 17, 2026. Add a hamburger menu on the left side that also shows the profile and settings. Add a scrolling digital ticker tape, like a brokerage or TV ticker, at the top of the pages (not on settings pages or where it does not apply). Let the paper order ticket, Paper Trade automation and other relevant sections pop out into separate windows so they can be moved to another screen. For the Webull Open P&L, calculate the percentage locally when Webull does not provide one.

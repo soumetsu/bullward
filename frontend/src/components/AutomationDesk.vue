@@ -37,7 +37,7 @@ import { openPopoutWindow, routeHref } from '../routes'
 const props=defineProps({profile:Object,portfolio:Object,portfolios:Array,section:{type:String,default:''}})
 // A pop-out window shows one section; the full desk shows all of them with pop-out buttons.
 const shows = name => !props.section || props.section === name
-const POPOUT_SIZES = { setup: { width: 1180, height: 860 }, decisions: { width: 1000, height: 640 }, positions: { width: 1180, height: 820 } }
+const POPOUT_SIZES = { setup: { width: 1180, height: 860 }, decisions: { width: 1000, height: 640 }, positions: { width: 1180, height: 820 }, blotter: { width: 1100, height: 820 } }
 function popOut(panel) { openPopoutWindow(routeHref('automation', { panel }), 'automation-' + panel, POPOUT_SIZES[panel]) }
 const emit=defineEmits(['select','changed'])
 const initialPlan = parseAutomationPlanParams(location.search)
@@ -70,8 +70,10 @@ const primarySymbol = computed(() => symbols.value[0] || '')
 const combinedChoices = computed(() => {
   const base = engineOptions.value.combined
   if (!combined.value || base.some(s => s.name === combined.value)) return base
-  return [...base, { id: COMBINED_PREFIX + combined.value, name: combined.value, label: combined.value, description: 'Recommended strategy from scorecard.' }]
+  return [...base, { id: COMBINED_PREFIX + combined.value, name: combined.value, label: combined.value, description: 'Recommended strategy from scorecard.', kind: 'combined' }]
 })
+const signalChoices = computed(() => combinedChoices.value.filter(s => s.kind === 'signal'))
+const multiSignalChoices = computed(() => combinedChoices.value.filter(s => s.kind !== 'signal'))
 const intervalChoices = computed(() => {
   const base = AUTOMATION_INTERVALS.filter(item => engineOptions.value.intervals.includes(item.value))
   if (horizon.value === 'swing' || interval.value === '1d' || engineOptions.value.intervals.includes('1d')) {
@@ -320,7 +322,7 @@ function restore(){
   if(saved.risk_overrides&&typeof saved.risk_overrides==='object')riskValues.value={...engineOptions.value.riskDefaults,...saved.risk_overrides}
   gateAcknowledged.value=false
 }
-watch(()=>props.portfolio.id,()=>{options.value=false;if(props.portfolio.webull){mode.value='openai';combined.value=''}},{immediate:true})
+watch(()=>props.portfolio.id,()=>{options.value=false},{immediate:true})
 const savingRisk=ref(false)
 const riskHelp=computed(()=>riskLevelHelp(props.portfolio.risk_level,{options:mode.value==='openai'&&options.value===true,riskPctByLevel:engineOptions.value.riskPctByLevel}))
 async function setRisk(event) {
@@ -442,7 +444,7 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
       (AUTO TRADING) · {{ active ? 'Running' : portfolio.automated_symbols?.length ? 'Running in another view' : 'Stopped' }}
     </strong></div>
   <SchwabStatus v-if="!section" mode="compact"/>
-  <div v-if="section" class="popout-titlebar"><strong>{{ { setup: 'Automation setup', decisions: 'Latest decisions', positions: 'Account & positions' }[section] }}</strong>
+  <div v-if="section" class="popout-titlebar"><strong>{{ { setup: 'Automation setup', decisions: 'Latest decisions', positions: 'Account & positions', blotter: 'Portfolio blotter' }[section] }}</strong>
     <span>{{ portfolio.name }}</span>
     <span role="status" class="auto-label" :class="{running: active || portfolio.automated_symbols?.length}">(AUTO TRADING) · {{ active ? 'Running' : portfolio.automated_symbols?.length ? 'Running' : 'Stopped' }}</span></div>
   <section v-if="shows('setup')" class="panel tool-panel automation-setup has-popout">
@@ -453,9 +455,12 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
       <label><span><img v-if="portfolio.webull" class="webull-logo" src="/webull.png" alt="Webull">Paper portfolio</span><select :value="portfolio.id" @change="observe(null);$emit('select',$event.target.value)">
         <option v-for="p in portfolios" :key="p.id" :value="p.id">{{ p.name }}</option></select></label>
       <label>Strategy<select v-model="choice" data-testid="automation-strategy">
-        <option v-for="s in strategies" :key="s.id" :disabled="portfolio.webull&&s.id!=='openai'" :value="s.id">{{ s.name }}</option>
-        <optgroup v-if="combinedChoices.length" label="Combined signals · server engine">
-          <option v-for="s in combinedChoices" :key="s.id" :disabled="portfolio.webull" :value="s.id">{{ s.label }}</option>
+        <option v-for="s in strategies" :key="s.id" :value="s.id">{{ s.name }}</option>
+        <optgroup v-if="signalChoices.length" label="Specialized signals · server engine">
+          <option v-for="s in signalChoices" :key="s.id" :value="s.id">{{ s.label }}</option>
+        </optgroup>
+        <optgroup v-if="multiSignalChoices.length" label="Combined signals · server engine">
+          <option v-for="s in multiSignalChoices" :key="s.id" :value="s.id">{{ s.label }}</option>
         </optgroup></select></label>
       <label>Candle interval<select v-model="interval" data-testid="automation-interval">
         <option v-for="item in intervalChoices" :key="item.value" :value="item.value">{{ item.label }}</option>
@@ -475,7 +480,7 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
       :refreshing="recommendationsRefreshing"
       :refresh-error="recommendationsRefreshError"
       :selected-id="selectedRecommendation?.id || ''"
-      :disabled="active || busy || savingRisk || portfolio.webull"
+      :disabled="active || busy || savingRisk"
       @select="selectRecommendation"
       @refresh="refreshRecommendations"
     />
@@ -503,7 +508,7 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
     </div>
     <p v-if="mode==='openai'&&options==='both'">The AI compares shares and long options. It can submit one checked order per ticker per candle or skip. Risk sizing applies to both.</p>
     <p v-if="mode==='openai'&&options">Long options only. An up cross can open a call and a down cross can open a put. An opposite signal exits first. The agent reviews a near-money contract beyond today. Each contract represents 100 shares. Contract counts come from the risk level, the premium stop and the position cap, not a fixed count. Sandbox quotes may be delayed. Close local positions before expiry.</p>
-    <p v-if="portfolio.webull"><b>Webull PaperTrade</b> · Starting sends approved DAY limits to the sandbox. Stop leaves submitted orders at Webull. Manage them there. Last sync {{new Date(portfolio.synced).toLocaleString()}}.</p>
+    <p v-if="portfolio.webull"><b>Webull PaperTrade</b> · Stock strategies use the same server-side signal, quote, sizing and exit checks as local paper runs, then send DAY limits to the sandbox. Options still require OpenAI review. Stop leaves submitted orders at Webull. Manage them there. Last sync {{new Date(portfolio.synced).toLocaleString()}}.</p>
     </div>
     <div class="setup-col setup-run">
     <fieldset :disabled="active || busy || savingRisk" class="tool-form">
@@ -581,10 +586,14 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
         <td>{{ j.status }} · {{ j.fill_price || j.reason }}</td></tr></tbody></table></div>
     <button v-if="state.jobs.length>5" :aria-expanded="more" @click="more=!more">{{more?'Show less':'Show more ('+(state.jobs.length-5)+')'}}</button></details>
   </section>
-  <div v-if="shows('positions')" class="portfolio-grid">
+  <div v-if="shows('positions') || section === 'blotter'" class="portfolio-grid" :class="{ 'blotter-only': section === 'blotter' }">
     <PaperAccount :key="portfolio.id" :portfolio-name="portfolio.name" :portfolio-summary="portfolio"
-                  :book="portfolio.id" :symbol="portfolio.ticker" live history-only/>
-    <div class="positions-column">
+                  :book="portfolio.id" :symbol="portfolio.ticker" live history-only>
+      <template v-if="!section" #actions>
+        <button type="button" class="quiet popout-button" aria-label="Pop out portfolio blotter" title="Pop out portfolio blotter" @click="popOut('blotter')">↗</button>
+      </template>
+    </PaperAccount>
+    <div v-if="section !== 'blotter'" class="positions-column">
       <aside class="panel tool-panel positions" aria-labelledby="positions-heading">
         <h2 id="positions-heading">Positions <small>{{ portfolio.position_details.length }}</small>
           <button v-if="!section" type="button" class="quiet popout-button" aria-label="Pop out account and positions" title="Pop out account and positions" @click="popOut('positions')">↗</button></h2>
@@ -680,6 +689,7 @@ fieldset { border:0; padding:0; margin:0; }
 input[type=number] { width:6rem; }
 section { margin-bottom:18px; }
 .portfolio-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(280px,30%); gap:20px; align-items:start; }
+.portfolio-grid.blotter-only { grid-template-columns:minmax(0,1fr); }
 .positions-column { display:grid; gap:18px; align-content:start; }
 .positions-column > .panel { margin-bottom:0; }
 .positions h2 { display:flex; align-items:center; justify-content:space-between; gap:8px; }

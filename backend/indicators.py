@@ -734,6 +734,11 @@ STRATEGY_REGISTRY = {
         "agreement": "all_agree", "threshold": 1.0,
         "regime_filter": {"component": "adx", "allow": ["trend"]},
     },
+    "EMA+MACD+ADX": {
+        "components": ["ema_cross", "macd", "adx"],
+        "agreement": "all_agree", "threshold": 1.0,
+        "regime_filter": {"component": "adx", "allow": ["trend"]},
+    },
 }
 
 

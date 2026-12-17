@@ -48,8 +48,13 @@ test('normalizeAutomationOptions splits built-in modes from combined strategies'
   assert.equal(options.loaded, true)
   assert.deepEqual(options.combined.map(s => s.name), ['RSI+EMA+VWAP', 'MACD+RSI'])
   assert.equal(options.combined[0].id, 'combined:RSI+EMA+VWAP')
+  assert.equal(options.combined[0].kind, 'combined')
   assert.match(options.combined[1].description, /macd, rsi.*All components must agree/)
   assert.equal(options.combined[1].label, 'MACD+RSI')
+  const withSignal = normalizeAutomationOptions({
+    strategies: [{ name: 'rsi_reversion', label: 'RSI mean reversion', description: 'Short RSI pullback.', kind: 'signal' }],
+  })
+  assert.equal(withSignal.combined[0].kind, 'signal')
   assert.equal(options.modeHelp.sma, 'Server SMA help.')
   assert.equal(options.modeHelp.openai, 'Server AI help.')
   assert.deepEqual(Object.keys(options.riskDefaults).sort(),

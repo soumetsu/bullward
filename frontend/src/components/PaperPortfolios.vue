@@ -4,6 +4,7 @@ import { requestJson, patchJson, postJson } from '../api'
 import { money, portfolioLabel, dayChange } from '../portfolioFormatting'
 import { contractLabel } from '../contractLabel'
 import PaperAccount from './PaperAccount.vue'
+import { openPopoutWindow, routeHref } from '../routes'
 import HoldingsImport from './HoldingsImport.vue'
 
 const props = defineProps({
@@ -292,6 +293,11 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
       :portfolio-name="portfolio.name"
       :show-replay-history="portfolio.id === 'live'"
       history-only
-    />
+    >
+      <template #actions>
+        <button type="button" class="quiet popout-button" aria-label="Pop out portfolio blotter" title="Pop out portfolio blotter"
+                @click="openPopoutWindow(routeHref('automation', { panel: 'blotter' }), 'automation-blotter', { width: 1100, height: 820 })">↗</button>
+      </template>
+    </PaperAccount>
   </div>
 </template>

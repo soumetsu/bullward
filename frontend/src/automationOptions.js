@@ -59,7 +59,8 @@ export function normalizeAutomationOptions(data) {
     const description = text(entry.description, 400) || describeComponents(entry)
     const mode = MODE_ALIASES[name.toLowerCase()]
     if (mode) { if (description) modeHelp[mode] = description; continue }
-    combined.push({ id: COMBINED_PREFIX + name, name, label, description })
+    const kind = entry.kind === 'signal' ? 'signal' : 'combined'
+    combined.push({ id: COMBINED_PREFIX + name, name, label, description, kind })
   }
   const riskDefaults = {}
   const raw = source.risk_defaults && typeof source.risk_defaults === 'object' ? source.risk_defaults : {}

@@ -105,7 +105,7 @@ class CombinedStrategyTests(unittest.TestCase):
 
     def test_named_strategy_registry_and_all_combinations(self):
         names = {item["name"] for item in list_strategies()}
-        self.assertEqual(names, {"RSI+EMA+VWAP", "MACD+RSI", "ORB+VWAP", "RSI+ADX"})
+        self.assertEqual(names, {"RSI+EMA+VWAP", "MACD+RSI", "ORB+VWAP", "RSI+ADX", "EMA+MACD+ADX"})
         for name in names:
             with self.subTest(name=name):
                 result = evaluate_strategy(name, self.trend_bars)
@@ -117,20 +117,23 @@ class CombinedStrategyTests(unittest.TestCase):
                     "MACD+RSI": {"macd", "rsi"},
                     "ORB+VWAP": {"orb", "vwap"},
                     "RSI+ADX": {"rsi", "adx"},
+                    "EMA+MACD+ADX": {"ema_cross", "macd", "adx"},
                 }[name])
                 self.assertTrue(result["reasons"])
 
     def test_adx_regime_filter_allows_trend_and_blocks_range(self):
-        trend = evaluate_strategy("RSI+ADX", self.trend_bars)
-        self.assertEqual(trend["regime"], "trend")
-        self.assertEqual(trend["signal"], 1)
+        for strategy in ("RSI+ADX", "EMA+MACD+ADX"):
+            with self.subTest(strategy=strategy):
+                trend = evaluate_strategy(strategy, self.trend_bars)
+                self.assertEqual(trend["regime"], "trend")
+                self.assertEqual(trend["signal"], 1)
 
-        sideways = make_bars([100 + (0.25 if index % 2 else -0.25) for index in range(45)])
-        ranged = evaluate_strategy("RSI+ADX", sideways)
-        self.assertTrue(ranged["ready"])
-        self.assertEqual(ranged["regime"], "range")
-        self.assertEqual(ranged["signal"], 0)
-        self.assertTrue(any("Regime filter blocked" in reason for reason in ranged["reasons"]))
+                sideways = make_bars([100 + (0.25 if index % 2 else -0.25) for index in range(45)])
+                ranged = evaluate_strategy(strategy, sideways)
+                self.assertTrue(ranged["ready"])
+                self.assertEqual(ranged["regime"], "range")
+                self.assertEqual(ranged["signal"], 0)
+                self.assertTrue(any("Regime filter blocked" in reason for reason in ranged["reasons"]))
 
     def test_custom_weights_thresholds_and_all_agree(self):
         prices = [200] * 10 + [100 + index for index in range(20)]

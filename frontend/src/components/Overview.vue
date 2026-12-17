@@ -1,11 +1,16 @@
 <script setup>
-import MarketTrend from './MarketTrend.vue'
 import NewsPanel from './NewsPanel.vue'
 import SchwabStatus from './SchwabStatus.vue'
-import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
+import StockIcon from './StockIcon.vue'
+import TickerTextarea from './TickerTextarea.vue'
+import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { postJson, requestJson } from '../api'
 import { dayChange, money } from '../portfolioFormatting'
 import { chartHref, routeHref } from '../routes'
+import {
+  DASHBOARD_MARKET_LIMIT, defaultMarketKeys, normalizeMarketKeys, parseMarketKey,
+  parseStockDraft, portfolioMarketKey, stockMarketKey,
+} from '../dashboardMarkets'
 
 const props = defineProps({
   technical: Boolean, market: Object, profile: Object, portfolios: Array, holdings: Array,
@@ -58,10 +63,73 @@ const eastern = new Intl.DateTimeFormat('en-US', {
 const time = value => value ? eastern.format(new Date(value)) : 'Unavailable'
 const signed = n => n == null ? 'Unavailable' : (Number(n) > 0 ? '+' : '') + money(n)
 const tone = n => n > 0 ? 'gain' : n < 0 ? 'loss' : ''
-const benchmarks = ref(null)
-const points = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-const change = item => 100 * (item.price / item.previous - 1)
-const observed = item => item.series ? item.observed_at : time(item.observed_at)
+const MARKET_PREF_KEY = 'bullward-dashboard-markets-v1'
+const MARKET_NAMES = { SPY: 'S&P 500 ETF', QQQ: 'Nasdaq 100 ETF', DIA: 'Dow Jones ETF', USO: 'Oil ETF', IBIT: 'Bitcoin ETF' }
+function savedMarketKeys() {
+  try { return normalizeMarketKeys(JSON.parse(localStorage.getItem(MARKET_PREF_KEY))) }
+  catch { return defaultMarketKeys() }
+}
+const marketKeys = ref(savedMarketKeys())
+const marketDraft = ref([])
+const stockDraft = ref('')
+const editingMarkets = ref(false)
+const marketQuotes = ref([])
+const marketFailed = ref(false)
+const marketLoaded = ref(false)
+const stockSymbols = computed(() => marketKeys.value.map(parseMarketKey).filter(item => item?.type === 'stock').map(item => item.id))
+const quoteMap = computed(() => Object.fromEntries(marketQuotes.value.map(item => [item.symbol, item])))
+const bookMap = computed(() => Object.fromEntries((props.portfolios ?? []).map(book => [book.id, book])))
+const marketCards = computed(() => marketKeys.value.map(parseMarketKey).filter(Boolean).map(item => {
+  if (item.type === 'stock') {
+    const quote = quoteMap.value[item.id]
+    const missing = marketLoaded.value && !marketFailed.value && !quote
+    return { ...item, key: stockMarketKey(item.id), name: MARKET_NAMES[item.id] || item.id,
+      symbol: item.id, value: quote?.last, amount: quote?.change, percent: quote?.percent,
+      missing,
+      source: quote?.source === 'schwab' ? 'Schwab' : quote?.source === 'webull' ? 'Webull' : missing ? 'Ticker quote unavailable' : 'Quote pending',
+      observed_at: quote?.time, delayed: quote?.delayed, href: chartHref({ symbol: item.id }) }
+  }
+  const book = bookMap.value[item.id]
+  if (!book) return null
+  return { ...item, key: portfolioMarketKey(item.id), name: book.name, symbol: book.symbol, webull: Boolean(book.webull),
+    value: book.value, amount: book.day_change, percent: book.day_change_percent,
+    source: book.webull ? 'Webull paper portfolio' : 'Local paper portfolio', observed_at: book.synced, href: paperHref }
+}).filter(Boolean))
+const draftFull = computed(() => marketDraft.value.length >= DASHBOARD_MARKET_LIMIT)
+function beginMarketEdit() { marketDraft.value = [...marketKeys.value]; stockDraft.value = ''; editingMarkets.value = true }
+function addDraftStocks() {
+  for (const symbol of parseStockDraft(stockDraft.value)) {
+    const key = stockMarketKey(symbol)
+    if (!marketDraft.value.includes(key) && marketDraft.value.length < DASHBOARD_MARKET_LIMIT) marketDraft.value.push(key)
+  }
+  stockDraft.value = ''
+}
+function toggleDraftPortfolio(id) {
+  const key = portfolioMarketKey(id), index = marketDraft.value.indexOf(key)
+  if (index >= 0) marketDraft.value.splice(index, 1)
+  else if (!draftFull.value) marketDraft.value.push(key)
+}
+function saveMarketEdit() {
+  if (stockDraft.value.trim()) addDraftStocks()
+  marketKeys.value = normalizeMarketKeys(marketDraft.value)
+  localStorage.setItem(MARKET_PREF_KEY, JSON.stringify(marketKeys.value))
+  editingMarkets.value = false
+}
+function resetMarketEdit() { marketDraft.value = defaultMarketKeys() }
+let marketPending
+async function refreshMarkets() {
+  if (!stockSymbols.value.length) { marketQuotes.value = []; marketFailed.value = false; marketLoaded.value = true; return }
+  marketPending?.abort()
+  const pending = new AbortController()
+  marketPending = pending
+  try {
+    const query = new URLSearchParams({ symbols: stockSymbols.value.join(',') })
+    const result = await requestJson('/api/stocks/tape?' + query, { signal: pending.signal })
+    if (!pending.signal.aborted) { marketQuotes.value = result.items ?? []; marketFailed.value = false; marketLoaded.value = true }
+  } catch {
+    if (!pending.signal.aborted) marketFailed.value = true
+  } finally { if (marketPending === pending) marketPending = undefined }
+}
 const sessionName = computed(() => {
   const key = props.market?.session
   if (key === 'RTH') return 'Regular market open'
@@ -94,8 +162,7 @@ async function check() {
   pending = new AbortController()
   try {
       if (!props.technical) {
-      benchmarks.value = await requestJson('/api/benchmarks', { signal: pending.signal })
-      localFailed.value = false
+      await refreshMarkets()
       return
     }
     const next = await requestJson('/api/status', { signal: pending.signal })
@@ -119,7 +186,8 @@ onMounted(() => {
     polling = setInterval(() => { if (!document.hidden) check() }, 15000)
   }
 })
-onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.abort() })
+watch(() => stockSymbols.value.join(','), refreshMarkets)
+onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.abort(); marketPending?.abort() })
 </script>
 
 <template>
@@ -179,22 +247,28 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
     <template v-else>
       <SchwabStatus mode="compact" />
       <section aria-labelledby="markets-heading" class="panel markets">
-        <div class="line"><h2 id="markets-heading">Markets</h2><a :href="technicalHref">Service details</a></div>
-        <p v-if="!benchmarks && !failed" role="status">Loading market prices…</p>
+        <div class="line"><h2 id="markets-heading">Markets</h2><div class="market-actions"><button type="button" @click="beginMarketEdit">Edit</button><a :href="technicalHref">Service details</a></div></div>
+        <div v-if="editingMarkets" class="market-editor">
+          <div class="line"><div><h3>Customize dashboard cards</h3><small>Show up to {{ DASHBOARD_MARKET_LIMIT }} stock quotes or paper portfolio values on this device.</small></div><button type="button" aria-label="Close market editor" @click="editingMarkets=false">×</button></div>
+          <div class="market-add"><label>Add stocks<TickerTextarea v-model="stockDraft" :rows="1" placeholder="Apple, SPY or MSFT" :disabled="draftFull" /></label><button type="button" :disabled="!stockDraft.trim() || draftFull" @click="addDraftStocks">Add</button></div>
+          <div v-if="portfolios?.length" class="portfolio-choices"><span>Portfolio values</span><label v-for="book in portfolios" :key="book.id"><input type="checkbox" :checked="marketDraft.includes(portfolioMarketKey(book.id))" :disabled="draftFull && !marketDraft.includes(portfolioMarketKey(book.id))" @change="toggleDraftPortfolio(book.id)">{{ book.symbol }} {{ book.name }}</label></div>
+          <div class="selected-market-cards"><span v-for="key in marketDraft" :key="key">{{ parseMarketKey(key)?.type === 'stock' ? parseMarketKey(key).id : bookMap[parseMarketKey(key)?.id]?.name || 'Portfolio' }}<button type="button" :aria-label="'Remove ' + key" @click="marketDraft=marketDraft.filter(item=>item!==key)">×</button></span></div>
+          <div class="editor-actions"><button type="button" @click="resetMarketEdit">Reset defaults</button><button type="button" @click="editingMarkets=false">Cancel</button><button type="button" class="primary-action" @click="saveMarketEdit">Save cards</button></div>
+        </div>
+        <p v-if="marketFailed" role="alert">Quotes could not refresh. Showing the latest available values. <button @click="refreshMarkets">Retry</button></p>
+        <p v-if="!marketCards.length">No market cards selected. Choose Edit to add stocks or portfolio values.</p>
         <div class="market-grid">
-          <article v-for="item in benchmarks" :key="item.name">
-            <h3>{{ item.name }}</h3>
+          <article v-for="item in marketCards" :key="item.key">
+            <h3><StockIcon v-if="item.type==='stock'" :symbol="item.symbol"/><img v-else-if="item.webull" class="webull-logo" src="/webull.png" alt="Webull"><span v-else class="portfolio-glyph">{{ item.symbol }}</span><a :href="item.href" @click="item.type==='portfolio' && $emit('select', item.id)">{{ item.name }}</a><small v-if="item.type==='stock'">{{ item.symbol }}</small></h3>
             <div class="reading">
-              <strong>{{ item.price == null ? 'Unavailable' : item.unit === 'points' ? points.format(item.price) : money(item.price) }}</strong>
-              <span v-if="item.price != null && item.previous" :class="tone(change(item))">{{ dayChange(change(item)) }}</span>
+              <strong>{{ item.value == null ? (item.missing ? 'Quote unavailable' : 'Waiting for quote…') : money(item.value) }}</strong>
+              <span v-if="item.percent != null" :class="tone(item.percent)">Daily {{ dayChange(item.percent) }}</span>
             </div>
-            <MarketTrend :name="item.name" :history="item.history" />
-            <small>{{ item.unit }}<template v-if="item.observed_at"> · {{ observed(item) }}</template></small>
-            <small><a v-if="item.series" :href="'https://fred.stlouisfed.org/series/' + item.series">{{ item.source }}</a>
-              <template v-else>{{ item.source }} · last trade</template></small>
+            <small v-if="item.amount != null" :class="tone(item.amount)">Daily {{ signed(item.amount) }}</small>
+            <small>{{ item.source }}<template v-if="item.delayed"> · delayed</template><template v-if="item.observed_at"> · {{ time(item.observed_at) }}</template></small>
           </article>
         </div>
-        <small>Charts show up to 30 daily FRED readings. Percentages compare the latest quote with its previous close or daily reading. Daily releases can lag.</small>
+        <small>Stock cards use the existing Schwab quote service with Webull fallback. Portfolio cards use the latest paper-account valuation. Your selection is saved only in this browser.</small>
       </section>
       <NewsPanel :symbol="symbol || ranked[0]?.symbol || ''" :choices="[symbol, ...ranked.map(h => h.symbol)].filter(Boolean)" />
       <section class="panel holdings" aria-labelledby="holdings-heading">
@@ -222,7 +296,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
           <a v-for="book in portfolios" :key="book.id" class="panel book" :href="paperHref" @click="$emit('select', book.id)">
             <h2><img v-if="book.webull" class="webull-logo" src="/webull.png" alt="Webull"><template v-else>{{ book.symbol }}</template> {{ book.name }} <span>↗</span></h2>
             <div class="price">{{ money(book.value) }}</div>
-            <strong v-if="book.day_change != null" :class="tone(book.day_change)">{{ book.since_import ? 'Since import' : 'Daily' }} {{ signed(book.day_change) }}
+            <strong v-if="book.day_change != null" :class="tone(book.day_change)">Daily {{ signed(book.day_change) }}
               <template v-if="book.day_change_percent != null"> ({{ dayChange(book.day_change_percent) }})</template>
             </strong>
             <strong v-else :class="tone(book.gain_loss)">Overall {{ signed(book.gain_loss) }} · {{book.tickets?.length?'Daily return unavailable for options':'Daily baseline pending'}}</strong>
@@ -246,9 +320,23 @@ i.open { background:#108354; }
 h2 { font-size:19px; overflow-wrap:anywhere; }
 h2 span { color:#62756b; font-weight:400; margin-left:8px; }
 .markets { border-top:4px solid #285940; }
+.market-actions, .editor-actions { display:flex; align-items:center; flex-wrap:wrap; gap:12px; }
+.market-editor { margin:18px 0; padding:16px; border:1px solid #cad9cf; border-radius:10px; background:#f6faf7; }
+.market-editor h3 { margin:0; }
+.market-add { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:end; gap:10px; margin:16px 0; }
+.market-add label { display:grid; gap:6px; }
+.portfolio-choices { display:flex; flex-wrap:wrap; gap:8px 16px; margin:12px 0; }
+.portfolio-choices > span { width:100%; font-weight:600; }
+.selected-market-cards { display:flex; flex-wrap:wrap; gap:8px; margin:14px 0; }
+.selected-market-cards > span { display:inline-flex; align-items:center; gap:6px; padding:6px 8px; border:1px solid #cad9cf; border-radius:7px; background:white; }
+.selected-market-cards button { border:0; padding:0 3px; background:transparent; }
+.editor-actions { justify-content:flex-end; }
 .market-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:20px; margin:20px 0; }
 .market-grid article, .holding { border-top:1px solid #dbe5dd; padding-top:14px; }
-.market-grid h3 { margin:0; font-size:16px; }
+.market-grid h3 { display:grid; grid-template-columns:auto 1fr; align-items:center; gap:0 8px; margin:0; font-size:16px; }
+.market-grid h3 small { grid-column:2; margin:0; font-size:11px; }
+.market-grid h3 a { color:inherit; text-decoration:none; }
+.market-grid h3 a:hover { text-decoration:underline; }
 .reading { display:flex; align-items:baseline; flex-wrap:wrap; gap:8px; margin-top:8px; }
 .reading strong { font-size:25px; font-weight:500; }
 .holding { margin-top:14px; }
@@ -270,4 +358,6 @@ p.eyebrow { font-size:11px; text-transform:uppercase; }
 dd { margin:0; text-align:right; }
 dt { text-transform:none; }
 @media(max-width:680px) { .clock, dd { text-align:left; } .panel { padding:18px; } .actions { width:100%; } dl div { align-items:flex-start; flex-direction:column; } }
+[data-theme=dark] .market-editor { background:#080b09; border-color:#29362e; }
+[data-theme=dark] .selected-market-cards > span { background:#000; border-color:#29362e; }
 </style>

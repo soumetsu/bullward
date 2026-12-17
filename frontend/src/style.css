@@ -75,6 +75,7 @@ tr.selected { background: #edf6f0; }
 }
 [data-theme=dark] #app .ticker-suggestions { background: #0b0b0b; border-color: #2c2c2c; box-shadow: 0 10px 28px #000a; }
 [data-theme=dark] #app .ticker-suggestions li[aria-selected=true] { background: #1c1c1c; }
+[data-theme=dark] #app .symbol-suggest li:is(:hover,[aria-selected=true]) { background: #1c1c1c; }
 [data-theme=dark] #app .ticker-suggestions :is(li div span, .ticker-hint, kbd) { color: #a5a5a5; border-color: #2c2c2c; }
 .profile-button { display: inline-grid; place-items: center; width: 44px; height: 44px; border: 1px solid #d5e2d7; border-radius: 8px; background: #f7faf7; text-decoration: none; }
 .profile-button:hover, .profile-button[aria-current="page"] { background: #e9f3eb; border-color: #9ebdac; }
@@ -186,7 +187,7 @@ tr.selected { background: #edf6f0; }
 :root[data-theme=dark] { color-scheme: dark; background: #000000; color: #e5e5e5; }
 :root[data-theme=dark].streaming { background: #141210; }
 :root[data-theme=dark].streaming .app-header { background: #1a1714; }
-[data-theme=dark] #app :where(.app-header,.panel,.summary-card,.side-open,.history,.conversation,.suggestions,.notice,.chart-time-controls,.replay-range,.chart-toolbar,.chart-footer,.chart-actions,.interval,.tool-panel,.card,.holding,table,th,td,pre,dialog,details,.stock-search li) {
+[data-theme=dark] #app :where(.app-header,.panel,.summary-card,.side-open,.history,.conversation,.suggestions,.notice,.chart-time-controls,.replay-range,.chart-toolbar,.chart-footer,.chart-actions,.interval,.tool-panel,.card,.holding,table,th,td,pre,dialog,details,.stock-search li,.symbol-suggest li) {
   background-color: #0d0d0d; color: #e5e5e5; border-color: #262626;
 }
 [data-theme=dark] #app :where(h1,h2,h3,h4,p,small,label,dt,dd,summary,span,strong,code,li,.label,.eyebrow,.muted,.stock-summary,.chart-chat-heading) { color: #d4d4d4; border-color: #262626; }

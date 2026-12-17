@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import HorizonPicker from './HorizonPicker.vue'
 import AnalyzerResult from './AnalyzerResult.vue'
+import SymbolSuggestInput from './SymbolSuggestInput.vue'
 import { portfolioLabel } from '../portfolioFormatting'
 import { ANALYZER_HORIZON_LIST, DEFAULT_HORIZON, formatTimestamp } from '../horizons'
 import {
@@ -270,14 +271,13 @@ onBeforeUnmount(() => {
             <div v-if="row.kind === 'stock'" class="target-fields stock-fields">
               <label :class="{ invalid: Boolean(targetErrors[index]?.symbol) }">
                 <span>Stock / ETF symbol</span>
-                <input
+                <SymbolSuggestInput
                   v-model="row.symbol"
-                  type="text"
                   maxlength="16"
-                  autocomplete="off"
-                  placeholder="e.g. AAPL"
-                  :aria-invalid="Boolean(targetErrors[index]?.symbol)"
+                  placeholder="Company or ticker, e.g. AAPL"
+                  :invalid="Boolean(targetErrors[index]?.symbol)"
                   @input="submittedOnce && revalidate()"
+                  @pick="submittedOnce && revalidate()"
                 />
                 <small v-if="targetErrors[index]?.symbol" class="field-error">{{ targetErrors[index].symbol }}</small>
               </label>

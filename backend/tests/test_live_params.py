@@ -222,6 +222,129 @@ from backend.tests.test_engine_defects_w8 import DAY, EntryCutoffCase, clock, en
 GATE_NOW = DAY.replace(hour=17)          # 12:00 ET, inside every entry window
 
 
+class WebullStrategySelectionTests(EntryCutoffCase):
+    def link_webull(self, positions=None):
+        from datetime import UTC, datetime
+        snapshot = {
+            "cash": "100000", "buying_power": "100000", "option_power": "100000", "value": "100000",
+            "day_change": "0", "gain_loss": "0", "position_details": positions or [], "broker_orders": [],
+            "open_orders": 0, "open_order_keys": [], "synced": stamp(datetime.now(UTC)),
+        }
+        with transaction(self.db) as connection:
+            connection.execute("INSERT OR REPLACE INTO sandbox_book VALUES ('live', 'paper-fingerprint', ?)",
+                               (json.dumps(snapshot),))
+
+    def test_webull_accepts_deterministic_and_combined_stock_strategies_but_not_deterministic_options(self):
+        self.link_webull()
+        options = {item["name"]: item for item in pa.strategy_options()["strategies"]}
+        assert {"rsi_reversion", "adx", "orb", "vwap", "EMA+MACD+ADX"} <= set(options)
+        assert options["rsi_reversion"]["kind"] == "signal"
+        assert options["EMA+MACD+ADX"]["kind"] == "combined"
+        for chosen in ("ema", "rsi_reversion", "EMA+MACD+ADX"):
+            state = self.start(strategy=chosen, webull_paper=True)
+            assert state["run"]["strategy_name"] == chosen
+            pa.stop_automation(self.db, state["run"]["id"])
+        with self.assertRaises(ValueError, msg="Options keep the reviewed contract-selection path"):
+            self.start(mode="rsi", webull_paper=True, options=True)
+
+    def test_deterministic_webull_signal_hands_off_after_the_database_transaction_and_records_gates(self):
+        self.link_webull()
+        start = GATE_NOW - timedelta(minutes=6)
+        for minute, price in enumerate((105.0, 103.0, 101.0, 100.0, 104.0, 108.0)):
+            at = start + timedelta(minutes=minute, seconds=5)
+            trade(self.db, "AAPL", price, at)
+            trade(self.db, "AAPL", price + 0.02, at + timedelta(seconds=20))
+        trade(self.db, "AAPL", 108.02, GATE_NOW - timedelta(seconds=1))
+        run_id = self.start(mode="sma", webull_paper=True)["run"]["id"]
+        with transaction(self.db) as connection:
+            connection.execute("UPDATE paper_automation_runs SET started_at=? WHERE id=?",
+                               (start.isoformat(), run_id))
+
+        def submit_ticket(db_path, job_id, facts, action, qty):
+            current = self.rows("SELECT status FROM paper_automation_jobs WHERE id=?", job_id)[0]
+            assert current["status"] == "routing"
+            assert self.orders() == []
+            with transaction(db_path) as connection:
+                connection.execute("INSERT INTO tickets VALUES (?, 'live', ?, 'BUY', ?, '108.02', "
+                                   "'submitted', ?, ?)", ("webull-buy-1", facts["symbol"], qty, stamp(GATE_NOW), job_id))
+                connection.execute("UPDATE paper_automation_jobs SET status='submitted' WHERE id=?", (job_id,))
+
+        with clock(GATE_NOW), patch.object(pa.option_strategy, "route", submit_ticket):
+            claimed = pa.claim_candle(self.db, run_id,
+                                      SnapshotRequest(symbol="AAPL", timestamp=start + timedelta(minutes=4)), "Webull")
+        assert claimed["status"] == "submitted", claimed
+        pos = self.rows("SELECT venue, status, entry_ref, gates FROM automation_positions WHERE run=?", run_id)[0]
+        assert (pos["venue"], pos["status"], pos["entry_ref"]) == ("webull", "pending", "webull-buy-1")
+        gates = json.loads(pos["gates"])
+        assert gates["ok"] is True and gates["evaluated"] is True and gates["limits"] == "stock"
+
+    def test_deterministic_webull_sell_claims_and_releases_or_attaches_exit_ticket(self):
+        self.link_webull(positions=[{
+            "symbol": "AAPL", "shares": 5, "basis": "500", "gain": "0",
+            "price": "100", "value": "500", "instrument": "EQUITY", "source": "Webull paper",
+        }])
+        start = GATE_NOW - timedelta(minutes=12)
+        for minute, price in enumerate((98.0, 101.0, 105.0, 108.0, 102.0, 96.0, 94.0)):
+            at = start + timedelta(minutes=minute, seconds=5)
+            trade(self.db, "AAPL", price, at)
+            trade(self.db, "AAPL", price - 0.02, at + timedelta(seconds=20))
+        run_id = self.start(mode="sma", webull_paper=True)["run"]["id"]
+        pos_id = uuid4().hex
+        plan = json.dumps({"entry_price": 105.0, "stop_loss": 97.0, "take_profit": 120.0})
+        with transaction(self.db) as connection:
+            connection.execute("UPDATE paper_automation_runs SET started_at=? WHERE id=?",
+                               (start.isoformat(), run_id))
+            # Fixed-plan Webull stock position (exit_state IS NULL) uses _claim_webull_exit / _finish_webull_exit_claim.
+            connection.execute("UPDATE automation_run_settings SET horizon=NULL, exit_profile=NULL WHERE run=?",
+                               (run_id,))
+            connection.execute(
+                """INSERT INTO automation_positions
+                   (id, run, book, symbol, code, instrument, venue, quantity, entry_price, exit_plan,
+                    high_water, sizing, gates, entry_job, entry_ref, created_at, opened_at, status, exit_state)
+                   VALUES (?, ?, 'live', 'AAPL', 'AAPL', 'stock', 'webull', 5, 105.0, ?, 108.0, '{}', '{}',
+                           'buy-job', 'buy-ticket', ?, ?, 'open', NULL)""",
+                (pos_id, run_id, plan, stamp(start), stamp(start)),
+            )
+
+        def fail_route(db_path, job_id, *_args):
+            assert self.rows("SELECT status FROM automation_positions WHERE id=?", pos_id)[0]["status"] == "exiting"
+            with transaction(db_path) as connection:
+                connection.execute("UPDATE paper_automation_jobs SET status='skipped', reason='network fail' WHERE id=?",
+                                   (job_id,))
+
+        first_now = start + timedelta(minutes=6, seconds=30)
+        with clock(first_now), patch.object(pa.option_strategy, "route", fail_route):
+            failed = pa.claim_candle(self.db, run_id,
+                                     SnapshotRequest(symbol="AAPL", timestamp=start + timedelta(minutes=5)), "Webull")
+        assert failed["status"] == "skipped", failed
+        assert self.rows("SELECT status, exit_ref FROM automation_positions WHERE id=?", pos_id)[0] == {
+            "status": "open", "exit_ref": None,
+        }
+
+        # Re-cross up then down on subsequent candles so a second deterministic sell routes and attaches exit_ref.
+        for extra, price in enumerate((110.0, 112.0, 95.0, 92.0), start=7):
+            at = start + timedelta(minutes=extra, seconds=5)
+            trade(self.db, "AAPL", price, at)
+            trade(self.db, "AAPL", price, at + timedelta(seconds=20))
+
+        second_now = start + timedelta(minutes=10, seconds=30)
+        def succeed_route(db_path, job_id, facts, action, qty):
+            assert action == "sell" and qty == 5
+            assert self.rows("SELECT status FROM automation_positions WHERE id=?", pos_id)[0]["status"] == "exiting"
+            with transaction(db_path) as connection:
+                connection.execute("INSERT INTO tickets VALUES ('webull-sell-1', 'live', 'AAPL', 'SELL', ?, '95.00', "
+                                   "'submitted', ?, ?)", (qty, stamp(second_now), job_id))
+                connection.execute("UPDATE paper_automation_jobs SET status='submitted' WHERE id=?", (job_id,))
+
+        with clock(second_now), patch.object(pa.option_strategy, "route", succeed_route):
+            routed = pa.claim_candle(self.db, run_id,
+                                     SnapshotRequest(symbol="AAPL", timestamp=start + timedelta(minutes=9)), "Webull")
+        assert routed["status"] == "submitted", routed
+        assert self.rows("SELECT status, exit_ref FROM automation_positions WHERE id=?", pos_id)[0] == {
+            "status": "exiting", "exit_ref": "webull-sell-1",
+        }
+
+
 class StockEntryGateTests(EntryCutoffCase):
     def buy_on_quote(self, *, age_s=1.0, **quote):
         run_id = self.start(mode="sma")["run"]["id"]

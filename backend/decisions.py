@@ -66,7 +66,7 @@ STRATEGY = (
 # Opt-in through request_decision(supervisor=True), the snapshot ai_policy or BULLWARD_AI_SUPERVISOR.
 # Legacy question names and answers stay unchanged when the supervisor is off.
 SUPERVISOR_ENV = "BULLWARD_AI_SUPERVISOR"
-COMBINED_STRATEGIES = ("RSI+EMA+VWAP", "MACD+RSI", "ORB+VWAP", "RSI+ADX")
+COMBINED_STRATEGIES = ("RSI+EMA+VWAP", "MACD+RSI", "ORB+VWAP", "RSI+ADX", "EMA+MACD+ADX")
 REGIMES = {
     "trend": "Directional bars hold one side of VWAP and the faster averages; pullbacks are bought or sold.",
     "range": "Price mean-reverts around VWAP or a band; breakouts fail and oscillators swing end to end.",
@@ -104,7 +104,7 @@ SIGNAL_RULES = (
 )
 SUPERVISOR_GUIDANCE = (
     "You are the asynchronous Tier-2 supervisor for a paper account. "
-    "Regime: trend favors ORB+VWAP breakouts, RSI+ADX continuation and MACD+RSI resumption; range favors "
+    "Regime: trend favors ORB+VWAP breakouts, EMA+MACD+ADX or RSI+ADX continuation and MACD+RSI resumption; range favors "
     "RSI+EMA+VWAP reversion and confirmed SMA crosses; high_vol favors smaller exposure or waiting; event favors "
     "waiting unless the action is an exit. Weight agreement of two or more computed signals above any single cross. "
     "Options: long premium into a scheduled event risks IV crush afterwards, and short-dated premium bleeds theta, "

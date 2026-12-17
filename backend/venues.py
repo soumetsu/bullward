@@ -77,6 +77,24 @@ def identity():
     return key,sha256(key.encode()).hexdigest()
 
 
+def option_code(entry):
+    """OCC code for a Webull option position or order. Webull often leaves option_symbol empty and reports
+    the underlying in symbol, with expiry, type and strike only on the single leg."""
+    if entry.get("option_symbol"):
+        return entry["option_symbol"]
+    legs=entry.get("legs") or []
+    if len(legs)!=1:
+        raise ValueError("Only single-leg option positions are supported.")
+    leg=legs[0]
+    root=(leg.get("symbol") or entry.get("symbol") or "").upper()
+    expiry=datetime.strptime(leg["option_expire_date"],"%Y-%m-%d").strftime("%y%m%d")
+    side={"CALL":"C","PUT":"P"}[str(leg["option_type"]).upper()]
+    strike=D(str(leg.get("option_exercise_price") or leg["strike_price"]))
+    code=f"{root}{expiry}{side}{int(strike*1000):08d}"
+    options.contract(code)
+    return code
+
+
 def download(key,pending=()):
     params=dict(account_id=key)
     balance=sandbox("assets/balances/get",dict(params,total_asset_currency="USD"))
@@ -90,8 +108,7 @@ def download(key,pending=()):
         if p.get("currency")!="USD" or p["instrument_type"] not in ("OPTION","EQUITY") or D(p["quantity"])<0:
             raise ValueError("Only long USD equity and standard option positions are supported.")
         if p["instrument_type"]=="OPTION":
-            p["symbol"]=p.get("option_symbol") or p["symbol"]
-            options.contract(p["symbol"])
+            p["symbol"]=option_code(p)
         details.append(dict(symbol=p["symbol"],shares=float(p["quantity"]),basis=p["cost"],gain=p["unrealized_profit_loss"],
                             price=p["last_price"],value=p["market_value"],instrument=p["instrument_type"],source="Webull paper"))
     history=sandbox("orders/historical-orders/list",params)
@@ -109,15 +126,15 @@ def download(key,pending=()):
     orders=[]
     for group in groups.values():
         for o in group["orders"]:
-            orders.append(dict(ref=group.get("client_combo_order_id") or o.get("client_order_id") or group.get("client_order_id"),code=o.get("option_symbol") or o["symbol"],side=o.get("side") or
+            orders.append(dict(ref=group.get("client_combo_order_id") or o.get("client_order_id") or group.get("client_order_id"),code=option_code(o) if o.get("instrument_type")=="OPTION" or o.get("option_symbol") else o["symbol"],side=o.get("side") or
                 next(iter(o.get("legs") or [{}])).get("side","Order"),qty=o.get("total_quantity"),
                 price=o.get("filled_price"),submitted=o.get("place_time_at"),status=o["status"].lower()))
     open_order_keys = []
     for group in opened["data"]:
         for order in group.get("orders") or (group,):
             option_symbol = order.get("option_symbol")
-            symbol = option_symbol or order.get("symbol")
             instrument = order.get("instrument_type") or ("OPTION" if option_symbol else "EQUITY")
+            symbol = option_code(order) if instrument == "OPTION" else order.get("symbol")
             if symbol and instrument in ("EQUITY", "OPTION"):
                 open_order_keys.append([instrument, symbol])
     return dict(cash=usd["cash_balance"],buying_power=usd["buying_power"],option_power=usd["option_buying_power"],

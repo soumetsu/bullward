@@ -217,8 +217,10 @@ def start_automation(db_path, settings):
             raise ValueError("Confirm the selected paper destination in Paper Trade automation.")
         if settings.mixed and not settings.options:
             raise ValueError("Mixed trading requires options enabled.")
-        if (settings.options or settings.webull_paper) and (replay or settings.mode!="openai"):
-            raise ValueError("Options and Webull paper automation require live OpenAI + SMA.")
+        if settings.options and (replay or settings.mode != "openai"):
+            raise ValueError("Options automation requires live OpenAI + SMA.")
+        if settings.webull_paper and replay:
+            raise ValueError("Webull paper automation requires a live run.")
         ensure_account(connection, book, symbol, replay.cursor if replay else None)
         active = connection.execute("SELECT id FROM paper_automation_runs WHERE book = ? AND enabled = 1", (book,)).fetchone()
         if active:
@@ -349,6 +351,7 @@ def claim_candle(db_path, run_id, request, source):
                 ("The frozen chart snapshot could not be created.", job_id),
             )
         return {"id": job_id, "status": "skipped"}
+    routed = []
     with transaction(db_path) as connection:
         row = connection.execute(
             """UPDATE paper_automation_jobs SET snapshot_id = ?, status = 'awaiting_capture'
@@ -358,14 +361,26 @@ def claim_candle(db_path, run_id, request, source):
             _store_signal(connection, run_id, request.symbol.upper(), record)
         if row and mode != "openai":
             registry = bool(cfg) and (is_combined(cfg["strategy"]) or cfg.get("params") is not None)
-            return _apply_indicator(connection, run_id, job_id, snapshot, cfg["strategy"] if registry else mode.upper(),
-                                    cfg=cfg, level=level, crossover=crossover if registry else None,
-                                    combined=registry)
-    return {"id": job_id, "status": "awaiting_capture", "snapshot": snapshot} if row else {"status": "stopped"}
+            result = _apply_indicator(connection, run_id, job_id, snapshot,
+                                      cfg["strategy"] if registry else mode.upper(), cfg=cfg, level=level,
+                                      crossover=crossover if registry else None, combined=registry, routed=routed)
+        else:
+            result = {"id": job_id, "status": "awaiting_capture", "snapshot": snapshot} if row else {"status": "stopped"}
+    if routed:
+        facts, action, quantity, claim_why, gates = routed[0]
+        try:
+            option_strategy.route(db_path, job_id, facts, action, quantity)
+        finally:
+            if claim_why:
+                _finish_webull_exit_claim(db_path, run_id, job_id, claim_why)
+        _record_routed_entry(db_path, run_id, job_id, gates=gates)
+        with _reader(db_path) as connection:
+            return dict(_job(connection, run_id, job_id))
+    return result
 
 
 def _apply_indicator(connection, run_id, job_id, snapshot, label, *, cfg=None, level=None, crossover=None,
-                     combined=False):
+                     combined=False, routed=None):
     run = _run(connection, run_id)
     job = _job(connection, run_id, job_id)
     facts = snapshot["facts"]
@@ -390,6 +405,9 @@ def _apply_indicator(connection, run_id, job_id, snapshot, label, *, cfg=None, l
                 _skip(connection, job_id, refusal, "no_order")
                 return dict(_job(connection, run_id, job_id))
             qty = _exit_quantity(connection, run_id, job["symbol"], facts["account"]["shares"])
+            if qty <= 0:
+                _skip(connection, job_id, "No whole shares available to sell.", "no_order")
+                return dict(_job(connection, run_id, job_id))
         if live and side == "buy":
             refusal = _entry_time_refusal(cfg, datetime.now(UTC))
             if refusal:
@@ -402,6 +420,17 @@ def _apply_indicator(connection, run_id, job_id, snapshot, label, *, cfg=None, l
             if not qty:
                 _skip(connection, job_id, entry, "no_order")
                 return dict(_job(connection, run_id, job_id))
+        if live and venues.linked(connection, job["book"]):
+            connection.execute("UPDATE paper_automation_jobs SET status='routing', reason=? WHERE id=?",
+                               (f"{label} {'signalled' if combined else 'crossed'} {signal}; routing to Webull paper.",
+                                job_id))
+            claim_why = None
+            if side == "sell":
+                claim_why = f"Deterministic {label} {signal} signal"
+                _claim_webull_exit(connection, run_id, job["symbol"], job_id, claim_why)
+            if routed is not None:
+                routed.append((facts, side, qty, claim_why, entry.get("gates") if entry else None))
+            return dict(_job(connection, run_id, job_id))
         order = submit_order(connection, job["book"], job["symbol"], side, job_id, qty, job["cursor"])
         connection.execute("UPDATE paper_automation_jobs SET order_id=?,status=?,reason=? WHERE id=?",
                            (order["id"], "pending" if order["status"] == "pending" else "skipped",
@@ -423,13 +452,14 @@ def _skip(connection, job_id, reason, status="skipped"):
 def apply_saved_decision(db_path, run_id, job_id, decision_id):
     routed=_apply_saved(db_path,run_id,job_id,decision_id)
     if routed:
+        facts, action, quantity, gates = routed
         try:
-            option_strategy.route(db_path,job_id,*routed)
+            option_strategy.route(db_path,job_id,facts,action,quantity)
         finally:
             # Always settle the pre-route SELL claim: attach the durable ticket, or release it when routing
             # failed (even by an unexpected exception) so the exit engine is never fenced off forever.
             _finish_webull_exit_claim(db_path, run_id, job_id)
-        _record_routed_entry(db_path, run_id, job_id)
+        _record_routed_entry(db_path, run_id, job_id, gates=gates)
 
 
 def _apply_saved(db_path,run_id,job_id,decision_id):
@@ -492,16 +522,17 @@ def _apply_saved(db_path,run_id,job_id,decision_id):
             _skip(connection, job_id, refusal, "no_order")
             return
         if "option_plan" in facts or venues.linked(connection,job["book"]):
+            entry_gates = None
             if live and action == "buy" and "option_plan" not in facts:
                 # A Webull-routed STOCK entry passes the same Level 1 gate before any network submission.
-                _gates, refusal = _stock_quote_gate(connection, job["symbol"], datetime.now(UTC))
+                entry_gates, refusal = _stock_quote_gate(connection, job["symbol"], datetime.now(UTC))
                 if refusal:
                     _skip(connection, job_id, refusal, "no_order")
                     return
             connection.execute("UPDATE paper_automation_jobs SET status='routing' WHERE id=?",(job_id,))
             if action == "sell" and venues.linked(connection, job["book"]):
                 _claim_webull_exit(connection, run_id, job["symbol"], job_id, "Reviewed sell decision")
-            return facts,action,decision["quantity"]
+            return facts,action,decision["quantity"],entry_gates
         quantity, entry = decision["quantity"], None
         if live and action == "sell" and _open_fixed_plan(connection, run_id, job["symbol"]):
             quantity = _exit_quantity(connection, run_id, job["symbol"], quantity)
@@ -795,7 +826,25 @@ MODE_STRATEGIES = {
     "ai": ("OpenAI + SMA", "An OpenAI analyst and reviewer check the chart, the SMA crossover and the account."),
 }
 _COMPONENT_LABELS = {"rsi": "RSI", "ema_cross": "EMA cross", "vwap": "VWAP", "macd": "MACD", "orb": "Opening range",
-                     "adx": "ADX", "sma_cross": "SMA cross"}
+                     "adx": "ADX", "sma_cross": "SMA cross", "rsi_reversion": "RSI reversion"}
+_SIGNAL_STRATEGY_DESCRIPTIONS = {
+    "rsi_reversion": (
+        "RSI mean reversion (2-period + 200-SMA)",
+        "Buys deep 2-period RSI pullbacks (<10) above the 200-bar SMA trend filter and sells rebounds (>90).",
+    ),
+    "adx": (
+        "ADX directional trend",
+        "Trades +DI / -DI directional crossovers only when Wilder ADX confirms an active trend (≥22).",
+    ),
+    "orb": (
+        "Opening range breakout (ORB)",
+        "Buys breakouts above and sells breakdowns below the session's first 15-bar opening range.",
+    ),
+    "vwap": (
+        "Session VWAP crossover",
+        "Buys reclaims above and sells losses below the intraday volume-weighted average price.",
+    ),
+}
 
 _OPTION_LIMIT_KEYS = ("max_spread_abs", "max_spread_pct", "min_bid_size", "min_ask_size", "min_volume",
                       "min_open_interest", "max_quote_age_ms", "max_spot_skew_ms")
@@ -935,6 +984,11 @@ def strategy_options():
     from . import news
     strategies = [{"name": key, "label": label, "description": text, "kind": "ai" if key == "ai" else "indicator"}
                   for key, (label, text) in MODE_STRATEGIES.items()]
+    for name in _signal_strategies():
+        label, text = _SIGNAL_STRATEGY_DESCRIPTIONS.get(
+            name, (_COMPONENT_LABELS.get(name, name), f"Evaluates the {_COMPONENT_LABELS.get(name, name)} signal.")
+        )
+        strategies.append({"name": name, "label": label, "description": text, "kind": "signal"})
     for item in indicators.list_strategies():
         parts = [_COMPONENT_LABELS.get(c, c) for c in item["components"]]
         rule = "all components agree" if item["agreement"] == "all_agree" else \
@@ -1529,7 +1583,7 @@ def _snapshot(connection, snapshot_id):
     return json.loads(row[0]) if row else None
 
 
-def _record_routed_entry(db_path, run_id, job_id):
+def _record_routed_entry(db_path, run_id, job_id, *, gates=None):
     """After option_strategy.route: track a BUY ticket (local option fill or Webull paper submission)."""
     with transaction(db_path) as c:
         cfg = _settings(c, run_id)
@@ -1549,7 +1603,7 @@ def _record_routed_entry(db_path, run_id, job_id):
         if plan.get("code") == ticket["code"] and plan.get("exit_plan"):
             instrument, exit_plan, sizing, gates = "option", plan["exit_plan"], plan.get("sizing", {}), plan.get("gates") or {}
         else:
-            qty, entry = _stock_entry(snapshot, cfg, risk_level(c, run["book"]))
+            qty, entry = _stock_entry(snapshot, cfg, risk_level(c, run["book"]), gates=gates)
             if not qty:
                 return
             instrument, exit_plan, sizing, gates = "stock", entry["plan"], entry["sizing"], entry["gates"]
