@@ -623,6 +623,57 @@ def adx_signal(bars, settings=None):
     return _attach_bar(points, bars)
 
 
+def rsi_reversion_signal(bars, settings=None):
+    """Short-RSI mean reversion (Connors-style RSI(2)) for daily swing bars, with an optional trend filter.
+
+    Settings (flat numbers): period (int, default 2), oversold (default 10), overbought (default 90),
+    trend_sma (int, default 200; 0 or 1 turns the filter off).
+      +1  RSI(period) <= oversold on a completed bar AND (no filter OR close > SMA(trend_sma)): buy the pullback.
+      -1  RSI(period) >= overbought on a completed bar: the exit vote for a long (a short entry only when the
+          caller allows shorts; the trend filter gates long entries only).
+       0  otherwise (hold whatever is open).
+    Every value uses completed bars up to and including its own bar; nothing looks ahead."""
+    bars = _normalize_signal_bars(bars)
+    period = _positive_int(settings, "period", 2)
+    oversold = _number(settings, "oversold", 10)
+    overbought = _number(settings, "overbought", 90)
+    trend = _setting(settings, "trend_sma", 200)
+    if isinstance(trend, bool) or not isinstance(trend, int) or trend < 0:
+        raise ValueError("trend_sma must be a non-negative integer (0 turns the filter off).")
+    if not 0 <= oversold < overbought <= 100:
+        raise ValueError("RSI reversion thresholds must satisfy 0 <= oversold < overbought <= 100.")
+    use_trend = trend >= 2
+    closes = [bar.close if bar.ended else None for bar in bars]
+    readings = list(rsi(closes, period))
+    mean = RollingMean(trend) if use_trend else None
+    completed = 0
+    points = []
+    for bar, reading in zip(bars, readings, strict=True):
+        if not bar.ended:
+            points.append(_incomplete("RSI reversion"))
+            continue
+        completed += 1
+        average = mean.add(Fraction(str(bar.close))) if use_trend else None
+        required = max(period + 1, trend if use_trend else 0)
+        if reading is None or (use_trend and average is None):
+            points.append(_warmup("RSI reversion", completed, required))
+            continue
+        above = (not use_trend) or bar.close > float(average)
+        if reading >= overbought:
+            signal, why = -1, f"RSI({period}) is {reading:.2f}, at or above {overbought:g}: overbought, exit."
+        elif reading <= oversold and above:
+            signal, why = 1, f"RSI({period}) is {reading:.2f}, at or below {oversold:g}: oversold pullback."
+        elif reading <= oversold:
+            signal, why = 0, f"RSI({period}) is {reading:.2f} (oversold) but the close is below SMA({trend})."
+        else:
+            signal, why = 0, f"RSI({period}) is {reading:.2f}, between {oversold:g} and {overbought:g}."
+        depth = (oversold - reading) / max(oversold, 1e-9) if signal > 0 else (
+            (reading - overbought) / max(100 - overbought, 1e-9) if signal < 0 else 0.0)
+        points.append(_point(signal, min(1.0, 0.5 + 0.5 * depth) if signal else 0.0, why,
+                             value={"rsi": reading, "trend_sma": float(average) if use_trend else None}))
+    return _attach_bar(points, bars)
+
+
 SIGNAL_REGISTRY = {
     "rsi": rsi_signal,
     "ema_cross": ema_cross_signal,
@@ -631,12 +682,14 @@ SIGNAL_REGISTRY = {
     "orb": orb_signal,
     "adx": adx_signal,
     "sma_cross": sma_cross_signal,
+    "rsi_reversion": rsi_reversion_signal,
 }
 
 _SIGNAL_ALIASES = {
     "ema": "ema_cross", "ema_cross": "ema_cross", "emacross": "ema_cross",
     "sma": "sma_cross", "sma_cross": "sma_cross", "smacross": "sma_cross",
     "rsi": "rsi", "vwap": "vwap", "macd": "macd", "orb": "orb", "adx": "adx",
+    "rsi_reversion": "rsi_reversion", "rsireversion": "rsi_reversion",
 }
 
 

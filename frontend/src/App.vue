@@ -882,17 +882,19 @@ onBeforeUnmount(() => {
     <div v-if="replay && !popout" id="replay-ledger"></div>
     <PaperAccount v-if="!replay && !sandbox && !popout && portfolio"
                   id="manual-order" :key="portfolio.id + orderSymbol" :locked="targetTicker !== orderSymbol" live orders-only :book="portfolio.id"
-                  :venue="portfolio" :portfolio-name="portfolio.name" :symbol="orderSymbol" @busy="orderBusy = $event"
-                  @ordered="refreshWorkspace()">
-      <form class="tool-form" @submit.prevent="chooseOrderStock">
+                  :venue="portfolio" :portfolio-name="portfolio.name" :symbol="orderSymbol"
+                  :regular-session="(scheduled !== 'unknown' ? scheduled : workspace?.market?.session) === 'RTH'"
+                  @busy="orderBusy = $event"
+                  @ordered="refreshWorkspace()" @select-symbol="!portfolioLocked && (orderSymbol = draft = $event)">
+      <form class="term-context-bar" @submit.prevent="chooseOrderStock">
         <label>Paper account
           <select :value="portfolio.id" :disabled="portfolioLocked" @change="selectPortfolio($event.target.value)">
             <option v-for="item in portfolios" :key="item.id" :value="item.id">{{ item.name }}</option>
           </select>
         </label>
-        <label>Stock ticker<input v-model="draft" maxlength="16" :disabled="portfolioLocked" @focus="$event.target.select()" /></label>
+        <label>Stock ticker<input v-model="draft" maxlength="16" autocomplete="off" :disabled="portfolioLocked" @focus="$event.target.select()" /></label>
         <button type="button" :disabled="portfolioLocked || !stockSymbolPattern.test(targetTicker)" @click="showOrderChart">Show in chart</button>
-        <small>{{ targetTicker !== orderSymbol ? 'Press Enter to select this order ticker.' : 'Orders use ' + orderSymbol + '.' }}</small>
+        <small class="term-context-hint">{{ targetTicker !== orderSymbol ? 'Press Enter to select this order ticker.' : 'Active order ticker: ' + orderSymbol }}</small>
       </form>
     </PaperAccount>
     <PaperAutomation ref="paperPanel" v-if="!sandbox && !popout && (replay || (portfolio && !portfolio.webull && session === 'RTH'))" :key="replay ? 'replay' : portfolio.id"

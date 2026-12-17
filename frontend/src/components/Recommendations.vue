@@ -6,6 +6,7 @@ import {
   getHorizon,
   normalizeHorizon,
 } from '../horizons'
+import { formatSignalParams } from '../automationOptions'
 
 const props = defineProps({
   horizon: { type: String, default: 'intraday' },
@@ -108,6 +109,10 @@ const nonePass = computed(() => available.value && (props.recommendations.nonePa
               {{ expandedCards.has(item.id) ? 'Compact scorecard' : 'Full scorecard' }}
             </button>
           </div>
+          <p v-if="formatSignalParams(item.strategy, item.params)" class="rec-params"
+             :data-testid="`recommendation-params-${idx}`">
+            Signal params: {{ formatSignalParams(item.strategy, item.params) }}
+          </p>
           <Scorecard :scorecard="item.scorecard" :compact="!expandedCards.has(item.id)" />
         </li>
       </ol>
@@ -149,6 +154,7 @@ const nonePass = computed(() => available.value && (props.recommendations.nonePa
 </template>
 
 <style scoped>
+.rec-params { margin: 4px 0 6px; font-size: 13px; opacity: 0.85; }
 .recommendations-box {
   margin: 14px 0;
   padding: 12px 14px;

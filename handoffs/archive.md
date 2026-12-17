@@ -1,5 +1,23 @@
 # Handoff archive
 
+# Moved from current.md on 2026-12-17
+
+## Wave 8 (committed `92de179`, pushed 2026-12-17)
+
+Analyzer (`analyzer.py`, `analyzer_routes.py`, Analyzer page; deterministic gates, one Tier 2 call, a failed gate can only give avoid or wait), replay/soak harness (`replay_soak.py`, 11 scenarios, 17 invariants), wide SmokeTest checks, engine fixes (no entries after the profile flatten time, no price exits from stale prints, SELL refuses error-state positions, bounded `_live_candles`). Final gate: pytest 962, unittest 758, node 99, SmokeTest 21 browser PASS, soak 217 passes.
+
+## Wave 7 (committed `ac0d721`)
+
+Exit profiles per horizon, execution delay, 35% tax, scorecards with the pass bar, walk-forward sweeps, recommender API (schema v6 and v7), horizon picker and red failing banner in the UI, review fixes.
+
+## Wave 6 (committed `daf3bcc`)
+
+History data (Schwab and Massive at the time, cached, cross-checked), Schwab-first quotes and options with Webull fallback, local Schwab order preview (no sends), pytest and coverage tooling, 11 review fixes.
+
+## Schwab connected and compared (2026-12-16)
+
+Wave 5 committed (`5e85108`). Schwab loopback login listener (`schwab_callback.py`), expiry reminder in Welcome back, comparison results in `docs/verification.md`. Schwab stream and option chains are real-time; Webull options are 15-minute sandbox; the Webull MQTT stream still times out. Open then: Webull option-data subscription, Schwab size units.
+
 # Moved from current.md on 2026-12-16
 
 ## Wave 5 (uncommitted on main)

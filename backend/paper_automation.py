@@ -4,7 +4,7 @@ import asyncio
 from contextlib import closing
 from .decisions import authorizing_signal, get_snapshot, request_decision
 from .scanner import screen
-from . import chart_render, exits, venues, option_chain, option_strategy, run_handoff
+from . import chart_render, exits, venues, option_chain, option_strategy, run_handoff, signal_params
 from .risk import risk_level
 from datetime import UTC, datetime, timedelta
 import json
@@ -54,14 +54,17 @@ class AutomationStart(BaseModel):
     horizon: Literal["scalp", "intraday", "swing"] | None = None
     exit_profile: dict | None = None
     gate_acknowledged: bool | None = None
-    # Strategy params from a recommendation (sweep shape, e.g. {"ema_cross": {"short": 20, "long": 50}}). ema/sma
-    # windows replace short/long; non-empty params for any other strategy are rejected (see apply_params).
+    # Strategy params from a recommendation (sweep shape, e.g. {"rsi": {"period": 7}}) or flat shape.
     params: dict | None = None
 
     @model_validator(mode="after")
     def _apply_params(self):
         name = self.strategy or ("ai" if self.mode == "openai" else self.mode)
-        windows = apply_params(name, self.params)
+        raw = self.params
+        if raw is None:
+            return self
+        self.params = signal_params.normalize(name, raw)
+        windows = apply_params(name, raw)
         if windows:
             self.short, self.long = windows
         return self
@@ -244,12 +247,13 @@ def start_automation(db_path, settings):
         connection.execute(
             """INSERT INTO automation_run_settings
                (run, strategy, ignore_news, supervisor, allow_0dte, risk_overrides, chart_image,
-                horizon, exit_profile, gate_acknowledged)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                horizon, exit_profile, gate_acknowledged, params_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (run_id, chosen, int(settings.news_mode == "off"), int(settings.supervisor),
              int(bool(overrides.get("allow_0dte"))), json.dumps(overrides), chart_image, settings.horizon,
              json.dumps(profile) if profile else None,
-             None if settings.gate_acknowledged is None else int(settings.gate_acknowledged)),
+             None if settings.gate_acknowledged is None else int(settings.gate_acknowledged),
+             json.dumps(settings.params, separators=(",", ":")) if settings.params is not None else None),
         )
     return automation_state(db_path, run_id)
 
@@ -353,10 +357,10 @@ def claim_candle(db_path, run_id, request, source):
         if row and record:
             _store_signal(connection, run_id, request.symbol.upper(), record)
         if row and mode != "openai":
-            combined = bool(cfg) and is_combined(cfg["strategy"])
-            return _apply_indicator(connection, run_id, job_id, snapshot, cfg["strategy"] if combined else mode.upper(),
-                                    cfg=cfg, level=level, crossover=crossover if combined else None,
-                                    combined=combined)
+            registry = bool(cfg) and (is_combined(cfg["strategy"]) or cfg.get("params") is not None)
+            return _apply_indicator(connection, run_id, job_id, snapshot, cfg["strategy"] if registry else mode.upper(),
+                                    cfg=cfg, level=level, crossover=crossover if registry else None,
+                                    combined=registry)
     return {"id": job_id, "status": "awaiting_capture", "snapshot": snapshot} if row else {"status": "stopped"}
 
 
@@ -394,7 +398,7 @@ def _apply_indicator(connection, run_id, job_id, snapshot, label, *, cfg=None, l
             if _managed(connection, run_id, job["symbol"]):
                 _skip(connection, job_id, "Already holding a position managed by the exit engine.", "no_order")
                 return dict(_job(connection, run_id, job_id))
-            qty, entry = _stock_entry(snapshot, cfg, level)
+            qty, entry = _live_stock_entry(connection, job["symbol"], snapshot, cfg, level)
             if not qty:
                 _skip(connection, job_id, entry, "no_order")
                 return dict(_job(connection, run_id, job_id))
@@ -419,7 +423,12 @@ def _skip(connection, job_id, reason, status="skipped"):
 def apply_saved_decision(db_path, run_id, job_id, decision_id):
     routed=_apply_saved(db_path,run_id,job_id,decision_id)
     if routed:
-        option_strategy.route(db_path,job_id,*routed)
+        try:
+            option_strategy.route(db_path,job_id,*routed)
+        finally:
+            # Always settle the pre-route SELL claim: attach the durable ticket, or release it when routing
+            # failed (even by an unexpected exception) so the exit engine is never fenced off forever.
+            _finish_webull_exit_claim(db_path, run_id, job_id)
         _record_routed_entry(db_path, run_id, job_id)
 
 
@@ -483,7 +492,15 @@ def _apply_saved(db_path,run_id,job_id,decision_id):
             _skip(connection, job_id, refusal, "no_order")
             return
         if "option_plan" in facts or venues.linked(connection,job["book"]):
+            if live and action == "buy" and "option_plan" not in facts:
+                # A Webull-routed STOCK entry passes the same Level 1 gate before any network submission.
+                _gates, refusal = _stock_quote_gate(connection, job["symbol"], datetime.now(UTC))
+                if refusal:
+                    _skip(connection, job_id, refusal, "no_order")
+                    return
             connection.execute("UPDATE paper_automation_jobs SET status='routing' WHERE id=?",(job_id,))
+            if action == "sell" and venues.linked(connection, job["book"]):
+                _claim_webull_exit(connection, run_id, job["symbol"], job_id, "Reviewed sell decision")
             return facts,action,decision["quantity"]
         quantity, entry = decision["quantity"], None
         if live and action == "sell" and _open_fixed_plan(connection, run_id, job["symbol"]):
@@ -492,8 +509,8 @@ def _apply_saved(db_path,run_id,job_id,decision_id):
             if _managed(connection, run_id, job["symbol"]):
                 _skip(connection, job_id, "Already holding a position managed by the exit engine.", "no_order")
                 return
-            quantity, entry = _stock_entry(_snapshot(connection, job["snapshot_id"]), cfg,
-                                           risk_level(connection, job["book"]))
+            quantity, entry = _live_stock_entry(connection, job["symbol"], _snapshot(connection, job["snapshot_id"]),
+                                                cfg, risk_level(connection, job["book"]))
             if not quantity:
                 _skip(connection, job_id, entry, "no_order")
                 return
@@ -900,49 +917,17 @@ def strategy_spec(name):
     return name
 
 
-# Sweep params a live run can apply: moving-average windows (stored as the run's short/long windows).
-_WINDOW_DEFAULTS = {"ema": (9, 21), "sma": (20, 50)}      # indicators ema_cross / sma_cross defaults
-
-
 def apply_params(name, params):
-    """(short, long) windows from sweep params for an ema/sma run, or None when there is nothing to apply.
+    """Keep the legacy return contract for moving-average callers while validating every live family.
 
-    Accepts the sweep shape {"ema_cross": {"short": 20, "long": 50}} (or {"ema": {...}}) and the flat shape
-    {"short": 20, "long": 50}. Other strategies only accept empty settings: live automation cannot store their
-    signal settings yet, so non-empty params are rejected instead of being silently ignored."""
-    from .recommend import strategy_key
+    All families are normalized by :mod:`signal_params`; EMA/SMA additionally return their short/long tuple so
+    existing run columns and request scope checks retain their established behaviour.
+    """
     if not params:
         return None
-    family = strategy_key(name) or name
-    nested = {}
-    flat = {}
-    for key, value in params.items():
-        if isinstance(value, dict):
-            if strategy_key(str(key)) != family:
-                raise ValueError(f"params for {str(key)[:40]} do not belong to the {family} strategy.")
-            nested.update(value)
-        else:
-            flat[key] = value
-    if flat and nested:
-        raise ValueError("Give params either nested by strategy or flat, not both.")
-    values = nested or flat
-    if not values:
-        return None
-    if name not in _WINDOW_DEFAULTS:
-        raise ValueError(f"Live automation cannot apply params for {family} yet; it runs {family} with its built-in "
-                         "settings. Start without params, or choose ema_cross or sma_cross to set windows.")
-    unknown = sorted(set(values) - {"short", "long"})
-    if unknown:
-        raise ValueError(f"Unknown params for {family}: {', '.join(str(k)[:20] for k in unknown)}. Use short and long.")
-    windows = []
-    for field, default in zip(("short", "long"), _WINDOW_DEFAULTS[name]):
-        value = values.get(field, default)
-        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 500:
-            raise ValueError(f"params {field} must be a whole number from 1 to 500.")
-        windows.append(value)
-    if windows[0] >= windows[1]:
-        raise ValueError("params short must be smaller than long.")
-    return tuple(windows)
+    values = signal_params.normalize(name, params)
+    family = signal_params.family_name(name)
+    return (values["short"], values["long"]) if family in ("ema_cross", "sma_cross") else None
 
 
 def strategy_options():
@@ -990,13 +975,15 @@ def _settings(connection, run_id):
     chart_image = bool(row["chart_image"]) if "chart_image" in keys else False
     profile = row["exit_profile"] if "exit_profile" in keys else None
     acknowledged = row["gate_acknowledged"] if "gate_acknowledged" in keys else None
+    params = row["params_json"] if "params_json" in keys else None
     return dict(strategy=row["strategy"], ignore_news=bool(row["ignore_news"]),
                 news_mode="off" if row["ignore_news"] else "auto", supervisor=bool(row["supervisor"]),
                 allow_0dte=bool(row["allow_0dte"]), chart_image=chart_image,
                 risk_overrides=json.loads(row["risk_overrides"]),
                 horizon=row["horizon"] if "horizon" in keys else None,
                 exit_profile=json.loads(profile) if profile else None,
-                gate_acknowledged=None if acknowledged is None else bool(acknowledged))
+                gate_acknowledged=None if acknowledged is None else bool(acknowledged),
+                params=json.loads(params) if params is not None else None)
 
 
 # --- Strategy signals -------------------------------------------------------
@@ -1096,13 +1083,21 @@ def _enrich(db_path, snapshot, cfg, *, mode, options, level, previous, basis=Non
     facts = snapshot["facts"]
     name = cfg["strategy"]
     crossover = None
-    if is_combined(name):
+    registry = is_combined(name) or cfg.get("params") is not None
+    if registry:
         candle = facts["candle_timestamp"]
         bars = [c for c in snapshot["candles"] if c["timestamp"] <= candle]
-        record = _signal_record(indicators.evaluate_strategy(strategy_spec(name), bars), candle)
+        spec = signal_params.to_spec(name, cfg["params"]) if cfg.get("params") is not None else strategy_spec(name)
+        record = _signal_record(indicators.evaluate_strategy(spec, bars), candle)
         crossover = record["crossover"] = _edge(record["signal"], previous)
         facts["strategy_signal"] = {k: record[k] for k in ("strategy", "signal", "score", "regime", "ready", "crossover")}
         facts.setdefault("signals", {})[name] = dict(facts["strategy_signal"])
+        # create_snapshot still calculates legacy SMA/EMA/RSI/MACD evidence for older starts. Explicitly
+        # parameterized runs authorize from the registry result above, so its different warmup must not be blocked
+        # by the legacy explanation.
+        legacy_missing = (facts.get("signal") or {}).get("explanation")
+        snapshot["missing"] = [item for item in snapshot["missing"]
+                               if item not in ("both completed-candle SMAs", legacy_missing)]
         if mode != "openai":
             snapshot["missing"] = [m for m in snapshot["missing"] if m != "both completed-candle SMAs"]
     else:
@@ -1241,10 +1236,49 @@ def _stock_sizing(snapshot, cfg, level):
     return sizing, distance, trail, atr
 
 
-def _stock_entry(snapshot, cfg, level, order_size=None):
+def _stock_quote_gate(connection, symbol, now):
+    """(gates, refusal) for a live STOCK entry: risk.entry_gates with risk.STOCK_LIMITS on the newest stored
+    Level 1 observation (bid, ask, bid_size, ask_size, last, quote_time_ms, recv_ts_ms, delay flags).
+
+    Fails closed and never raises: a missing, stale, delayed, crossed, one-sided or too-wide quote returns a
+    refusal naming every failed check. One indexed lookup of the newest row (no history scan)."""
+    try:
+        trade = _last_trade(connection, symbol)
+        row = connection.execute("SELECT source_message_json FROM observations WHERE id=?",
+                                 (trade["id"],)).fetchone() if trade else None
+        quote = json.loads(row[0]) if row else None
+        if not isinstance(quote, dict):
+            reasons = [{"code": "no_quote", "message": f"No Level 1 quote is stored for {symbol}."}]
+            gates = {"ok": False, "evaluated": True, "reasons": reasons, "metrics": {}}
+        else:
+            gates = dict(risk_rules.entry_gates(quote, now=now, limits=risk_rules.STOCK_LIMITS).to_dict(),
+                         evaluated=True)
+    except Exception as error:     # fail closed: a gate that cannot be evaluated blocks the entry
+        reasons = [{"code": "gate_error", "message": f"The Level 1 quote could not be checked ({type(error).__name__})."}]
+        gates = {"ok": False, "evaluated": True, "reasons": reasons, "metrics": {}}
+    gates["limits"] = "stock"
+    if gates["ok"]:
+        return gates, None
+    detail = "; ".join(str(reason["message"]) for reason in gates["reasons"])
+    return gates, f"Stock entry blocked by the Level 1 quote gate: {detail}"[:400]
+
+
+def _live_stock_entry(connection, symbol, snapshot, cfg, level):
+    """_stock_entry for a live run, behind the policy refusals and then the Level 1 quote gate (fail closed)."""
+    refusal = _overnight_refusal(cfg)
+    if refusal:
+        return 0, refusal
+    gates, refusal = _stock_quote_gate(connection, symbol, datetime.now(UTC))
+    if refusal:
+        return 0, refusal
+    return _stock_entry(snapshot, cfg, level, gates=gates)
+
+
+def _stock_entry(snapshot, cfg, level, order_size=None, gates=None):
     """(quantity, entry) for a long stock entry: ATR stop (pct fallback), R take-profit, ATR trail.
 
     Quantity is risk-based (see _stock_sizing). ``order_size`` is accepted for compatibility and ignored.
+    ``gates`` is the passed Level 1 quote gate (_stock_quote_gate) recorded on the position.
     Returns (0, reason) when nothing can be bought within risk, cash or the position cap.
     """
     refusal = _overnight_refusal(cfg)
@@ -1257,8 +1291,8 @@ def _stock_entry(snapshot, cfg, level, order_size=None):
         return 0, sizing["reason"] or "Risk sizing allows no shares for this entry."
     o = effective_risk(cfg["risk_overrides"], level)
     close = float(snapshot["facts"]["close"])
-    gates = {"ok": True, "reasons": [], "evaluated": False,
-             "note": "Stock observations carry trade prices only; NBBO gates apply to option entries."}
+    gates = gates or {"ok": True, "reasons": [], "evaluated": False,
+                      "note": "No Level 1 gate was evaluated for this entry (replay or post-route tracking)."}
     if not profile:
         plan = risk_rules.build_exit_plan(close, stop_distance=distance,
                                           take_profit_r=o["stock_take_profit_r"] or None, trail_distance=trail)
@@ -1309,6 +1343,51 @@ def _claim_for_exit(connection, run_id, symbol, order_id, why):
            note=?, exit_attempts=exit_attempts+1 WHERE run=? AND symbol=? AND instrument='stock' AND venue='local'
            AND status='open' AND exit_state IS NULL""",
         (order_id, stamp(datetime.now(UTC)), f"{why}: sell order {order_id}.", run_id, symbol))
+
+
+def _webull_claim_note(why, job_id):
+    return f"{why}: Webull route {job_id}."
+
+
+def _claim_webull_exit(connection, run_id, symbol, job_id, why):
+    """Fence a Webull-routed fixed-plan SELL before the network submission.
+
+    The transaction commits before ``option_strategy.route`` performs any network I/O. A simultaneous stop pass
+    therefore sees ``exiting`` and cannot submit a second SELL. The route result later supplies the ticket ref or
+    releases this claim after a definite pre-submission failure.
+    """
+    if not venues.exists(connection, "automation_positions"):
+        return False
+    claimed = connection.execute(
+        """UPDATE automation_positions SET status='exiting', exit_reason='signal_reversal', exit_at=?, note=?,
+           exit_attempts=exit_attempts+1 WHERE run=? AND symbol=? AND instrument='stock' AND venue='webull'
+           AND status='open' AND exit_state IS NULL RETURNING id""",
+        (stamp(datetime.now(UTC)), _webull_claim_note(why, job_id), run_id, symbol),
+    ).fetchone()
+    return bool(claimed)
+
+
+def _finish_webull_exit_claim(db_path, run_id, job_id, why="Reviewed sell decision"):
+    """Attach the routed ticket to its pre-claim, or release a claim that produced no durable SELL ticket."""
+    note = _webull_claim_note(why, job_id)
+    with transaction(db_path) as connection:
+        row = connection.execute(
+            """SELECT id FROM automation_positions WHERE run=? AND status='exiting' AND venue='webull'
+               AND instrument='stock' AND exit_state IS NULL AND exit_order IS NULL AND exit_ref IS NULL AND note=?""",
+            (run_id, note),
+        ).fetchone()
+        if not row:
+            return None
+        ticket = connection.execute("SELECT id, side, status FROM tickets WHERE job=?", (job_id,)).fetchone() \
+            if venues.exists(connection, "tickets") else None
+        if ticket and ticket["side"] == "SELL" and ticket["status"] not in TERMINAL_TICKET:
+            _update(connection, row["id"], "exiting", exit_ref=ticket["id"],
+                    note=f"{why}: Webull sell ticket {ticket['id']} ({ticket['status']})."[:400])
+            return ticket["id"]
+        reason = "no durable SELL ticket" if not ticket else f"ticket {ticket['status']}"
+        _update(connection, row["id"], "exiting", status="open", exit_at=None, exit_ref=None, exit_reason=None,
+                note=f"Webull SELL submission failed ({reason}); a later exit may retry."[:400])
+        return None
 
 
 def _exit_quantity(connection, run_id, symbol, shares):
@@ -2056,12 +2135,15 @@ def monitor_exits(db_path, *, now=None, option_quotes=None, submit=None):
     return events
 
 
-async def run_exit_engine(db_path, interval=2.0):
-    """Backend task (main.py lifespan). Never runs in the browser."""
+async def run_exit_engine(db_path, interval=2.0, on_events=None):
+    """Backend task (main.py lifespan). Never runs in the browser. ``on_events`` (optional) receives each pass's
+    events, e.g. for the live verification tool; without it the behavior is unchanged."""
     import logging
     while True:
         try:
-            await asyncio.to_thread(monitor_exits, db_path)
+            events = await asyncio.to_thread(monitor_exits, db_path)
+            if on_events is not None:
+                on_events(events)
         except Exception:
             logging.getLogger(__name__).exception("Automation exit engine pass failed")
         await asyncio.sleep(interval)
@@ -2151,14 +2233,14 @@ def _wave2_state(connection, run, latest_news=None):
                       supervisor=cfg["supervisor"], allow_0dte=cfg["allow_0dte"],
                       chart_image=cfg["chart_image"], risk_overrides=cfg["risk_overrides"],
                       horizon=cfg.get("horizon"), exit_profile=cfg.get("exit_profile"),
-                      gate_acknowledged=cfg.get("gate_acknowledged"))
+                      gate_acknowledged=cfg.get("gate_acknowledged"), params=cfg.get("params"))
     else:
         mode = members[0][1] if members else None
         legacy = news.resolve_news_mode(None, None)
         policy = dict(strategy="ai" if mode in ("openai", None) else mode, news_mode=legacy,
                       ignore_news=legacy == "off", supervisor=False, allow_0dte=False,
                       chart_image=False, risk_overrides={}, horizon=None, exit_profile=None,
-                      gate_acknowledged=None)
+                      gate_acknowledged=None, params=None)
     flatten = sorted(p["flatten_at"] for p in positions if p["flatten_at"] and p["status"] != "error")
     latest_news = latest_news or {}
     symbols = []

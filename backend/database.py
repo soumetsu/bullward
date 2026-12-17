@@ -8,7 +8,7 @@ import time
 
 PRIMARY = "primary"
 BARS = "bars"
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 BUSY_TIMEOUT_MS = 30_000
 
 
@@ -395,6 +395,17 @@ def _migrate_bars_v7(connection):
     """Recommendations live in the primary database only."""
 
 
+# Version 8: normalized signal parameters selected by a sweep recommendation. Nullable preserves the legacy
+# live modes for runs started without params; explicit parameterized runs resume with the exact registry settings.
+def _migrate_primary_v8(connection):
+    _add_column(connection, "automation_run_settings", "params_json",
+                "TEXT CHECK (params_json IS NULL OR json_valid(params_json))")
+
+
+def _migrate_bars_v8(connection):
+    """Automation settings live in the primary database only."""
+
+
 PRIMARY_MIGRATIONS = {
     1: _migrate_primary_v1,
     2: _migrate_primary_v2,
@@ -403,6 +414,7 @@ PRIMARY_MIGRATIONS = {
     5: _migrate_primary_v5,
     6: _migrate_primary_v6,
     7: _migrate_primary_v7,
+    8: _migrate_primary_v8,
 }
 BARS_MIGRATIONS = {
     1: _migrate_bars_v1,
@@ -412,6 +424,7 @@ BARS_MIGRATIONS = {
     5: _migrate_bars_v5,
     6: _migrate_bars_v6,
     7: _migrate_bars_v7,
+    8: _migrate_bars_v8,
 }
 
 

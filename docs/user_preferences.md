@@ -4,6 +4,8 @@ Source: the project owner's messages typed directly in this chat. These are stat
 
 ## Product direction
 
+- December 17, 2026. Calibrate backtest costs slightly for high-liquidity tickers, extend the daily lookback used for swing strategies (changing indicators is allowed), store signal parameters on runs so recommended strategy variants can start live, show the sweep results in the app, and run the live paper verification only at the market open. Restyle the manual trading window to look like a professional brokerage terminal that stays technical and does not look like a vibe-coded web page. Massive is used only to check news and to give news information to automated trading, not for price history.
+- December 16, 2026. Strategy lab direction. Universe SPY, QQQ, AAPL, NVDA, TSLA and MSFT. Horizons scalp, intraday and swing: the user chooses and the app recommends. Pass bar, adjustable in the app: out-of-sample net profit after spread, slippage, fees, delay and a flat 35% tax; profit factor above 1.3; max drawdown under 10%; at least 100 trades; most walk-forward folds positive. A failing strategy shows a loud red scorecard with a confirm step but paper automation can still start, and recommendations list passing strategies only. Execution stays paper and preview only. Price history comes from Schwab. Add an analyzer page for a stock or option with a verdict. Model-dependent tests use mocks, and the app's own OpenAI calls stay as they are.
 - December 15, 2026. Publish the merged main branch to GitHub and restore and verify the local Bullward dashboard and backend.
 
 - December 15, 2026. Merge the integrated improved-backend work into main.

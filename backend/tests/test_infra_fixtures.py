@@ -17,7 +17,7 @@ import time
 import httpx2 as httpx
 import pytest
 
-from backend import data_source, database, massive_data, schwab, settings
+from backend import data_source, database, schwab, settings
 from backend.tests.conftest import (
     REAL_DATA_DIR,
     REPO_ROOT,
@@ -257,19 +257,16 @@ def test_rename_into_real_data_is_blocked(tmp_path: Path) -> None:
 def test_singletons_a_pollute() -> None:
     data_source.get_resolver().note_failure("rate_limited")
     schwab.set_client(object())
-    massive_data.set_client(object())
 
 
 def test_singletons_b_are_reset_between_tests() -> None:
     assert schwab._client is None
-    assert massive_data._client is None
     assert data_source.get_resolver().cooldown() is None
 
 
 def test_reset_singletons_helper() -> None:
     data_source.get_resolver().note_failure("rate_limited")
     schwab.set_client(object())
-    massive_data.set_client(object())
     _reset_singletons()
-    assert (schwab._client, massive_data._client) == (None, None)
+    assert schwab._client is None
     assert data_source.get_resolver().cooldown() is None

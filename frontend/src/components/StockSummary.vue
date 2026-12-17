@@ -1,13 +1,12 @@
 <script setup>
 import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
 import { requestJson } from '../api'
-import { dayChange, money } from '../portfolioFormatting'
+import { normalizeStockSummary } from '../orderTicket'
 import StockIcon from './StockIcon.vue'
 
 const props = defineProps({ symbol: String, paper: Boolean })
 const details = ref(null)
-const quote = computed(() => details.value?.quote)
-const change = computed(() => quote.value ? quote.value.price - quote.value.previous : null)
+const summary = computed(() => normalizeStockSummary(details.value?.quote, { paper: props.paper }))
 const controller = new AbortController()
 let timer
 async function refresh() {
@@ -33,11 +32,12 @@ onBeforeUnmount(() => { clearTimeout(timer); controller.abort() })
         <div>{{ details?.name }}</div>
       </div>
     </div>
-    <template v-if="quote">
-      <div class="last">{{ money(quote.price) }}</div>
-      <strong :class="{ gain: change > 0, loss: change < 0 }">{{ change > 0 ? '+' : '' }}{{ money(change) }} ({{ dayChange(100 * change / quote.previous) }})</strong>
-      <small>Day change from {{ money(quote.previous) }} previous close</small>
-      <small>{{ paper ? 'Webull PaperTrade' : 'Webull' }} · {{ new Date(quote.time).toLocaleString('en-US', { timeZone: 'America/New_York', timeZoneName: 'short' }) }}</small>
+    <template v-if="summary">
+      <div class="last">{{ summary.priceText }}</div>
+      <strong v-if="summary.hasPrevious" :class="{ gain: summary.changeTone === 'positive', loss: summary.changeTone === 'negative' }">{{ summary.changeText }}</strong>
+      <small v-if="summary.hasPrevious">Day change from {{ summary.previousText }} previous close</small>
+      <small v-else>Day change unavailable</small>
+      <small>{{ summary.sourceLabel }}<template v-if="summary.delayed"> · Delayed</template><template v-if="summary.timeText"> · {{ summary.timeText }}</template></small>
     </template>
     <small v-else>Day change unavailable</small>
   </section>

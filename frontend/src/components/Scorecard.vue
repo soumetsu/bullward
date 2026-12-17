@@ -18,6 +18,8 @@ import {
   metricTone,
   normalizeScorecard,
 } from '../horizons'
+import { formatCostProfile } from '../scorecardCosts'
+import { formatBenchmark } from '../scorecardBenchmark'
 
 const props = defineProps({
   scorecard: { type: Object, required: true },
@@ -29,6 +31,8 @@ const horizonInfo = computed(() => getHorizon(card.value.horizon))
 const paramsText = computed(() => formatParams(card.value.params))
 const exitText = computed(() => formatExitProfile(card.value.exitProfile))
 const periodText = computed(() => formatPeriod(card.value.period))
+const benchmarkLine = computed(() => formatBenchmark(props.scorecard?.benchmark))
+const costText = computed(() => formatCostProfile(props.scorecard?.cost_profile, card.value.symbol))
 const foldsText = computed(() => formatFolds(card.value.metrics.folds_positive, card.value.metrics.folds_total))
 
 const metricCells = computed(() => {
@@ -95,6 +99,10 @@ const metricCells = computed(() => {
         <dd class="numeric" :class="cell.tone">{{ cell.value }}</dd>
       </div>
     </dl>
+
+    <p v-if="costText" class="scorecard-costs" data-testid="scorecard-costs">{{ costText }}</p>
+    <p v-if="benchmarkLine" class="scorecard-costs scorecard-benchmark" :class="{ warn: benchmarkLine.warn }"
+       data-testid="scorecard-benchmark">{{ benchmarkLine.text }}</p>
 
     <ul v-if="card.notes.length" class="scorecard-notes" aria-label="Scorecard notes">
       <li v-for="(note, index) in card.notes" :key="index">{{ note }}</li>
@@ -249,6 +257,23 @@ const metricCells = computed(() => {
   font-size: 14px;
   font-weight: 600;
   margin: 0;
+}
+.scorecard-costs {
+  margin: 0;
+  padding: 6px 14px;
+  font-size: 11px;
+  color: #6a7b70;
+  border-top: 1px solid #edf1ed;
+}
+.scorecard-benchmark {
+  border-top: none;
+  padding-top: 0;
+}
+.scorecard-benchmark.warn {
+  color: #b45309;
+}
+:global([data-theme=dark] #app .scorecard-benchmark.warn) {
+  color: #fbbf24;
 }
 .scorecard-notes {
   margin: 0;

@@ -1,6 +1,7 @@
-"""Deep history: normalization, sessions, SQLite cache (v5), missing-range fetching, cross-check and degrade.
+"""Deep history: normalization, sessions, SQLite cache (v5), missing-range fetching, validation and degrade.
 
-No network: Schwab and Massive are served by httpx.MockTransport; each test uses a temporary SQLite database.
+Price history is Schwab only. No network: Schwab is served by httpx.MockTransport; each test uses a temporary
+SQLite database.
 """
 import asyncio
 import os
@@ -14,9 +15,10 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from urllib.parse import parse_qs
 
-from backend import database, history, massive_data, schwab
+import httpx2 as httpx
+
+from backend import database, history, schwab
 from backend.database import BARS, migrate_database
-from backend.massive_data import httpx
 
 
 def ms(text):
@@ -25,8 +27,7 @@ def ms(text):
 
 NOW = ms("2026-12-16T20:00:00")
 MIN = 60_000
-ENV = {"SCHWAB_CLIENT_ID": "APPKEY-client-id-0123456789abcdef", "SCHWAB_CLIENT_SECRET": "APPSECRET-value-42",
-       "MASSIVE_API_KEY": "MASSIVE-test-key-0123456789abcdef", "MASSIVE_HISTORY_DAYS": "", "MASSIVE_SAME_DAY": ""}
+ENV = {"SCHWAB_CLIENT_ID": "APPKEY-client-id-0123456789abcdef", "SCHWAB_CLIENT_SECRET": "APPSECRET-value-42"}
 
 
 def price(ts):
@@ -34,7 +35,7 @@ def price(ts):
 
 
 class Provider:
-    """Deterministic fake bars for both providers. Overrides tweak single bars on one side."""
+    """Deterministic fake bars. Overrides tweak single bars; ``missing`` drops them."""
 
     def __init__(self, earliest=0, overrides=None, missing=(), step=MIN, daily_hour=None):
         self.earliest, self.overrides, self.missing = earliest, overrides or {}, set(missing)
@@ -76,24 +77,6 @@ class SchwabFake(Provider):
         return httpx.Response(200, json={"symbol": q["symbol"], "empty": not candles, "candles": candles})
 
 
-class MassiveFake(Provider):
-    def __init__(self, *args, status=200, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.status = status
-
-    def __call__(self, request):
-        self.requests.append(request)
-        if self.status != 200:
-            return httpx.Response(self.status, json={"status": "NOT_AUTHORIZED",
-                                                     "message": "Your plan doesn't include this data timeframe."})
-        parts = request.url.path.split("/")
-        multiplier, span, start, end = int(parts[6]), parts[7], int(parts[8]), int(parts[9])
-        step = {"minute": MIN, "hour": 60 * MIN, "day": history.DAY_MS}[span] * multiplier
-        results = [{"t": ts, "o": v["open"], "h": v["high"], "l": v["low"], "c": v["close"], "v": v["volume"],
-                    "vw": v["close"], "n": 10} for ts, v in self.bars(start, end, step)]
-        return httpx.Response(200, json={"status": "OK", "results": results})
-
-
 class HistoryCase(unittest.TestCase):
     def setUp(self):
         self.env = patch.dict(os.environ, ENV)
@@ -116,24 +99,15 @@ class HistoryCase(unittest.TestCase):
                 "refresh_expires_at": now + 6 * 86400})
         return schwab.SchwabClient(transport=httpx.MockTransport(fake), path=self.token)
 
-    def massive_client(self, fake):
-        return massive_data.MassiveClient(transport=httpx.MockTransport(fake), sleep=self._no_sleep)
-
-    @staticmethod
-    async def _no_sleep(_seconds):
-        return None
-
-    def get(self, *args, schwab_fake=None, massive_fake=None, logged_in=True, **kwargs):
+    def get(self, *args, schwab_fake=None, logged_in=True, **kwargs):
         s_client = self.schwab_client(schwab_fake or SchwabFake(), logged_in)
-        m_client = self.massive_client(massive_fake or MassiveFake())
 
         async def go():
             try:
                 return await history.get_history(*args, db_path=self.db, now=kwargs.pop("now", NOW),
-                                                 schwab_client=s_client, massive_client=m_client, **kwargs)
+                                                 schwab_client=s_client, **kwargs)
             finally:
                 await s_client.aclose()
-                await m_client.aclose()
 
         return asyncio.run(go())
 
@@ -150,7 +124,7 @@ class TimeAndSessionTests(unittest.TestCase):
             with self.subTest(text=text, interval=interval):
                 self.assertEqual(history.session_of(ms(text), interval), expected)
 
-    def test_daily_key_aligns_both_providers_to_midnight_eastern(self):
+    def test_daily_key_aligns_provider_stamps_to_midnight_eastern(self):
         midnight = ms("2026-12-15T05:00:00")
         for provider_ts in (ms("2026-12-15T06:00:00"), ms("2026-12-15T05:00:00"), ms("2026-12-15T02:00:00")):
             self.assertEqual(history.daily_key(provider_ts), midnight)
@@ -178,27 +152,35 @@ class TimeAndSessionTests(unittest.TestCase):
 
 
 class NormalizationTests(unittest.TestCase):
-    def test_schwab_and_massive_share_one_shape(self):
+    def test_schwab_bar_shape(self):
         ts = ms("2026-12-14T14:30:00")
         s = history.normalize_schwab("aapl", "1m", [{"datetime": ts, "open": 1, "high": 2, "low": 0.5, "close": 1.5,
                                                      "volume": 10}])
-        m = history.normalize_massive("AAPL", "1m", [{"t": ts, "o": 1, "h": 2, "l": 0.5, "c": 1.5, "v": 10,
-                                                      "vw": 1.2, "n": 3}])
-        self.assertEqual(set(s[0]), set(m[0]))
+        self.assertEqual(set(s[0]), {"symbol", "interval", "ts_ms", "open", "high", "low", "close", "volume", "vwap",
+                                     "trades", "session", "source", "adjusted"})
         self.assertEqual((s[0]["symbol"], s[0]["source"], s[0]["session"], s[0]["adjusted"]),
                          ("AAPL", "schwab", "regular", True))
-        self.assertEqual((m[0]["source"], m[0]["vwap"], m[0]["trades"]), ("massive", 1.2, 3))
+
+    def test_massive_is_not_a_price_source(self):
+        self.assertEqual(history.SOURCES, ("schwab",))
+        self.assertNotIn("massive", history.SOURCE_CHOICES)
+        self.assertFalse(hasattr(history, "normalize_massive") or hasattr(history, "fetch_massive"))
+        with self.assertRaises(history.HistoryError):
+            history._validate("AAPL", "1d", "2026-12-14", "2026-12-14", "massive")
+        with self.assertRaises(history.HistoryError):
+            history._validate("AAPL", "1d", "2026-12-14", "2026-12-14", "both")
 
     def test_schwab_hourly_is_aggregated_from_30_minute_bars(self):
         candles = [{"datetime": ms(t), "open": o, "high": o + 1, "low": o - 1, "close": o + 0.5, "volume": 100}
                    for t, o in (("2026-12-14T13:30:00", 10), ("2026-12-14T14:00:00", 11),
                                 ("2026-12-14T14:30:00", 12), ("2026-12-14T15:00:00", 13))]
         bars = history.normalize_schwab("SPY", "1h", candles)
-        self.assertEqual([b["ts_ms"] for b in bars], [ms("2026-12-14T13:00:00"), ms("2026-12-14T14:00:00"),
-                                                      ms("2026-12-14T15:00:00")])
-        mid = bars[1]
-        self.assertEqual((mid["open"], mid["high"], mid["low"], mid["close"], mid["volume"]), (11, 13, 10, 12.5, 200))
-        self.assertEqual(mid["interval"], "1h")
+        # Session-anchored (09:30-10:30 ET), regular session only: the pre-market 08:30 and 09:00 bars are not used.
+        self.assertEqual([b["ts_ms"] for b in bars], [ms("2026-12-14T14:30:00")])
+        hour = bars[0]
+        self.assertEqual((hour["open"], hour["high"], hour["low"], hour["close"], hour["volume"]),
+                         (12, 14, 11, 13.5, 200))
+        self.assertEqual((hour["interval"], hour["session"]), ("1h", "regular"))
 
     def test_schwab_price_history_validation(self):
         candles = schwab.normalize_price_history([
@@ -250,7 +232,10 @@ class CacheTests(HistoryCase):
         rows = history.read_bars(self.db, "AAPL", "1m", ts, ts + 10 * MIN, "schwab")
         self.assertEqual(len(rows), 3)
         self.assertEqual(rows[0]["close"], 1.75)
-        self.assertEqual(history.read_bars(self.db, "AAPL", "1m", ts, ts + 10 * MIN, "massive"), [])
+        # Legacy rows from another source (the v5 table still allows 'massive') are never read as Schwab bars.
+        history.upsert_bars(self.db, [dict(bars[1], source="massive", close=9.0)])
+        self.assertEqual([r["close"] for r in history.read_bars(self.db, "AAPL", "1m", ts, ts + 10 * MIN, "schwab")],
+                         [1.75, 1.5, 1.5])
 
     def test_coverage_merges_overlapping_ranges(self):
         for lo, hi in ((0, 10), (20, 30), (5, 22)):
@@ -310,51 +295,27 @@ class GetHistoryTests(HistoryCase):
         self.assertIn("login", result["message"].lower())
 
         auto = self.get("AAPL", "1m", self.START, self.END, "auto", logged_in=False)
-        self.assertEqual(auto["used_source"], "massive")
-        self.assertEqual(auto["status"], "partial")
-        self.assertEqual(len(auto["bars"]), 10)
+        self.assertIsNone(auto["used_source"])          # no fallback provider: Schwab only
+        self.assertEqual(auto["status"], "unavailable")
+        self.assertEqual(set(auto["sources"]), {"schwab"})
 
-    def test_massive_unconfigured_and_not_entitled(self):
-        with patch.dict(os.environ, {"MASSIVE_API_KEY": ""}):
-            result = self.get("AAPL", "1m", self.START, self.END, "massive")
-        self.assertEqual(result["sources"]["massive"]["status"], "unconfigured")
-        self.assertEqual(result["status"], "unavailable")
+    def test_cached_bars_are_served_when_schwab_is_logged_out(self):
+        first = self.get("AAPL", "1m", self.START, self.END, "schwab")
+        self.token.unlink()                                        # logged out after the first fetch
+        later = self.get("AAPL", "1m", self.START, "2026-12-14T14:50:00Z", "schwab", logged_in=False)
+        self.assertEqual(later["status"], "partial")
+        self.assertEqual(later["used_source"], "schwab")
+        self.assertEqual(later["bars"], first["bars"])
 
-        both = self.get("AAPL", "1m", self.START, self.END, "both", massive_fake=MassiveFake(status=403))
-        self.assertEqual(both["sources"]["massive"]["status"], "not_entitled")
-        self.assertEqual(both["sources"]["schwab"]["status"], "ok")
-        self.assertEqual(both["status"], "partial")
-        self.assertEqual(both["used_source"], "schwab")
-        self.assertEqual(history.read_coverage(self.db, "AAPL", "1m", "massive"), [])  # failures are not coverage
-
-    def test_massive_plan_clamps_skip_the_network(self):
-        fake = MassiveFake()
-        old = self.get("AAPL", "1d", "2020-01-02", "2020-02-01", "massive", massive_fake=fake)
-        self.assertEqual(fake.requests, [])
-        self.assertEqual(old["sources"]["massive"]["status"], "not_entitled")
-        today = MassiveFake()
-        same_day = self.get("AAPL", "1m", "2026-12-16T14:30:00Z", "2026-12-16T14:40:00Z", "massive", massive_fake=today)
-        self.assertEqual(today.requests, [])
-        self.assertIn("plan", same_day["message"])
-        with patch.dict(os.environ, {"MASSIVE_SAME_DAY": "1"}):
-            lifted = MassiveFake()
-            result = self.get("AAPL", "1m", "2026-12-16T14:30:00Z", "2026-12-16T14:40:00Z", "massive",
-                              massive_fake=lifted)
-        self.assertEqual(len(lifted.requests), 1)
-        self.assertEqual(len(result["bars"]), 10)
-
-    def test_auto_uses_massive_when_schwab_history_is_too_shallow(self):
-        schwab_fake = SchwabFake(earliest=ms("2026-12-10T00:00:00"), daily_hour=6)
-        massive_fake = MassiveFake(daily_hour=5)
-        result = self.get("AAPL", "1d", "2026-11-02", "2026-12-14", "auto",
-                          schwab_fake=schwab_fake, massive_fake=massive_fake)
-        self.assertEqual(result["used_source"], "massive")
-        self.assertIn("does not reach", result["message"])
-        self.assertGreater(len(result["bars"]), len(result["bars_by_source"]["schwab"]))
-        # Both providers' daily bars land on the same midnight-ET keys.
-        s_keys = {b["ts_ms"] for b in result["bars_by_source"]["schwab"]}
-        m_keys = {b["ts_ms"] for b in result["bars_by_source"]["massive"]}
-        self.assertTrue(s_keys and s_keys <= m_keys)
+    def test_twelve_year_daily_window_is_one_schwab_request(self):
+        fake = SchwabFake(daily_hour=6)
+        result = self.get("AAPL", "1d", "2014-10-01", "2026-12-14", "schwab", schwab_fake=fake)
+        self.assertEqual(len(fake.requests), 1)
+        q = parse_qs(fake.requests[0].url.query.decode())
+        self.assertEqual((q["frequencyType"], q["periodType"]), (["daily"], ["year"]))
+        self.assertEqual(q["startDate"], [str(history.to_ms("2014-10-01"))])
+        self.assertGreater(len(result["bars"]), 3000)   # weekdays across about 12 years
+        self.assertEqual(result["bars"][0]["ts_ms"], history.to_ms("2014-10-01"))
 
     def test_concurrent_identical_requests_coalesce(self):
         fake = SchwabFake()
@@ -380,64 +341,190 @@ class GetHistoryTests(HistoryCase):
                 self.get(*args)
 
 
-class CrossCheckTests(HistoryCase):
-    def test_compare_sources_reports_mismatches(self):
-        base = ms("2026-12-14T14:30:00")
-        p6 = price(base + 6 * MIN)
-        schwab_fake = SchwabFake(overrides={base + 6 * MIN: {"close": p6 * 1.05, "high": p6 * 1.05}})  # spike
-        massive_fake = MassiveFake(missing={base + 3 * MIN},
-                                   overrides={base + 5 * MIN: {"close": price(base + 5 * MIN) * 1.005},
-                                              base + 7 * MIN: {"volume": 3000}})
-        s_client, m_client = self.schwab_client(schwab_fake), self.massive_client(massive_fake)
+def minute_bars(start, count, **overrides):
+    candles = []
+    for i in range(count):
+        ts = ms(start) + i * MIN
+        values = {"datetime": ts, "open": 10, "high": 10.1, "low": 9.9, "close": 10, "volume": 100}
+        values.update(overrides.get(i, {}))
+        candles.append(values)
+    return history.normalize_schwab("AAPL", "1m", candles)
+
+
+def schwab_30m(day_open, day_close, overrides=None):
+    """Shared 30m Schwab bars covering one regular session [open, close) given as ISO UTC strings."""
+    candles, ts = [], ms(day_open)
+    while ts < ms(day_close):
+        values = {"datetime": ts, "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.1, "volume": 500}
+        values.update((overrides or {}).get(ts, {}))
+        candles.append(values)
+        ts += 30 * MIN
+    return history.normalize_schwab("AAPL", "30m", candles)
+
+
+class SessionHourTests(unittest.TestCase):
+    """Review fix 1: history's 1h bars are the session-anchored hours the backtest builds from 30m bars."""
+
+    def test_full_day_and_half_day_hours(self):
+        full = history.session_hours(schwab_30m("2026-12-14T14:30:00", "2026-12-14T21:00:00"))
+        self.assertEqual([history._fmt_ts(b["ts_ms"], "1h")[-8:] for b in full],
+                         ["09:30 ET", "10:30 ET", "11:30 ET", "12:30 ET", "13:30 ET", "14:30 ET", "15:30 ET"])
+        self.assertEqual(full[-1]["volume"], 500)                   # 15:30-16:00 is clipped at the close
+        half = history.session_hours(schwab_30m("2026-11-27T14:30:00", "2026-11-27T18:00:00"))
+        self.assertEqual(len(half), 4)                               # Black Friday: 09:30 ... 12:30-13:00
+
+    def test_incomplete_hour_is_dropped(self):
+        bars = [b for b in schwab_30m("2026-12-14T14:30:00", "2026-12-14T21:00:00")
+                if b["ts_ms"] != ms("2026-12-14T15:00:00")]
+        hours = history.session_hours(bars)
+        self.assertNotIn(ms("2026-12-14T14:30:00"), {b["ts_ms"] for b in hours})
+        self.assertEqual(len(hours), 6)
+
+    def test_matches_the_backtest_hourly_bars(self):
+        from backend import horizons
+        bars = schwab_30m("2026-12-14T14:30:00", "2026-12-14T21:00:00",
+                          {ms("2026-12-14T16:00:00"): {"high": 11.0, "close": 10.9}})
+        mine = history.session_hours(bars)
+        theirs = horizons.to_engine_bars(bars, "1h")
+        self.assertEqual([history.to_ms(b["timestamp"]) for b in theirs], [b["ts_ms"] for b in mine])
+        for a, b in zip(mine, theirs):
+            self.assertEqual((a["open"], a["high"], a["low"], a["close"]), (b["open"], b["high"], b["low"], b["close"]))
+
+
+class FullCoverageTests(HistoryCase):
+    """Review fix 1: a clean full day and a clean half day report full coverage for every interval."""
+
+    def check(self, interval, day):
+        fake = SchwabFake(daily_hour=6)
+        client = self.schwab_client(fake)
 
         async def go():
             try:
-                return await history.compare_sources("AAPL", "1m", "2026-12-14T14:30:00Z", "2026-12-14T14:40:00Z",
-                                                     db_path=self.db, now=NOW, schwab_client=s_client,
-                                                     massive_client=m_client)
+                return await history.check_history("AAPL", interval, day, day, db_path=self.db, now=NOW,
+                                                   schwab_client=client)
             finally:
-                await s_client.aclose()
-                await m_client.aclose()
+                await client.aclose()
 
-        report = asyncio.run(go())
-        c = report["counts"]
-        self.assertEqual((c["schwab"], c["massive"], c["matched"]), (10, 9, 9))
-        self.assertEqual((c["missing_in_massive"], c["missing_in_schwab"]), (1, 0))
-        self.assertEqual(report["missing_in_massive"]["ts_ms"], [base + 3 * MIN])
-        self.assertEqual(report["missing_in_massive"]["by_session"]["regular"], 1)
-        self.assertEqual(c["ohlc_mismatch_bars"], 2)
-        fields = {(m["ts_ms"], m["field"]) for m in report["ohlc_mismatches"]}
-        self.assertIn((base + 5 * MIN, "close"), fields)
-        self.assertIn((base + 6 * MIN, "high"), fields)
-        self.assertEqual([v["ts_ms"] for v in report["volume"]["differences"]], [base + 7 * MIN])
-        suspects = {(s["source"], s["ts_ms"]): s["reasons"] for s in report["suspect_bars"]}
-        self.assertIn("isolated_spike", suspects[("schwab", base + 6 * MIN)])
-        self.assertIn("large_disagreement", suspects[("massive", base + 6 * MIN)])
-        self.assertEqual(report["verdict"], "disagree")
-        self.assertIn("missing from Massive", report["summary"])
-        self.assertIn("Verdict", report["summary"])
-        self.assertEqual(report["sources"]["schwab"]["status"], "ok")
+        return asyncio.run(go())
 
-    def test_agreeing_sources_and_session_differences(self):
-        schwab_bars = history.normalize_schwab("AAPL", "1m", [
-            {"datetime": ms("2026-12-14T14:29:00") + i * MIN, "open": 10, "high": 10.1, "low": 9.9, "close": 10,
-             "volume": 100} for i in range(3)])
-        massive_bars = [dict(b, source="massive") for b in schwab_bars if b["session"] == "regular"]
-        report = history.compare_bars([b for b in schwab_bars if b["session"] == "regular"], massive_bars, "1m")
-        self.assertEqual(report["verdict"], "agree")
-        self.assertIn("agree", report["summary"])
-        mixed = history.compare_bars(schwab_bars, massive_bars, "1m")
-        self.assertIn("only Schwab has pre bars", mixed["sessions"]["notes"])
-        self.assertEqual(mixed["missing_in_massive"]["by_session"]["pre"], 1)
+    def test_every_interval_full_and_half_day(self):
+        expected = {"1m": (390, 210), "5m": (78, 42), "15m": (26, 14), "30m": (13, 7), "1h": (7, 4), "1d": (1, 1)}
+        for interval, counts in expected.items():
+            for day, count in zip(("2026-12-14", "2026-11-27"), counts):
+                with self.subTest(interval=interval, day=day):
+                    report = self.check(interval, day)
+                    self.assertEqual(report["counts"]["expected"], count)
+                    self.assertEqual(report["counts"]["missing"], 0)
+                    self.assertEqual(report["counts"]["off_calendar"], 0)
+                    self.assertEqual(report["coverage_pct"], 100.0)
+                    self.assertEqual(report["verdict"], "clean", report["summary"])
+
+    def test_one_hour_cache_only_check_uses_30m(self):
+        self.check("30m", "2026-12-14")                              # fills the 30m cache
+
+        async def cached():
+            return await history.check_history("AAPL", "1h", "2026-12-14", "2026-12-14", db_path=self.db,
+                                               now=NOW, fetch=False)
+
+        report = asyncio.run(cached())
+        self.assertEqual((report["counts"]["bars"], report["coverage_pct"], report["verdict"]), (7, 100.0, "clean"))
+
+    def test_legacy_clock_aligned_hour_rows_are_ignored(self):
+        legacy = history._bar("AAPL", "1h", ms("2026-12-14T15:00:00"), 10, 11, 9, 10, 100, "schwab", True)
+        history.upsert_bars(self.db, [legacy])
+        report = self.check("1h", "2026-12-14")
+        self.assertEqual((report["counts"]["bars"], report["counts"]["off_calendar"]), (7, 0))
+
+
+class NonFiniteAndDeadCodeTests(unittest.TestCase):
+    def test_nonfinite_values_are_hard_problems(self):
+        bars = minute_bars("2026-12-14T14:30:00", 5)
+        bars[1] = dict(bars[1], high=float("inf"))
+        bars[3] = dict(bars[3], volume=float("nan"))
+        problems = history.bar_problems(bars, "1m")
+        self.assertEqual(problems[bars[1]["ts_ms"]], ["nonfinite_value"])
+        self.assertEqual(problems[bars[3]["ts_ms"]], ["nonfinite_value"])
+        report = history.validate_bars(bars, "1m", ms("2026-12-14T14:30:00"), ms("2026-12-14T14:35:00"))
+        self.assertEqual(report["verdict"], "problems")
+
+    def test_massive_leftovers_are_gone(self):
+        import inspect
+        self.assertNotIn("not_entitled", inspect.getsource(history._ensure_source))
+        self.assertNotIn("not_entitled", history.DEGRADED)
+        self.assertFalse(hasattr(history, "aggregate"))             # the clock-aligned hourly roll-up is gone
+
+
+class ValidationTests(HistoryCase):
+    """Intra-source validation that replaced the Schwab-vs-Massive cross-check."""
+
+    def test_clean_regular_session(self):
+        bars = minute_bars("2026-12-14T14:30:00", 10)
+        report = history.validate_bars(bars, "1m", ms("2026-12-14T14:30:00"), ms("2026-12-14T14:40:00"))
+        self.assertEqual(report["verdict"], "clean")
+        self.assertEqual(report["counts"]["expected"], 10)
+        self.assertEqual(report["coverage_pct"], 100.0)
+        self.assertIn("Verdict: clean", report["summary"])
+
+    def test_duplicates_bad_ohlc_and_spike(self):
+        bars = minute_bars("2026-12-14T14:30:00", 10, **{"4": {}})
+        bars[6] = dict(bars[6], close=10.6, high=10.6)               # isolated spike (> 2% on 1m)
+        bars[2] = dict(bars[2], open=12.0)                           # open above the high
+        bars.append(dict(bars[3]))                                   # duplicate timestamp
+        report = history.validate_bars(bars, "1m", ms("2026-12-14T14:30:00"), ms("2026-12-14T14:40:00"))
+        self.assertEqual(report["verdict"], "problems")
+        self.assertEqual(report["counts"]["duplicates"], 1)
+        self.assertEqual(report["duplicates"][0]["ts_ms"], bars[3]["ts_ms"])
+        reasons = {s["ts_ms"]: s["reasons"] for s in report["suspect_bars"]}
+        self.assertIn("open_outside_range", reasons[bars[2]["ts_ms"]])
+        self.assertIn("isolated_spike", reasons[bars[6]["ts_ms"]])
+        self.assertIn("more than once", report["summary"])
+
+    def test_gaps_against_the_exchange_calendar(self):
+        bars = [b for i, b in enumerate(minute_bars("2026-12-14T14:30:00", 10)) if i != 3]
+        report = history.validate_bars(bars, "1m", ms("2026-12-14T14:30:00"), ms("2026-12-14T14:40:00"))
+        self.assertEqual(report["counts"]["missing"], 1)
+        self.assertEqual(report["missing"]["ts_ms"], [ms("2026-12-14T14:33:00")])
+        self.assertEqual(report["verdict"], "problems")              # 90% coverage is below the 95% floor
+        # Daily: Christmas and weekends are not expected; a missing trading day is.
+        days = [d for d in ("2026-12-21", "2026-12-22", "2026-12-24", "2026-12-28", "2026-12-29")]
+        daily = [dict(history._bar("AAPL", "1d", history.to_ms(d), 10, 11, 9, 10, 1000, "schwab", True)) for d in days]
+        report = history.validate_bars(daily, "1d", history.to_ms("2026-12-21"), history.to_ms("2026-12-29", end=True))
+        self.assertEqual(report["counts"]["expected"], 6)             # 21, 22, 23, 24, 28, 29 (25th closed)
+        self.assertEqual(report["missing"]["times"], ["2026-12-23"])
+        self.assertEqual(report["counts"]["off_calendar"], 0)
+        weekend = daily + [history._bar("AAPL", "1d", history.to_ms("2026-12-26"), 10, 11, 9, 10, 1000, "schwab", True)]
+        report = history.validate_bars(weekend, "1d", history.to_ms("2026-12-21"), history.to_ms("2026-12-29", end=True))
+        self.assertEqual(report["off_calendar"], ["2026-12-26"])
+
+    def test_early_close_expects_fewer_bars(self):
+        expected = history.expected_regular_starts("30m", ms("2026-11-27T05:00:00"), ms("2026-11-28T05:00:00"))
+        self.assertEqual(len(expected), 7)                            # 09:30-13:00 ET on Black Friday
 
     def test_insufficient_data_and_bad_bars(self):
-        report = history.compare_bars([], [], "1d")
+        report = history.validate_bars([], "1d")
         self.assertEqual(report["verdict"], "insufficient_data")
-        bad = history.normalize_massive("AAPL", "1m", [{"t": ms("2026-12-14T14:30:00"), "o": 5, "h": 4, "l": 4.5,
-                                                         "c": 6, "v": 0}])
+        bad = history.normalize_schwab("AAPL", "1m", [{"datetime": ms("2026-12-14T14:30:00"), "open": 5, "high": 4,
+                                                       "low": 4.5, "close": 6, "volume": 0}])
         problems = history.bar_problems(bad, "1m")
         self.assertEqual(set(problems[bad[0]["ts_ms"]]), {"high_below_low", "open_outside_range",
                                                           "close_outside_range", "zero_volume_regular"})
+
+    def test_check_history_fetches_then_validates(self):
+        fake = SchwabFake(missing={ms("2026-12-14T14:33:00")})
+        client = self.schwab_client(fake)
+
+        async def go():
+            try:
+                return await history.check_history("AAPL", "1m", "2026-12-14T14:30:00Z", "2026-12-14T14:40:00Z",
+                                                   db_path=self.db, now=NOW, schwab_client=client)
+            finally:
+                await client.aclose()
+
+        report = asyncio.run(go())
+        self.assertEqual(report["source"]["status"], "ok")
+        self.assertEqual(report["counts"]["missing"], 1)
+        self.assertTrue(report["summary"].startswith("AAPL 1m 2026-12-14"))
+        self.assertIn("Schwab", report["summary"])
 
 
 if __name__ == "__main__":

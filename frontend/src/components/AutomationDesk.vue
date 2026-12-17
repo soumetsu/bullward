@@ -12,7 +12,8 @@ import HorizonPicker from './HorizonPicker.vue'
 import Recommendations from './Recommendations.vue'
 import {
   AUTOMATION_INTERVALS, BUILTIN_MODES, COMBINED_PREFIX, buildRiskOverrides, buildStartPayload,
-  normalizeAutomationInterval, normalizeAutomationOptions, normalizeNewsMode, resolveStrategyChoice, riskLevelHelp,
+  formatSignalParams, normalizeAutomationInterval, normalizeAutomationOptions, normalizeNewsMode,
+  resolveStrategyChoice, riskLevelHelp,
 } from '../automationOptions'
 import {
   DEFAULT_HORIZON,
@@ -98,9 +99,12 @@ const choice=computed({
 const appliedConfigSummary = computed(() => {
   const parts = []
   const exitText = formatExitProfile(selectedExitProfile.value)
-  const paramsText = formatParams(selectedParams.value)
+  const runParams = state.value?.run?.params
+  const params = selectedRecommendation.value ? selectedParams.value : runParams
+  const strategy = selectedRecommendation.value?.strategy || state.value?.run?.strategy_name || combined.value || mode.value
+  const paramsText = formatSignalParams(strategy, params) || formatParams(params)
   if (exitText) parts.push(`Exit profile: ${exitText}`)
-  if (paramsText) parts.push(`Scorecard params (informational): ${paramsText}`)
+  if (paramsText) parts.push(`Signal params: ${paramsText}`)
   return parts.join(' · ')
 })
 const startGate = computed(() => evaluateStartGate({
@@ -364,9 +368,11 @@ async function start() {
     const result=await postJson(base+'start',buildStartPayload({symbol:symbols.value[0],symbols:symbols.value,
       webull_paper:!!props.portfolio.webull,options:mode.value==="openai"&&!!options.value,mixed:mode.value==="openai"&&options.value==="both",mode:mode.value,short:short.value,long:long.value,interval:runInterval,book:props.portfolio.id},
       {strategy:combined.value||null,newsMode:newsMode.value,supervisor:supervisor.value,chartImage:sendChartImage,interval:runInterval,riskOverrides,
-        horizon:horizon.value,gateAcknowledged:startGate.value.gateAcknowledgedForPayload,exitProfile:selectedExitProfile.value}))
+        horizon:horizon.value,gateAcknowledged:startGate.value.gateAcknowledgedForPayload,exitProfile:selectedExitProfile.value,
+        params:selectedRecommendation.value?selectedParams.value:undefined}))
     previous.value={symbols:[...symbols.value],mode:mode.value,horizon:horizon.value,interval:runInterval,short:short.value,long:long.value,options:!!options.value,mixed:options.value==='both',
-      strategy:combined.value||null,news_mode:newsMode.value,ignore_news:newsMode.value==='off',supervisor:supervisor.value,chart_image:sendChartImage,risk_overrides:{...riskOverrides}}
+      strategy:combined.value||null,params:selectedRecommendation.value?{...selectedParams.value}:undefined,
+      news_mode:newsMode.value,ignore_news:newsMode.value==='off',supervisor:supervisor.value,chart_image:sendChartImage,risk_overrides:{...riskOverrides}}
     if(disposed) return
     observe(result)
     emit('changed')

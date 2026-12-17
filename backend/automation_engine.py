@@ -251,8 +251,9 @@ class EntryEngine:
             logger.warning("Entry analysis for job %s ended: %s", job_id, error)
             return None
 
-    async def run(self, interval=PASS_SECONDS):
-        """Backend task. Claims never wait for model calls; analyses run as bounded background tasks."""
+    async def run(self, interval=PASS_SECONDS, on_events=None):
+        """Backend task. Claims never wait for model calls; analyses run as bounded background tasks.
+        ``on_events`` (optional) receives each pass's claim events, e.g. for the live verification tool."""
         limit = asyncio.Semaphore(ANALYSIS_CONCURRENCY)
         tasks = set()
 
@@ -266,7 +267,9 @@ class EntryEngine:
         try:
             while True:
                 try:
-                    _, awaiting = await asyncio.to_thread(self.claim_pass)
+                    events, awaiting = await asyncio.to_thread(self.claim_pass)
+                    if on_events is not None:
+                        on_events(events)
                     for job in awaiting:
                         if job["id"] in self.analyzing:
                             continue

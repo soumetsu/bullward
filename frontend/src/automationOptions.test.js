@@ -7,6 +7,7 @@ import {
   buildStartPayload,
   collectRunInsights,
   flattenCountdown,
+  formatSignalParams,
   fractionHint,
   limitLabel,
   normalizeAutomationInterval,
@@ -267,7 +268,7 @@ test('interval and chart_image helpers enforce multi-timeframe choices and OpenA
   assert.equal(insights.chartImage, true)
 })
 
-test('buildStartPayload supports Wave 7 documented fields and omits undocumented params or mismatched exit_profile', () => {
+test('buildStartPayload supports recommendation params and omits a mismatched exit_profile', () => {
   const base = { symbols: ['SPY'], mode: 'sma', short: 5, long: 20 }
   const passed = buildStartPayload(base, {
     horizon: 'swing',
@@ -280,7 +281,7 @@ test('buildStartPayload supports Wave 7 documented fields and omits undocumented
   assert.equal(passed.interval, '1d')
   assert.equal(passed.gate_acknowledged, false)
   assert.deepEqual(passed.exit_profile, { horizon: 'swing', stop_atr: 2, target_atr: 4 })
-  assert.equal('params' in passed, false)
+  assert.deepEqual(passed.params, { short: 5, long: 20 })
 
   // Stale exit_profile from another horizon must never be sent (would cause HTTP 422).
   const mismatched = buildStartPayload(base, {
@@ -295,4 +296,17 @@ test('buildStartPayload supports Wave 7 documented fields and omits undocumented
   assert.equal(acknowledged.horizon, 'scalp')
   assert.equal(acknowledged.gate_acknowledged, true)
   assert.equal('exit_profile' in acknowledged, false)
+})
+
+test('formatSignalParams produces a readable run summary for flat and sweep-shaped params', () => {
+  assert.equal(formatSignalParams('rsi', { period: 7, bullish: 60, bearish: 40 }),
+    'RSI period 7, bullish 60, bearish 40')
+  assert.equal(formatSignalParams('ema_cross', { ema_cross: { short: 20, long: 50 } }),
+    'EMA short 20, long 50')
+  assert.equal(formatSignalParams('rsi_reversion',
+    { rsi_reversion: { period: 2, oversold: 10, overbought: 90, trend_sma: 200 } }),
+  'RSI reversion period 2, oversold 10, overbought 90, trend sma 200')
+  assert.equal(formatSignalParams('macd', { fast: 8, slow: 21, signal: 5 }), 'MACD fast 8, slow 21, signal 5')
+  assert.equal(formatSignalParams('RSI+EMA+VWAP', {}), '')
+  assert.equal(formatSignalParams('adx', null), '')
 })

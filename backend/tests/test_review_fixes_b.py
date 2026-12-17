@@ -1,15 +1,15 @@
-"""Regression tests for review findings on deep history and Massive pagination (worker fix-review-b).
+"""Regression tests for review findings on deep history (worker fix-review-b).
 
-Offline and deterministic: Schwab and Massive are served by httpx.MockTransport fakes from test_history, each
-test uses a temporary SQLite database, and fixed clocks are passed explicitly.
+Offline and deterministic: Schwab is served by httpx.MockTransport fakes from test_history, each test uses a
+temporary SQLite database, and fixed clocks are passed explicitly. (The Massive pagination findings were
+removed with the Massive aggregates client: price history is Schwab only.)
 """
 import asyncio
 import unittest
 from contextlib import suppress
 
-from backend import history, massive_data
-from backend.massive_data import httpx
-from backend.tests.test_history import NOW, HistoryCase, MassiveFake, SchwabFake, ms
+from backend import history
+from backend.tests.test_history import NOW, HistoryCase, SchwabFake, ms
 
 
 class DailyAlignmentTests(HistoryCase):
@@ -70,66 +70,15 @@ class SchwabCoverageTests(HistoryCase):
         self.assertIsNone(history._schwab_covered("1m", lo, hi, [], NOW))
 
 
-class SafeNextTests(unittest.TestCase):
-    """Finding 4: the Bearer key may only follow next_url to the aggregates path on the default port."""
-
-    def test_rejects_userinfo_port_foreign_path_and_traversal(self):
-        for url in ("https://user:pass@api.massive.com/v2/aggs/x?cursor=1",
-                    "https://user@api.massive.com/v2/aggs/x?cursor=1",
-                    "https://api.massive.com:8443/v2/aggs/x?cursor=1",
-                    "https://api.massive.com:notaport/v2/aggs/x",
-                    "https://api.massive.com/v1/other?cursor=1",
-                    "https://api.massive.com/v2/aggs/../../v1/other?cursor=1",
-                    "https://api.massive.com/v2/aggs/%2e%2e/%2E%2E/v1/other",
-                    "http://api.massive.com/v2/aggs/x",
-                    "https://evil.example/v2/aggs/x"):
-            with self.subTest(url=url):
-                self.assertIsNone(massive_data._safe_next(url))
-
-    def test_strips_key_params_and_rebuilds_from_hostname(self):
-        out = massive_data._safe_next("https://API.massive.com:443/v2/aggs/ticker/AAPL/range/1/day/1/2"
-                                      "?cursor=abc&apiKey=SECRET&api_key=SECRET2&APIKEY=SECRET3")
-        self.assertEqual(out, "https://api.massive.com/v2/aggs/ticker/AAPL/range/1/day/1/2?cursor=abc")
-
-    def test_ticker_cannot_be_a_dot_segment(self):
-        for bad in (".", "..", ".A", "-A", ":A"):
-            with self.subTest(ticker=bad):
-                self.assertIsNone(massive_data._TICKER.fullmatch(bad))
-        for good in ("AAPL", "BRK.B", "X:BTCUSD", "I:SPX"):
-            self.assertIsNotNone(massive_data._TICKER.fullmatch(good))
-
-    def test_aggregates_reject_dot_ticker_without_request(self):
-        seen = []
-        client = massive_data.MassiveClient(transport=httpx.MockTransport(lambda r: seen.append(r)), key="k" * 20)
-        with self.assertRaises(massive_data.MassiveError):
-            asyncio.run(client.aggregates("..", 1, "day", 1, 2))
-        self.assertEqual(seen, [])
+class HistorySymbolTests(unittest.TestCase):
+    """Finding 4 (history half): dot-segment symbols never reach a provider path. The Massive pagination half
+    of this finding was removed with the Massive aggregates client (price history is Schwab only)."""
 
     def test_history_rejects_dot_symbols(self):
         for bad in ("..", ".", "-", ".AAPL"):
             with self.subTest(symbol=bad), self.assertRaises(history.HistoryError):
                 history._validate(bad, "1d", "2026-12-14", "2026-12-14", "auto")
         self.assertEqual(history._validate("brk.b", "1d", "2026-12-14", "2026-12-14", "auto")[0], "BRK.B")
-
-    def test_pagination_stops_at_unsafe_next_url(self):
-        requests = []
-
-        def handler(request):
-            requests.append(request)
-            return httpx.Response(200, json={"status": "OK", "results": [],
-                                             "next_url": "https://api.massive.com:8443/v2/aggs/x?cursor=1"})
-
-        client = massive_data.MassiveClient(transport=httpx.MockTransport(handler), key="k" * 20)
-
-        async def go():
-            try:
-                return await client.aggregates("AAPL", 1, "day", 1, 2)
-            finally:
-                await client.aclose()
-
-        body = asyncio.run(go())
-        self.assertTrue(body["truncated"])
-        self.assertEqual(len(requests), 1)
 
 
 class CoalescedCleanupTests(unittest.TestCase):

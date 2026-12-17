@@ -571,6 +571,9 @@ def multi_day_swing_sequence(seed: int, symbol: str = "AAPL", horizon: str = "sw
     a, b = path.bars[-6].close, path.bars[-1].close           # previous two daily closes
     path.sparse(_et(first, 15, 30), 30, vol_bp=15.0)
     path.toward(b + 2 * (a - b) + b * 0.01, 29, 4.0, prints="oc")
+    # The closing-cross print (with its Level 1 quote) right after 16:00 ET: the daily entry is decided on a fresh
+    # quote. Without it the only quote at the claim is 65 s old and the stock entry gate (STOCK_LIMITS) blocks it.
+    closing_cross = Tick(_et(first, 16, 0) + timedelta(seconds=1), path.price, "closing_cross")
     path.jump(_et(first, 16, 0)).bar(path.price, prints="single", wick=0).bar(path.price, prints="single", wick=0)
     gap_day = seed % 2 == 0
     second = live[1]
@@ -582,7 +585,7 @@ def multi_day_swing_sequence(seed: int, symbol: str = "AAPL", horizon: str = "sw
     path.jump(_et(third, 9, 30)).walk(6, 2.0, 6.0).sparse(_et(third, 15, 55), 45).walk(5, 0.0, 4.0, prints="oc")
     drop = None if gap_day else _et(second, 9, 30) - timedelta(seconds=30)
     return ReplayScenario("multi_day_swing", seed, symbol, "swing", tuple(path.bars), start,
-                          _et(third, 16, 5), overnight=True, drop_overnight_at=drop,
+                          _et(third, 16, 5), extra_ticks=(closing_cross,), overnight=True, drop_overnight_at=drop,
                           notes=("gap down through the stop on day 2" if gap_day else
                                  "overnight opt-in removed at a restart before day 2",),
                           expect=("entry", "carry", "gap_stop" if gap_day else "carry_flatten"))
@@ -1270,9 +1273,12 @@ class ReplayHarness:
         return replace(profile, **changes) if changes else profile
 
     def _record(self, tick: Tick):
+        stamp = int(tick.time.timestamp() * 1000)
+        half = 0.01      # a one-cent half-spread, liquid: the live stream stores Level 1 with each print
         record_observation(self.db_path, {
-            "id": self.scenario.symbol, "price": tick.price, "time": int(tick.time.timestamp() * 1000),
-            "kind": "stock_snapshot",
+            "id": self.scenario.symbol, "price": tick.price, "time": stamp, "kind": "stock_snapshot",
+            "bid": round(tick.price - half, 4), "ask": round(tick.price + half, 4), "bid_size": 100, "ask_size": 100,
+            "last": tick.price, "quote_time_ms": stamp, "recv_ts_ms": int(tick.received_at.timestamp() * 1000),
         }, tick.received_at)
         if self.latest is None or tick.time >= self.latest.time:
             self.latest = tick

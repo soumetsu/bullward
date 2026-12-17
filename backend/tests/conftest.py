@@ -32,7 +32,7 @@ from typing import Any
 import httpx2 as httpx
 import pytest
 
-from backend import data_source, database, massive_data, schwab, settings
+from backend import data_source, database, schwab, settings
 
 # Ensure `from backend.tests.conftest import ...` resolves to the exact module pytest loaded,
 # even when `backend` is a namespace package and pytest loads conftest as `tests.conftest`.
@@ -448,10 +448,9 @@ def _guard_real_data(
 
 
 def _reset_singletons() -> None:
-    """Fresh data-source resolver and unbuilt Schwab/Massive clients, so no test inherits another's state."""
+    """Fresh data-source resolver and an unbuilt Schwab client, so no test inherits another's state."""
     data_source.set_resolver(None)
     schwab.set_client(None)
-    massive_data.set_client(None)
 
 
 # ---------------------------------------------------------------------------

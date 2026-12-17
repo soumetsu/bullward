@@ -55,9 +55,17 @@ def asgi(method, path, body=None, query=""):
     return status, json.loads(data) if data else None
 
 
-def trade(db, symbol, price, at):
+def level1(price, ms, *, half_spread_bp=1.0, size=100):
+    """A tight real-time Level 1 quote around ``price`` stamped ``ms`` (what the live stream stores)."""
+    half = price * half_spread_bp / 10_000
+    return {"bid": round(price - half, 4), "ask": round(price + half, 4), "bid_size": size, "ask_size": size,
+            "last": price, "quote_time_ms": ms, "recv_ts_ms": ms}
+
+
+def trade(db, symbol, price, at, **quote):
     ms = int(at.timestamp() * 1000)
-    return record_observation(db, {"id": symbol, "price": price, "time": ms, "kind": "stock_snapshot"}, at)
+    message = {"id": symbol, "price": price, "time": ms, "kind": "stock_snapshot", **level1(price, ms), **quote}
+    return record_observation(db, message, at)
 
 
 class Case(unittest.TestCase):
@@ -309,6 +317,7 @@ class ClaimCandleTests(Case):
                 "votes": {"rsi": {"signal": 1, "weight": 1.0, "confidence": 0.7, "ready": True, "reason": "r"}},
                 "reasons": ["rsi: r"]}):
             candle = now - timedelta(minutes=3)
+            trade(self.db, "AAPL", prices[-1] + 0.05, CLOCK - timedelta(seconds=1))   # fresh L1 for the entry gate
             result = pa.claim_candle(self.db, run_id, SnapshotRequest(symbol="AAPL", timestamp=candle), "Webull")
             self.assertEqual(result["status"], "pending", result)
             self.assertIn("RSI+EMA+VWAP signalled up", result["reason"])

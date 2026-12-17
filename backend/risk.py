@@ -201,11 +201,16 @@ def check_quote_age(quote, now, limits=OPTION_LIMITS):
     now_ms = to_ms(now)
     stamp = quote_time_ms(quote)
     recv = _num(quote.get("recv_ts_ms"))
-    delay = _num(_quote_field(quote, "delay_minutes", "delay")) or 0
+    # Providers may preserve both their declared delay and a caller-normalized delay_minutes. A zero in the
+    # latter must never hide a positive venue declaration in the former.
+    declared_delays = [_num(quote.get(name)) for name in ("delay_minutes", "delay")]
+    delay = max((value for value in declared_delays if value is not None), default=0)
+    flagged = quote.get("delayed") is True        # e.g. a delayed Schwab quote stored with only the flag
     metrics = {"quote_time_ms": stamp, "recv_ts_ms": int(recv) if recv else None, "delay_minutes": delay}
     out = []
-    if delay > 0 and not limits.allow_delayed:
-        out.append(Reject("delayed_quote", f"Quote is delayed {delay:g} minutes."))
+    if (delay > 0 or flagged) and not limits.allow_delayed:
+        out.append(Reject("delayed_quote", f"Quote is delayed {delay:g} minutes." if delay > 0
+                          else "Quote is marked delayed (not real time)."))
     if stamp is None:
         out.append(Reject("missing_quote_time", "Quote has no timestamp."))
         return out, metrics

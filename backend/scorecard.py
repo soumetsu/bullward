@@ -10,18 +10,30 @@ checks, each with a value, a threshold, an ok flag and a plain-language label:
     min_trades              OOS trade count >= min_trades
     walk_forward_folds      positive OOS folds / folds > min_positive_fold_fraction (strictly more)
 
-``passed`` is True only when every check is ok. The defaults are fixed in DEFAULT_GATE; user
+``passed`` is True only when every check is ok. A scorecard also records the ``cost_profile`` (half-spread
+and slippage bps, source, measurement time; see backend/costs.py) its backtest charged and, from the sweep,
+``data_depth`` (how much history the result rests on), so a reader can tell which costs and how much data
+produced every number.
+
+Benchmark context (information only; NOT part of the pass bar, the checks, the ranking or the haircut):
+``benchmark`` compares the rule with simply holding the symbol over EXACTLY the same out-of-sample bars and
+starting equity (see ``buy_hold_benchmark``). A rule can pass the bar and still trail buy-and-hold by a wide
+margin; the scorecard says so plainly. An optional ``beats_buy_hold`` gate could be added later as an owner
+setting; it is not one today. The defaults are fixed in DEFAULT_GATE; user
 overrides go through ``merge_gate`` which validates and bounds every field. Never loosen the bar to
 make results look better; a result table where nothing passes is a valid, honest answer.
 """
 
 from __future__ import annotations
 
+import bisect
 import math
 from dataclasses import asdict, dataclass, fields, replace
+from datetime import datetime
 
 from .backtest import max_drawdown, periods_per_year, ratio_metrics
 from .tax import DEFAULT_TAX_RATE, after_tax, validate_rate
+from .timeframes import EASTERN
 
 CHECK_NAMES = ("net_positive_after_tax", "profit_factor", "max_drawdown", "min_trades", "walk_forward_folds")
 
@@ -190,11 +202,115 @@ def evaluate_checks(metrics: dict, gate: GateConfig) -> list[dict]:
     return checks
 
 
+# --------------------------------------------------------------------------- buy-and-hold benchmark
+
+SHORT_WINDOW_HORIZONS = ("scalp", "intraday")
+
+
+def _after_tax(net: float, tax_rate: float) -> float:
+    return net * (1 - tax_rate) if net > 0 else net
+
+
+def _signed_pct(value: float | None, digits: int = 1) -> str:
+    return "n/a" if value is None else f"{value:+,.{digits}f}%"
+
+
+def time_in_market(oos_bars: list[dict], trades: list[dict]) -> tuple[int, float | None]:
+    """(bars in the market, percent of OOS bars). A bar counts when a position was open at any point during it,
+    entry and exit bars included (conservative: it slightly overstates exposure)."""
+    stamps = [bar["timestamp"] for bar in oos_bars]
+    held: set[int] = set()
+    for trade in trades:
+        entry, exit_ = trade.get("entry_time"), trade.get("exit_time")
+        if not entry or not exit_:
+            continue
+        held.update(range(bisect.bisect_left(stamps, entry), bisect.bisect_right(stamps, exit_)))
+    return len(held), (len(held) / len(stamps) * 100 if stamps else None)
+
+
+def buy_hold_core(oos_bars: list[dict], starting_equity: float, cost_profile: dict | None) -> dict | None:
+    """Pre-tax buy-and-hold over ``oos_bars``: fully invested (fractional shares) at the first bar's open plus
+    one half-spread and one slippage, marked at each close, sold at the last bar's close minus one half-spread
+    and one slippage. Half-spread = max(min_half_spread, price x half_spread_bps); slippage = price x
+    slippage_bps (backend/costs.py profile; the flat 1+1 bp profile when none is given). No commissions, fees or
+    latency are charged (all are negligible for one round trip)."""
+    if not oos_bars or starting_equity <= 0:
+        return None
+    profile = cost_profile or {"half_spread_bps": 1.0, "slippage_bps": 1.0, "min_half_spread": 0.005}
+
+    def cost(price):
+        half = max(float(profile.get("min_half_spread", 0.005)), price * float(profile["half_spread_bps"]) / 10_000)
+        return half + price * float(profile["slippage_bps"]) / 10_000
+
+    entry_ref, exit_ref = float(oos_bars[0]["open"]), float(oos_bars[-1]["close"])
+    if entry_ref <= 0 or exit_ref <= 0:
+        return None
+    entry_fill, exit_fill = entry_ref + cost(entry_ref), exit_ref - cost(exit_ref)
+    shares = starting_equity / entry_fill
+    equities = [starting_equity] + [shares * float(bar["close"]) for bar in oos_bars[:-1]] + [shares * exit_fill]
+    _, drawdown = max_drawdown(equities)
+    net = shares * exit_fill - starting_equity
+    return {"entry_price": round(entry_ref, 6), "entry_fill": round(entry_fill, 6), "exit_price": round(exit_ref, 6),
+            "exit_fill": round(exit_fill, 6), "buy_hold_net_pnl": net,
+            "buy_hold_return_pct": net / starting_equity * 100,
+            "buy_hold_max_drawdown_pct": drawdown if math.isfinite(drawdown) else None,
+            "round_trip_cost": round(shares * (cost(entry_ref) + cost(exit_ref)), 6)}
+
+
+def finalize_benchmark(core: dict, *, symbol: str, horizon: str, strategy_net_after_tax: float,
+                       starting_equity: float, tax_rate: float) -> dict:
+    """Add the after-tax and comparison fields (recomputed on read when the owner changes the tax rate)."""
+    tax_rate = validate_rate(tax_rate)
+    out = dict(core)
+    out["tax_rate"] = tax_rate
+    out["buy_hold_after_tax_return_pct"] = _after_tax(out["buy_hold_net_pnl"], tax_rate) / starting_equity * 100
+    strategy = strategy_net_after_tax / starting_equity * 100 if starting_equity else None
+    out["strategy_return_pct"] = strategy
+    exposure = out.get("time_in_market_pct")
+    out["return_per_exposure_pct"] = strategy / (exposure / 100) if strategy is not None and exposure else None
+    out["beats_buy_hold"] = bool(strategy is not None and strategy > out["buy_hold_after_tax_return_pct"])
+    window = ""
+    if out.get("short_window"):
+        window = (f" This is a short window of {out.get('oos_sessions')} sessions, so the comparison says little "
+                  "about the long run.")
+    in_market = "n/a" if exposure is None else f"{exposure:.0f}%"
+    out["summary"] = (f"Holding {symbol} over the same period returned {_signed_pct(out['buy_hold_after_tax_return_pct'])} "
+                      f"after tax; this rule returned {_signed_pct(strategy)} after tax, in the market {in_market} of "
+                      f"the time ({'beats' if out['beats_buy_hold'] else 'trails'} buy-and-hold).{window}")
+    return out
+
+
+def buy_hold_benchmark(*, symbol: str, horizon: str, oos_bars: list[dict], oos_trades: list[dict],
+                       starting_equity: float, cost_profile: dict | None, strategy_net_after_tax: float,
+                       tax_rate: float = DEFAULT_TAX_RATE) -> dict | None:
+    """The ``benchmark`` block for a scorecard: buy-and-hold over exactly ``oos_bars`` (the concatenated OOS test
+    bars, oldest first) versus the rule's after-tax return and time in market. Information only."""
+    core = buy_hold_core(oos_bars, starting_equity, cost_profile)
+    if core is None:
+        return None
+    bars_in, exposure = time_in_market(oos_bars, oos_trades)
+    sessions = len({_session_day(bar["timestamp"]) for bar in oos_bars})
+    core.update(start=oos_bars[0]["timestamp"], end=oos_bars[-1]["timestamp"], oos_bars=len(oos_bars),
+                oos_sessions=sessions, bars_in_market=bars_in, time_in_market_pct=exposure,
+                short_window=horizon in SHORT_WINDOW_HORIZONS, starting_equity=starting_equity,
+                definition=("Fully invested at the first out-of-sample open and sold at the last out-of-sample "
+                            "close, one spread plus slippage each side from the same cost profile, the scorecard's "
+                            "flat tax on a gain only (no credit for a loss); information only, not part of the pass "
+                            "bar."))
+    return finalize_benchmark(core, symbol=symbol, horizon=horizon, strategy_net_after_tax=strategy_net_after_tax,
+                              starting_equity=starting_equity, tax_rate=tax_rate)
+
+
+def _session_day(timestamp: str):
+    return datetime.fromisoformat(timestamp.replace("Z", "+00:00")).astimezone(EASTERN).date()
+
+
 def build_scorecard(*, symbol: str, horizon: str, strategy: str, params: dict | None, exit_profile: dict | None,
                     interval: str, interval_minutes: int, oos_trades: list[dict], oos_equities: list[float],
                     starting_equity: float, total_costs: float, fold_net: list[float], trials: int,
                     period: dict, gate: GateConfig | dict | None = None, tax_rate: float = DEFAULT_TAX_RATE,
-                    notes: list[str] | None = None) -> dict:
+                    notes: list[str] | None = None, cost_profile: dict | None = None,
+                    data_depth: dict | None = None, benchmark: dict | None = None) -> dict:
     """Exactly the shared-contract Scorecard dict (metrics from out-of-sample data only)."""
     gate = merge_gate(gate) if isinstance(gate, dict) else (gate or DEFAULT_GATE).validated()
     tax_rate = validate_rate(tax_rate)
@@ -212,4 +328,7 @@ def build_scorecard(*, symbol: str, horizon: str, strategy: str, params: dict | 
         "exit_profile": exit_profile, "interval": interval, "passed": passed, "checks": checks,
         "metrics": metrics, "gate": gate.to_dict(), "tax_rate": tax_rate,
         "period": {"start": period.get("start"), "end": period.get("end")}, "notes": notes,
+        "cost_profile": dict(cost_profile) if cost_profile else None,
+        "data_depth": dict(data_depth) if data_depth else None,
+        "benchmark": dict(benchmark) if benchmark else None,
     }

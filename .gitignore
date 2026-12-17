@@ -17,3 +17,4 @@ __pycache__/
 /backend/data/market-observations.sqlite3*
 /backend/data/invest-*/
 /backend/data/schwab-token.json*
+/backend/data/spread_calibration.json*

@@ -272,27 +272,30 @@ class SweepStrategyNameTests(LiveCase):
         run = self.rows("SELECT short_window, long_window FROM paper_automation_runs ORDER BY rowid DESC")[0]
         self.assertEqual((run["short_window"], run["long_window"]), (10, 30))
 
-    def test_bad_or_unsupported_params_are_rejected(self):
+    def test_bad_params_are_rejected_and_all_sweep_params_are_supported(self):
         bad = [
             dict(strategy="ema_cross", params={"sma_cross": {"short": 10, "long": 30}}),     # wrong family
             dict(strategy="ema_cross", params={"ema_cross": {"short": 50, "long": 20}}),     # short >= long
             dict(strategy="ema_cross", params={"ema_cross": {"short": 9, "fast": 3}}),       # unknown key
-            dict(strategy="vwap", params={"vwap": {"deadband": 0.001}}),                      # not appliable yet
-            dict(strategy="adx", params={"adx": {"threshold": 28}}),
-            dict(strategy="rsi", params={"rsi": {"period": 7}}),
+            dict(strategy="vwap", params={"vwap": {"deadband": 0.1}}),                       # out of range
+            dict(strategy="adx", params={"adx": {"threshold": True}}),                       # bool is not numeric
+            dict(strategy="rsi", params={"rsi": {"bullish": 40, "bearish": 60}}),           # inverted
             dict(strategy="ema_cross", params=["short", 9]),
         ]
         for settings in bad:
             with self.subTest(settings=settings), self.assertRaises(ValidationError):
                 pa.AutomationStart(symbol="AAPL", **settings)
-        try:
-            pa.AutomationStart(symbol="AAPL", strategy="vwap", params={"vwap": {"deadband": 0.001}})
-        except ValidationError as error:
-            self.assertIn("params", str(error))
-        # Empty params for any strategy are fine (the sweep's default variants).
-        for name in ("orb", "adx", "macd", "rsi", "RSI+EMA+VWAP"):
-            self.assertIsNotNone(pa.AutomationStart(symbol="AAPL", strategy=name, params={name: {}}))
-            self.assertIsNotNone(pa.AutomationStart(symbol="AAPL", strategy=name, params={}))
+        supported = {
+            "vwap": {"vwap": {"deadband": 0.001}},
+            "adx": {"adx": {"threshold": 28}},
+            "rsi": {"rsi": {"period": 7, "bullish": 60, "bearish": 40}},
+            "macd": {"macd": {"fast": 8, "slow": 21, "signal": 5}},
+            "orb": {"orb": {"opening_bars": 30}},
+            "RSI+EMA+VWAP": {},
+        }
+        for name, params in supported.items():
+            with self.subTest(name=name):
+                self.assertIsNotNone(pa.AutomationStart(symbol="AAPL", strategy=name, params=params))
 
     def test_unknown_strategy_names_the_runnable_ones(self):
         with self.assertRaises(ValidationError) as caught:
@@ -330,6 +333,7 @@ class SweepStrategyNameTests(LiveCase):
             at = start + timedelta(minutes=minute, seconds=5)
             trade(self.db, "AAPL", 100 + 0.5 * minute, at)
             trade(self.db, "AAPL", 100.3 + 0.5 * minute, at + timedelta(seconds=20))
+        trade(self.db, "AAPL", 119.8, CLOCK - timedelta(seconds=1))          # fresh L1 quote for the entry gate
         run_id = self.start(strategy="adx")["run"]["id"]
         with transaction(self.db) as c:
             c.execute("UPDATE paper_automation_runs SET started_at=? WHERE id=?", (start.isoformat(), run_id))

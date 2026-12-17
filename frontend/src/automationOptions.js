@@ -237,7 +237,7 @@ export function buildRiskOverrides(values, defaults) {
 /** Adds the engine fields to the start payload. News defaults to automatic; chart_image is opt-in OpenAI-only. */
 export function buildStartPayload(base, {
   strategy = null, newsMode, ignoreNews, supervisor = false, chartImage, interval, riskOverrides = {},
-  horizon, gateAcknowledged, exitProfile,
+  horizon, gateAcknowledged, exitProfile, params,
 } = {}) {
   const payload = { ...base, news_mode: normalizeNewsMode(newsMode, ignoreNews), supervisor: supervisor === true }
   if (interval !== undefined) {
@@ -251,6 +251,7 @@ export function buildStartPayload(base, {
     payload.horizon = horizon.trim().toLowerCase()
   }
   if (typeof gateAcknowledged === 'boolean') payload.gate_acknowledged = gateAcknowledged
+  if (params && typeof params === 'object' && !Array.isArray(params)) payload.params = { ...params }
   if (exitProfile && typeof exitProfile === 'object' && !Array.isArray(exitProfile) && Object.keys(exitProfile).length) {
     const profileHorizon = typeof exitProfile.horizon === 'string' ? exitProfile.horizon.trim().toLowerCase() : ''
     if (!profileHorizon || !payload.horizon || profileHorizon === payload.horizon) {
@@ -258,6 +259,33 @@ export function buildStartPayload(base, {
     }
   }
   return payload
+}
+
+const PARAM_ORDER = Object.freeze({
+  ema_cross: ['short', 'long'], sma_cross: ['short', 'long'], macd: ['fast', 'slow', 'signal'],
+  rsi: ['period', 'bullish', 'bearish'], adx: ['threshold', 'period'], vwap: ['deadband'], orb: ['opening_bars'],
+  rsi_reversion: ['period', 'oversold', 'overbought', 'trend_sma'],
+})
+const PARAM_NAMES = Object.freeze({
+  ema: 'EMA', ema_cross: 'EMA', sma: 'SMA', sma_cross: 'SMA', macd: 'MACD', rsi: 'RSI',
+  adx: 'ADX', vwap: 'VWAP', orb: 'ORB', rsi_reversion: 'RSI reversion',
+})
+
+/** Friendly run-summary text for a flat normalized mapping or one nested sweep family. */
+export function formatSignalParams(strategy, params) {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) return ''
+  let family = text(strategy, 80).toLowerCase().replaceAll('-', '_').replaceAll(' ', '')
+  let values = params
+  const nested = Object.entries(params).find(([, value]) => value && typeof value === 'object' && !Array.isArray(value))
+  if (nested && Object.keys(params).length === 1) {
+    family = nested[0].toLowerCase().replaceAll('-', '_').replaceAll(' ', '')
+    values = nested[1]
+  }
+  const keys = PARAM_ORDER[family] ?? Object.keys(values)
+  const fields = keys.filter(key => values[key] !== undefined && values[key] !== null)
+    .map(key => `${key.replaceAll('_', ' ')} ${values[key]}`)
+  if (!fields.length) return ''
+  return `${(PARAM_NAMES[family] ?? text(strategy, 40)) || 'Strategy'} ${fields.join(', ')}`
 }
 
 // --------------------------------------------------------------------- run state

@@ -219,9 +219,12 @@ PARAM_BOUNDS = {
     "vwap": {"deadband": ("float", 0, 0.01, 0)},
     "orb": {"opening_bars": ("int", 1, 60, 15)},
     "adx": {"period": ("int", 2, 50, 14), "threshold": ("float", 10, 50, 22)},
+    "rsi_reversion": {"period": ("int", 2, 10, 2), "oversold": ("float", 1, 40, 10),
+                      "overbought": ("float", 60, 99, 90), "trend_sma": ("int", 0, 300, 200)},
 }
 ORDERED_PAIRS = {"rsi": ("bearish", "bullish"), "ema_cross": ("short", "long"),
-                 "sma_cross": ("short", "long"), "macd": ("fast", "slow")}
+                 "sma_cross": ("short", "long"), "macd": ("fast", "slow"),
+                 "rsi_reversion": ("oversold", "overbought")}
 RISK_BOUNDS = {"risk_pct": (0.001, 0.02), "stop_atr": (0.5, 5.0), "target_atr": (0.0, 10.0)}
 REGIMES = ("trend", "range")
 _ALIASES = {"ema": "ema_cross", "sma": "sma_cross", "emacross": "ema_cross", "smacross": "sma_cross"}

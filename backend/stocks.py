@@ -9,6 +9,7 @@ from threading import Lock
 from time import monotonic
 from urllib.request import urlopen
 
+from . import data_source
 from .webull import SNAPSHOTS, WebullError, _market_request, normalize_snapshot
 
 DIRECTORY = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqtraded.txt"
@@ -16,6 +17,11 @@ ALIASES = {"GOOG": "google", "GOOGL": "google", "META": "facebook"}
 _listings = {}
 _refresh_at = 0
 _lock = Lock()
+L1_TIMEOUT = 2.0  # hard cap on the one Schwab call per details request (seconds)
+L1_TTL = 1.0      # per-symbol cache so UI polling does not hammer Schwab (seconds)
+L1_FIELDS = ("bid", "ask", "bid_size", "ask_size", "last", "quote_time_ms", "recv_ts_ms")
+_l1_cache = {}    # symbol -> (expires_at, level one row or None)
+_l1_lock = Lock()
 
 
 def read_listings():
@@ -64,6 +70,60 @@ def search(query):
     ]}
 
 
+def _finite(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value)
+
+
+def _fetch_level_one(symbol):
+    """One Schwab Level 1 call on the app loop via the shared sync bridge; None when Schwab cannot serve.
+    Never raises: errors only feed the resolver cooldown (reason codes, never tokens or bodies)."""
+    try:
+        resolver = data_source.get_resolver()
+        if resolver.choose().source != data_source.SCHWAB:
+            return None
+        from . import schwab
+        try:
+            rows = resolver.run_sync(lambda: schwab.get_client().level_one_quotes([symbol]), timeout=L1_TIMEOUT)
+        except Exception as error:
+            resolver.note_failure(error)
+            return None
+        row = rows.get(symbol) if isinstance(rows, dict) else None
+        if not isinstance(row, dict):
+            return None
+        resolver.note_success()
+        return row
+    except Exception:
+        return None
+
+
+def _level_one(symbol):
+    now = monotonic()
+    with _l1_lock:
+        cached = _l1_cache.get(symbol)
+        if cached and now < cached[0]:
+            return cached[1]
+    row = _fetch_level_one(symbol)
+    with _l1_lock:
+        for key in [key for key, (expires, _) in _l1_cache.items() if expires <= now]:
+            del _l1_cache[key]
+        _l1_cache[symbol] = (monotonic() + L1_TTL, row)
+    return row
+
+
+def _l1_fields(row):
+    """Schwab Level 1 row -> quote keys. delayed and quote_time_ms pass through untouched."""
+    fields = {key: row.get(key) for key in L1_FIELDS}
+    for key, value in fields.items():
+        if isinstance(value, float) and not isfinite(value):
+            fields[key] = None  # keep the response JSON-safe; never invent a value
+    fields.update(delayed=bool(row.get("delayed")), source="schwab")
+    bid, ask = fields["bid"], fields["ask"]
+    if _finite(bid) and _finite(ask) and 0 < bid < ask:
+        spread = ask - bid
+        fields.update(spread=round(spread, 6), spread_bps=round(spread / ((bid + ask) / 2) * 10_000, 3))
+    return fields
+
+
 def details(symbol, paper):
     result = dict(symbol=symbol, name=listings().get(symbol), quote=None)
     try:
@@ -75,6 +135,17 @@ def details(symbol, paper):
             result["quote"] = dict(price=trade["price"], previous=previous, time=trade["time"])
     except (WebullError, ValueError, TypeError, OverflowError):
         pass
+    level_one = _level_one(symbol)
+    if level_one is not None:
+        fields = _l1_fields(level_one)
+        if result["quote"] is not None:
+            result["quote"].update(fields)
+        elif _finite(fields["last"]) and fields["last"] > 0:
+            # Webull failed: Schwab has no previous close, so previous is omitted rather than invented.
+            stamp = level_one.get("trade_time_ms") or fields["quote_time_ms"] or fields["recv_ts_ms"]
+            result["quote"] = dict(price=fields["last"], time=stamp, **fields)
+    elif result["quote"] is not None:
+        result["quote"]["source"] = "webull"
     return result
 
 

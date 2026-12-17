@@ -1,27 +1,32 @@
-"""Deep price history for backtesting: Schwab pricehistory and Massive aggregates, cached and cross-checked.
+"""Deep price history for backtesting: Schwab pricehistory, cached and validated.
 
+Price history is Schwab only. (Massive is used for news; its aggregates are no longer a price source. Older
+caches may still hold rows with source 'massive' because the v5 table allows it; nothing reads or writes them.)
 Tier 2 / research only. Nothing here runs in the Tier 1 hot path and nothing here calls an LLM.
 
-Bar shape shared by both sources (one dict per bar):
+Bar shape (one dict per bar):
     {"symbol", "interval", "ts_ms", "open", "high", "low", "close", "volume", "vwap", "trades",
      "session", "source", "adjusted"}
   * ts_ms is the bar start in epoch milliseconds UTC. Daily bars are keyed to midnight US/Eastern of the
-    session date for both sources (Schwab sends midnight US/Central, Massive midnight US/Eastern).
+    session date (Schwab sends midnight US/Central).
   * session is 'regular' when the bar overlaps the exchange's regular session (holidays and early closes from
     exchange_calendars), otherwise 'pre' (04:00 to the open), 'post' (the close to 20:00) or 'overnight'.
-  * adjusted: Schwab bars are split-adjusted; Massive is requested with adjusted=true (split-adjusted).
+  * adjusted: Schwab bars are split-adjusted.
   * Only complete bars are cached or returned; the still-forming bar is dropped.
 
 Cache: history_bars and history_coverage (schema v5 in backend/database.py; no DDL here). Each fetched
-range is recorded in history_coverage, so get_history() asks a provider only for the ranges it has not
+range is recorded in history_coverage, so get_history() asks Schwab only for the ranges it has not
 answered yet. Ranges are half-open [start_ms, end_ms) on the bar start time.
 
-Measured depth (live, AAPL, 2026-12-16), which decides how far back each source can serve:
-    Schwab   1m: about 48 calendar days. 5m/10m/15m/30m: about 260 days. 1h: aggregated from 30m (no native
-             hourly). 1d: back to 1985. One request returns the whole available depth; an earlier startDate is
-             silently clamped, and the newest candle may still be forming.
-    Massive  (configured plan) 1m/5m/1h/1d: about two years (MASSIVE_HISTORY_DAYS, default 730). Same-day
-             intraday is not included (MASSIVE_SAME_DAY=1 lifts the clamp on a plan that has it).
+Measured depth (live, AAPL, 2026-12-16):
+    Schwab   1m: about 48 calendar days. 5m/10m/15m/30m: about 260 days. 1h: no native hourly; built from cached
+             30m bars, anchored to the session open (``session_hours``). 1d: back to 1985. One request returns the whole available depth (a 12-year daily window
+             is one request); an earlier startDate is silently clamped, and the newest candle may still be
+             forming. Callers must not ask for more than this (backend/horizons.py validates lookbacks).
+
+Validation (``validate_bars`` / ``check_history``) replaces the old Schwab-vs-Massive cross-check with checks
+inside the one source: duplicate timestamps, impossible OHLC, bad volume, isolated spikes, bars off the
+exchange calendar and missing sessions or regular-session bars against the exchange calendar.
 
 Concurrency: SQLite work runs in worker threads (asyncio.to_thread) with short transactions; no lock or
 transaction is ever held across a network await. Identical concurrent fetches are coalesced per event loop.
@@ -34,7 +39,6 @@ import logging
 import math
 import os
 import sqlite3
-import statistics
 import threading
 import time
 from contextlib import closing
@@ -42,7 +46,7 @@ from datetime import UTC, date, datetime, timedelta
 from datetime import time as dtime
 from pathlib import Path
 
-from . import massive_data, schwab
+from . import schwab
 from .settings import setting
 from .timeframes import EASTERN, session_bounds
 
@@ -50,8 +54,8 @@ log = logging.getLogger(__name__)
 
 INTERVAL_MS = {"1m": 60_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000, "1d": 86_400_000}
 INTERVALS = tuple(INTERVAL_MS)
-SOURCES = ("schwab", "massive")
-SOURCE_CHOICES = ("auto", "schwab", "massive", "both")
+SOURCES = ("schwab",)
+SOURCE_CHOICES = ("auto", "schwab")   # 'auto' is kept for older callers and means Schwab
 SESSIONS = ("regular", "pre", "post", "overnight")
 DAY_MS = 86_400_000
 # Bounded requests: maximum span per call by interval (calendar days).
@@ -64,12 +68,9 @@ SCHWAB_FREQUENCY = {"1m": ("minute", 1), "5m": ("minute", 5), "15m": ("minute", 
 SCHWAB_DEPTH_DAYS = {"1m": 48, "5m": 260, "15m": 260, "30m": 260, "1h": 260, "1d": 15000}  # measured, informational
 SCHWAB_DEPTH_MARGIN_DAYS = 3        # treat a range as inside Schwab's depth only with this much slack
 SCHWAB_DAILY_LAG_MS = 12 * 3_600_000  # Schwab daily candles are stamped up to a few hours after midnight ET
-MASSIVE_HISTORY_DAYS = 730
-DEFAULT_TOLERANCE_BPS = 5.0
-DEFAULT_VOLUME_TOLERANCE_PCT = 25.0
 SPIKE_PCT = {"1m": 2.0, "5m": 3.0, "15m": 4.0, "30m": 4.0, "1h": 5.0, "1d": 15.0}
 MAX_LIST = 50
-DEGRADED = ("unconfigured", "unauthorized", "not_entitled", "rate_limited", "error")
+DEGRADED = ("unconfigured", "unauthorized", "rate_limited", "error")
 
 
 class HistoryError(ValueError):
@@ -185,10 +186,11 @@ def _bar(symbol, interval, ts, o, h, l, c, v, source, adjusted, vwap=None, trade
 
 
 def normalize_schwab(symbol: str, interval: str, candles: list[dict]) -> list[dict]:
-    """Schwab pricehistory candles (already validated by schwab.normalize_price_history) to shared bars."""
+    """Schwab pricehistory candles (already validated by schwab.normalize_price_history) to shared bars.
+    1h is built from 30m candles with ``session_hours`` (regular session, anchored to the open)."""
     symbol = symbol.upper()
     if interval == "1h":
-        return aggregate(normalize_schwab(symbol, "30m", candles), "1h")
+        return session_hours(normalize_schwab(symbol, "30m", candles))
     out = {}
     for c in candles:
         ts = daily_key(c["datetime"]) if interval == "1d" else c["datetime"]
@@ -196,28 +198,31 @@ def normalize_schwab(symbol: str, interval: str, candles: list[dict]) -> list[di
     return [out[k] for k in sorted(out)]
 
 
-def normalize_massive(symbol: str, interval: str, results: list[dict], *, adjusted: bool = True) -> list[dict]:
-    """Massive aggregate rows (already validated by massive_data.normalize_results) to shared bars."""
-    symbol = symbol.upper()
-    out = {}
-    for r in results:
-        ts = daily_key(r["t"]) if interval == "1d" else r["t"]
-        out[ts] = _bar(symbol, interval, ts, r["o"], r["h"], r["l"], r["c"], r["v"], "massive", adjusted,
-                       vwap=r.get("vw"), trades=r.get("n"))
-    return [out[k] for k in sorted(out)]
+HOUR_MS = 3_600_000
+HALF_HOUR_MS = 1_800_000
 
 
-def aggregate(bars: list[dict], interval: str) -> list[dict]:
-    """Roll smaller bars into clock-aligned ``interval`` buckets (UTC-aligned, which equals ET-aligned for hours)."""
-    step = INTERVAL_MS[interval]
-    buckets: dict[int, list[dict]] = {}
-    for b in sorted(bars, key=lambda b: b["ts_ms"]):
-        buckets.setdefault((b["ts_ms"] // step) * step, []).append(b)
+def session_hours(bars_30m: list[dict]) -> list[dict]:
+    """Regular-session 1h bars anchored to each session's open (09:30-10:30, ..., 15:30-16:00; on an early close
+    the last hour is clipped, e.g. 12:30-13:00), built from 30m bars by the same rule as
+    horizons.aggregate_session, which builds the hourly bars the backtests use: an hour is kept only when every
+    30m bar inside it is present. Extended-hours bars are not used. Pure function."""
+    buckets: dict[int, dict] = {}
+    for b in sorted({bar["ts_ms"]: bar for bar in bars_30m}.values(), key=lambda bar: bar["ts_ms"]):
+        bounds = _regular_bounds(_et(b["ts_ms"]).date())
+        if bounds is None or not bounds[0] <= b["ts_ms"] < bounds[1]:
+            continue
+        start = bounds[0] + (b["ts_ms"] - bounds[0]) // HOUR_MS * HOUR_MS
+        need = -(-(min(start + HOUR_MS, bounds[1]) - start) // HALF_HOUR_MS)
+        buckets.setdefault(start, {"need": need, "bars": []})["bars"].append(b)
     out = []
-    for ts, group in sorted(buckets.items()):
+    for start, item in sorted(buckets.items()):
+        group = item["bars"]
+        if len(group) < item["need"]:
+            continue
         first = group[0]
-        out.append(_bar(first["symbol"], interval, ts, first["open"], max(b["high"] for b in group),
-                        min(b["low"] for b in group), group[-1]["close"], sum(b["volume"] for b in group),
+        out.append(_bar(first["symbol"], "1h", start, first["open"], max(x["high"] for x in group),
+                        min(x["low"] for x in group), group[-1]["close"], sum(x["volume"] for x in group),
                         first["source"], first["adjusted"]))
     return out
 
@@ -392,30 +397,6 @@ def _schwab_covered(interval: str, lo: int, hi: int, bars: list[dict], now: int)
     return (start, hi) if hi > start else None
 
 
-def massive_window(interval: str, start: int, end: int, now: int) -> tuple[int, int] | None:
-    """Clamp a request to the plan's depth (MASSIVE_HISTORY_DAYS) and, for intraday, to before today (ET)."""
-    try:
-        days = int(setting("MASSIVE_HISTORY_DAYS") or MASSIVE_HISTORY_DAYS)
-    except ValueError:
-        days = MASSIVE_HISTORY_DAYS
-    earliest = _midnight_et_ms(_et(now).date() - timedelta(days=max(1, days) - 1))
-    lo = max(start, earliest)
-    hi = end
-    if interval != "1d" and setting("MASSIVE_SAME_DAY").lower() not in ("1", "true", "yes", "on"):
-        hi = min(hi, _midnight_et_ms(_et(now).date()))
-    return (lo, hi) if hi > lo else None
-
-
-async def fetch_massive(symbol: str, interval: str, start: int, end: int, *, client=None) -> tuple[list[dict], dict]:
-    """Shared bars from Massive aggregates for [start, end). Raises massive_data.MassiveError."""
-    client = client or massive_data.get_client()
-    body = await client.interval_aggregates(symbol, interval, start, end - 1, adjusted=True)
-    bars = await asyncio.to_thread(normalize_massive, symbol, interval, body["results"])
-    bars = [b for b in bars if start <= b["ts_ms"] < end]
-    return bars, {"delayed": body.get("delayed", False), "pages": body.get("pages", 0),
-                  "truncated": body.get("truncated", False)}
-
-
 # --------------------------------------------------------------------------- bounded async API
 
 _inflight_lock = threading.Lock()  # guards the dict only; never held across an await
@@ -443,7 +424,7 @@ def _forget(key: tuple, entry: tuple, task: asyncio.Task) -> None:
 
 
 async def _ensure_source(db_path, symbol, interval, source, start, end, now, refresh, clients) -> dict:
-    """Fetch the missing parts of [start, end) for one source into the cache. Returns a status record."""
+    """Fetch the missing parts of [start, end) from Schwab into the cache. Returns a status record."""
     record = {"status": "cached", "message": "", "fetched_ranges": [], "bars_fetched": 0, "requests": 0}
     cutoff = completion_cutoff(interval, now)
     want_end = min(end, cutoff)
@@ -458,47 +439,25 @@ async def _ensure_source(db_path, symbol, interval, source, start, end, now, ref
     gaps = [(lo, min(hi, cutoff)) for lo, hi in gaps if min(hi, cutoff) > lo]
     if not gaps:
         return record
-    if source == "schwab":
-        client = clients.get("schwab") or schwab.get_client()
-        state = client.state()
-        if state not in ("ok", "expiring"):
-            status = "unconfigured" if state == "unconfigured" else "unauthorized"
-            text = {"unconfigured": "Schwab is not configured.", "needs_login": "Schwab login required.",
-                    "expired": "Schwab login expired; log in again (weekly)."}.get(state, "Schwab is unavailable.")
-            return {**record, "status": status, "message": text}
-    else:
-        client = clients.get("massive") or massive_data.get_client()
+    client = clients.get("schwab") or schwab.get_client()
+    state = client.state()
+    if state not in ("ok", "expiring"):
+        status = "unconfigured" if state == "unconfigured" else "unauthorized"
+        text = {"unconfigured": "Schwab is not configured.", "needs_login": "Schwab login required.",
+                "expired": "Schwab login expired; log in again (weekly)."}.get(state, "Schwab is unavailable.")
+        return {**record, "status": status, "message": text}
     notes = []
     for lo, hi in gaps:
-        covered = (lo, hi)
         try:
-            if source == "schwab":
-                record["requests"] += 1
-                bars = await fetch_schwab(symbol, interval, lo, hi, client=client)
-                covered = _schwab_covered(interval, lo, hi, bars, now)
-                if covered is None:
-                    notes.append("Schwab returned no bars for part of the range; it will be asked again")
-                elif covered[0] > lo:
-                    notes.append("Schwab history does not reach the start (depth); only the returned span is cached")
-            else:
-                window = massive_window(interval, lo, hi, now)
-                if window is None:
-                    notes.append("part of the range is outside the Massive plan (depth or same-day)")
-                    continue
-                if window != (lo, hi):
-                    notes.append("range clamped to the Massive plan (depth or same-day)")
-                covered = window
-                record["requests"] += 1
-                bars, meta = await fetch_massive(symbol, interval, window[0], window[1], client=client)
-                record["delayed"] = record.get("delayed", False) or meta["delayed"]
-                if meta["truncated"]:
-                    notes.append("pagination stopped at the page cap; coverage not recorded")
-                    covered = None
+            record["requests"] += 1
+            bars = await fetch_schwab(symbol, interval, lo, hi, client=client)
+            covered = _schwab_covered(interval, lo, hi, bars, now)
+            if covered is None:
+                notes.append("Schwab returned no bars for part of the range; it will be asked again")
+            elif covered[0] > lo:
+                notes.append("Schwab history does not reach the start (depth); only the returned span is cached")
         except schwab.SchwabError as exc:
             record.update(status=_schwab_status(exc, client), message=str(exc))
-            break
-        except massive_data.MassiveError as exc:
-            record.update(status=exc.status, message=str(exc))
             break
         fetched_at = now_ms()
         await asyncio.to_thread(store_fetch, db_path, symbol, interval, source, bars, covered, fetched_at)
@@ -507,8 +466,6 @@ async def _ensure_source(db_path, symbol, interval, source, start, end, now, ref
             record["fetched_ranges"].append([covered[0], covered[1]])
     if record["status"] == "cached" and record["requests"]:
         record["status"] = "ok"
-    if record["status"] == "cached" and notes:
-        record["status"] = "not_entitled"
     if notes and not record["message"]:
         record["message"] = "; ".join(dict.fromkeys(notes)) + "."
     return record
@@ -531,79 +488,48 @@ def _validate(symbol, interval, start, end, source) -> tuple[str, int, int]:
     return symbol, start_ms, end_ms
 
 
-async def get_history(symbol: str, interval: str, start, end, source: str = "auto", *, db_path=None,
+async def get_history(symbol: str, interval: str, start, end, source: str = "schwab", *, db_path=None,
                       extended: bool = False, refresh: bool = False, now: int | None = None,
-                      schwab_client=None, massive_client=None) -> dict:
-    """Cached, gap-filling history. Never blocks the event loop; degrades to a status instead of raising.
+                      schwab_client=None) -> dict:
+    """Cached, gap-filling Schwab history. Never blocks the event loop; degrades to a status instead of raising.
 
-    source: 'schwab' or 'massive' (that source only), 'both' (each source, for cross-checks), or 'auto'
-    (Schwab first; Massive when Schwab is unavailable or cannot reach back to ``start``). Raises HistoryError
-    only for invalid input. Returns:
+    source: 'schwab' ('auto' is accepted and means the same). Raises HistoryError only for invalid input.
+    Returns:
         {"symbol", "interval", "start_ms", "end_ms", "extended", "requested_source", "used_source",
-         "status": "ok"|"partial"|"unavailable", "message", "sources": {name: status record},
-         "bars": [...], "bars_by_source": {name: [...]}}"""
+         "status": "ok"|"unavailable", "message", "sources": {"schwab": status record},
+         "bars": [...], "bars_by_source": {"schwab": [...]}}"""
     symbol, start_ms, end_ms = _validate(symbol, interval, start, end, source)
+    if interval == "1h":
+        # 1h is never cached on its own: it is derived from cached 30m bars with session_hours, so it always matches
+        # the hourly bars the backtests build (horizons.aggregate_session) and the stored 30m source. Legacy
+        # clock-aligned 1h rows in an older cache are never read.
+        base = await get_history(symbol, "30m", start_ms, end_ms, source, db_path=db_path, refresh=refresh, now=now,
+                                 schwab_client=schwab_client)
+        bars = await asyncio.to_thread(session_hours, base["bars"])
+        message = base["message"]
+        if extended:
+            message = (message + " " if message else "") + "1h bars are regular-session only (anchored to the open)."
+        return {**base, "interval": "1h", "extended": extended, "used_source": "schwab" if bars else None,
+                "message": message,
+                "bars": bars, "bars_by_source": {"schwab": bars}}
     db_path = Path(db_path) if db_path else default_db_path()
     now = now if now is not None else now_ms()
-    clients = {"schwab": schwab_client, "massive": massive_client}
-
-    async def ensure(name):
-        key = (str(db_path), symbol, interval, name, start_ms, end_ms, refresh)
-        return await _coalesced(key, lambda: _ensure_source(db_path, symbol, interval, name, start_ms, end_ms,
-                                                            now, refresh, clients))
-
-    async def read(name):
-        return await asyncio.to_thread(read_bars, db_path, symbol, interval, start_ms, end_ms, name, extended)
-
-    statuses: dict[str, dict] = {}
-    by_source: dict[str, list[dict]] = {}
-    if source in ("schwab", "massive"):
-        names = [source]
-    elif source == "both":
-        names = list(SOURCES)
-    else:
-        names = ["schwab"]
-    results = await asyncio.gather(*(ensure(n) for n in names))
-    for name, record in zip(names, results):
-        statuses[name] = record
-        by_source[name] = await read(name)
-
-    used = names[0] if source != "both" else None
-    note = ""
-    if source == "auto":
-        bars = by_source["schwab"]
-        shallow = bars and bars[0]["ts_ms"] > start_ms + max(3 * DAY_MS, 5 * INTERVAL_MS[interval])
-        if not bars or shallow:
-            statuses["massive"] = await ensure("massive")
-            by_source["massive"] = await read("massive")
-            if len(by_source["massive"]) > len(bars):
-                used = "massive"
-                note = ("Schwab is unavailable; using Massive." if not bars else
-                        "Schwab history does not reach the start; using Massive, which has more bars.")
-    if source == "both":
-        preferred = max(SOURCES, key=lambda n: (len(by_source.get(n, [])), n == "schwab"))
-        used = preferred if by_source.get(preferred) else None
-    bars = by_source.get(used, []) if used else []
-    degraded = [n for n, r in statuses.items() if r["status"] in DEGRADED]
-    if not bars and all(r["status"] in DEGRADED for r in statuses.values()):
-        overall = "unavailable"
-    elif degraded:
-        overall = "partial"
-    else:
-        overall = "ok"
-    messages = [note] + [f"{n}: {r['message']}" for n, r in statuses.items() if r.get("message")]
+    clients = {"schwab": schwab_client}
+    name = "schwab"
+    key = (str(db_path), symbol, interval, name, start_ms, end_ms, refresh)
+    record = await _coalesced(key, lambda: _ensure_source(db_path, symbol, interval, name, start_ms, end_ms,
+                                                          now, refresh, clients))
+    bars = await asyncio.to_thread(read_bars, db_path, symbol, interval, start_ms, end_ms, name, extended)
+    overall = "unavailable" if not bars and record["status"] in DEGRADED else "ok"
+    if bars and record["status"] in DEGRADED:
+        overall = "partial"   # cached bars are served, but the gap fill failed
+    message = f"schwab: {record['message']}" if record.get("message") else ""
     return {"symbol": symbol, "interval": interval, "start_ms": start_ms, "end_ms": end_ms, "extended": extended,
-            "requested_source": source, "used_source": used if bars else None, "status": overall,
-            "message": " ".join(m for m in messages if m).strip(), "sources": statuses,
-            "bars": bars, "bars_by_source": by_source}
+            "requested_source": source, "used_source": name if bars else None, "status": overall,
+            "message": message, "sources": {name: record}, "bars": bars, "bars_by_source": {name: bars}}
 
 
-# --------------------------------------------------------------------------- cross-check
-
-def _bps(a: float, b: float) -> float:
-    mid = (abs(a) + abs(b)) / 2
-    return abs(a - b) / mid * 10_000 if mid else 0.0
-
+# --------------------------------------------------------------------------- validation (one source)
 
 def _fmt_ts(ts_ms: int, interval: str) -> str:
     local = _et(ts_ms)
@@ -611,10 +537,17 @@ def _fmt_ts(ts_ms: int, interval: str) -> str:
 
 
 def bar_problems(bars: list[dict], interval: str, spike_pct: float | None = None) -> dict[int, list[str]]:
-    """Internal-consistency checks for one source: impossible OHLC, bad volume, and isolated price spikes."""
+    """Internal-consistency checks for one source: non-finite values, impossible OHLC, bad volume, and isolated
+    price spikes."""
     spike = (spike_pct if spike_pct is not None else SPIKE_PCT[interval]) / 100
     problems: dict[int, list[str]] = {}
+    clean = []
     for b in bars:
+        values = [b.get(key) for key in ("open", "high", "low", "close", "volume")]
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in values):
+            problems[b["ts_ms"]] = ["nonfinite_value"]   # hard problem; skip the other checks for this bar
+            continue
+        clean.append(b)
         reasons = []
         if min(b["open"], b["high"], b["low"], b["close"]) <= 0:
             reasons.append("nonpositive_price")
@@ -630,7 +563,7 @@ def bar_problems(bars: list[dict], interval: str, spike_pct: float | None = None
             reasons.append("zero_volume_regular")
         if reasons:
             problems[b["ts_ms"]] = reasons
-    for prev, cur, nxt in zip(bars, bars[1:], bars[2:]):
+    for prev, cur, nxt in zip(clean, clean[1:], clean[2:]):
         if prev["close"] <= 0:
             continue
         jump = cur["close"] / prev["close"] - 1
@@ -640,105 +573,90 @@ def bar_problems(bars: list[dict], interval: str, spike_pct: float | None = None
     return problems
 
 
-def compare_bars(schwab_bars: list[dict], massive_bars: list[dict], interval: str, *,
-                 tolerance_bps: float = DEFAULT_TOLERANCE_BPS,
-                 volume_tolerance_pct: float = DEFAULT_VOLUME_TOLERANCE_PCT,
-                 spike_pct: float | None = None) -> dict:
-    """Per-bar comparison of the two sources. Pure function; returns a structured report plus a summary."""
-    s_map = {b["ts_ms"]: b for b in schwab_bars}
-    m_map = {b["ts_ms"]: b for b in massive_bars}
-    common = sorted(s_map.keys() & m_map.keys())
-    only_s = sorted(s_map.keys() - m_map.keys())
-    only_m = sorted(m_map.keys() - s_map.keys())
+def expected_regular_starts(interval: str, start_ms: int, end_ms: int) -> list[int]:
+    """Bar start times the exchange calendar expects in [start_ms, end_ms): one per session for 1d (keyed to
+    midnight ET), otherwise every ``interval`` step from each session's open up to its (possibly early) close."""
+    out = []
+    day = _et(start_ms).date()
+    last = _et(max(start_ms, end_ms - 1)).date()
+    step = INTERVAL_MS[interval]
+    while day <= last:
+        bounds = _regular_bounds(day)
+        if bounds is not None:
+            if interval == "1d":
+                key = _midnight_et_ms(day)
+                if start_ms <= key < end_ms:
+                    out.append(key)
+            else:
+                ts = bounds[0]
+                while ts < bounds[1]:
+                    if start_ms <= ts < end_ms:
+                        out.append(ts)
+                    ts += step
+        day += timedelta(days=1)
+    return out
 
-    mismatches, all_bps = [], []
-    large = 10 * tolerance_bps
-    flagged: dict[tuple[str, int], list[str]] = {}
-    for ts in common:
-        s, m = s_map[ts], m_map[ts]
-        worst = 0.0
-        for field in ("open", "high", "low", "close"):
-            diff = _bps(s[field], m[field])
-            all_bps.append(diff)
-            worst = max(worst, diff)
-            if diff > tolerance_bps:
-                mismatches.append({"ts_ms": ts, "time": _fmt_ts(ts, interval), "field": field,
-                                   "schwab": s[field], "massive": m[field], "diff_bps": round(diff, 2)})
-        if worst > large:
-            for name in ("schwab", "massive"):
-                flagged.setdefault((name, ts), []).append("large_disagreement")
 
-    volume_diffs, ratios = [], []
-    for ts in common:
-        sv, mv = s_map[ts]["volume"], m_map[ts]["volume"]
-        if sv > 0 and mv > 0:
-            ratios.append(sv / mv)
-        base = max(sv, mv)
-        pct = abs(sv - mv) / base * 100 if base else 0.0
-        if pct > volume_tolerance_pct:
-            volume_diffs.append({"ts_ms": ts, "time": _fmt_ts(ts, interval), "schwab": sv, "massive": mv,
-                                 "diff_pct": round(pct, 1)})
-
-    for name, bars in (("schwab", schwab_bars), ("massive", massive_bars)):
-        for ts, reasons in bar_problems(bars, interval, spike_pct).items():
-            flagged.setdefault((name, ts), []).extend(reasons)
-    suspects = [{"source": name, "ts_ms": ts, "time": _fmt_ts(ts, interval), "reasons": reasons}
-                for (name, ts), reasons in sorted(flagged.items(), key=lambda item: (item[0][1], item[0][0]))]
-
-    def sessions(bars):
-        counts = dict.fromkeys(SESSIONS, 0)
-        for b in bars:
-            counts[b["session"]] = counts.get(b["session"], 0) + 1
-        return counts
-
-    def by_session(keys, bars_map):
-        counts = dict.fromkeys(SESSIONS, 0)
-        for ts in keys:
-            counts[bars_map[ts]["session"]] += 1
-        return counts
-
-    s_sessions, m_sessions = sessions(schwab_bars), sessions(massive_bars)
-    session_notes = []
-    for session in ("pre", "post", "overnight"):
-        if s_sessions[session] and not m_sessions[session]:
-            session_notes.append(f"only Schwab has {session} bars")
-        elif m_sessions[session] and not s_sessions[session]:
-            session_notes.append(f"only Massive has {session} bars")
-
-    mismatch_bars = len({m["ts_ms"] for m in mismatches})
-    union = len(s_map.keys() | m_map.keys())
-    missing_rate = (len(only_s) + len(only_m)) / union if union else 0.0
-    mismatch_rate = mismatch_bars / len(common) if common else 0.0
-    if not schwab_bars or not massive_bars:
-        verdict = "insufficient_data"
-    elif mismatch_rate > 0.02 or missing_rate > 0.05:
-        verdict = "disagree"
-    elif mismatches or only_s or only_m or suspects or volume_diffs:
-        verdict = "minor_differences"
+def validate_bars(bars: list[dict], interval: str, start_ms: int | None = None, end_ms: int | None = None, *,
+                  spike_pct: float | None = None) -> dict:
+    """Intra-source validation of one series (pure function): duplicate timestamps, OHLC sanity, bars off the
+    exchange calendar, and regular-session gaps against the calendar inside [start_ms, end_ms) (default: the
+    span of the bars). Returns a structured report with a plain-language summary and a verdict:
+    'insufficient_data', 'clean', 'minor_issues' (a few gaps or suspect bars) or 'problems'."""
+    ordered = sorted(bars, key=lambda b: b["ts_ms"])
+    counts_by_ts: dict[int, int] = {}
+    for b in ordered:
+        counts_by_ts[b["ts_ms"]] = counts_by_ts.get(b["ts_ms"], 0) + 1
+    duplicates = sorted(ts for ts, n in counts_by_ts.items() if n > 1)
+    unique = {}
+    for b in ordered:
+        unique.setdefault(b["ts_ms"], b)
+    series = [unique[ts] for ts in sorted(unique)]
+    regular = [b for b in series if b.get("session", "regular") == "regular"]
+    if not series:
+        report = {"interval": interval, "verdict": "insufficient_data",
+                  "counts": {"bars": 0, "duplicates": 0, "suspect_bars": 0, "missing": 0, "off_calendar": 0,
+                             "expected": 0}, "duplicates": [], "suspect_bars": [], "missing": {"times": [],
+                  "ts_ms": [], "sessions": 0}, "off_calendar": [], "coverage_pct": None}
+        report["summary"] = f"No {interval} bars to validate."
+        return report
+    lo = start_ms if start_ms is not None else series[0]["ts_ms"]
+    hi = end_ms if end_ms is not None else series[-1]["ts_ms"] + (DAY_MS if interval == "1d" else INTERVAL_MS[interval])
+    expected = expected_regular_starts(interval, lo, hi)
+    expected_set = set(expected)
+    present = {b["ts_ms"] for b in regular}
+    missing = [ts for ts in expected if ts not in present]
+    if interval == "1d":
+        off_calendar = [b["ts_ms"] for b in series if lo <= b["ts_ms"] < hi and b["ts_ms"] not in expected_set]
     else:
-        verdict = "agree"
-
-    worst = max(mismatches, key=lambda m: m["diff_bps"]) if mismatches else None
+        off_calendar = [b["ts_ms"] for b in regular if lo <= b["ts_ms"] < hi and b["ts_ms"] not in expected_set]
+    missing_sessions = sorted({_et(ts).date() for ts in missing}) if interval != "1d" else []
+    whole_sessions = [day for day in missing_sessions
+                      if not any(_et(b["ts_ms"]).date() == day for b in regular)] if interval != "1d" else []
+    problems = bar_problems(series, interval, spike_pct)
+    suspects = [{"ts_ms": ts, "time": _fmt_ts(ts, interval), "reasons": reasons}
+                for ts, reasons in sorted(problems.items())]
+    hard = [s for s in suspects if set(s["reasons"]) - {"isolated_spike", "zero_volume_regular"}]
+    coverage = (len(expected) - len(missing)) / len(expected) * 100 if expected else None
+    if duplicates or hard or off_calendar or (coverage is not None and coverage < 95.0):
+        verdict = "problems"
+    elif missing or suspects:
+        verdict = "minor_issues"
+    else:
+        verdict = "clean"
     report = {
-        "interval": interval, "tolerance_bps": tolerance_bps, "volume_tolerance_pct": volume_tolerance_pct,
-        "counts": {"schwab": len(schwab_bars), "massive": len(massive_bars), "matched": len(common),
-                   "missing_in_schwab": len(only_m), "missing_in_massive": len(only_s),
-                   "ohlc_mismatches": len(mismatches), "ohlc_mismatch_bars": mismatch_bars,
-                   "volume_differences": len(volume_diffs), "suspect_bars": len(suspects)},
-        "missing_in_schwab": {"by_session": by_session(only_m, m_map),
-                              "times": [_fmt_ts(t, interval) for t in only_m[:MAX_LIST]], "ts_ms": only_m[:MAX_LIST]},
-        "missing_in_massive": {"by_session": by_session(only_s, s_map),
-                               "times": [_fmt_ts(t, interval) for t in only_s[:MAX_LIST]], "ts_ms": only_s[:MAX_LIST]},
-        "ohlc_mismatches": sorted(mismatches, key=lambda m: -m["diff_bps"])[:MAX_LIST],
-        "ohlc_bps": {"median": round(statistics.median(all_bps), 3) if all_bps else None,
-                     "max": round(max(all_bps), 3) if all_bps else None},
-        "volume": {"median_ratio_schwab_to_massive": round(statistics.median(ratios), 4) if ratios else None,
-                   "differences": sorted(volume_diffs, key=lambda v: -v["diff_pct"])[:MAX_LIST]},
-        "sessions": {"schwab": s_sessions, "massive": m_sessions, "notes": session_notes},
+        "interval": interval, "start_ms": lo, "end_ms": hi, "verdict": verdict,
+        "counts": {"bars": len(series), "duplicates": len(duplicates), "suspect_bars": len(suspects),
+                   "missing": len(missing), "off_calendar": len(off_calendar), "expected": len(expected)},
+        "coverage_pct": round(coverage, 3) if coverage is not None else None,
+        "duplicates": [{"ts_ms": ts, "time": _fmt_ts(ts, interval), "copies": counts_by_ts[ts]}
+                       for ts in duplicates[:MAX_LIST]],
         "suspect_bars": suspects[:MAX_LIST],
-        "verdict": verdict,
+        "missing": {"times": [_fmt_ts(t, interval) for t in missing[:MAX_LIST]], "ts_ms": missing[:MAX_LIST],
+                    "sessions": len(missing_sessions), "whole_sessions": [d.isoformat() for d in whole_sessions[:MAX_LIST]]},
+        "off_calendar": [_fmt_ts(t, interval) for t in off_calendar[:MAX_LIST]],
     }
-    report["summary"] = _summary(report, worst, interval)
+    report["summary"] = _validation_summary(report)
     return report
 
 
@@ -746,57 +664,55 @@ def _n(count: int, noun: str) -> str:
     return f"{count} {noun}{'' if count == 1 else 's'}"
 
 
-def _summary(report: dict, worst: dict | None, interval: str) -> str:
-    c = report["counts"]
-    if report["verdict"] == "insufficient_data":
-        missing = "Schwab" if not c["schwab"] else "Massive"
-        return (f"Cannot cross-check {interval} bars: {missing} returned no bars for this window "
-                f"(Schwab {c['schwab']}, Massive {c['massive']}).")
-    parts = [f"Schwab {_n(c['schwab'], 'bar')}, Massive {_n(c['massive'], 'bar')}, {c['matched']} matched."]
-    if c["missing_in_massive"] or c["missing_in_schwab"]:
-        parts.append(f"{_n(c['missing_in_massive'], 'bar')} missing from Massive and {c['missing_in_schwab']} "
-                     f"missing from Schwab.")
-    else:
-        parts.append("No missing bars on either side.")
-    if c["ohlc_mismatches"]:
-        verb = "disagrees" if c["ohlc_mismatch_bars"] == 1 else "disagree"
-        parts.append(f"{_n(c['ohlc_mismatch_bars'], 'bar')} {verb} on price by more than "
-                     f"{report['tolerance_bps']:g} bps (worst {worst['diff_bps']:g} bps on the {worst['field']} "
-                     f"at {worst['time']}).")
-    else:
-        parts.append(f"All matched prices agree within {report['tolerance_bps']:g} bps.")
-    ratio = report["volume"]["median_ratio_schwab_to_massive"]
-    if ratio is not None:
-        parts.append(f"Volume: Schwab is typically {ratio:.2f}x Massive; {_n(c['volume_differences'], 'bar')} differ "
-                     f"by more than {report['volume_tolerance_pct']:g}%.")
-    if report["sessions"]["notes"]:
-        parts.append("Sessions: " + "; ".join(report["sessions"]["notes"]) + ".")
+def _validation_summary(report: dict) -> str:
+    c, interval = report["counts"], report["interval"]
+    parts = [f"{_n(c['bars'], interval + ' bar')}; the exchange calendar expects {c['expected']} regular-session "
+             f"bar{'' if c['expected'] == 1 else 's'} in this window"
+             + (f" ({report['coverage_pct']:g}% present)." if report["coverage_pct"] is not None else ".")]
+    if c["missing"]:
+        first = report["missing"]["times"][0]
+        parts.append(f"{_n(c['missing'], 'expected bar')} missing (first {first}).")
+    if c["duplicates"]:
+        parts.append(f"{_n(c['duplicates'], 'timestamp')} appear more than once.")
+    if c["off_calendar"]:
+        parts.append(f"{_n(c['off_calendar'], 'bar')} fall outside the exchange calendar.")
     if c["suspect_bars"]:
-        parts.append(f"{_n(c['suspect_bars'], 'suspect bar')} flagged for review.")
-    verdict = {"agree": "the sources agree", "minor_differences": "minor differences only",
-               "disagree": "the sources disagree; check the flagged bars before trusting a backtest"}
+        parts.append(f"{_n(c['suspect_bars'], 'suspect bar')} flagged (impossible OHLC, bad volume or isolated "
+                     "spike).")
+    verdict = {"clean": "clean", "minor_issues": "minor issues only",
+               "problems": "problems; check the flagged bars before trusting a backtest"}
     parts.append(f"Verdict: {verdict[report['verdict']]}.")
     return " ".join(parts)
 
 
-async def compare_sources(symbol: str, interval: str, start, end, *, db_path=None, extended: bool = False,
-                          tolerance_bps: float = DEFAULT_TOLERANCE_BPS,
-                          volume_tolerance_pct: float = DEFAULT_VOLUME_TOLERANCE_PCT,
-                          spike_pct: float | None = None, now: int | None = None,
-                          schwab_client=None, massive_client=None) -> dict:
-    """Fetch (gap-filling) both sources and cross-check them bar by bar. Never raises for provider failures."""
-    history = await get_history(symbol, interval, start, end, "both", db_path=db_path, extended=extended,
-                                now=now, schwab_client=schwab_client, massive_client=massive_client)
-    report = await asyncio.to_thread(
-        compare_bars, history["bars_by_source"].get("schwab", []), history["bars_by_source"].get("massive", []),
-        interval, tolerance_bps=tolerance_bps, volume_tolerance_pct=volume_tolerance_pct, spike_pct=spike_pct)
-    statuses = {name: {k: v for k, v in record.items() if k in ("status", "message", "delayed")}
-                for name, record in history["sources"].items()}
-    label = f"{history['symbol']} {interval} {_fmt_ts(history['start_ms'], '1d')} to " \
-            f"{_fmt_ts(history['end_ms'] - 1, '1d')} ({'all sessions' if extended else 'regular session'}): "
-    degraded = [f"{n} is {r['status'].replace('_', ' ')}" for n, r in statuses.items() if r["status"] in DEGRADED]
+async def check_history(symbol: str, interval: str, start, end, *, db_path=None, fetch: bool = True,
+                        spike_pct: float | None = None, now: int | None = None, schwab_client=None) -> dict:
+    """Validate the cached (and, with fetch=True, gap-filled) regular-session Schwab bars for a window.
+    Never raises for provider failures; invalid input raises HistoryError."""
+    if fetch:
+        history = await get_history(symbol, interval, start, end, "schwab", db_path=db_path, now=now,
+                                    schwab_client=schwab_client)
+        bars, start_ms, end_ms, status = history["bars"], history["start_ms"], history["end_ms"], history["status"]
+        symbol = history["symbol"]
+        source_status = {k: v for k, v in history["sources"]["schwab"].items() if k in ("status", "message")}
+    else:
+        symbol, start_ms, end_ms = _validate(symbol, interval, start, end, "schwab")
+        path = Path(db_path) if db_path else default_db_path()
+        stored = "30m" if interval == "1h" else interval
+        bars = await asyncio.to_thread(read_bars, path, symbol, stored, start_ms, end_ms, "schwab", False)
+        if interval == "1h":
+            bars = await asyncio.to_thread(session_hours, bars)
+        status, source_status = ("ok" if bars else "empty"), {"status": "cached", "message": ""}
+    clock = now if now is not None else now_ms()
+    if interval == "1h":   # a session hour is complete once its 30m bars are (clipped last hours may lag 30 minutes)
+        cutoff = completion_cutoff("30m", clock) - HOUR_MS + 1
+    else:
+        cutoff = completion_cutoff(interval, clock)
+    report = await asyncio.to_thread(validate_bars, bars, interval, start_ms, min(end_ms, cutoff),
+                                     spike_pct=spike_pct)
+    label = (f"{symbol} {interval} {_fmt_ts(start_ms, '1d')} to {_fmt_ts(end_ms - 1, '1d')} (Schwab, regular "
+             "session): ")
     summary = label + report["summary"]
-    if degraded:
-        summary += " Note: " + "; ".join(degraded) + "."
-    return {"symbol": history["symbol"], "start_ms": history["start_ms"], "end_ms": history["end_ms"],
-            "extended": extended, "sources": statuses, **report, "summary": summary}
+    if source_status["status"] in DEGRADED:
+        summary += f" Note: Schwab is {source_status['status'].replace('_', ' ')}."
+    return {"symbol": symbol, "status": status, "source": source_status, **report, "summary": summary}

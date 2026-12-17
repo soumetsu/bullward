@@ -15,7 +15,13 @@ per-trade OOS P&L (``detail["oos_pnls"]``) a bounded copy is stored and used for
 Refresh jobs: one in-memory registry, at most one running refresh at a time (a second request gets the running
 job id back). The sweep runs as a background asyncio task through sweep.run_sweep_async (its CPU loop runs in a
 worker thread); it reads the local history cache only unless the request explicitly asks for ``fetch``, which
-spends Schwab/Massive API calls and is logged. Nothing here calls a model.
+spends Schwab price-history API calls and is logged (price history is Schwab only). Nothing here calls a model.
+
+Costs: every entry carries ``cost_profile`` (the half-spread and slippage the scorecard's backtest charged, its
+source and measurement time; None for scorecards stored before cost profiles existed) and ``data_depth``.
+Benchmark: entries carry the scorecard's ``benchmark`` (buy-and-hold over the same OOS period; information only,
+never part of ``passed`` or the ranking). Its after-tax fields are recomputed with the current tax rate on read;
+older scorecards have ``benchmark`` None.
 """
 
 from __future__ import annotations
@@ -33,7 +39,7 @@ from uuid import uuid4
 
 from . import horizons as horizon_mod
 from .database import BUSY_TIMEOUT_MS
-from .scorecard import DEFAULT_GATE, GateConfig, evaluate_checks, merge_gate
+from .scorecard import DEFAULT_GATE, GateConfig, evaluate_checks, finalize_benchmark, merge_gate
 from .tax import DEFAULT_TAX_RATE, after_tax, validate_rate
 
 log = logging.getLogger(__name__)
@@ -199,8 +205,14 @@ def rescore(card: dict, gate: GateConfig, tax_rate: float, *, oos_pnls: list | N
     notes = [note for note in card.get("notes") or [] if not str(note).startswith(FAIL_NOTE_PREFIX)]
     if not passed:
         notes.append(f"{FAIL_NOTE_PREFIX} " + ", ".join(c["name"] for c in checks if not c["ok"]) + ".")
+    benchmark = card.get("benchmark")
+    if isinstance(benchmark, dict) and benchmark.get("buy_hold_net_pnl") is not None \
+            and benchmark.get("starting_equity"):
+        benchmark = finalize_benchmark(benchmark, symbol=card.get("symbol", ""), horizon=card.get("horizon", ""),
+                                       strategy_net_after_tax=metrics["net_pnl_after_tax"],
+                                       starting_equity=float(benchmark["starting_equity"]), tax_rate=tax_rate)
     return {**card, "metrics": metrics, "checks": checks, "passed": passed, "gate": gate.to_dict(),
-            "tax_rate": tax_rate, "notes": notes}
+            "tax_rate": tax_rate, "notes": notes, "benchmark": benchmark}
 
 
 def _expectancy(card: dict) -> float | None:
@@ -285,6 +297,8 @@ def save_sweep(db_path, sweep_result: dict, *, fetch: bool = False, now: datetim
     generated_at = sweep_result.get("generated_at") or _iso(_now(now))
     config = sweep_result.get("config") or {}
     summary = {k: v for k, v in (sweep_result.get("summary") or {}).items() if k != "ranked"}
+    if sweep_result.get("cost_mode"):
+        summary["cost_mode"] = sweep_result["cost_mode"]
     rows = _rows_for(sweep_result, sweep_id, generated_at)
     horizons = config.get("horizons") or sorted({row[1] for row in rows})
     symbols = config.get("symbols") or sorted({row[0] for row in rows})
@@ -332,6 +346,8 @@ def _entry(row: sqlite3.Row, gate: GateConfig, tax_rate: float) -> dict:
     return {"symbol": card["symbol"], "horizon": card["horizon"], "strategy": card["strategy"],
             "params": card.get("params") or {}, "exit_profile": card.get("exit_profile"),
             "interval": card["interval"], "scorecard": card, "generated_at": row["generated_at"],
+            "cost_profile": card.get("cost_profile"), "data_depth": card.get("data_depth"),
+            "benchmark": card.get("benchmark"),
             "deflated_t": _finite(row["deflated_t"]), "significant_after_trials": bool(mt.get("significant"))}
 
 
@@ -521,7 +537,7 @@ class RefreshRegistry:
                "sweep_id": None, "summary": None, "error": None}
         self.jobs[job_id] = job
         if job["fetch"]:
-            log.warning("Recommendation refresh %s will download history from Schwab/Massive for %s (%s); "
+            log.warning("Recommendation refresh %s will download price history from Schwab for %s (%s); "
                         "this spends API calls.", job_id, ",".join(job["symbols"]), ",".join(job["horizons"]))
         else:
             log.info("Recommendation refresh %s uses cached history only.", job_id)

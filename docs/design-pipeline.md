@@ -170,6 +170,12 @@ The optional SDK scanner runs after the existing SQLite candle claim. Python com
 
 Chart chat uses a local WebSocket relay. FastAPI authenticates upstream and accepts only microphone bytes after the initial context. An AudioWorklet sends 16 kHz PCM. The browser queues 24 kHz replies, clears playback on interruption and merges transcript fragments into the current local conversation. Voice has no execution tools. Its context reflects session start and can include prior discussion of other charts.
 
+## Live signal parameters and the stock entry gate (Wave 9, schema v8)
+
+A recommended sweep variant starts live with its parameters. `backend/signal_params.py` holds one table (`PARAM_FAMILIES`) of allowed keys per family with type, range and default; the bounds mirror `backtest.PARAM_BOUNDS` and a test enforces it. `normalize` accepts the nested sweep shape or the flat shape, rejects unknown keys and out-of-range values (never clamps), and `to_spec` builds the `indicators.evaluate_strategy` spec with component settings. The start request stores the normalized params in `automation_run_settings.params_json` (schema v8, nullable); a run with params evaluates every candle through `to_spec` (the backtest's rule), also after a restart, and the run payload reports them. Runs without params keep the legacy mode rules.
+
+Every live stock entry (deterministic, reviewed local, and reviewed Webull-routed before any network call) passes `risk.entry_gates(..., limits=risk.STOCK_LIMITS)` on the newest stored Level 1 observation: quote age at most 5 s, no declared delay (`delay`, `delay_minutes` or `delayed`), positive two-sided uncrossed quote, spread caps. A failed or unevaluable gate leaves a `no_order` job with the reasons and never raises. A reviewed SELL for a Webull fixed-plan position claims the position (`exiting`) before routing; the claim is attached to the ticket or released when routing fails, so the exit engine never sends a second SELL.
+
 ## Paper automation (Prompt 12)
 
 Vue identifies newly completed candles while a run is enabled. The manual and automatic chart paths share the frozen-chart renderer and PNG export. The automatic path claims the account, strategy, symbol, interval, and candle in SQLite before creating a snapshot or making a provider call. The claim survives stop and restart. The run freezes the timeframe and SMA windows and scopes replay to the chosen account and recorded observation range.

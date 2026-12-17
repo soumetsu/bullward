@@ -1,24 +1,31 @@
 """Trading horizons for Wave 7 strategy research: scalp, intraday and swing.
 
 Each horizon fixes the bar intervals it trades, how far back to look (sized to the measured
-provider depth in backend/history.py), the walk-forward fold sizes, rough trades-per-year
-expectations, annualization, session handling and the default order latency.
+Schwab depth in backend/history.py), the walk-forward fold sizes and how many folds to keep,
+rough trades-per-year expectations, annualization, session handling and the default order latency.
 
     scalp     1m and 5m bars, holds of minutes, flat by the session close.
     intraday  15m and 1h bars, flat by the session close.
     swing     1d bars, multi-day holds; positions may stay open overnight and a stop or signal
               crossed by an overnight gap fills at the next session's open (never at the stop).
 
-Measured history depth (backend/history.py docstring): Schwab 1m about 48 calendar days, 5m/15m/30m
-about 260 days, no native hourly, 1d back to 1985. Massive about 2 years of every interval, no
-same-day intraday. Default lookbacks below stay inside the Schwab depth (with margin) so the
-'auto' source normally answers from Schwab; a longer --lookback falls back to Massive.
+Price history comes from Schwab only (Massive is used for news, never for prices). Measured Schwab
+depth (backend/history.py docstring): 1m about 48 calendar days, 5m/15m/30m about 260 days, no
+native hourly, 1d back to 1985. Intraday lookbacks therefore sit at Schwab's depth and cannot be
+lengthened: ``max_lookback_days`` rejects a longer request instead of silently returning a short
+window, and sweep scorecards say when data depth (not strategy quality) is why a gate failed.
+Scalp 5m keeps up to 20 folds so every fold Schwab's depth allows is tested (the default limit is 12).
+
+Swing uses about 12 years of daily bars: the first 504 sessions only train, and the rest give about
+10 years (20 folds of 126 sessions) of strictly out-of-sample tests. Folds are anchored to the most
+recent session, so the newest data is always tested; any leftover sessions at the start only warm
+up indicators.
 
 Hourly bars are built here from 30-minute bars aligned to the 09:30 ET open (09:30-10:30, ...,
 15:30-16:00), not from history.py's clock-aligned 1h buckets, which straddle the open.
 
 Bar loading (``load_bars``) reads the local cache only unless ``fetch=True``; with ``fetch=True``
-it goes through history.get_history (Schwab first, Massive fallback). Nothing here calls a model.
+it goes through history.get_history (Schwab). Nothing here calls a model.
 """
 
 from __future__ import annotations
@@ -36,7 +43,8 @@ INTERVAL_MINUTES = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "1d": DAIL
 # Which cached history interval each backtest interval is read from (1h is rebuilt from 30m).
 SOURCE_INTERVAL = {"1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m", "1h": "30m", "1d": "1d"}
 MAX_BARS = 60_000          # cap per (symbol, interval) series; the most recent bars are kept
-MAX_FOLDS = 12             # most recent folds kept per series
+MAX_FOLDS = 12             # default: most recent folds kept per series (a horizon may set more per interval)
+SWING_LOOKBACK_DAYS = 4_400  # about 12 years: 504 train sessions + about 10 years (20 folds) out of sample
 
 
 @dataclass(frozen=True)
@@ -62,6 +70,10 @@ class Horizon:
     exec_delay_ms: int = 1000
     max_hold_bars: dict = field(default_factory=dict)     # interval -> safety time exit (bars)
     description: str = ""
+    max_folds: dict = field(default_factory=dict)         # interval -> folds kept (default MAX_FOLDS)
+
+    def fold_limit(self, interval: str) -> int:
+        return int(self.max_folds.get(interval, MAX_FOLDS))
 
     def interval_minutes(self, interval: str) -> int:
         return INTERVAL_MINUTES[interval]
@@ -83,7 +95,7 @@ HORIZONS: dict[str, Horizon] = {
     "scalp": Horizon(
         name="scalp", label="Scalp", intervals=("1m", "5m"),
         lookback_days={"1m": 45, "5m": 255},
-        folds={"1m": FoldSpec(10, 5), "5m": FoldSpec(20, 10)},
+        folds={"1m": FoldSpec(10, 5), "5m": FoldSpec(20, 10)}, max_folds={"5m": 20},
         trades_per_year=(500, 10_000), flat_by_close=True, hold_overnight=False,
         exec_delay_ms=HORIZON_EXEC_DELAY_MS["scalp"], max_hold_bars={"1m": 60, "5m": 24},
         description="Holds of minutes on 1m/5m bars; flat by the session close."),
@@ -96,8 +108,8 @@ HORIZONS: dict[str, Horizon] = {
         description="Holds of hours on 15m/1h bars; flat by the session close."),
     "swing": Horizon(
         name="swing", label="Swing", intervals=("1d",),
-        lookback_days={"1d": 3_650},
-        folds={"1d": FoldSpec(504, 126)},
+        lookback_days={"1d": SWING_LOOKBACK_DAYS},
+        folds={"1d": FoldSpec(504, 126)}, max_folds={"1d": 40},
         trades_per_year=(5, 60), flat_by_close=False, hold_overnight=True,
         exec_delay_ms=HORIZON_EXEC_DELAY_MS["swing"], max_hold_bars={"1d": 30},
         description="Multi-day holds on daily bars; overnight gaps fill at the next open."),
@@ -208,44 +220,79 @@ def aggregate_session(bars: list[dict], source_minutes: int, target_minutes: int
 
 # --------------------------------------------------------------------------- loading
 
+def provider_depth_days(interval: str) -> int:
+    """Measured Schwab history depth (calendar days) for the cached interval behind ``interval``."""
+    from . import history
+    return int(history.SCHWAB_DEPTH_DAYS[SOURCE_INTERVAL[interval]])
+
+
+def max_lookback_days(interval: str) -> int:
+    """The longest lookback Schwab can actually serve for ``interval`` (depth minus the safety margin)."""
+    from . import history
+    return provider_depth_days(interval) - history.SCHWAB_DEPTH_MARGIN_DAYS
+
+
+def validate_lookback(interval: str, days) -> int:
+    """``days`` as a positive int that fits inside Schwab's depth; raises ValueError otherwise (never a
+    silently shorter window)."""
+    if isinstance(days, bool) or not isinstance(days, int) or days < 1:
+        raise ValueError("Lookback must be a positive whole number of calendar days.")
+    limit = max_lookback_days(interval)
+    if days > limit:
+        raise ValueError(f"{interval} lookback of {days} days exceeds Schwab's history depth (about "
+                         f"{provider_depth_days(interval)} days, so at most {limit}). Price history is Schwab only; "
+                         "a longer window would silently return fewer bars.")
+    return days
+
+
 def default_window(horizon: Horizon, interval: str, *, end: datetime | None = None,
                    lookback_days: int | None = None) -> tuple[datetime, datetime]:
     """[start, end) in UTC: ``lookback_days`` (default: the horizon's) calendar days ending at ``end``
-    (default: today's midnight ET, so only completed sessions are used)."""
+    (default: today's midnight ET, so only completed sessions are used). Raises ValueError when the
+    lookback is longer than Schwab keeps for this interval."""
     if end is None:
         today = datetime.now(UTC).astimezone(EASTERN).date()
         end = datetime.combine(today, dtime(0), EASTERN)
-    days = lookback_days if lookback_days is not None else horizon.lookback_days[interval]
+    days = validate_lookback(interval, lookback_days if lookback_days is not None else horizon.lookback_days[interval])
     return (end - timedelta(days=days)).astimezone(UTC), end.astimezone(UTC)
 
 
 def _read_cache(db_path, symbol: str, source_interval: str, start_ms: int, end_ms: int) -> list[dict]:
-    """Cached regular-session bars from ONE source: the one with the most bars in the window."""
+    """Cached regular-session Schwab bars. Rows from any other source (older caches may hold Massive
+    aggregates) are never used for price history."""
     from . import history
-    rows = history.read_bars(db_path, symbol, source_interval, start_ms, end_ms, None, False)
-    by_source: dict[str, list[dict]] = {}
-    for row in rows:
-        by_source.setdefault(row["source"], []).append(row)
-    if not by_source:
-        return []
-    best = max(by_source, key=lambda name: (len(by_source[name]), name == "schwab"))
-    return by_source[best]
+    return history.read_bars(db_path, symbol, source_interval, start_ms, end_ms, "schwab", False)
+
+
+def depth_note(interval: str, start: datetime, bars: list[dict]) -> str:
+    """Explicit message when the loaded bars start well after the requested start (provider depth or gaps)."""
+    if not bars:
+        return ""
+    first = _parse(bars[0]["timestamp"])
+    slack = timedelta(days=5)  # weekends plus a holiday
+    if first - start.astimezone(UTC) <= slack:
+        return ""
+    return (f"Data depth: bars start {first.date().isoformat()}, not at the requested "
+            f"{start.astimezone(UTC).date().isoformat()} (Schwab keeps about {provider_depth_days(interval)} days of "
+            f"{SOURCE_INTERVAL[interval]} bars, or the cache was never filled for the early part).")
 
 
 async def load_bars(symbol: str, horizon: str, interval: str | None = None, *, start=None, end=None,
                     lookback_days: int | None = None, db_path=None, fetch: bool = False,
-                    source: str = "auto", max_bars: int = MAX_BARS, **history_kwargs) -> dict:
+                    source: str = "schwab", max_bars: int = MAX_BARS, **history_kwargs) -> dict:
     """Bars for (symbol, horizon[, interval]) in the shape backtest.simulate_bars expects.
 
     fetch=False (default) reads the local history cache only: no network. fetch=True calls
-    history.get_history, which fills cache gaps from Schwab/Massive. Returns
+    history.get_history, which fills cache gaps from Schwab. Returns
     {"symbol", "horizon", "interval", "interval_minutes", "bars", "status", "message", "source",
-     "start", "end"}."""
+     "start", "end", "depth_limited"}."""
     from . import history
     spec = get_horizon(horizon)
     interval = interval or spec.intervals[0]
     if interval not in spec.intervals:
         raise ValueError(f"{spec.name} trades {', '.join(spec.intervals)} bars, not {interval}.")
+    if source not in history.SOURCE_CHOICES:
+        raise ValueError(f"Price history source must be one of {', '.join(history.SOURCE_CHOICES)}.")
     symbol = symbol.strip().upper()
     if start is None or end is None:
         default_start, default_end = default_window(spec, interval, end=end, lookback_days=lookback_days)
@@ -260,16 +307,19 @@ async def load_bars(symbol: str, horizon: str, interval: str | None = None, *, s
     else:
         start_ms, end_ms = history.to_ms(start), history.to_ms(end, end=True)
         raw = await asyncio.to_thread(_read_cache, db_path, symbol, source_interval, start_ms, end_ms)
-        used = raw[0]["source"] if raw else None
+        used = "schwab" if raw else None
         status = "ok" if raw else "empty"
         message = "" if raw else "No cached bars for this window; run with fetch to download history."
     bars = await asyncio.to_thread(to_engine_bars, raw, interval)
     if len(bars) > max_bars:
         bars = bars[-max_bars:]
         message = (message + " " if message else "") + f"Capped to the most recent {max_bars} bars."
+    note = depth_note(interval, start, bars) if isinstance(start, datetime) else ""
+    if note:
+        message = (message + " " if message else "") + note
     return {"symbol": symbol, "horizon": spec.name, "interval": interval,
             "interval_minutes": INTERVAL_MINUTES[interval], "bars": bars, "status": status,
-            "message": message.strip(), "source": used,
+            "message": message.strip(), "source": used, "depth_limited": bool(note),
             "start": start.isoformat() if isinstance(start, datetime) else str(start),
             "end": end.isoformat() if isinstance(end, datetime) else str(end)}
 
@@ -290,19 +340,24 @@ def session_groups(bars: list[dict]) -> list[tuple[int, int]]:
     return groups
 
 
-def walk_forward_folds(bars: list[dict], spec: FoldSpec, *, max_folds: int = MAX_FOLDS) -> list[dict]:
+def walk_forward_folds(bars: list[dict], spec: FoldSpec, *, max_folds: int | None = MAX_FOLDS) -> list[dict]:
     """Rolling session-based folds: train = ``train_sessions`` sessions, then test = the next
     ``test_sessions`` sessions; the window steps by ``test_sessions``. Tests never overlap, every
-    train bar precedes every test bar. Only the most recent ``max_folds`` folds are kept.
+    train bar precedes every test bar. Folds are anchored to the END of the series (the last test
+    ends at the last session), so the newest data is always tested; leftover sessions at the start
+    only warm up indicators. Only the most recent ``max_folds`` folds are kept (None or 0 keeps all).
     Each fold: {"fold", "train": (lo, hi), "test": (lo, hi)} as bar index ranges."""
     groups = session_groups(bars)
-    folds, start = [], 0
-    while start + spec.train_sessions + spec.test_sessions <= len(groups):
-        train_groups = groups[start:start + spec.train_sessions]
-        test_groups = groups[start + spec.train_sessions:start + spec.train_sessions + spec.test_sessions]
-        folds.append({"train": (train_groups[0][0], train_groups[-1][1]),
-                      "test": (test_groups[0][0], test_groups[-1][1])})
-        start += spec.step_sessions
+    folds = []
+    window = spec.train_sessions + spec.test_sessions
+    if len(groups) >= window:
+        start = (len(groups) - window) % spec.step_sessions
+        while start + window <= len(groups):
+            train_groups = groups[start:start + spec.train_sessions]
+            test_groups = groups[start + spec.train_sessions:start + window]
+            folds.append({"train": (train_groups[0][0], train_groups[-1][1]),
+                          "test": (test_groups[0][0], test_groups[-1][1])})
+            start += spec.step_sessions
     folds = folds[-max_folds:] if max_folds else folds
     for number, fold in enumerate(folds, 1):
         fold["fold"] = number
@@ -311,18 +366,26 @@ def walk_forward_folds(bars: list[dict], spec: FoldSpec, *, max_folds: int = MAX
     return folds
 
 
-def horizon_request(symbol: str, horizon: str, interval: str, *, start=None, end=None, **overrides):
-    """A BacktestRequest preset for the horizon (session handling, delay, time exit, tax)."""
+def horizon_request(symbol: str, horizon: str, interval: str, *, start=None, end=None, cost_mode: str = "default",
+                    cost_profile=None, **overrides):
+    """A BacktestRequest preset for the horizon (session handling, delay, time exit, tax, costs).
+
+    Costs come from backend/costs.py: ``cost_profile`` (a CostProfile) when given, otherwise the symbol's
+    profile for ``cost_mode`` (default | flat | measured). Explicit half_spread_bps / slippage_bps /
+    min_half_spread overrides still win."""
+    from . import costs
     from .backtest import BacktestRequest
     spec = get_horizon(horizon)
     if interval not in spec.intervals:
         raise ValueError(f"{spec.name} trades {', '.join(spec.intervals)} bars, not {interval}.")
+    profile = cost_profile if cost_profile is not None else costs.profile_for(symbol, cost_mode)
     now = datetime(2000, 1, 3, 14, 30, tzinfo=UTC)
     values = dict(
         symbol=symbol.upper(), source="history", start=start or now, end=end or now + timedelta(days=1),
         strategy="ema_cross", interval_minutes=INTERVAL_MINUTES[interval], horizon=spec.name,
         flatten_eod=spec.flat_by_close, max_hold_bars=spec.max_hold_bars.get(interval),
         risk_pct=0.005, stop_atr=1.5, target_atr=3.0, starting_equity=10_000, tax_rate=0.35,
+        **profile.request_fields(),
     )
     values.update(overrides)
     return BacktestRequest(**values)

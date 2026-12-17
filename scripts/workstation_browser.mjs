@@ -68,6 +68,21 @@ async function button(name) {
   }, name)
 }
 
+async function submitManualOrder(action) {
+  if (action === 'Close position') {
+    await button('Close position')
+  } else {
+    await button(action)
+    await button('Review ' + action)
+  }
+  await wait('confirm ' + action, () => {
+    const btn = document.querySelector('[data-testid="order-confirm-submit"]')
+    if (!btn || btn.disabled) return false
+    btn.click()
+    return true
+  })
+}
+
 async function field(selector, value) {
   await wait(selector, (query, input) => {
     const target = document.querySelector(query)
@@ -376,7 +391,7 @@ async function checkProfilesAndPortfolios() {
   assert.equal(await evaluate(() => Boolean(document.querySelector('[aria-labelledby="paper-heading"] form'))), false)
   await link('Live chart')
   await field('[aria-labelledby="paper-heading"] input[type="number"]', '2')
-  await button('Buy')
+  await submitManualOrder('Buy')
   await text('[aria-labelledby="paper-heading"] [role="status"]', 'pending')
   assert.ok(Number.isSafeInteger((await fixture('portfolio-price/fill', 'POST')).row_id))
   await text('[data-testid="paper-shares"]', '2', true)
@@ -539,19 +554,19 @@ async function checkPlaybackAndBacktest() {
   await send('Page.reload')
   await text('.replay-controls', 'Replay complete')
   await text('.replay-progress dd', 'T14:43:05')
-  await button('Buy')
+  await submitManualOrder('Buy')
   await text('[data-testid="paper-shares"]', '1', true)
   await text('[data-testid="paper-cash"]', '$890.00', true)
   await text('.replay-progress dd', 'T14:43:05')
-  await button('Close position')
+  await submitManualOrder('Close position')
   await text('[data-testid="paper-shares"]', '0', true)
   await button('Restart replay')
   await text('.replay-progress dd', 'T14:30:05')
-  await button('Buy')
+  await submitManualOrder('Buy')
   await text('[data-testid="paper-cash"]', '$920.00', true)
   await text('.replay-progress dd', 'T14:30:05')
   await labeledField('Execution', 'next')
-  await button('Close position')
+  await submitManualOrder('Close position')
   await text('[aria-labelledby="paper-heading"] [role="status"]', 'pending')
   await wait('fill existing pending manual order', () => {
     const target = [...document.querySelectorAll('button')].find(b => b.innerText.includes('now at $80.00'))
@@ -947,7 +962,7 @@ async function checkListsAndDesk() {
   for(const [kind,side] of [['limit','Buy'],['stop','Sell']]) {
     await labeledField('Order type',kind)
     await labeledField(kind==='limit'?'Limit price (USD)':'Stop price (USD)','45')
-    await button(side)
+    await submitManualOrder(side)
     await text('.pending-order',kind)
     await evaluate(()=>document.querySelector('.pending-order button').click())
     await text('#manual-order [role=status]','cancelled')
@@ -1232,10 +1247,12 @@ async function checkTickerSelection() {
     quoteChange: getComputedStyle(document.querySelector('.order-quote .positive-change')).color,
     sharesBg: getComputedStyle(document.querySelector('#manual-order button.mode-tab')).backgroundColor,
     buyBg: getComputedStyle(document.querySelector('#manual-order button.action-buy')).backgroundColor,
-    sellBg: getComputedStyle(document.querySelector('#manual-order button.action-sell')).backgroundColor,
     closeBorder: getComputedStyle(document.querySelector('#manual-order button.action-close')).borderTopColor,
     telemetryBg: getComputedStyle(document.querySelector('.engine-status-toggle')).backgroundColor,
   }))
+  await button('Sell')
+  darkColors.sellBg = await evaluate(() => getComputedStyle(document.querySelector('#manual-order button.action-sell')).backgroundColor)
+  await button('Buy')
   assert.deepEqual(darkColors, {
     bg: 'rgb(0, 0, 0)',
     quoteChange: 'rgb(74, 222, 128)',

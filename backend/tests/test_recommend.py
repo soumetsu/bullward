@@ -86,8 +86,8 @@ class MigrationTests(unittest.TestCase):
             migrate_database(path)
             migrate_database(path)      # idempotent
             with closing(sqlite3.connect(path)) as c, c:
-                self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 7)
-                self.assertEqual(c.execute("SELECT version FROM schema_metadata").fetchone()[0], 7)
+                self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], database.SCHEMA_VERSION)
+                self.assertEqual(c.execute("SELECT version FROM schema_metadata").fetchone()[0], database.SCHEMA_VERSION)
                 names = {r[0] for r in c.execute("SELECT name FROM sqlite_master")}
                 for name in ("strategy_sweeps", "strategy_scorecards", "strategy_gate_settings",
                              "strategy_scorecards_lookup"):

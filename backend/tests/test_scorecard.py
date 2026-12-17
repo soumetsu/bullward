@@ -6,7 +6,7 @@ from backend import scorecard
 from backend.scorecard import DEFAULT_GATE, GateConfig, build_scorecard, merge_gate
 
 CONTRACT_KEYS = {"symbol", "horizon", "strategy", "params", "exit_profile", "interval", "passed", "checks",
-                 "metrics", "gate", "tax_rate", "period", "notes"}
+                 "metrics", "gate", "tax_rate", "period", "notes", "cost_profile", "data_depth", "benchmark"}
 METRIC_KEYS = {"net_pnl", "net_pnl_after_tax", "tax", "return_pct", "profit_factor", "max_drawdown_pct", "trades",
                "win_rate", "expectancy_r", "sharpe", "sortino", "cost_drag_pct", "folds_total", "folds_positive",
                "trials"}

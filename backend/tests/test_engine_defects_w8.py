@@ -83,6 +83,7 @@ class EntryCutoffCase(LiveCase):
 
     def indicator_buy(self, run_id, now):
         job_id = self.job_at(run_id, now)
+        trade(self.db, "AAPL", 100.0, now - timedelta(seconds=1))      # fresh Level 1 quote for the entry gate
         with clock(now), transaction(self.db) as c:
             return pa._apply_indicator(c, run_id, job_id, entry_snapshot(), "SMA", cfg=pa._settings(c, run_id),
                                        level="balanced")

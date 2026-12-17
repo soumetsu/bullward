@@ -1,3 +1,14 @@
+export function responseErrorMessage(data, status) {
+  if (typeof data?.detail === 'string') return data.detail
+  if (Array.isArray(data?.detail)) {
+    const messages = data.detail.map(item => typeof item?.msg === 'string'
+      ? item.msg.replace(/^Value error,\s*/i, '')
+      : '').filter(Boolean)
+    if (messages.length) return [...new Set(messages)].join(' · ')
+  }
+  return `Request failed (HTTP ${status}).`
+}
+
 export async function requestJson(url, options) {
   const response = await fetch(url, { cache: 'no-store', ...options })
   let data
@@ -9,7 +20,7 @@ export async function requestJson(url, options) {
     throw error
   }
   if (!response.ok) {
-    const error = new Error(typeof data.detail === 'string' ? data.detail : `Request failed (HTTP ${response.status}).`)
+    const error = new Error(responseErrorMessage(data, response.status))
     error.status = response.status
     throw error
   }

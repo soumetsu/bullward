@@ -851,7 +851,7 @@ test('MEDIUM 12: evaluateStartGate evaluates every symbol in a multi-ticker run 
   assert.deepEqual(allPass.unpassedSymbols, [])
 })
 
-test('MEDIUM 12 & LOW 14: AutomationDesk clears stale config on restore/ticker/interval edits, omits params from start payload, and fixes banner accessibility', async () => {
+test('MEDIUM 12 & LOW 14: AutomationDesk clears stale config on restore/ticker/interval edits, sends only recommendation params, and fixes banner accessibility', async () => {
   const { readFileSync } = await import('node:fs')
   const deskPath = new URL('./components/AutomationDesk.vue', import.meta.url)
   const src = readFileSync(deskPath, 'utf8')
@@ -863,8 +863,9 @@ test('MEDIUM 12 & LOW 14: AutomationDesk clears stale config on restore/ticker/i
   assert.match(bannerBlock, /<\/div>\s*<label class="gate-confirm-label"/, 'confirm checkbox must sit outside the role="alert" block')
   assert.match(src, /<button class="primary-action"[^\n]*:aria-describedby="[^"]*start-gate-warning/, 'Start button must bind aria-describedby to the warning reason')
 
-  // MEDIUM 12: start() must not pass params to buildStartPayload
-  assert.doesNotMatch(src, /buildStartPayload\([\s\S]*?params\s*:/, 'start() must not send undocumented params field')
+  // Wave 9 (schema v8): start() sends params only from the selected recommendation (backend validates them)
+  assert.match(src, /buildStartPayload\([\s\S]*?params\s*:\s*selectedRecommendation\.value\s*\?\s*selectedParams\.value\s*:\s*undefined/,
+    'start() must send only the selected recommendation params')
 
   // MEDIUM 12: restore() must clear applied config
   const restoreBlock = src.match(/function restore\(\)\s*\{[\s\S]*?\n\}/)?.[0] || ''

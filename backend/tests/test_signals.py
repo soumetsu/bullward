@@ -29,7 +29,7 @@ def make_bars(prices, *, volumes=None, width=0.4):
 
 class SingleSignalTests(unittest.TestCase):
     def test_registry_exposes_every_required_signal(self):
-        expected = {"rsi", "ema_cross", "vwap", "macd", "orb", "adx", "sma_cross"}
+        expected = {"rsi", "ema_cross", "vwap", "macd", "orb", "adx", "sma_cross", "rsi_reversion"}
         self.assertEqual(set(list_signals()), expected)
         self.assertEqual(set(SIGNAL_REGISTRY), expected)
 
@@ -88,6 +88,7 @@ class SingleSignalTests(unittest.TestCase):
             "macd": {"fast": 3, "slow": 7, "signal": 3},
             "orb": {"opening_bars": 5},
             "adx": {"period": 5},
+            "rsi_reversion": {"period": 2, "oversold": 30, "overbought": 70, "trend_sma": 10},
         }
         split = 25
         for name in list_signals():

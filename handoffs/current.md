@@ -1,22 +1,32 @@
 # Current project state
 
-Updated: 2026-12-16 (evening)
+Updated: 2026-12-17 (about 11:15 ET)
 
-## STOPPING POINT 2026-12-16 evening: Wave 8 complete, UNCOMMITTED (owner will merge and commit after usage resets)
+## Where things stand
 
-Branch main at `ac0d721` (Wave 7); Waves 6 and 7 are committed, nothing is pushed. The working tree holds all of Wave 8 plus the engine-defect fixes, tested and green (see "Wave 8" in `docs/verification.md`): analyzer (backend, page, review fixes), replay/soak harness, wide SmokeTest checks, engine fixes in `paper_automation.py`, `paper.py` (bounded `_live_candles`), `main.py` (local-origin guard). No workers are running (all stopped). `prompts/BIG.md` untouched. Servers: backend on 8001 and Vite on 5175 are mine, running current code (Schwab-first, Wave 8). Schwab refresh token expires about 2026-12-23.
-Next steps: (1) review and commit Wave 8 (one commit; AGENTS.md wants owner approval); (2) decisions: per-symbol cost calibration for the backtest, longer daily history for swing, run-settings column for signal parameters (schema v8), live rsi/macd parity, Webull-routed SELL claim; (3) run a recommendations refresh from the app (cache only) so the UI shows the sweep results; (4) Wave 9: live engine on real Schwab data at market open (paper only), then final adversarial review. Workers available again: Claude resets about 10:40 PM ET, Codex about 11:02 PM ET; Fable needs paid credits.
+Branch `main`. Wave 9 is merged and tested; the owner approved committing and pushing it ("Yes, commit and push when ready"). If this file still says `92de179`, the commit has not landed yet: check `git log -1`. `prompts/BIG.md` is untracked and untouched. No Orca workers are active except idle finished ones (calib-history, live-verify, live-params can be reopened with `send`). Servers (mine): backend 8001 and Vite 5175 run the final Wave 9 code; schema is v8. Schwab is authorized; the refresh token expires 2026-12-23 ~14:02 ET (weekly re-login at `/api/schwab/login`).
 
-## Wave 7 (committed `ac0d721`, not pushed)
+## Open-market live check (done 2026-12-17, paper only)
 
-Exit profiles per horizon, execution delay, 35% tax, scorecards with the pass bar, walk-forward sweeps, recommender API (schema v6 and v7), horizon picker and red failing banner in the UI, review fixes. Open items under Wave 7 in `docs/verification.md`.
+`scripts.live_verify` (SPY, QQQ, 1m, 60 min from 09:31 ET) ended **pass_with_notes**: Schwab stream 3,513 quotes per symbol, no gaps, 0 reconnects, live bars matched history, 0 invariant failures, 0 order attempts. The 9/21 EMA rule produced no crossover, so 0 orders: entry, fill and exit are still proven only by the replay soak. One warning: 2 REST comparison calls failed with `SchwabError` (undiagnosed). Measured p75 half-spreads (bp): SPY 0.14, QQQ 0.28, AAPL 0.61, MSFT 1.49, NVDA 0.75, TSLA 1.46; MSFT is wider than the default table (0.6). Details in `docs/verification.md`. Backend is back up on 8001 (health ok); Vite on 5175.
 
-## Wave 6 (committed `daf3bcc`, not pushed)
+## Wave 9 content (details and counts in `docs/verification.md`)
 
-History data (Schwab + Massive, cached, cross-checked), Schwab-first quotes and options with Webull fallback, local Schwab order preview (no sends), pytest and coverage tooling, 11 review fixes.
+Per-symbol cost profiles (`backend/costs.py`); Schwab-only price history (Massive is news only), 10-year swing window, `rsi_reversion` family; buy-and-hold benchmark on every scorecard; schema v8 `params_json`, `signal_params.py`, live/backtest parity proven for every sweep variant; stock entry quote-age and spread gate (`risk.STOCK_LIMITS`); Webull SELL claim fix; delayed-quote gate fix; live verification tool (`scripts/live_verify.py`); manual trading window restyled as a brokerage terminal with a Schwab Level 1 quote strip. Independent review found 17 issues, all fixed.
 
-## Schwab connected and compared (2026-12-16)
+## Checks on the final tree
 
-Wave 5 committed (`5e85108`), follow-up uncommitted until approved: Schwab loopback login listener (`schwab_callback.py`), expiry reminder in Welcome back, comparison results in `docs/verification.md`. Schwab is authorized (refresh expires 2026-12-23; weekly re-login, about 20 s via Technical). Schwab stream and option chains are real-time; Webull options are 15-minute sandbox; Webull MQTT stream still times out. Servers: backend/frontend run from `main` (backend on 8001 restarted on the listener code). Open: Webull option-data subscription and API access; Schwab size units; make Schwab the default option source; `websockets` requirement approval; follow-ups on `recv_ts_ms` stamping and observation labels.
+pytest 1081 passed with all coverage floors PASS (backend total 79.6%); unittest 818 OK; node 121 pass; vite build OK; SmokeTest `--workstation` exit 0 (21 browser, 7 chart, 3 SQLite PASS); replay soak 216 runs, 0 invariant failures.
 
-Older milestones (Waves 1 to 5, Welcome back, prompts 66 to 73 and earlier) are in `handoffs/archive.md`.
+## Sweep results (real Schwab history, cached in the app database)
+
+Scalp 0 of 96 and intraday 0 of 96 pass; swing 22 of 36 pass the owner's bar, 5 significant after the haircut (AAPL rsi, ema_cross, macd; MSFT ema_cross; TSLA rsi). All passing swing rules trail buy-and-hold in absolute return (AAPL +22.6% vs +712%) with 2 to 5% drawdowns against 34 to 74%.
+
+## Open items and owner decisions
+
+- A second open run that actually trades (looser rule or more symbols) to exercise live entry, fill and exit; diagnose the 2 REST comparison failures.
+- Optional `beats_buy_hold` pass gate; swing risk per trade (now 1%); the swing "passes" are a bull-market, survivorship-flattered result.
+- Old worker worktrees in `/home/henry/orca/workspaces/bullward/` (about 25) hold unmerged diffs and were not removed; `backend/data/market-observations.sqlite3` is 1.7 GB.
+- Known: restoring a previous run in the desk does not resend its params; thin stocks are blocked unless the quote is under 5 s old; Webull MQTT no-CONNACK and the OPRA subscription remain open; `decisions.ask_openai` still uses `urllib`.
+
+Older milestones (Waves 1 to 8) are in `handoffs/archive.md`.
