@@ -46,7 +46,32 @@ const option = computed(() => props.result.facts?.option ?? null)
 const backtest = computed(() => props.result.facts?.backtest ?? { scorecard: null, rawScorecard: null, note: '' })
 const ai = computed(() => props.result.ai ?? { used: false, model: null, overridden_by_gate: false, error: null })
 
-const planEligibility = computed(() => canMakePaperPlan(props.result))
+const planEligibility = computed(() => canMakePaperPlan(props.result, { horizon: props.horizon }))
+const longTerm = computed(() => props.horizon === 'long_term' ? props.result?.facts?.longTerm ?? props.result?.facts?.long_term ?? null : null)
+function pct(value, { signed = true } = {}) {
+  const n = typeof value === 'number' && Number.isFinite(value) ? value : null
+  if (n === null) return '—'
+  return `${signed && n > 0 ? '+' : n < 0 ? '−' : ''}${Math.abs(n).toFixed(1)}%`
+}
+const longTermRows = computed(() => {
+  const lt = longTerm.value
+  if (!lt) return []
+  const num = v => (typeof v === 'number' && Number.isFinite(v) ? v.toLocaleString('en-US', { maximumFractionDigits: 2 }) : '—')
+  return [
+    ['History', lt.history_years == null ? 'None cached' : `${lt.history_years} years`],
+    ['1-year return', pct(lt.return_1y_pct)],
+    [`${lt.benchmark || 'SPY'} 1-year`, pct(lt.benchmark_return_1y_pct)],
+    ['Versus benchmark', lt.relative_1y_pct == null ? '—' : `${pct(lt.relative_1y_pct)} pts`],
+    ['3-year CAGR', pct(lt.cagr_3y_pct)],
+    ['5-year CAGR', pct(lt.cagr_5y_pct)],
+    ['Max drawdown', pct(lt.max_drawdown_pct == null ? null : -lt.max_drawdown_pct)],
+    ['From peak now', pct(lt.current_drawdown_pct == null ? null : -lt.current_drawdown_pct)],
+    ['Volatility (1y, annual)', pct(lt.volatility_pct, { signed: false })],
+    ['52-week range', lt.low_52w == null ? '—' : `${num(lt.low_52w)} – ${num(lt.high_52w)}`],
+    ['200-day average', lt.sma200 == null ? '—' : `${num(lt.sma200)} (${pct(lt.vs_sma200_pct)} away)`],
+    ['200-day trend', lt.trend || 'unknown'],
+  ].map(([label, value]) => ({ label, value }))
+})
 const paperPlan = computed(() => buildPaperPlanPayload(props.result, { horizon: props.horizon }))
 const backtestHref = routeHref('backtest')
 
@@ -368,7 +393,16 @@ function openPaperPlan() {
           </div>
         </div>
 
-        <div class="supporting-backtest">
+        <div v-if="horizon === 'long_term'" class="supporting-backtest" data-testid="long-term-record">
+          <h5>Long-term record</h5>
+          <dl v-if="longTermRows.length" class="supporting-dl long-term-dl">
+            <template v-for="row in longTermRows" :key="'lt-' + row.label">
+              <dt>{{ row.label }}</dt><dd class="numeric">{{ row.value }}</dd>
+            </template>
+          </dl>
+          <p class="analyzer-backtest-note"><span>{{ backtest.note || 'Timing-strategy scorecards do not apply to a long-term hold.' }}</span></p>
+        </div>
+        <div v-else class="supporting-backtest">
           <h5>Backtest evidence</h5>
           <Scorecard v-if="backtest.rawScorecard" :scorecard="backtest.rawScorecard" compact />
           <p v-else class="analyzer-backtest-note">
@@ -403,7 +437,7 @@ function openPaperPlan() {
             data-testid="make-paper-plan-btn"
             @click="openPaperPlan"
           >
-            Make a paper plan →
+            {{ horizon === 'long_term' ? 'Open paper order ticket →' : 'Make a paper plan →' }}
           </button>
           <small
             v-if="planEligibility.visible && !planEligibility.enabled && planEligibility.reason"

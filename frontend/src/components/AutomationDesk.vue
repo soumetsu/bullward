@@ -9,6 +9,7 @@ import AutomationAdvanced from './AutomationAdvanced.vue'
 import AutomationInsights from './AutomationInsights.vue'
 import SchwabStatus from './SchwabStatus.vue'
 import HorizonPicker from './HorizonPicker.vue'
+import TickerTextarea from './TickerTextarea.vue'
 import Recommendations from './Recommendations.vue'
 import {
   AUTOMATION_INTERVALS, BUILTIN_MODES, COMBINED_PREFIX, buildRiskOverrides, buildStartPayload,
@@ -32,7 +33,12 @@ import {
   unavailableRecommendations,
 } from '../horizons'
 import { parseAutomationPlanParams } from '../analyzer'
-const props=defineProps({profile:Object,portfolio:Object,portfolios:Array})
+import { openPopoutWindow, routeHref } from '../routes'
+const props=defineProps({profile:Object,portfolio:Object,portfolios:Array,section:{type:String,default:''}})
+// A pop-out window shows one section; the full desk shows all of them with pop-out buttons.
+const shows = name => !props.section || props.section === name
+const POPOUT_SIZES = { setup: { width: 1180, height: 860 }, decisions: { width: 1000, height: 640 }, positions: { width: 1180, height: 820 } }
+function popOut(panel) { openPopoutWindow(routeHref('automation', { panel }), 'automation-' + panel, POPOUT_SIZES[panel]) }
 const emit=defineEmits(['select','changed'])
 const initialPlan = parseAutomationPlanParams(location.search)
 const tickers=ref(initialPlan.symbol || new URLSearchParams(location.search).get('symbol') || 'SPY')
@@ -430,13 +436,18 @@ onMounted(async()=>{
 onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracker.abort();disposed=true;stopPolling()})
 </script>
 <template>
-  <div class="page-heading"><div><span class="eyebrow">Simulation · Regular session</span><h1>Paper Trade automation</h1>
+  <div v-if="!section" class="page-heading"><div><span class="eyebrow">Simulation · Regular session</span><h1>Paper Trade automation</h1>
     <p>The backend runs automation on each completed candle for the selected interval, sharing the portfolio cash. Closing this page does not stop it.</p></div>
     <strong role="status" class="auto-label" :class="{running: active || portfolio.automated_symbols?.length}">
       (AUTO TRADING) · {{ active ? 'Running' : portfolio.automated_symbols?.length ? 'Running in another view' : 'Stopped' }}
     </strong></div>
-  <SchwabStatus mode="compact"/>
-  <section class="panel tool-panel">
+  <SchwabStatus v-if="!section" mode="compact"/>
+  <div v-if="section" class="popout-titlebar"><strong>{{ { setup: 'Automation setup', decisions: 'Latest decisions', positions: 'Account & positions' }[section] }}</strong>
+    <span>{{ portfolio.name }}</span>
+    <span role="status" class="auto-label" :class="{running: active || portfolio.automated_symbols?.length}">(AUTO TRADING) · {{ active ? 'Running' : portfolio.automated_symbols?.length ? 'Running' : 'Stopped' }}</span></div>
+  <section v-if="shows('setup')" class="panel tool-panel automation-setup has-popout">
+    <button v-if="!section" type="button" class="quiet popout-button section-popout" aria-label="Pop out automation setup" title="Pop out automation setup" @click="popOut('setup')">↗</button>
+    <div class="setup-col setup-config">
     <HorizonPicker :model-value="horizon" :disabled="active || busy || savingRisk" @update:model-value="onHorizonChange" />
     <fieldset :disabled="active || busy || savingRisk" class="tool-form">
       <label><span><img v-if="portfolio.webull" class="webull-logo" src="/webull.png" alt="Webull">Paper portfolio</span><select :value="portfolio.id" @change="observe(null);$emit('select',$event.target.value)">
@@ -493,12 +504,14 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
     <p v-if="mode==='openai'&&options==='both'">The AI compares shares and long options. It can submit one checked order per ticker per candle or skip. Risk sizing applies to both.</p>
     <p v-if="mode==='openai'&&options">Long options only. An up cross can open a call and a down cross can open a put. An opposite signal exits first. The agent reviews a near-money contract beyond today. Each contract represents 100 shares. Contract counts come from the risk level, the premium stop and the position cap, not a fixed count. Sandbox quotes may be delayed. Close local positions before expiry.</p>
     <p v-if="portfolio.webull"><b>Webull PaperTrade</b> · Starting sends approved DAY limits to the sandbox. Stop leaves submitted orders at Webull. Manage them there. Last sync {{new Date(portfolio.synced).toLocaleString()}}.</p>
+    </div>
+    <div class="setup-col setup-run">
     <fieldset :disabled="active || busy || savingRisk" class="tool-form">
       <div class="ticker-editor">
         <label>Tickers · {{ symbols.length }} / 30
-          <textarea v-model="tickers" rows="2" spellcheck="false" placeholder="SPY, AAPL, NVDA" aria-describedby="ticker-help"></textarea>
+          <TickerTextarea v-model="tickers" :rows="2" placeholder="Type a company or ticker, e.g. Apple or SPY" describedby="ticker-help" :disabled="active || busy || savingRisk"/>
         </label>
-        <small id="ticker-help">Paste tickers separated by commas, spaces or new lines. Duplicates count once.</small>
+        <small id="ticker-help">Type a company or ticker and press Tab to add the suggestion, or paste tickers separated by commas, spaces or new lines. Duplicates count once.</small>
         <div class="ticker-actions">
           <select v-if="lists.length" aria-label="Add watchlist" @change="addList">
             <option value="">Add watchlist</option><option v-for="l in lists" :key="l.id" :value="l.id">{{ l.name }}</option>
@@ -550,8 +563,11 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
     <p role="status" v-if="result">{{result}}</p>
     <p v-if="error" role="alert">{{ error }}</p>
     <p v-for="s in symbols" :key="s"><a target="_blank" rel="noopener" :href="'/?source=live&session=RTH&symbol='+encodeURIComponent(s)">{{ s }} ↗</a></p>
+    </div>
   </section>
-  <section v-if="state" class="panel tool-panel"><details open><summary><strong>Latest decisions · {{ String(state.run.strategy||mode).split('-')[0].toUpperCase() }}</strong></summary>
+  <p v-if="section === 'decisions' && !state" class="panel tool-panel" role="status">No automation run is being observed for {{ portfolio.name }}. Decisions appear here once a run starts.</p>
+  <section v-if="state && shows('decisions')" class="panel tool-panel has-popout">
+    <button v-if="!section" type="button" class="quiet popout-button section-popout" aria-label="Pop out latest decisions" title="Pop out latest decisions" @click="popOut('decisions')">↗</button><details open><summary><strong>Latest decisions · {{ String(state.run.strategy||mode).split('-')[0].toUpperCase() }}</strong></summary>
     <AutomationInsights :state="state" :symbols="state.run.symbols ?? symbols"/>
     <p>{{ portfolio.name }} · Available cash {{ Number(state.account.cash).toLocaleString('en-US',{style:'currency',currency:'USD'}) }}</p>
     <p v-if="!state.jobs.length">Waiting for a newly completed candle.</p>
@@ -565,12 +581,13 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
         <td>{{ j.status }} · {{ j.fill_price || j.reason }}</td></tr></tbody></table></div>
     <button v-if="state.jobs.length>5" :aria-expanded="more" @click="more=!more">{{more?'Show less':'Show more ('+(state.jobs.length-5)+')'}}</button></details>
   </section>
-  <div class="portfolio-grid">
+  <div v-if="shows('positions')" class="portfolio-grid">
     <PaperAccount :key="portfolio.id" :portfolio-name="portfolio.name" :portfolio-summary="portfolio"
                   :book="portfolio.id" :symbol="portfolio.ticker" live history-only/>
     <div class="positions-column">
       <aside class="panel tool-panel positions" aria-labelledby="positions-heading">
-        <h2 id="positions-heading">Positions <small>{{ portfolio.position_details.length }}</small></h2>
+        <h2 id="positions-heading">Positions <small>{{ portfolio.position_details.length }}</small>
+          <button v-if="!section" type="button" class="quiet popout-button" aria-label="Pop out account and positions" title="Pop out account and positions" @click="popOut('positions')">↗</button></h2>
         <small>{{ portfolio.name }}</small>
         <p v-if="!portfolio.position_details.length">No open positions.</p>
         <ul v-else>
@@ -654,7 +671,8 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
 .risk-settings div { flex:1 1 260px; }
 .risk-settings small { display:block; margin-top:5px; }
 fieldset + fieldset, .risk-settings { margin-block:14px; }
-.ticker-editor textarea { box-sizing:border-box; width:100%; resize:vertical; font:inherit; color:inherit; background:transparent; border:1px solid #82988c; border-radius:6px; padding:10px; }
+/* textarea styles live in TickerTextarea.vue */
+.ticker-editor :deep(textarea) { box-sizing:border-box; width:100%; resize:vertical; font:inherit; color:inherit; background:transparent; border:1px solid #82988c; border-radius:6px; padding:10px; }
 .ticker-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
 .ticker-actions button { display:inline-flex; align-items:center; gap:7px; padding:6px 12px; overflow-wrap:anywhere; }
 .ticker-actions .stock-icon { width:23px; height:23px; border-radius:5px; font-size:10px; }

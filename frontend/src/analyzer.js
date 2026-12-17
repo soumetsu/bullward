@@ -11,8 +11,9 @@
  * stale/delayed/unauthorized market data cannot present a "do" verdict.
  */
 
-import { isValidSymbol, normalizeSymbol, routeHref } from './routes.js'
+import { chartHref, isValidSymbol, normalizeSymbol, routeHref } from './routes.js'
 import {
+  ANALYZER_HORIZONS,
   DEFAULT_HORIZON,
   HORIZONS,
   formatExitProfile,
@@ -30,6 +31,12 @@ export const MAX_REASONS = 4
 export const MAX_REASONING_LENGTH = 2000
 export const HOLD_DAYS_MIN = 1
 export const HOLD_DAYS_MAX = 90
+export const LONG_TERM_HOLD_DAYS_MAX = 3650
+
+/** Longest planned hold for a horizon: 90 days for trading horizons, ten years for long-term. */
+export function holdDaysMax(horizon) {
+  return horizon === 'long_term' ? LONG_TERM_HOLD_DAYS_MAX : HOLD_DAYS_MAX
+}
 export const MAX_EXPIRY_YEARS = 3
 export const MAX_EXPIRY_DAYS = 366 * MAX_EXPIRY_YEARS
 
@@ -363,17 +370,18 @@ export function validateAnalyzeInput(input = {}, { now = new Date() } = {}) {
   }
 
   const rawHorizon = text(source.horizon, 24).toLowerCase()
-  const horizon = rawHorizon in HORIZONS ? rawHorizon : ''
+  const horizon = rawHorizon in ANALYZER_HORIZONS ? rawHorizon : ''
   if (!horizon) {
-    errors.horizon = 'Choose scalp, intraday, or swing.'
+    errors.horizon = 'Choose scalp, intraday, swing, or long-term.'
   }
+  const maxHoldDays = holdDaysMax(horizon)
 
   let holdDays = null
   const rawHoldDays = source.hold_days !== undefined ? source.hold_days : source.holdDays
   if (rawHoldDays !== null && rawHoldDays !== undefined && rawHoldDays !== '') {
     const parsed = finiteNumber(rawHoldDays)
-    if (parsed === null || !Number.isInteger(parsed) || parsed < HOLD_DAYS_MIN || parsed > HOLD_DAYS_MAX) {
-      errors.hold_days = `Hold days must be a whole number between ${HOLD_DAYS_MIN} and ${HOLD_DAYS_MAX}.`
+    if (parsed === null || !Number.isInteger(parsed) || parsed < HOLD_DAYS_MIN || parsed > maxHoldDays) {
+      errors.hold_days = `Hold days must be a whole number between ${HOLD_DAYS_MIN} and ${maxHoldDays}.`
     } else {
       holdDays = parsed
     }
@@ -627,7 +635,7 @@ export function formatGreek(value, { decimals = 4, signed = true } = {}) {
 }
 
 export function formatDuration(horizon, holdDays = null) {
-  const info = getHorizon(horizon)
+  const info = ANALYZER_HORIZONS[horizon] ?? getHorizon(horizon)
   const days = finiteNumber(holdDays)
   if (days !== null && Number.isInteger(days) && days >= 1) {
     const unit = days === 1 ? 'day' : 'days'
@@ -932,6 +940,7 @@ function normalizeFacts(rawFacts) {
     backtest,
     news: plainObject(f.news),
     option: normalizeOptionFacts(f.option),
+    longTerm: f.long_term && typeof f.long_term === 'object' && !Array.isArray(f.long_term) ? f.long_term : null,
   }
 }
 
@@ -1144,7 +1153,7 @@ export async function runAnalyze(payload, fetchImpl = globalThis.fetch, { signal
  * - Disabled with a clear explanation for option contracts, short stocks,
  *   invalid symbols, or zero/missing quantity.
  */
-export function canMakePaperPlan(result) {
+export function canMakePaperPlan(result, { horizon = null } = {}) {
   if (!result || typeof result !== 'object') {
     return { visible: false, enabled: false, reason: 'No analysis result.' }
   }
@@ -1187,7 +1196,9 @@ export function canMakePaperPlan(result) {
   return {
     visible: true,
     enabled: true,
-    reason: 'Opens Paper Trade automation with this symbol and horizon pre-filled (nothing starts automatically).',
+    reason: horizon === 'long_term'
+      ? 'Opens the paper order ticket for this stock: long-term holds are placed and managed manually (nothing is ordered automatically).'
+      : 'Opens Paper Trade automation with this symbol and horizon pre-filled (nothing starts automatically).',
   }
 }
 
@@ -1202,12 +1213,20 @@ export function canMakePaperPlan(result) {
  * - href (canonical Automation route with pre-fill query params)
  */
 export function buildPaperPlanPayload(result, { horizon = DEFAULT_HORIZON } = {}) {
-  const eligibility = canMakePaperPlan(result)
+  const eligibility = canMakePaperPlan(result, { horizon })
   if (!eligibility.enabled) return null
 
   const target = plainObject(result.target)
   const isOption = target.kind === 'option'
   const symbol = normalizeSymbol(isOption ? target.underlying : target.symbol)
+  if (horizon === 'long_term') {
+    // The automation engine does not run months-long holds: open the manual paper order ticket instead.
+    return {
+      symbol, horizon: 'long_term', interval: '1d', strategy: null, suggestedRiskPct: null,
+      targetKind: 'stock', option: null, autoStart: false, orderTicket: true,
+      href: chartHref({ symbol }) + '#manual-order',
+    }
+  }
   const normalizedHorizon = normalizeHorizon(horizon, DEFAULT_HORIZON)
   const interval = getHorizon(normalizedHorizon).defaultInterval
   const risk = plainObject(result.risk)

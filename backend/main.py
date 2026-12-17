@@ -49,6 +49,7 @@ from .workspace import (
 
 Interval = Literal["1m", "5m", "15m", "1h", "1d"]
 Symbol = Annotated[str, Query(pattern=r"^[A-Za-z][A-Za-z0-9.\-]{0,15}$")]
+TAPE_SYMBOL = re.compile(r"[A-Z][A-Z0-9.\-]{0,15}")
 
 
 class PaperOrderRequest(BaseModel):
@@ -248,6 +249,14 @@ def search_stocks(q: Annotated[str, Query(min_length=1, max_length=100)]):
 @app.get("/api/stocks/details")
 def stock_details(symbol: Symbol, paper: bool = False):
     return stocks.details(symbol.upper(), paper)
+
+
+@app.get("/api/stocks/tape")
+def stock_tape(symbols: Annotated[str, Query(min_length=1, max_length=700)]):
+    wanted = list(dict.fromkeys(item.strip().upper() for item in symbols.split(",") if item.strip()))
+    if not wanted or len(wanted) > stocks.TAPE_MAX or not all(TAPE_SYMBOL.fullmatch(item) for item in wanted):
+        raise HTTPException(422, f"Send 1 to {stocks.TAPE_MAX} comma-separated stock symbols.")
+    return stocks.tape(wanted)
 
 
 @app.get("/api/stocks/logo")

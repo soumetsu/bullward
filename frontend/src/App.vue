@@ -20,17 +20,22 @@ import Backtest from './components/Backtest.vue'
 import Analyzer from './components/Analyzer.vue'
 import EngineStatus from './components/EngineStatus.vue'
 import WelcomeBack from './components/WelcomeBack.vue'
+import NavDrawer from './components/NavDrawer.vue'
+import TickerTape from './components/TickerTape.vue'
 import { savedReplay } from './replaySession'
 import { postJson, requestJson } from './api'
 import { candleIndex, indicatorColor, mergeCandleDelta, utcDate, utcTime } from './chartData'
 import { portfolioLabel } from './portfolioFormatting'
 import {
+  CHART_POPOUTS,
   PRIMARY_NAV_ITEMS,
+  SETTINGS_NAV_ITEMS,
   STOCK_SYMBOL_PATTERN,
   TRADING_SESSIONS,
   chartHref,
   isHashOnlyNavigation,
   liveSocketUrl,
+  openPopoutWindow,
   parseRoute,
   popoutHref,
   routeHref,
@@ -46,10 +51,21 @@ import './style.css'
 
 const route = ref(parseRoute(location.href))
 const navItems = PRIMARY_NAV_ITEMS
+const settingsItems = SETTINGS_NAV_ITEMS
+const drawerOpen = ref(false)
+const menuButton = ref(null)
+function closeDrawer() {
+  drawerOpen.value = false
+  menuButton.value?.focus({ preventScroll: true })
+}
+const tapeOn = ref(localStorage.getItem('bullward-ticker-tape') !== 'off')
+watch(tapeOn, value => localStorage.setItem('bullward-ticker-tape', value ? 'on' : 'off'))
 const dashboardHref = routeHref('dashboard')
 const paperHref = routeHref('paper')
 const profileHref = routeHref('profile')
 const popout = computed(() => route.value.popout)
+// Order ticket and automation sections load their own data; chart pop-outs reuse the opener's snapshot.
+const panelPopout = computed(() => Boolean(popout.value) && !CHART_POPOUTS.includes(popout.value))
 const view = computed(() => route.value.view)
 const invalidRoute = computed(() => route.value.invalid ? route.value.invalidReason : '')
 const popoutReturnHref = computed(() =>
@@ -67,7 +83,10 @@ function openPanel(panel) {
   })
   if (!href) return
   sessionStorage.setItem('invest-popout', JSON.stringify({ rows: rows.value, context: replayContext.value, indicators: indicators.value, enabledIndicators: enabledIndicators.value, selected: selectedTime.value, interval: interval.value, range: range.value }))
-  window.open(href, '_blank', 'popup=yes,width=1100,height=760,resizable=yes,scrollbars=yes')
+  openPopoutWindow(href, panel)
+}
+function openOrderPopout() {
+  openPopoutWindow(popoutHref(location.href, { panel: 'order', symbol: orderSymbol.value, session: session.value }), 'order', { width: 1000, height: 860 })
 }
 const rows = ref([])
 const crossoversExpanded = ref(false)
@@ -106,6 +125,7 @@ const paper = computed(() => view.value === 'paper')
 const profilePage = computed(() => view.value === 'profile')
 const voice = computed(() => view.value === 'voice')
 const liveView = computed(() => view.value === 'live')
+const tapeShown = computed(() => tapeOn.value && !popout.value && !profilePage.value && !replay.value && !backtest.value && !voice.value)
 const stockSymbolPattern = STOCK_SYMBOL_PATTERN
 const symbol = ref(route.value.symbol)
 const cadence=ref(Number(localStorage.getItem('chart-refresh'))||5)
@@ -152,7 +172,7 @@ const refreshing = ref(false)
 const workspace = ref(null)
 const workspaceError = ref('')
 const workspaceCheckedAtMs = ref(null)
-const workspacePolled = computed(() => !replay.value && !profilePage.value && !voice.value && !backtest.value && !analyzerView.value && !popout.value)
+const workspacePolled = computed(() => !replay.value && !profilePage.value && !voice.value && !backtest.value && !analyzerView.value && (!popout.value || panelPopout.value))
 const engineTelemetry = ref(initialEngineTelemetryState())
 let telemetryPoller
 function refreshEngineTelemetry() {
@@ -628,7 +648,7 @@ onMounted(() => {
       return
     }
   }
-  if (!liveView.value) {
+  if (!liveView.value || popout.value === 'order') {
     loading.value = false
     if (!popout.value) clock = setInterval(() => { now.value = Date.now() }, 5000)
     return
@@ -654,7 +674,13 @@ onBeforeUnmount(() => {
 
 <template>
   <header class="app-header">
-    <a class="brand" :href="dashboardHref" aria-label="Bullward home" title="Dashboard"><span class="brand-mark" aria-hidden="true">I↗</span></a>
+    <div class="header-start">
+      <button ref="menuButton" type="button" class="menu-button" aria-label="Open menu" title="Menu"
+              aria-controls="nav-drawer" :aria-expanded="drawerOpen" @click="drawerOpen = !drawerOpen">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+      <a class="brand" :href="dashboardHref" aria-label="Bullward home" title="Dashboard"><span class="brand-mark" aria-hidden="true">I↗</span></a>
+    </div>
     <nav aria-label="Workspace">
       <a v-for="item in navItems" :key="item.view" :href="item.href" :aria-current="view === item.view && !invalidRoute ? 'page' : undefined">{{ item.label }}</a>
       <div class="header-actions">
@@ -684,12 +710,18 @@ onBeforeUnmount(() => {
       </div>
     </nav>
   </header>
+  <NavDrawer v-if="!popout" :open="drawerOpen" :view="view" :invalid-route="invalidRoute" :nav-items="navItems" :settings-items="settingsItems"
+             :profile="profile" :portfolio="portfolio" :portfolios="portfolios" :portfolio-locked="portfolioLocked"
+             :profile-href="profileHref" :paper-href="paperHref" :dark="dark" :tape="tapeOn"
+             @close="closeDrawer" @select-portfolio="selectPortfolio" @toggle-dark="dark = !dark" @toggle-tape="tapeOn = !tapeOn" />
+  <TickerTape v-if="tapeShown" :holdings="portfolio?.position_details ?? []" />
   <FillAlerts v-if="profile && !popout" :key="profile.id" :profile="profile.id" :portfolios="portfolios" :desk="desk"/>
   <WelcomeBack v-if="profile && !popout" :key="'welcome-' + profile.id" :profile="profile.id"/>
-  <main v-if="desk || listsPage">
+  <main v-if="desk || listsPage" :class="panelPopout ? `panel-popout popout-${popout}` : ''">
     <p v-if="workspaceError" role="alert">{{ workspaceError }}</p>
     <Watchlists v-if="listsPage && profile" :key="profile.id" :profile="profile" :portfolios="portfolios"/>
-    <AutomationDesk v-if="desk && portfolio" :key="profile.id" :profile="profile" :portfolio="portfolio" :portfolios="portfolios" @select="selectPortfolio" @changed="refreshWorkspace()"/>
+    <AutomationDesk v-if="desk && portfolio" :key="profile.id" :profile="profile" :portfolio="portfolio" :portfolios="portfolios" :section="popout || ''" @select="selectPortfolio" @changed="refreshWorkspace()"/>
+    <p v-else-if="desk && !workspaceError" role="status">Loading workspace…</p>
   </main>
   <main v-else-if="dashboard || technical">
     <p v-if="invalidRoute" class="notice route-notice" role="status">{{ invalidRoute }} <a :href="dashboardHref">Open Dashboard</a></p>
@@ -710,7 +742,7 @@ onBeforeUnmount(() => {
     <p v-if="workspaceError" role="alert">{{ workspaceError }} <button @click="refreshWorkspace()">Retry</button></p>
     <p v-else-if="!profile || (paper && !portfolio)" role="status">Loading workspace…</p>
   </main>
-  <main v-else :class="popout ? `popout popout-${popout}` : ''">
+  <main v-else :class="popout === 'order' ? 'panel-popout popout-order' : popout ? `popout popout-${popout}` : ''">
     <div class="page-heading">
       <div><p class="eyebrow">MARKET RESEARCH</p><h1>{{ replay ? 'Replay' : sandbox ? 'PaperTrade chart' : 'Price & volume' }}</h1>
         <span v-if="!replay && !sandbox && portfolio" class="auto-label"
@@ -880,12 +912,15 @@ onBeforeUnmount(() => {
       </section>
     </template>
     <div v-if="replay && !popout" id="replay-ledger"></div>
-    <PaperAccount v-if="!replay && !sandbox && !popout && portfolio"
+    <PaperAccount v-if="!replay && !sandbox && (!popout || popout === 'order') && portfolio"
                   id="manual-order" :key="portfolio.id + orderSymbol" :locked="targetTicker !== orderSymbol" live orders-only :book="portfolio.id"
                   :venue="portfolio" :portfolio-name="portfolio.name" :symbol="orderSymbol"
                   :regular-session="(scheduled !== 'unknown' ? scheduled : workspace?.market?.session) === 'RTH'"
                   @busy="orderBusy = $event"
                   @ordered="refreshWorkspace()" @select-symbol="!portfolioLocked && (orderSymbol = draft = $event)">
+      <template #actions>
+        <button v-if="!popout" type="button" class="quiet popout-button" aria-label="Pop out order ticket" title="Pop out order ticket" @click="openOrderPopout">↗</button>
+      </template>
       <form class="term-context-bar" @submit.prevent="chooseOrderStock">
         <label>Paper account
           <select :value="portfolio.id" :disabled="portfolioLocked" @change="selectPortfolio($event.target.value)">
@@ -893,7 +928,7 @@ onBeforeUnmount(() => {
           </select>
         </label>
         <label>Stock ticker<input v-model="draft" maxlength="16" autocomplete="off" :disabled="portfolioLocked" @focus="$event.target.select()" /></label>
-        <button type="button" :disabled="portfolioLocked || !stockSymbolPattern.test(targetTicker)" @click="showOrderChart">Show in chart</button>
+        <button v-if="!popout" type="button" :disabled="portfolioLocked || !stockSymbolPattern.test(targetTicker)" @click="showOrderChart">Show in chart</button>
         <small class="term-context-hint">{{ targetTicker !== orderSymbol ? 'Press Enter to select this order ticker.' : 'Active order ticker: ' + orderSymbol }}</small>
       </form>
     </PaperAccount>
@@ -915,7 +950,7 @@ onBeforeUnmount(() => {
     </div>
     <footer class="attribution">TradingView Lightweight Charts™<br>Copyright (с) 2025 TradingView, Inc. <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView</a> · <a href="https://tradingview.github.io/lightweight-charts/docs" target="_blank" rel="noopener noreferrer">Chart documentation</a></footer>
   </main>
-  <button class="chat-launch" aria-controls="chart-agent-chat" :aria-expanded="side === 'chat'"
+  <button v-if="!panelPopout" class="chat-launch" aria-controls="chart-agent-chat" :aria-expanded="side === 'chat'"
           aria-label="Toggle chart chat" title="Open chat" :disabled="!profile" @click="side === 'chat' ? closeSide() : openSide('chat')">
     <svg viewBox="0 0 32 32" width="30" height="30" fill="none" aria-hidden="true">
       <path d="M24 12v7a6 6 0 0 1-6 6h-7l-6 4 1-7a6 6 0 0 1-2-5v-5a6 6 0 0 1 6-6h6" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
@@ -964,7 +999,10 @@ onBeforeUnmount(() => {
 .chart-time-standalone { margin-bottom: 16px; }
 .crossover-list { width: 100%; max-height: 240px; overflow: auto; display: flex; flex-wrap: wrap; gap: 8px; }
 #candle-data { max-height: 360px; overflow: auto; }
-body:has(.popout) .app-header { display: none; }
+body:has(.popout, .panel-popout) .app-header { display: none; }
+.panel-popout { max-width: none; padding: 14px; }
+.popout-order > :not(#manual-order) { display: none !important; }
+.popout-button { min-width: 30px; height: 28px; padding: 0 8px; }
 .analysis-grid.expanded { grid-template-columns: minmax(0, 1fr); }
 .side-open { position: fixed; inset: 0 0 0 auto; z-index: 100; width: min(460px, 100vw); box-sizing: border-box; overflow: auto; overscroll-behavior: contain; background: #f5f8f5; padding: 12px; box-shadow: -6px 0 28px #163c3226; }
 .chat-launch { position: fixed; bottom: max(22px, env(safe-area-inset-bottom)); right: max(22px, env(safe-area-inset-right)); z-index: 98; width: 56px; height: 56px; padding: 0; display: grid; place-items: center; border: 1px solid #ffffff80; border-radius: 50%; background: #12564d; color: white; box-shadow: 0 5px 18px #113e3540; }

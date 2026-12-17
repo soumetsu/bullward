@@ -4,6 +4,7 @@ import {
   DEFAULT_SESSION,
   DEFAULT_SYMBOL,
   PRIMARY_NAV_ITEMS,
+  SETTINGS_NAV_ITEMS,
   chartHref,
   isHashOnlyNavigation,
   isValidSymbol,
@@ -126,11 +127,16 @@ test('routeHref and chartHref build canonical query URLs', () => {
       ['Live chart', '/?source=live'],
       ['Paper Trade automation', '/?source=automation'],
       ['Watchlists', '/?source=watchlists'],
+      ['Analyzer', '/?source=analyzer'],
+      ['Technical', '/?source=technical'],
+    ],
+  )
+  assert.deepEqual(
+    SETTINGS_NAV_ITEMS.map((item) => [item.label, item.href]),
+    [
       ['Replay', '/?source=replay'],
       ['Backtest', '/?source=backtest'],
-      ['Analyzer', '/?source=analyzer'],
       ['Chat & voice', '/?source=voice'],
-      ['Technical', '/?source=technical'],
     ],
   )
 })
@@ -203,4 +209,18 @@ test('isHashOnlyNavigation distinguishes anchor jumps from query or path changes
     isHashOnlyNavigation('http://127.0.0.1:5175/', 'http://127.0.0.1:5175/other'),
     false,
   )
+})
+
+test('panel pop-outs are valid only on the view that owns them', () => {
+  assert.equal(parseRoute('http://127.0.0.1:5175/?source=live&symbol=AAPL&panel=order').popout, 'order')
+  for (const panel of ['setup', 'decisions', 'positions']) {
+    assert.equal(parseRoute(`http://127.0.0.1:5175/?source=automation&panel=${panel}`).popout, panel)
+    assert.equal(parseRoute(`http://127.0.0.1:5175/?source=live&panel=${panel}`).popout, null)
+  }
+  assert.equal(parseRoute('http://127.0.0.1:5175/?source=replay&panel=order').popout, null)
+  assert.equal(parseRoute('http://127.0.0.1:5175/?source=automation&panel=chart').popout, null)
+  assert.equal(routeHref('automation', { panel: 'decisions' }), '/?source=automation&panel=decisions')
+  assert.equal(routeHref('automation', { panel: 'order' }), '/?source=automation')
+  assert.equal(routeHref('live', { symbol: 'msft', panel: 'order' }), '/?source=live&symbol=MSFT&panel=order')
+  assert.equal(popoutHref('http://127.0.0.1:5175/?source=replay', { replay: true, panel: 'order' }), null)
 })

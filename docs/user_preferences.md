@@ -61,6 +61,12 @@ Source: the project owner's messages typed directly in this chat. These are stat
 
 ## Interface and information priorities
 
+- December 17, 2026. Add a "Long-term" choice (within a year or longer) to the Analyzer's Duration & trading horizon. Spread and ATR rules built for short trades must not drive the reasoning for longer holds; the backend analysis must reason differently for longer durations.
+
+- December 17, 2026. Add a hamburger menu on the left side that also shows the profile and settings. Add a scrolling digital ticker tape, like a brokerage or TV ticker, at the top of the pages (not on settings pages or where it does not apply). Let the paper order ticket, Paper Trade automation and other relevant sections pop out into separate windows so they can be moved to another screen. For the Webull Open P&L, calculate the percentage locally when Webull does not provide one.
+
+- December 17, 2026 browser comments. Move Replay, Backtest and Chat & voice out of the main navigation into a Settings area. Split the Paper Trade automation setup panel into two halves on 16:9 screens and keep it single-column on portrait (9:16) screens and phones. Give the automation tickers box an autocomplete that suggests listings from company names or partial tickers (for example Apple or ap → AAPL or APP), accepted from a dropdown or with Tab; it no longer needs to be a traditional text box.
+
 - December 14, 2026. In Order history, keep the latest few orders made on the same day visible by default and place a non-round `Show older orders` prompt directly below them to expand older orders. Add a **Closed Positions** block directly below **Positions** on Paper Trade automation showing realized gain and loss per ticker for today by default, with a range selector for weekly or longer periods.
 
 - December 14, 2026. Remove the Indicators setup panel and the feature of adding indicators; keep indicators directly toggleable from the top-of-chart Indicators menu (superseding the earlier compact hideable indicator panel preference). In the manual order ticket, do not color `Shares` green, give `Options chain` a distinct button style, remove `Hold` and `Wait`, color `Buy` green and `Sell` / `Close position` red, and add color-coded price change to the mini quote. Use a pure black dark-mode background instead of dark green and ensure red and green percentage changes remain clearly visible in dark mode.

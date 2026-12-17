@@ -1236,8 +1236,9 @@ def _stock_sizing(snapshot, cfg, level):
     return sizing, distance, trail, atr
 
 
-def _stock_quote_gate(connection, symbol, now):
-    """(gates, refusal) for a live STOCK entry: risk.entry_gates with risk.STOCK_LIMITS on the newest stored
+def _stock_quote_gate(connection, symbol, now, interval=None):
+    """(gates, refusal) for a live STOCK entry: risk.entry_gates with risk.stock_limits_for(horizon of ``interval``)
+    (STOCK_LIMITS for scalp and intraday, SWING_STOCK_LIMITS for daily bars) on the newest stored
     Level 1 observation (bid, ask, bid_size, ask_size, last, quote_time_ms, recv_ts_ms, delay flags).
 
     Fails closed and never raises: a missing, stale, delayed, crossed, one-sided or too-wide quote returns a
@@ -1251,7 +1252,8 @@ def _stock_quote_gate(connection, symbol, now):
             reasons = [{"code": "no_quote", "message": f"No Level 1 quote is stored for {symbol}."}]
             gates = {"ok": False, "evaluated": True, "reasons": reasons, "metrics": {}}
         else:
-            gates = dict(risk_rules.entry_gates(quote, now=now, limits=risk_rules.STOCK_LIMITS).to_dict(),
+            horizon = exits.horizon_for_interval(interval) if interval else None
+            gates = dict(risk_rules.entry_gates(quote, now=now, limits=risk_rules.stock_limits_for(horizon)).to_dict(),
                          evaluated=True)
     except Exception as error:     # fail closed: a gate that cannot be evaluated blocks the entry
         reasons = [{"code": "gate_error", "message": f"The Level 1 quote could not be checked ({type(error).__name__})."}]
@@ -1268,7 +1270,8 @@ def _live_stock_entry(connection, symbol, snapshot, cfg, level):
     refusal = _overnight_refusal(cfg)
     if refusal:
         return 0, refusal
-    gates, refusal = _stock_quote_gate(connection, symbol, datetime.now(UTC))
+    gates, refusal = _stock_quote_gate(connection, symbol, datetime.now(UTC),
+                                       interval=((snapshot or {}).get("facts") or {}).get("interval"))
     if refusal:
         return 0, refusal
     return _stock_entry(snapshot, cfg, level, gates=gates)

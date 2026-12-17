@@ -6,6 +6,18 @@ Updated: 2026-12-17 (about 11:15 ET)
 
 Branch `main` at `3ada8c0` (Wave 9, committed and pushed to `origin/main` on 2026-12-17 with owner approval). `prompts/BIG.md` stays untracked. `prompts/BIG.md` is untracked and untouched. No Orca workers are active except idle finished ones (calib-history, live-verify, live-params can be reopened with `send`). Servers (mine): backend 8001 and Vite 5175 run the final Wave 9 code; schema is v8. Schwab is authorized; the refresh token expires 2026-12-23 ~14:02 ET (weekly re-login at `/api/schwab/login`).
 
+## Uncommitted UI feedback (2026-12-17, awaiting owner review)
+
+Header gear Settings menu now holds Replay, Backtest and Chat & voice; the automation setup panel is two columns on wide landscape screens; the tickers box (`TickerTextarea.vue`) autocompletes from `/api/stocks/search` (Tab or Enter accepts). Node 121 pass, Vite build OK, headless browser check passed; SmokeTest not rerun.
+
+## Uncommitted: left menu, ticker tape, pop-outs (2026-12-17, awaiting owner review)
+
+Left hamburger drawer replaces the gear menu (`NavDrawer.vue`); scrolling ticker tape under the header (`TickerTape.vue`, `GET /api/stocks/tape`, Schwab batch then Webull); pop-out windows for the order ticket (`?source=live&panel=order`) and the automation setup, decisions and positions (`?source=automation&panel=...`); Webull Open P&L percentage computed locally. Node 126 pass, build OK, tape tests 5 pass, SmokeTest exit 0. Backend restarted for the new endpoint.
+
+## Uncommitted: Analyzer long-term horizon (2026-12-17, awaiting owner review)
+
+Analyzer Long-term horizon with its own gate, thesis-stop sizing, multi-year facts and 7-day news window; swing uses a wider spread cap (`risk.SWING_STOCK_LIMITS`, also in the live engine) and does not wait on old quotes. Full gate 1,106 passed, SmokeTest exit 0. Details in `docs/verification.md`.
+
 ## Open-market live check (done 2026-12-17, paper only)
 
 `scripts.live_verify` (SPY, QQQ, 1m, 60 min from 09:31 ET) ended **pass_with_notes**: Schwab stream 3,513 quotes per symbol, no gaps, 0 reconnects, live bars matched history, 0 invariant failures, 0 order attempts. The 9/21 EMA rule produced no crossover, so 0 orders: entry, fill and exit are still proven only by the replay soak. One warning: 2 REST comparison calls failed with `SchwabError` (undiagnosed). Measured p75 half-spreads (bp): SPY 0.14, QQQ 0.28, AAPL 0.61, MSFT 1.49, NVDA 0.75, TSLA 1.46; MSFT is wider than the default table (0.6). Details in `docs/verification.md`. Backend is back up on 8001 (health ok); Vite on 5175.

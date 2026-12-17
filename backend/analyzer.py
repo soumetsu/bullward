@@ -58,7 +58,7 @@ log = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------------- constants
 
-HORIZONS = ("scalp", "intraday", "swing")
+HORIZONS = ("scalp", "intraday", "swing", "long_term")
 SIDES = ("long", "short")
 RIGHTS = ("call", "put")
 VERDICTS = ("do", "wait", "avoid")
@@ -77,7 +77,8 @@ REASONS = {
 MAX_TARGETS = 5
 MAX_REASONS = 4
 MAX_REASONING_CHARS = 2000
-MAX_HOLD_DAYS = 90
+MAX_HOLD_DAYS = 90                 # scalp, intraday and swing
+LONG_TERM_MAX_HOLD_DAYS = 3650     # long_term: within a year or several years
 
 # Never longer than the tightest quote-age gate (risk.STOCK_LIMITS and ZERO_DTE_LIMITS allow 5 s); a hit is also
 # revalidated against each quote's own freshness deadline.
@@ -91,13 +92,29 @@ FACTS_BUDGET_SECONDS = 12.0        # all facts for one request
 MODEL_TIMEOUT_SECONDS = 45.0
 MAX_STRIKE = 100_000               # OCC strike field holds 8 digits of thousandths (strike < 100000)
 
-PRIMARY_INTERVAL = {"scalp": "1m", "intraday": "15m", "swing": "1d"}
+PRIMARY_INTERVAL = {"scalp": "1m", "intraday": "15m", "swing": "1d", "long_term": "1d"}
 LOOKBACK_DAYS = {"1m": 5, "15m": 30, "1d": 400}
+LONG_TERM_LOOKBACK_DAYS = 1900     # about five years of cached daily bars for returns, drawdowns and the 200-day trend
+LONG_TERM_BENCHMARK = "SPY"
+# Horizon-specific reasoning. Scalp and intraday need a seconds-fresh quote, a tight spread and an intraday ATR stop.
+# A swing idea holds for days: a quote that is minutes old or delayed does not change the decision (the paper engine
+# re-checks freshness at execution), and swing uses the wider risk.SWING_STOCK_LIMITS spread cap. A long-term idea
+# holds for months or years: quote age, a spread of a few cents and bid/ask size are entry-cost notes, never gate
+# failures, the stop marks where the thesis is wrong (LONG_TERM_STOP_PCT, or LONG_TERM_STOP_ATR daily ATRs if wider)
+# instead of an ATR trading stop, and timing-strategy scorecards do not apply. Option contracts keep their gates on
+# every horizon (their spread is a large share of the premium).
+RELAXED_FRESHNESS_HORIZONS = frozenset({"swing", "long_term"})
+LONG_TERM_STOP_PCT = 0.20
+LONG_TERM_STOP_ATR = 3.0
+LONG_TERM_WIDE_SPREAD_PCT = 1.0    # % of mid: above this the entry cost is worth a flaw
+LONG_TERM_EXTENDED_PCT = 25.0      # % above the 200-day average
+LONG_TERM_DEEP_DRAWDOWN_PCT = 50.0
+NEWS_WINDOW_HOURS = {"scalp": 12, "intraday": 12, "swing": 72, "long_term": 168}
 ATR_PERIOD = 14
 MIN_STOCK_PRICE = 5.0
 MIN_AVG_DAILY_VOLUME = 500_000
 AVG_VOLUME_DAYS = 20
-FAR_OTM_PCT = {"scalp": 1.5, "intraday": 3.0, "swing": 10.0}
+FAR_OTM_PCT = {"scalp": 1.5, "intraday": 3.0, "swing": 10.0, "long_term": 25.0}
 CHASE_ATR = 2.0
 EARNINGS_LOOKAHEAD_DAYS = 30
 MAX_FLAWS = 10
@@ -293,7 +310,7 @@ def trend_facts(primary_bars, daily_bars, price, horizon: str) -> dict:
     if ref is not None and sma20 is not None and atr:
         extension = (ref - sma20) / atr
     daily_closes = [float(b["close"]) for b in daily_bars or ()]
-    fast, slow = (50, 200) if horizon == "swing" and len(daily_closes) >= 200 else (20, 50)
+    fast, slow = (50, 200) if horizon in ("swing", "long_term") and len(daily_closes) >= 200 else (20, 50)
     d_fast, d_slow = _sma(daily_closes, fast), _sma(daily_closes, slow)
     higher = "unknown"
     if d_fast is not None and d_slow is not None and daily_closes:
@@ -310,6 +327,85 @@ def trend_facts(primary_bars, daily_bars, price, horizon: str) -> dict:
     return {"bars": len(primary_bars), "atr": _round(atr), "sma20": _round(sma20), "sma50": _round(sma50),
             "ma_posture": posture, "extension_atr": _round(extension, 2),
             "higher_timeframe": higher, "higher_timeframe_basis": f"daily SMA{fast}/SMA{slow}", **_adx(primary_bars)}
+
+
+def _closes_by_day(bars) -> list[tuple[date, float]]:
+    out = []
+    for bar in bars or ():
+        when, close = _bar_time(bar), _num(bar.get("close"))
+        if when is not None and close is not None and close > 0:
+            out.append((when.astimezone(EASTERN).date(), close))
+    return out
+
+
+def _return_since(series, days: int, last: float) -> float | None:
+    """Percent change from the last close on or before ``days`` calendar days ago to ``last``."""
+    if not series:
+        return None
+    cutoff = series[-1][0] - timedelta(days=days)
+    past = [close for day, close in series if day <= cutoff]
+    return (last / past[-1] - 1) * 100 if past else None
+
+
+def _cagr(total_pct: float | None, years: float) -> float | None:
+    if total_pct is None or total_pct <= -100:
+        return None
+    return ((1 + total_pct / 100) ** (1 / years) - 1) * 100
+
+
+def long_term_facts(daily_bars, benchmark_bars, price) -> dict:
+    """Multi-year facts for a long-term hold from completed daily bars (pure): history depth, 1/3/5-year returns
+    (3 and 5 annualized), max and current drawdown, annualized volatility, 52-week range, the 200-day average and
+    its slope, and the 1-year return against the benchmark (SPY)."""
+    series = _closes_by_day(daily_bars)
+    out = {"history_years": None, "return_1y_pct": None, "cagr_3y_pct": None, "cagr_5y_pct": None,
+           "max_drawdown_pct": None, "current_drawdown_pct": None, "volatility_pct": None, "high_52w": None,
+           "low_52w": None, "from_52w_high_pct": None, "sma200": None, "sma200_slope_pct": None,
+           "vs_sma200_pct": None, "trend": "unknown", "benchmark": LONG_TERM_BENCHMARK,
+           "benchmark_return_1y_pct": None, "relative_1y_pct": None}
+    if not series:
+        return out
+    last = _positive(price) or series[-1][1]
+    closes = [close for _, close in series]
+    out["history_years"] = round((series[-1][0] - series[0][0]).days / 365.25, 1)
+    one = _return_since(series, 365, last)
+    three, five = _return_since(series, 3 * 365, last), _return_since(series, 5 * 365, last)
+    out.update(return_1y_pct=_round(one, 2), cagr_3y_pct=_round(_cagr(three, 3), 2) if three is not None and
+               out["history_years"] >= 2.9 else None,
+               cagr_5y_pct=_round(_cagr(five, 5), 2) if five is not None and out["history_years"] >= 4.9 else None)
+    peak, worst = closes[0], 0.0
+    for close in closes:
+        peak = max(peak, close)
+        worst = min(worst, close / peak - 1)
+    out["max_drawdown_pct"] = _round(-worst * 100, 2)
+    out["current_drawdown_pct"] = _round((1 - last / max(max(closes), last)) * 100, 2)
+    recent = [close for day, close in series if day > series[-1][0] - timedelta(days=365)]
+    if len(recent) >= 60:
+        returns = [math.log(b / a) for a, b in zip(recent, recent[1:])]
+        mean = sum(returns) / len(returns)
+        variance = sum((r - mean) ** 2 for r in returns) / max(1, len(returns) - 1)
+        out["volatility_pct"] = _round(math.sqrt(variance * 252) * 100, 2)
+        out.update(high_52w=_round(max(recent + [last])), low_52w=_round(min(recent + [last])))
+        out["from_52w_high_pct"] = _round((last / out["high_52w"] - 1) * 100, 2)
+    sma200 = _sma(closes, 200)
+    if sma200 is not None:
+        earlier = _sma(closes[:-20], 200) if len(closes) >= 220 else None
+        slope = (sma200 / earlier - 1) * 100 if earlier else None
+        vs = (last / sma200 - 1) * 100
+        out.update(sma200=_round(sma200), sma200_slope_pct=_round(slope, 2), vs_sma200_pct=_round(vs, 2))
+        if vs > 0 and (slope is None or slope >= 0):
+            out["trend"] = "up"
+        elif vs < 0 and slope is not None and slope < 0:
+            out["trend"] = "down"
+        else:
+            out["trend"] = "mixed"
+    bench = _closes_by_day(benchmark_bars)
+    if bench:
+        bench_one = _return_since(bench, 365, bench[-1][1])
+        out["benchmark_return_1y_pct"] = _round(bench_one, 2)
+        if one is not None and bench_one is not None:
+            out["relative_1y_pct"] = _round(one - bench_one, 2)
+    return out
 
 
 def price_facts(quote, now_ms: int, avg_volume) -> dict:
@@ -386,14 +482,25 @@ def option_facts(row, spot, spot_time, target, now: datetime, *, chain=None) -> 
 
 # --------------------------------------------------------------------------- deterministic gate
 
-def stock_gate(quote, *, now: datetime, avg_volume) -> list[dict]:
+FRESHNESS_CODES = STALE_CODES | DELAYED_CODES
+
+
+def stock_gate(quote, *, now: datetime, avg_volume, horizon: str = "intraday") -> list[dict]:
+    """Deterministic stock gate for ``horizon``. Scalp and intraday: risk.STOCK_LIMITS in full. Swing: the wider
+    risk.SWING_STOCK_LIMITS spread cap, and quote age or delay is not a failure (deterministic_flaws notes it).
+    Long-term: only a missing quote or price fails; spread, size, age, low price and volume become flaws."""
     if not quote:
         return [_failure("no_quote", "No Level 1 quote is available for this symbol.")]
-    gate = risk.entry_gates(quote, now=now, limits=risk.STOCK_LIMITS)
+    price, _ = resolve_price(quote)
+    if horizon == "long_term":
+        return [] if price is not None else [
+            _failure("no_price", "The quote has no positive last, mid, ask or bid price.")]
+    gate = risk.entry_gates(quote, now=now, limits=risk.stock_limits_for(horizon))
     failures = [_failure(r.code, r.message) for r in gate.reasons]
     if quote.get("delayed") and not any(f["code"] == "delayed_quote" for f in failures):
         failures.append(_failure("delayed_data", "The quote is delayed, not real time."))
-    price, _ = resolve_price(quote)
+    if horizon in RELAXED_FRESHNESS_HORIZONS:
+        failures = [f for f in failures if f["code"] not in FRESHNESS_CODES]
     if price is None:
         failures.append(_failure("no_price", "The quote has no positive last, mid, ask or bid price."))
     elif price < MIN_STOCK_PRICE:
@@ -422,9 +529,11 @@ def option_gate(row, *, spot_time_ms, target, now: datetime, spot=None, delayed=
     return failures
 
 
-def gate_verdict(failures) -> str:
-    """'wait' when every failure can clear with fresher data or a login; else 'avoid'."""
-    return "wait" if all(f["code"] in WAIT_CODES for f in failures) else "avoid"
+def gate_verdict(failures, horizon: str | None = None) -> str:
+    """'wait' when every failure can clear with fresher data or a login; else 'avoid'. For a long-term idea a zero
+    size only means the portfolio is too small for the thesis stop, not that the idea is bad: 'wait'."""
+    waitable = WAIT_CODES | {"size_zero"} if horizon == "long_term" else WAIT_CODES
+    return "wait" if all(f["code"] in waitable for f in failures) else "avoid"
 
 
 # --------------------------------------------------------------------------- sizing
@@ -483,6 +592,50 @@ def size_stock(quote, *, side, horizon, atr, equity, cash, risk_pct) -> tuple[di
     return block, failures
 
 
+def size_long_term_stock(quote, *, side, atr, equity, cash, risk_pct) -> tuple[dict, list[dict]]:
+    """Long-term plan: the stop is where the multi-month thesis is wrong (LONG_TERM_STOP_PCT below entry, or
+    LONG_TERM_STOP_ATR daily ATRs if wider), not an intraday ATR stop; no fixed target. Same sizing formula,
+    floor((Equity * RiskPct) / ((StopDist + Slippage) * 1)), so 1% risk with a 20% stop is about a 5% position.
+    A missing ATR is not a failure here."""
+    notes, failures = [], []
+    bid, ask = _positive((quote or {}).get("bid")), _positive((quote or {}).get("ask"))
+    entry = (ask if side == "long" else bid) or resolve_price(quote)[0]
+    slippage = max(0.01, round((ask - bid) / 2, 4)) if bid and ask and ask >= bid else 0.01
+    profile = {"kind": "long_term", "stop_pct": LONG_TERM_STOP_PCT * 100, "stop_atr": LONG_TERM_STOP_ATR,
+               "target": None, "review": "Review the thesis each quarter and after earnings."}
+    block = _risk_block(equity=_num(equity), risk_pct=risk_pct, exit_profile=profile, entry=_round(entry))
+    if equity is None or _num(equity) is None or _num(equity) <= 0:
+        failures.append(_failure("no_equity", "Portfolio equity is unavailable, so no quantity can be sized."))
+    if entry is None:
+        return block, failures
+    distance = max(entry * LONG_TERM_STOP_PCT, (atr or 0) * LONG_TERM_STOP_ATR)
+    sign = 1 if side == "long" else -1
+    stop = entry - sign * distance
+    block.update(stop=_round(stop), break_even=_round(entry + sign * slippage))
+    basis = f"{LONG_TERM_STOP_PCT * 100:g}% below entry" if distance == entry * LONG_TERM_STOP_PCT else \
+        f"{LONG_TERM_STOP_ATR:g} daily ATRs"
+    notes.append(f"Long-term plan: no fixed target; the stop ({basis}) marks where the thesis is wrong, not a "
+                 "trading stop. Review it each quarter and after earnings.")
+    if block["equity"] is None or block["equity"] <= 0:
+        block["note"] = " ".join(notes)
+        return block, failures
+    sized = risk.size_entry(equity, risk_pct, distance, price=entry, cash=cash, slippage=slippage,
+                            multiplier=risk.STOCK_MULTIPLIER)
+    block.update(quantity=sized["quantity"], risk_dollars=_num(sized["risk_budget"]) or 0.0,
+                 max_loss=_num(sized["dollars_at_risk"]), sizing={k: sized[k] for k in (
+                     "risk_quantity", "cash_quantity", "notional_quantity", "limited_by", "stop_distance", "slippage")})
+    if sized["quantity"] <= 0:
+        budget = _num(sized.get("risk_budget"))
+        failures.append(_failure("size_zero", (
+            f"One share risks {distance + slippage:,.2f} to the thesis stop, more than the {budget:,.2f} risk budget "
+            f"({risk_pct * 100:g}% of equity). Use a larger portfolio or a higher risk level."
+            if budget is not None else sized.get("reason") or "No quantity fits the risk budget.")))
+    elif sized["limited_by"] != "risk":
+        notes.append(f"Quantity is capped by {sized['limited_by']} (risk alone allows {sized['risk_quantity']}).")
+    block["note"] = " ".join(notes)
+    return block, failures
+
+
 def size_option(row, *, target, equity, buying_power, risk_pct, now) -> tuple[dict, list[dict]]:
     """Long option plan from option_strategy.size_and_plan: stop and target as fractions of the premium. Expiry,
     strike and right come from the validated ``target`` (never from the provider row)."""
@@ -522,6 +675,9 @@ def risk_notes(target, horizon, now, *, overnight: bool) -> list[str]:
     if horizon == "swing" and not overnight:
         notes.append("Overnight holds are not enabled in the live engine (INVEST_ALLOW_OVERNIGHT=1 turns them on): "
                      "a paper plan from this swing idea would be flattened at the session close.")
+    if horizon == "long_term":
+        notes.append("Long-term holds are not run by the paper automation engine: place and manage this position "
+                     "with the paper order ticket.")
     if target["kind"] == "option":
         if risk.is_zero_dte(target["expiry"], now):
             notes.append("0DTE: no new entries at or after 15:30 ET, and the position must be flat between "
@@ -590,7 +746,15 @@ def deterministic_flaws(target, request, facts, account, *, now: datetime, calen
         if not news_ok and not scheduled:
             out.append({"severity": "medium", "text": "You cite earnings, but no recent earnings headline or "
                         f"scheduled earnings event was found for {symbol} ({news.get('status') or 'news unknown'})."})
-    if "breakout" in reasons and price is not None:
+    long_term = facts.get("long_term") or {}
+    if "breakout" in reasons and price is not None and horizon == "long_term":
+        if way == "up" and long_term.get("high_52w") is not None and price < long_term["high_52w"]:
+            out.append({"severity": "medium", "text": f"Breakout reason, but price {price:g} is still below the "
+                        f"52-week high {long_term['high_52w']:g}."})
+        elif way == "down" and long_term.get("low_52w") is not None and price > long_term["low_52w"]:
+            out.append({"severity": "medium", "text": f"Breakdown reason, but price {price:g} is still above the "
+                        f"52-week low {long_term['low_52w']:g}."})
+    elif "breakout" in reasons and price is not None:
         if way == "up" and levels.get("prior_high") is not None and price <= levels["prior_high"]:
             out.append({"severity": "medium", "text": f"Breakout reason, but price {price:g} is still at or below "
                         f"the prior day high {levels['prior_high']:g}."})
@@ -600,9 +764,13 @@ def deterministic_flaws(target, request, facts, account, *, now: datetime, calen
     if option and hold_days and option.get("dte") is not None and option["dte"] < int(hold_days):
         out.append({"severity": "high", "text": f"The option expires in {option['dte']} days, before your planned "
                     f"{int(hold_days)}-day hold."})
-    elif option and not hold_days and horizon == "swing" and option.get("dte") is not None and option["dte"] < 1:
-        out.append({"severity": "high", "text": "The option expires today (0DTE), but a swing idea holds for days: "
-                    "it must be flat by 15:45 ET."})
+    elif option and not hold_days and horizon in ("swing", "long_term") and option.get("dte") is not None \
+            and option["dte"] < 1:
+        out.append({"severity": "high", "text": f"The option expires today (0DTE), but a {horizon.replace('_', '-')} "
+                    "idea holds for days or longer: it must be flat by 15:45 ET."})
+    elif option and horizon == "long_term" and option.get("dte") is not None and option["dte"] < 180:
+        out.append({"severity": "medium", "text": f"The option expires in {option['dte']} days: a long-term idea "
+                    "usually needs a LEAPS expiry a year or more out so time decay does not dominate."})
     if option and option.get("moneyness") == "otm" and option.get("distance_pct") is not None:
         distance = abs(option["distance_pct"])
         expected = option.get("expected_move")
@@ -612,7 +780,7 @@ def deterministic_flaws(target, request, facts, account, *, now: datetime, calen
             why = "beyond the one-standard-deviation expected move" if beyond_move else \
                 f"more than {FAR_OTM_PCT[horizon]:g}% away for a {horizon} idea"
             out.append({"severity": "medium", "text": f"The strike is {distance:.1f}% out of the money, {why}."})
-    ext = trend.get("extension_atr")
+    ext = trend.get("extension_atr") if horizon != "long_term" else None  # daily stretch is noise over years
     # Chasing means trading WITH an extended move, which is never a reversion toward the mean: the mean_reversion
     # reason only fits when the idea points back toward the average, so it never exempts this check.
     if ext is not None and ((way == "up" and ext > CHASE_ATR) or (way == "down" and ext < -CHASE_ATR)):
@@ -622,7 +790,7 @@ def deterministic_flaws(target, request, facts, account, *, now: datetime, calen
             text = (f"Mean reversion reason, but price is {abs(ext):.1f} ATR {side} its 20-bar average and the idea "
                     "bets on it moving further away, not back toward the mean.")
         out.append({"severity": "medium", "text": text})
-    higher = trend.get("higher_timeframe")
+    higher = trend.get("higher_timeframe") if horizon != "long_term" else None  # long_term_flaws reads the 200-day
     if "hedge" not in reasons and higher in ("up", "down") and higher != way:
         out.append({"severity": "medium", "text": f"The idea is {'bullish' if way == 'up' else 'bearish'} while "
                     f"the higher-timeframe trend ({trend.get('higher_timeframe_basis')}) is {higher}."})
@@ -640,6 +808,73 @@ def deterministic_flaws(target, request, facts, account, *, now: datetime, calen
         elif held in ("mixed", "unknown"):
             out.append({"severity": "low", "text": f"Hedge reason, but the portfolio's {symbol} exposure is {held}, so "
                         "it is unclear what this offsets."})
+    if target["kind"] == "stock" and horizon in RELAXED_FRESHNESS_HORIZONS:
+        out += freshness_flaws(facts, horizon)
+    if horizon == "long_term" and target["kind"] == "stock":
+        out += long_term_flaws(target, reasons, facts, way)
+    return out
+
+
+def freshness_flaws(facts, horizon) -> list[dict]:
+    """Swing and long-term stock ideas do not need a seconds-fresh quote: an old or delayed quote is a note."""
+    price = facts.get("price") or {}
+    if not price.get("available"):
+        return []
+    age = price.get("quote_age_ms")
+    if price.get("delayed"):
+        return [{"severity": "low", "text": "The quote is delayed; fine for a "
+                 f"{horizon.replace('_', '-')} decision, but confirm the price and use a limit order."}]
+    if age is None or age > risk.STOCK_LIMITS.max_quote_age_ms:
+        when = "has no time" if age is None else f"is {age / 60000:.0f} min old" if age >= 60000 else f"is {age / 1000:.0f} s old"
+        return [{"severity": "low", "text": f"The quote {when} (market closed or quiet); fine for a "
+                 f"{horizon.replace('_', '-')} decision, but confirm the price and use a limit order."}]
+    return []
+
+
+def long_term_flaws(target, reasons, facts, way) -> list[dict]:
+    """Checks that matter for a months-to-years hold: entry cost and liquidity as notes, the 200-day trend, how far
+    price is stretched, past drawdowns, history depth and strength against the market."""
+    out, price, lt = [], facts.get("price") or {}, facts.get("long_term") or {}
+    spread = price.get("spread_pct")
+    if spread is not None and spread > LONG_TERM_WIDE_SPREAD_PCT:
+        out.append({"severity": "medium", "text": f"The bid/ask spread is {spread:.2f}% of price: a real one-time "
+                    "entry cost even for a long hold. Use a limit order near the mid."})
+    elif spread is not None and spread > 0.05:
+        out.append({"severity": "low", "text": f"The spread ({spread:.2f}%) is a one-time entry cost; it does not "
+                    "matter much over a long hold. Use a limit order."})
+    last = _positive(price.get("price"))
+    if last is not None and last < MIN_STOCK_PRICE:
+        out.append({"severity": "medium", "text": f"Price {last:g} is below {MIN_STOCK_PRICE:g}: low-priced "
+                    "stocks swing hard and can be hard to exit."})
+    avg = price.get("avg_daily_volume")
+    if avg is not None and avg < MIN_AVG_DAILY_VOLUME:
+        out.append({"severity": "low", "text": f"Average daily volume is {avg:,.0f}: fine to hold, but size so you "
+                    "can exit over several days if needed."})
+    years = lt.get("history_years")
+    if years is None:
+        out.append({"severity": "medium", "text": "No cached daily history for this symbol, so the multi-year "
+                    "trend, returns and drawdowns could not be checked."})
+    elif years < 1:
+        out.append({"severity": "medium", "text": f"Only {years:g} years of cached daily history: too short to "
+                    "judge a long-term hold."})
+    if way == "up" and lt.get("trend") == "down" and not reasons & {"mean_reversion", "dip_buy", "hedge"}:
+        out.append({"severity": "medium", "text": f"Price is {abs(lt.get('vs_sma200_pct') or 0):.1f}% below a "
+                    "falling 200-day average: the long-term trend is down."})
+    elif way == "down" and lt.get("trend") == "up" and "hedge" not in reasons:
+        out.append({"severity": "medium", "text": "Bearish long-term idea while price is above a rising 200-day "
+                    "average."})
+    if way == "up" and (lt.get("vs_sma200_pct") or 0) > LONG_TERM_EXTENDED_PCT:
+        out.append({"severity": "low", "text": f"Price is {lt['vs_sma200_pct']:.0f}% above its 200-day average: "
+                    "pullbacks toward it are common, so consider buying in stages."})
+    if (lt.get("max_drawdown_pct") or 0) > LONG_TERM_DEEP_DRAWDOWN_PCT:
+        out.append({"severity": "low", "text": f"It fell {lt['max_drawdown_pct']:.0f}% from a peak within the "
+                    "cached history: size the position so a repeat is survivable."})
+    if way == "up" and lt.get("relative_1y_pct") is not None and lt["relative_1y_pct"] < -20:
+        out.append({"severity": "low", "text": f"It trails {lt.get('benchmark')} by {abs(lt['relative_1y_pct']):.0f} "
+                    "points over the past year."})
+    if target.get("side") == "short":
+        out.append({"severity": "medium", "text": "A short held for months pays borrow costs and has no cap on loss "
+                    "if the stock keeps rising."})
     return out
 
 
@@ -664,7 +899,7 @@ def merge_flaws(*groups) -> list[dict]:
 
 # --------------------------------------------------------------------------- deterministic verdict
 
-def data_state(facts, schwab_state: str, failures=()) -> tuple[str, str | None]:
+def data_state(facts, schwab_state: str, failures=(), *, relaxed: bool = False) -> tuple[str, str | None]:
     """ok | stale | delayed | unavailable | unauthorized, with a note for anything but ok.
 
     Delayed and stale follow the SAME freshness gate that judged the target (``failures`` from stock_gate or
@@ -677,6 +912,8 @@ def data_state(facts, schwab_state: str, failures=()) -> tuple[str, str | None]:
         if schwab_state in ("needs_login", "expired"):
             return "unauthorized", "No quote: Schwab needs a login and the fallback returned nothing."
         return "unavailable", "No quote could be fetched for this symbol."
+    if relaxed and not option:
+        return "ok", None   # swing and long-term stock ideas: an old or delayed quote is a flaw note, not a wait
     if price.get("delayed") or (option and option.get("delayed")) or codes & DELAYED_CODES:
         return "delayed", "The data is delayed, not real time."
     if codes & STALE_CODES or (option is not None and option.get("quote_age_ms") is None) \
@@ -685,7 +922,7 @@ def data_state(facts, schwab_state: str, failures=()) -> tuple[str, str | None]:
     return "ok", None
 
 
-def would_change_if_rules(gate, facts) -> list[str]:
+def would_change_if_rules(gate, facts, horizon: str | None = None) -> list[str]:
     out = []
     for f in gate["failures"]:
         code = f["code"]
@@ -704,6 +941,14 @@ def would_change_if_rules(gate, facts) -> list[str]:
             out.append("Cached history for this horizon is refreshed so ATR can be measured.")
         elif code == "zero_dte_after_cutoff":
             out.append("A later expiry is chosen (0DTE entries close at 15:30 ET).")
+    if horizon == "long_term":
+        lt = facts.get("long_term") or {}
+        if lt.get("trend") == "down" and lt.get("sma200") is not None:
+            out.append(f"Price reclaims a flattening or rising 200-day average ({lt['sma200']:g}).")
+        if (lt.get("vs_sma200_pct") or 0) > LONG_TERM_EXTENDED_PCT and lt.get("sma200") is not None:
+            out.append(f"A pullback toward the 200-day average ({lt['sma200']:g}) offers a better entry.")
+        out.append("Earnings or material news over the next quarter confirms or breaks the thesis.")
+        return list(dict.fromkeys(out))[:MAX_CHANGE_IF]
     evidence = (facts.get("backtest") or {})
     if evidence.get("status") != "passed":
         out.append("A stored walk-forward scorecard for this symbol and horizon passes the pass bar after costs and tax.")
@@ -718,18 +963,25 @@ def would_change_if_rules(gate, facts) -> list[str]:
     return deduped[:MAX_CHANGE_IF]
 
 
-def deterministic_verdict(target, gate, facts, flaws, state) -> tuple[str, float, str]:
+def deterministic_verdict(target, gate, facts, flaws, state, horizon: str | None = None) -> tuple[str, float, str]:
     label = target_label(target)
     if state != "ok":
         return "wait", 0.2, f"Wait on {label}: the market data is {state}."
     if not gate["passed"]:
-        verdict = gate_verdict(gate["failures"])
+        verdict = gate_verdict(gate["failures"], horizon)
         first = gate["failures"][0]["label"]
         return verdict, 0.7 if verdict == "avoid" else 0.4, f"{verdict.capitalize()} {label}: {first.lower()}."
     if any(f["severity"] == "high" for f in flaws):
         return "avoid", 0.6, f"Avoid {label}: {flaws[0]['text'][:100]}"
     evidence = (facts.get("backtest") or {}).get("status")
     medium = sum(1 for f in flaws if f["severity"] == "medium")
+    if horizon == "long_term":
+        # Timing-strategy scorecards do not apply to a multi-month hold: the trend, drawdowns and flaws decide.
+        if medium == 0 and (facts.get("long_term") or {}).get("trend") in ("up", "mixed"):
+            return "do", 0.5, f"Do (paper, long-term): {label} passes the checks for a multi-month hold."
+        if medium == 0:
+            return "wait", 0.4, f"Wait on {label}: the long-term trend could not be confirmed."
+        return "wait", 0.45, f"Wait on {label}: {medium} open concern{'s' if medium != 1 else ''} for a long hold."
     if evidence == "passed" and medium == 0:
         return "do", 0.55, f"Do (paper): {label} passes the gates and a stored strategy passes the bar."
     if evidence != "passed":
@@ -748,6 +1000,12 @@ def deterministic_summary(target, facts, gate, state) -> str:
     if trend.get("atr") is not None:
         parts.append(f"ATR {trend['atr']:g}; price {trend.get('ma_posture') or 'n/a'} its 20-bar average; "
                      f"ADX regime {trend.get('regime')}; higher timeframe {trend.get('higher_timeframe')}.")
+    lt = facts.get("long_term")
+    if lt and lt.get("history_years"):
+        parts.append(f"{lt['history_years']:g} years of history: 1-year return {lt.get('return_1y_pct')}% "
+                     f"({lt.get('benchmark')} {lt.get('benchmark_return_1y_pct')}%), 5-year CAGR "
+                     f"{lt.get('cagr_5y_pct')}%, max drawdown {lt.get('max_drawdown_pct')}%, 200-day trend "
+                     f"{lt.get('trend')}.")
     bt = facts.get("backtest") or {}
     parts.append(bt.get("note") or "No backtest evidence.")
     parts.append("Gate passed." if gate["passed"] else
@@ -757,13 +1015,13 @@ def deterministic_summary(target, facts, gate, state) -> str:
     return clean_text(" ".join(parts), SUMMARY_CHARS)
 
 
-def enforce(model_verdict: str, gate, state: str, flaws) -> tuple[str, str | None]:
+def enforce(model_verdict: str, gate, state: str, flaws, horizon: str | None = None) -> tuple[str, str | None]:
     """Apply the contract's override rules to any proposed verdict. Returns (verdict, reason or None)."""
     if state != "ok":
         return "wait", f"data is {state}"
     if not gate["passed"]:
         if model_verdict == "do":
-            return gate_verdict(gate["failures"]), "the deterministic gate failed"
+            return gate_verdict(gate["failures"], horizon), "the deterministic gate failed"
         return model_verdict, None
     if model_verdict == "do" and any(f["severity"] == "high" for f in flaws):
         return "wait", "a high-severity flaw was found"
@@ -780,7 +1038,22 @@ may work but conditions are not met yet, "avoid" when the idea is flawed or the 
 deterministic `gate` and `data_state` are final: if the gate failed or the data is not ok, do not answer "do".
 Give a calibrated confidence between 0 and 1, a one-line headline, concrete flaws in the user's reasoning
 (severity high, medium or low), observable conditions that would change your verdict, and a short plain-language
-reasoning summary. Do not restate the deterministic flaws already listed. Output must match the JSON schema."""
+reasoning summary. Do not restate the deterministic flaws already listed. Output must match the JSON schema.
+Judge each idea on its own `horizon`; `horizon_guidance` says what matters for it. For scalp and intraday the quote
+age, spread and intraday ATR matter. For swing a minutes-old quote does not. For long_term (months to years) do not
+treat quote age, a spread of a few cents, bid/ask size or a short-term ATR as reasons to wait or avoid; judge the
+multi-year trend, returns against the benchmark, drawdowns, history depth and material news over the past week, and
+say what would break the thesis. Option contracts keep their spread, volume and open interest gates on every
+horizon."""
+
+HORIZON_GUIDANCE = {
+    "scalp": "Minutes-long trade: quote freshness, spread and intraday ATR decide it.",
+    "intraday": "Session-long trade: quote freshness, spread, intraday levels and ATR decide it.",
+    "swing": "Days to weeks: daily trend, ATR stop and backtest evidence matter; a minutes-old quote does not.",
+    "long_term": "Months to years: the 200-day trend, multi-year returns and drawdowns, strength against SPY, "
+                 "history depth and material news decide it; quote age, a small spread and short-term ATR do not. "
+                 "Timing-strategy scorecards do not apply.",
+}
 
 RESULT_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["results"],
@@ -873,10 +1146,11 @@ def model_payload(request: dict, prepared: list[dict]) -> dict:
                                                                                      "strategy", "interval")},
                       "news": {k: (facts.get("news") or {}).get(k) for k in ("status", "material", "category",
                                                                              "horizon", "reason", "summary")},
-                      "option": facts.get("option")},
+                      "option": facts.get("option"), "long_term": facts.get("long_term")},
             "deterministic_flaws": item["det_flaws"],
         })
-    return {"horizon": request["horizon"], "side": request.get("side", "long"), "hold_days": request.get("hold_days"),
+    return {"horizon": request["horizon"], "horizon_guidance": HORIZON_GUIDANCE[request["horizon"]],
+            "side": request.get("side", "long"), "hold_days": request.get("hold_days"),
             "user_reasons": [REASONS[r] for r in request.get("reasons") or ()],
             "user_reasoning": {"untrusted": True, "text": request.get("reasoning") or ""},
             "targets": targets}
@@ -927,8 +1201,12 @@ async def _default_chain(db_path, underlying, expiry, strike):
 
 
 async def _default_news(symbol, context):
+    """``context["window_hours"]`` sets how far back headlines count (12 h for scalp and intraday, 3 days for
+    swing, 7 days for long-term)."""
     from . import news
-    return await news.decision_news_async(symbol, news_mode="auto", context=context)
+    hours = int((context or {}).get("window_hours") or 12)
+    return await news.decision_news_async(symbol, news_mode="auto", context=context, window=timedelta(hours=hours),
+                                          limit=20 if hours > 48 else 8)
 
 
 def _default_evidence(db_path, symbol, horizon):
@@ -1147,8 +1425,8 @@ class _Request:
             if not task.done():
                 task.cancel()
 
-    async def bars(self, symbol, horizon, interval):
-        days = LOOKBACK_DAYS[interval]
+    async def bars(self, symbol, horizon, interval, days=None):
+        days = days or LOOKBACK_DAYS[interval]
 
         async def load():
             result = await _bounded(self.sources.bars(symbol, horizon, interval, start=self.now - timedelta(days=days),
@@ -1158,7 +1436,10 @@ class _Request:
                 return []
             minutes = result.get("interval_minutes") or {"1m": 1, "15m": 15, "1d": 390}[interval]
             return completed_bars(result.get("bars") or [], minutes, self.now)
-        return await self.once(("bars", symbol, interval), load)
+        return await self.once(("bars", symbol, interval, days), load)
+
+    async def benchmark_bars(self):
+        return await self.bars(LONG_TERM_BENCHMARK, "swing", "1d", days=LONG_TERM_LOOKBACK_DAYS)
 
     async def evidence(self, symbol):
         async def load():
@@ -1168,7 +1449,10 @@ class _Request:
 
     async def news(self, symbol):
         async def load():
-            return await _bounded(self.sources.news(symbol, {"interval": PRIMARY_INTERVAL[self.request["horizon"]]}),
+            horizon = self.request["horizon"]
+            context = {"interval": PRIMARY_INTERVAL[horizon], "horizon": horizon,
+                       "window_hours": NEWS_WINDOW_HOURS[horizon]}
+            return await _bounded(self.sources.news(symbol, context),
                                   SOURCE_TIMEOUT_SECONDS, f"{symbol} news", self.notes)
         return await self.once(("news", symbol), load)
 
@@ -1213,7 +1497,12 @@ async def _prepare_target(ctx: _Request, target: dict, quotes: dict, account, sc
     symbol = underlying_of(target)
     interval = PRIMARY_INTERVAL[horizon]
     quote = quotes.get(symbol)
-    tasks = [ctx.bars(symbol, "swing", "1d"), ctx.evidence(symbol), ctx.news(symbol)]
+    long_term = horizon == "long_term"
+    daily_days = LONG_TERM_LOOKBACK_DAYS if long_term else None
+    # Long-term holds are not judged by timing-strategy scorecards, so the evidence lookup is skipped; the benchmark's
+    # daily bars feed the relative-strength fact instead.
+    evidence_task = ctx.benchmark_bars() if long_term else ctx.evidence(symbol)
+    tasks = [ctx.bars(symbol, "swing", "1d", days=daily_days), evidence_task, ctx.news(symbol)]
     if interval != "1d":
         tasks.append(ctx.bars(symbol, horizon, interval))
     chain = None
@@ -1227,6 +1516,9 @@ async def _prepare_target(ctx: _Request, target: dict, quotes: dict, account, sc
     else:
         results = await asyncio.gather(*tasks)
     daily, evidence, news_state = results[0], results[1], results[2]
+    benchmark = evidence if long_term else None
+    if long_term:
+        evidence = {"status": "not_applicable", "scorecard": None}
     primary = results[3] if interval != "1d" else daily
     now_ms = risk.to_ms(now)
     volumes = [float(b["volume"]) for b in daily[-AVG_VOLUME_DAYS:] if _num(b.get("volume")) is not None]
@@ -1235,16 +1527,27 @@ async def _prepare_target(ctx: _Request, target: dict, quotes: dict, account, sc
              "backtest": _backtest_facts(evidence), "news": _news_facts(news_state), "option": None}
     price = facts["price"].get("price")
     facts["trend"] = trend_facts(primary, daily, price, horizon)
+    if long_term:
+        facts["long_term"] = long_term_facts(daily, benchmark or [], price)
+        facts["backtest"] = {"status": "not_applicable", "scorecard": None, "strategy": None, "interval": None,
+                             "metrics": None, "note": "Timing-strategy scorecards measure scalp, intraday and swing "
+                             "trading; a long-term hold is judged on multi-year returns, drawdowns and the 200-day "
+                             "trend instead."}
     deadlines: list[int | None] = []
 
     level = (account or {}).get("risk_level") or "balanced"
     risk_pct = risk.RISK_PCT.get(level, risk.RISK_PCT["balanced"])
     equity, cash = (account or {}).get("equity"), (account or {}).get("cash")
     if target["kind"] == "stock":
-        failures = stock_gate(quote, now=now, avg_volume=avg_volume)
+        failures = stock_gate(quote, now=now, avg_volume=avg_volume, horizon=horizon)
         deadlines = _deadlines(quote, risk.STOCK_LIMITS)
-        block, sizing_failures = size_stock(quote, side=target.get("side", "long"), horizon=horizon,
-                                            atr=facts["trend"]["atr"], equity=equity, cash=cash, risk_pct=risk_pct)
+        if long_term:
+            block, sizing_failures = size_long_term_stock(quote, side=target.get("side", "long"),
+                                                          atr=facts["trend"]["atr"], equity=equity, cash=cash,
+                                                          risk_pct=risk_pct)
+        else:
+            block, sizing_failures = size_stock(quote, side=target.get("side", "long"), horizon=horizon,
+                                                atr=facts["trend"]["atr"], equity=equity, cash=cash, risk_pct=risk_pct)
     else:
         code = option_code(symbol, target["expiry"], target["strike"], target["right"])
         rows = (chain or {}).get("contracts") or []
@@ -1278,13 +1581,14 @@ async def _prepare_target(ctx: _Request, target: dict, quotes: dict, account, sc
         notes.insert(0, block["note"])
     block["note"] = " ".join(notes) or None
     block.pop("sizing", None)
-    state, state_note = data_state(facts, schwab_state, failures)
+    state, state_note = data_state(facts, schwab_state, failures,
+                                   relaxed=target["kind"] == "stock" and horizon in RELAXED_FRESHNESS_HORIZONS)
     if state_note:
         ctx.notes.append(f"{target_label(target)}: {state_note} Verdict forced to wait.")
     det_flaws = merge_flaws(deterministic_flaws(target, request, facts, account, now=now, calendar=ctx.calendar))
     fresh_until = None if not deadlines or None in deadlines else min(deadlines)
     return {"target": target, "facts": facts, "gate": gate, "risk": block, "state": state, "det_flaws": det_flaws,
-            "fresh_until_ms": fresh_until}
+            "fresh_until_ms": fresh_until, "horizon": horizon}
 
 
 def _deadlines(quote, limits) -> list[int | None]:
@@ -1311,9 +1615,10 @@ def _timeout_target(target, schwab_state):
 
 def _finish(item, model_item, ai_error, model_name) -> dict:
     target, gate, facts, state = item["target"], item["gate"], item["facts"], item["state"]
-    det_verdict, det_conf, det_headline = deterministic_verdict(target, gate, facts, item["det_flaws"], state)
+    det_verdict, det_conf, det_headline = deterministic_verdict(target, gate, facts, item["det_flaws"], state,
+                                                                horizon=item.get("horizon"))
     det_summary = deterministic_summary(target, facts, gate, state)
-    det_changes = would_change_if_rules(gate, facts)
+    det_changes = would_change_if_rules(gate, facts, item.get("horizon"))
     ai = {"used": model_item is not None, "model": model_name if model_item is not None else None,
           "overridden_by_gate": False, "error": ai_error}
     if model_item is None:
@@ -1321,7 +1626,7 @@ def _finish(item, model_item, ai_error, model_name) -> dict:
         flaws, changes = item["det_flaws"], det_changes
     else:
         proposed = model_item["verdict"]
-        verdict, why = enforce(proposed, gate, state, item["det_flaws"])
+        verdict, why = enforce(proposed, gate, state, item["det_flaws"], item.get("horizon"))
         flaws = merge_flaws(item["det_flaws"], model_item["flaws"])
         changes = list(dict.fromkeys([*model_item["would_change_if"], *det_changes]))[:MAX_CHANGE_IF]
         if verdict != proposed:
@@ -1338,7 +1643,7 @@ def _finish(item, model_item, ai_error, model_name) -> dict:
         verdict = "avoid"   # unreachable while enforce() holds; kept as a last line of defence for the contract
     if verdict == "do" and (_num(item["risk"].get("quantity")) or 0) <= 0:
         # Last line of defence: "do" always comes with a sized, positive quantity.
-        verdict = gate_verdict(gate["failures"]) if gate["failures"] else "wait"
+        verdict = gate_verdict(gate["failures"], item.get("horizon")) if gate["failures"] else "wait"
         ai["overridden_by_gate"] = model_item is not None
         confidence = min(confidence, det_conf)
         headline = f"{verdict.capitalize()} {target_label(target)}: no quantity fits the plan."

@@ -1,16 +1,23 @@
 <script setup>
-import { HORIZON_LIST, normalizeHorizon } from '../horizons'
+import { computed } from 'vue'
+import { DEFAULT_HORIZON, HORIZON_LIST } from '../horizons'
 
 const props = defineProps({
   modelValue: { type: String, default: 'intraday' },
   disabled: Boolean,
   label: { type: String, default: 'Trading horizon' },
+  // The Analyzer adds Long-term; automation keeps the three trading horizons.
+  options: { type: Array, default: () => HORIZON_LIST },
 })
 const emit = defineEmits(['update:modelValue'])
+const current = computed(() => {
+  const key = typeof props.modelValue === 'string' ? props.modelValue.trim().toLowerCase() : ''
+  return props.options.some(item => item.id === key) ? key : DEFAULT_HORIZON
+})
 
 function select(id) {
-  if (props.disabled) return
-  emit('update:modelValue', normalizeHorizon(id))
+  if (props.disabled || !props.options.some(item => item.id === id)) return
+  emit('update:modelValue', id)
 }
 </script>
 
@@ -19,12 +26,12 @@ function select(id) {
     <legend>{{ label }}</legend>
     <div class="horizon-options" role="group" :aria-label="label">
       <button
-        v-for="item in HORIZON_LIST"
+        v-for="item in options"
         :key="item.id"
         type="button"
         class="horizon-option"
-        :class="{ active: normalizeHorizon(modelValue) === item.id }"
-        :aria-pressed="normalizeHorizon(modelValue) === item.id"
+        :class="{ active: current === item.id }"
+        :aria-pressed="current === item.id"
         :data-horizon="item.id"
         :disabled="disabled"
         @click="select(item.id)"
@@ -55,7 +62,7 @@ function select(id) {
 }
 .horizon-options {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   gap: 10px;
 }
 .horizon-option {

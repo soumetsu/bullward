@@ -53,6 +53,18 @@ export const HORIZONS = Object.freeze({
 export const HORIZON_LIST = Object.freeze([HORIZONS.scalp, HORIZONS.intraday, HORIZONS.swing])
 export const DEFAULT_HORIZON = 'intraday'
 
+// Analyzer only: a months-to-years hold. Automation, sweeps and recommendations stay on the three trading horizons.
+export const LONG_TERM_HORIZON = Object.freeze({
+  id: 'long_term',
+  label: 'Long-term',
+  intervalText: '1d bars · years',
+  intervals: Object.freeze(['1d']),
+  defaultInterval: '1d',
+  description: 'Hold within a year or longer; judged on trend, returns and drawdowns.',
+})
+export const ANALYZER_HORIZONS = Object.freeze({ ...HORIZONS, long_term: LONG_TERM_HORIZON })
+export const ANALYZER_HORIZON_LIST = Object.freeze([...HORIZON_LIST, LONG_TERM_HORIZON])
+
 /** The horizon whose candle intervals include `interval` (the backend rejects mismatches), or null. */
 export function horizonForInterval(interval) {
   const key = typeof interval === 'string' ? interval.trim().toLowerCase() : ''

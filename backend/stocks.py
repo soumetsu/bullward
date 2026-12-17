@@ -10,7 +10,7 @@ from time import monotonic
 from urllib.request import urlopen
 
 from . import data_source
-from .webull import SNAPSHOTS, WebullError, _market_request, normalize_snapshot
+from .webull import MAX_BATCH_SIZE, SNAPSHOTS, WebullError, _market_request, normalize_snapshot
 
 DIRECTORY = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqtraded.txt"
 ALIASES = {"GOOG": "google", "GOOGL": "google", "META": "facebook"}
@@ -22,6 +22,10 @@ L1_TTL = 1.0      # per-symbol cache so UI polling does not hammer Schwab (secon
 L1_FIELDS = ("bid", "ask", "bid_size", "ask_size", "last", "quote_time_ms", "recv_ts_ms")
 _l1_cache = {}    # symbol -> (expires_at, level one row or None)
 _l1_lock = Lock()
+TAPE_MAX = 40     # symbols per ticker tape request
+TAPE_TTL = 3.0    # one shared result per symbol set, so many open tabs cost one upstream call (seconds)
+_tape_cache = {}  # tuple of symbols -> (expires_at, result)
+_tape_lock = Lock()
 
 
 def read_listings():
@@ -146,6 +150,112 @@ def details(symbol, paper):
             result["quote"] = dict(price=fields["last"], time=stamp, **fields)
     elif result["quote"] is not None:
         result["quote"]["source"] = "webull"
+    return result
+
+
+def _change(last, previous):
+    if not (_finite(last) and _finite(previous)) or last <= 0 or previous <= 0:
+        return None, None
+    change = last - previous
+    return round(change, 4), round(change / previous * 100, 4)
+
+
+def _schwab_tape(symbols):
+    """One batched Schwab quote call for the tape; {} when Schwab cannot serve (never raises)."""
+    try:
+        resolver = data_source.get_resolver()
+        if resolver.choose().source != data_source.SCHWAB:
+            return {}
+        from . import schwab
+        try:
+            rows = resolver.run_sync(lambda: schwab.get_client().quotes(list(symbols)), timeout=L1_TIMEOUT)
+        except Exception as error:
+            resolver.note_failure(error)
+            return {}
+        resolver.note_success()
+    except Exception:
+        return {}
+    items = {}
+    for symbol in symbols:
+        row = rows.get(symbol) if isinstance(rows, dict) else None
+        if not isinstance(row, dict) or not _finite(row.get("last")) or row["last"] <= 0:
+            continue
+        change, percent = _change(row["last"], row.get("close"))
+        if change is None and _finite(row.get("net_change")):
+            change, percent = row["net_change"], row.get("net_percent") if _finite(row.get("net_percent")) else None
+        items[symbol] = dict(symbol=symbol, last=row["last"], previous=row.get("close") if _finite(row.get("close")) else None,
+                             change=change, percent=percent, time=row.get("trade_time_ms") or row.get("quote_time_ms"),
+                             delayed=bool(row.get("delayed")), source="schwab")
+    return items
+
+
+TAPE_BAD_TTL = 600.0  # an unknown symbol fails a whole Webull batch; skip it for ten minutes (seconds)
+_tape_bad = {}        # symbol -> expires_at
+
+
+def _snapshot_rows(batch):
+    try:
+        return _market_request(SNAPSHOTS, {"category": "US_STOCK", "symbols": ",".join(batch)})
+    except (WebullError, ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
+def _webull_tape(symbols):
+    """Webull snapshot fallback for symbols Schwab did not return. A failed batch is retried one
+    symbol at a time so one unknown ticker cannot blank the tape; unknown tickers are remembered."""
+    now = monotonic()
+    with _tape_lock:
+        for key in [key for key, expires in _tape_bad.items() if expires <= now]:
+            del _tape_bad[key]
+        symbols = [symbol for symbol in symbols if symbol not in _tape_bad]
+    items = {}
+    for start in range(0, len(symbols), MAX_BATCH_SIZE):
+        batch = symbols[start:start + MAX_BATCH_SIZE]
+        rows = _snapshot_rows(batch)
+        if rows is None and len(batch) > 1:
+            rows, failed = [], []
+            for symbol in batch:
+                single = _snapshot_rows([symbol])
+                if single is None:
+                    failed.append(symbol)
+                else:
+                    rows.extend(single if isinstance(single, list) else [])
+            if rows:  # Webull answered for others, so these tickers are unknown rather than an outage
+                with _tape_lock:
+                    _tape_bad.update({symbol: monotonic() + TAPE_BAD_TTL for symbol in failed})
+        if not rows:
+            continue
+        for symbol in batch:
+            try:
+                trade = normalize_snapshot(rows, symbol)
+                row = next(item for item in rows if isinstance(item, dict) and item.get("symbol") == symbol)
+                previous = float(row.get("pre_close") or 0)
+            except (WebullError, StopIteration, ValueError, TypeError, OverflowError):
+                continue
+            change, percent = _change(trade["price"], previous)
+            items[symbol] = dict(symbol=symbol, last=trade["price"], previous=previous if change is not None else None,
+                                 change=change, percent=percent, time=trade["time"], delayed=False, source="webull")
+    return items
+
+
+def tape(symbols):
+    """Last price and day change for the scrolling ticker tape, in the requested order.
+    Schwab first in one batched call, Webull snapshots for the rest; missing symbols are omitted."""
+    key = tuple(symbols)
+    now = monotonic()
+    with _tape_lock:
+        cached = _tape_cache.get(key)
+        if cached and now < cached[0]:
+            return cached[1]
+    items = _schwab_tape(key)
+    missing = [symbol for symbol in key if symbol not in items]
+    if missing:
+        items.update(_webull_tape(missing))
+    result = {"items": [items[symbol] for symbol in key if symbol in items]}
+    with _tape_lock:
+        for stale in [stale for stale, (expires, _) in _tape_cache.items() if expires <= now]:
+            del _tape_cache[stale]
+        _tape_cache[key] = (monotonic() + TAPE_TTL, result)
     return result
 
 

@@ -760,6 +760,8 @@ def normalize_quote(entry: dict, received_ms: int) -> dict:
         volume=int(_num(q.get("totalVolume")) or 0), quote_time_ms=quote_time,
         trade_time_ms=_ms(q.get("tradeTime")) or _ms(q.get("tradeTimeInLong")), recv_ts_ms=received_ms,
         quote_age_ms=(received_ms - quote_time) if quote_time else None, delayed=delayed,
+        close=_num(q.get("closePrice")), net_change=_num(q.get("netChange")),
+        net_percent=_num(q.get("netPercentChange")),
     )
     if entry.get("assetMainType") == "OPTION":
         out.update(delta=_num(q.get("delta")), gamma=_num(q.get("gamma")), theta=_num(q.get("theta")),

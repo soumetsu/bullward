@@ -319,7 +319,14 @@ async function link(name) {
   await wait('link ' + name, (label) => {
     const target = [...document.querySelectorAll('a[href]')].find((item) =>
       item.getClientRects().length && (item.getAttribute('aria-label') ?? item.innerText.trim()) === label)
-    if (!target) return false
+    if (!target) {
+      // Replay, Backtest and Chat & voice live in the left menu drawer.
+      const drawer = document.getElementById('nav-drawer')
+      const button = document.querySelector('.menu-button')
+      if (drawer && button?.getAttribute('aria-expanded') !== 'true' &&
+          [...drawer.querySelectorAll('a[href]')].some((item) => item.textContent.trim() === label)) button.click()
+      return false
+    }
     target.click()
     return true
   }, name)
@@ -933,7 +940,7 @@ async function checkListsAndDesk() {
   await text('.risk-settings','Risks 1% of portfolio equity')
   await labeledField('Strategy','sma')
   await text('.paper-balances .positive-change','%')
-  await field('textarea[placeholder="SPY, AAPL, NVDA"]','SPY, msft\nSPY')
+  await field('textarea[aria-describedby="ticker-help"]','SPY, msft\nSPY')
   await text('.ticker-editor','2 / 30')
   assert.equal(await evaluate(()=>document.querySelectorAll('.ticker-actions .stock-icon').length),2)
   assert.match(await evaluate(()=>document.querySelector('.return-rate').innerText),/\.\d{2}%$/)
@@ -1386,7 +1393,7 @@ async function checkRecommendationsAndGate() {
   assert.equal(seeded.failing_strategy, 'rsi')
 
   await labeledField('Paper portfolio', 'live')
-  await field('textarea[placeholder="SPY, AAPL, NVDA"]', 'SPY')
+  await field('textarea[aria-describedby="ticker-help"]', 'SPY')
 
   // Empty horizon (swing) shows the calm none-pass message.
   await evaluate(() => document.querySelector('[data-testid="horizon-picker"] button[data-horizon="swing"]').click())
@@ -1585,7 +1592,7 @@ async function checkAnalyzerFlow() {
   await evaluate(() => document.querySelector('[data-testid="make-paper-plan-btn"]').click())
   await wait('Make a paper plan navigates to Automation with AAPL and swing pre-filled and stopped', () =>
     document.querySelector('h1')?.innerText.trim() === 'Paper Trade automation' &&
-    document.querySelector('textarea[placeholder="SPY, AAPL, NVDA"]')?.value.trim() === 'AAPL' &&
+    document.querySelector('textarea[aria-describedby="ticker-help"]')?.value.trim() === 'AAPL' &&
     document.querySelector('[data-testid="horizon-picker"] button[data-horizon="swing"]')?.getAttribute('aria-pressed') === 'true' &&
     document.querySelector('[data-testid="automation-interval"]')?.value === '1d' &&
     document.querySelector('main [role=status]')?.innerText.includes('Stopped'))

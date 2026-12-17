@@ -105,8 +105,8 @@ Target = Annotated[Union[StockTarget, OptionTarget], Field(discriminator="kind")
 class AnalyzeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     targets: list[Target] = Field(min_length=1, max_length=analyzer.MAX_TARGETS)
-    horizon: Literal["scalp", "intraday", "swing"]
-    hold_days: int | None = Field(default=None, ge=1, le=analyzer.MAX_HOLD_DAYS, strict=True)
+    horizon: Literal["scalp", "intraday", "swing", "long_term"]
+    hold_days: int | None = Field(default=None, ge=1, le=analyzer.LONG_TERM_MAX_HOLD_DAYS, strict=True)
     reasons: list[Reason] = Field(default_factory=list, max_length=analyzer.MAX_REASONS)
     reasoning: str = Field(default="", max_length=analyzer.MAX_REASONING_CHARS)
     side: Literal["long", "short"] = "long"
@@ -116,6 +116,8 @@ class AnalyzeRequest(BaseModel):
     def _consistent(self):
         if len(set(self.reasons)) != len(self.reasons):
             raise ValueError("reasons must not repeat.")
+        if self.horizon != "long_term" and self.hold_days is not None and self.hold_days > analyzer.MAX_HOLD_DAYS:
+            raise ValueError(f"hold_days above {analyzer.MAX_HOLD_DAYS} needs the long_term horizon.")
         if self.side == "short" and any(t.kind == "option" for t in self.targets):
             raise ValueError("Options are long call or long put only; use side long.")
         keys = [tuple(sorted(t.model_dump().items())) for t in self.targets]

@@ -3,10 +3,10 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import HorizonPicker from './HorizonPicker.vue'
 import AnalyzerResult from './AnalyzerResult.vue'
 import { portfolioLabel } from '../portfolioFormatting'
-import { DEFAULT_HORIZON, formatTimestamp } from '../horizons'
+import { ANALYZER_HORIZON_LIST, DEFAULT_HORIZON, formatTimestamp } from '../horizons'
 import {
   FALLBACK_REASONS,
-  HOLD_DAYS_MAX,
+  holdDaysMax,
   HOLD_DAYS_MIN,
   MAX_REASONING_LENGTH,
   MAX_REASONS,
@@ -343,15 +343,15 @@ onBeforeUnmount(() => {
       </fieldset>
 
       <div class="analyzer-duration-block">
-        <HorizonPicker v-model="horizon" :disabled="running" label="Duration & trading horizon" />
+        <HorizonPicker v-model="horizon" :options="ANALYZER_HORIZON_LIST" :disabled="running" label="Duration & trading horizon" />
         <div class="analyzer-duration-row">
           <label class="hold-days-field" :class="{ invalid: Boolean(validationErrors.hold_days) }">
-            <span>Planned hold days <small>(optional, {{ HOLD_DAYS_MIN }}–{{ HOLD_DAYS_MAX }})</small></span>
+            <span>Planned hold days <small>(optional, {{ HOLD_DAYS_MIN }}–{{ holdDaysMax(horizon).toLocaleString('en-US') }})</small></span>
             <input
               v-model="holdDays"
               type="number"
               :min="HOLD_DAYS_MIN"
-              :max="HOLD_DAYS_MAX"
+              :max="holdDaysMax(horizon)"
               step="1"
               placeholder="Optional"
               :disabled="running"

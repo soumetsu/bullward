@@ -17,7 +17,14 @@ export const TRADING_SESSIONS = Object.freeze({
   ALL: 'All sessions',
 })
 
-export const POPOUT_PANELS = Object.freeze(['chart', 'inspector', 'quote'])
+export const POPOUT_PANELS = Object.freeze(['chart', 'inspector', 'quote', 'order', 'setup', 'decisions', 'positions'])
+// Chart pop-outs share the chart page and its sessionStorage snapshot; the rest are self-loading panels.
+export const CHART_POPOUTS = Object.freeze(['chart', 'inspector', 'quote'])
+const POPOUTS_BY_VIEW = Object.freeze({
+  live: new Set(['chart', 'inspector', 'quote', 'order']),
+  replay: new Set(CHART_POPOUTS),
+  automation: new Set(['setup', 'decisions', 'positions']),
+})
 
 export const WORKSTATION_VIEWS = Object.freeze([
   'dashboard',
@@ -35,7 +42,6 @@ export const WORKSTATION_VIEWS = Object.freeze([
 
 const VALID_VIEWS = new Set(WORKSTATION_VIEWS)
 const VALID_POPOUTS = new Set(POPOUT_PANELS)
-const POPOUT_VIEWS = new Set(['live', 'replay'])
 const VALID_HORIZONS = new Set(['scalp', 'intraday', 'swing'])
 const VALID_AUTOMATION_INTERVALS = new Set(['1m', '5m', '15m', '1h', '1d'])
 const FALLBACK_ORIGIN = 'http://localhost'
@@ -45,11 +51,15 @@ export const PRIMARY_NAV_ITEMS = Object.freeze([
   { view: 'live', label: 'Live chart', href: routeHref('live') },
   { view: 'automation', label: 'Paper Trade automation', href: routeHref('automation') },
   { view: 'watchlists', label: 'Watchlists', href: routeHref('watchlists') },
+  { view: 'analyzer', label: 'Analyzer', href: routeHref('analyzer') },
+  { view: 'technical', label: 'Technical', href: routeHref('technical') },
+])
+
+// Secondary tools reached from the header Settings menu instead of the main nav.
+export const SETTINGS_NAV_ITEMS = Object.freeze([
   { view: 'replay', label: 'Replay', href: routeHref('replay') },
   { view: 'backtest', label: 'Backtest', href: routeHref('backtest') },
-  { view: 'analyzer', label: 'Analyzer', href: routeHref('analyzer') },
   { view: 'voice', label: 'Chat & voice', href: routeHref('voice') },
-  { view: 'technical', label: 'Technical', href: routeHref('technical') },
 ])
 
 export function isValidSymbol(value) {
@@ -142,7 +152,7 @@ export function parseRoute(input) {
   const session = normalizeSession(params.get('session'), DEFAULT_SESSION)
 
   const rawPanel = params.get('panel')?.trim().toLowerCase() ?? ''
-  const popout = POPOUT_VIEWS.has(view) && VALID_POPOUTS.has(rawPanel) ? rawPanel : null
+  const popout = POPOUTS_BY_VIEW[view]?.has(rawPanel) ? rawPanel : null
   const decision = params.get('decision')?.trim() ?? ''
 
   return {
@@ -178,10 +188,13 @@ export function routeHref(view = 'dashboard', options = {}) {
     } else if (options.session && Object.hasOwn(TRADING_SESSIONS, String(options.session).trim().toUpperCase())) {
       params.set('session', normalizeSession(String(options.session)))
     }
-    if (options.panel && VALID_POPOUTS.has(options.panel)) {
+    if (POPOUTS_BY_VIEW.live.has(options.panel)) {
       params.set('panel', options.panel)
     }
   } else if (normalizedView === 'automation') {
+    if (POPOUTS_BY_VIEW.automation.has(options.panel)) {
+      params.set('panel', options.panel)
+    }
     if (options.symbol && isValidSymbol(options.symbol)) {
       params.set('symbol', normalizeSymbol(options.symbol))
     }
@@ -200,7 +213,7 @@ export function routeHref(view = 'dashboard', options = {}) {
       }
     }
   } else if (normalizedView === 'replay') {
-    if (options.panel && VALID_POPOUTS.has(options.panel)) {
+    if (POPOUTS_BY_VIEW.replay.has(options.panel)) {
       params.set('panel', options.panel)
     }
   } else if (normalizedView === 'voice') {
@@ -218,7 +231,7 @@ export function chartHref({ symbol, paperFeed = false, regular = false, session,
 }
 
 export function popoutHref(currentHref, { replay = false, panel, session = DEFAULT_SESSION, symbol = DEFAULT_SYMBOL, sandbox = false } = {}) {
-  if (!VALID_POPOUTS.has(panel)) return null
+  if (!POPOUTS_BY_VIEW[replay ? 'replay' : 'live'].has(panel)) return null
   const url = toUrl(currentHref)
   url.pathname = '/'
   url.searchParams.set('source', replay ? 'replay' : 'live')
@@ -264,4 +277,12 @@ export function liveSocketUrl(currentHref, { symbol = DEFAULT_SYMBOL, interval =
   }).toString()
   if (sandbox) url.searchParams.set('paper', 'true')
   return url.href
+}
+
+/** Opens (or refocuses) a named pop-out window so a panel can be moved to another screen. */
+export function openPopoutWindow(href, panel, { width = 1100, height = 760 } = {}) {
+  if (!href || typeof window === 'undefined') return null
+  const handle = window.open(href, 'bullward-' + panel, `popup=yes,width=${width},height=${height},resizable=yes,scrollbars=yes`)
+  handle?.focus()
+  return handle
 }

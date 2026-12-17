@@ -30,6 +30,17 @@ const options = ref(false)
 const summary = computed(() => props.portfolioSummary || props.venue || null)
 const remote = computed(() => Boolean(summary.value?.webull))
 
+// Open P&L as a percent of cost basis (position value minus the open gain), computed locally
+// when the venue supplies no rate. Local ledgers keep using total contributed.
+function openPnlPercent(p) {
+  const gain = Number(p.gain_loss)
+  if (!Number.isFinite(gain)) return null
+  const contributed = Number(p.total_contributed)
+  if (contributed > 0) return (100 * gain) / contributed
+  const basis = Number(p.value) - Number(p.cash) - gain
+  return Number.isFinite(basis) && basis > 0 ? (100 * gain) / basis : null
+}
+
 const returns = computed(() => {
   const p = props.portfolioSummary
   if (!p) return []
@@ -38,9 +49,7 @@ const returns = computed(() => {
     {
       label: p.webull ? 'Open P&L' : 'Total P&L',
       amount: p.gain_loss,
-      percent: Number(p.total_contributed) > 0
-        ? (100 * Number(p.gain_loss)) / Number(p.total_contributed)
-        : null,
+      percent: openPnlPercent(p),
     },
   ]
 })
@@ -338,6 +347,7 @@ onBeforeUnmount(() => {
             </option>
           </select>
         </label>
+        <slot name="actions" />
       </div>
     </header>
 

@@ -73,6 +73,9 @@ tr.selected { background: #edf6f0; }
 @media (max-width:1100px) {
   .app-header { flex-wrap:wrap; height:auto; gap:8px 16px; padding-block:12px; }
 }
+[data-theme=dark] #app .ticker-suggestions { background: #0b0b0b; border-color: #2c2c2c; box-shadow: 0 10px 28px #000a; }
+[data-theme=dark] #app .ticker-suggestions li[aria-selected=true] { background: #1c1c1c; }
+[data-theme=dark] #app .ticker-suggestions :is(li div span, .ticker-hint, kbd) { color: #a5a5a5; border-color: #2c2c2c; }
 .profile-button { display: inline-grid; place-items: center; width: 44px; height: 44px; border: 1px solid #d5e2d7; border-radius: 8px; background: #f7faf7; text-decoration: none; }
 .profile-button:hover, .profile-button[aria-current="page"] { background: #e9f3eb; border-color: #9ebdac; }
 .profile-avatar { display: inline-grid; flex: none; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: #dcecdf; color: #245640; font-size: 15px; }
@@ -219,6 +222,13 @@ tr.selected { background: #edf6f0; }
 [data-theme=dark] #app :is(.loss,.negative,.negative-change) :is(span,strong,small) { color: #f87171; }
 
 .theme-toggle { display: inline-grid; place-items: center; min-width: 38px; min-height: 38px; }
+/* Automation setup: one column on portrait screens and phones, two columns on wide landscape (16:9) screens. */
+.automation-setup .setup-col { min-width: 0; }
+@media (min-aspect-ratio: 4/3) and (min-width: 1100px) {
+  .automation-setup { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 28px; align-items: start; }
+  .automation-setup .setup-run { position: sticky; top: 12px; padding-left: 28px; border-left: 1px solid #e1e9e3; }
+  [data-theme=dark] #app .automation-setup .setup-run { border-color: #2c2c2c; }
+}
 .automation-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 .route-notice { max-width: 1040px; margin: 0 auto 18px; padding: 14px 18px; font-size: 14px; }
@@ -1880,3 +1890,12 @@ tr.selected { background: #edf6f0; }
 
 
 
+
+/* Pop-out controls and chromeless pop-out windows */
+.has-popout { position: relative; }
+.section-popout { position: absolute; top: 10px; right: 10px; z-index: 2; }
+.positions h2 .popout-button { margin-left: 8px; vertical-align: middle; }
+.popout-titlebar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; margin: 0 0 12px; padding: 8px 12px; border: 1px solid #d5e2d7; border-radius: 8px; background: #f7faf7; font-size: 13px; }
+.popout-titlebar strong { font-size: 14px; }
+.popout-titlebar .auto-label { margin-left: auto; }
+[data-theme=dark] #app .popout-titlebar { background: #111; border-color: #2c2c2c; }

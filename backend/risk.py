@@ -70,6 +70,16 @@ ZERO_DTE_LIMITS = LiquidityLimits(max_spread_abs=0.10, max_spread_pct=0.05, min_
 STOCK_LIMITS = LiquidityLimits(max_spread_abs=0.05, max_spread_pct=0.0005, min_bid_size=1, min_ask_size=1,
                                min_volume=0, min_open_interest=0, max_quote_age_ms=5_000,
                                require_spot_sync=False)
+# Swing holds for days: a spread of a few cents is a small one-time cost against a multi-day move, so the 5 bps /
+# $0.05 scalp-grade spread cap would wrongly block most stocks under ~$100. Quote freshness at execution is unchanged.
+SWING_STOCK_LIMITS = LiquidityLimits(max_spread_abs=0.50, max_spread_pct=0.0025, min_bid_size=1, min_ask_size=1,
+                                     min_volume=0, min_open_interest=0, max_quote_age_ms=5_000,
+                                     require_spot_sync=False)
+
+
+def stock_limits_for(horizon):
+    """Stock entry gate for a horizon: scalp and intraday keep the strict STOCK_LIMITS; swing relaxes the spread cap."""
+    return SWING_STOCK_LIMITS if horizon == "swing" else STOCK_LIMITS
 
 
 @dataclass(frozen=True)

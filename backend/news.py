@@ -270,9 +270,9 @@ def _result(status, scope, ticker, items=(), error=None, fetched_at=None):
             "fetched_at": fetched_at, "error": error}
 
 
-def _params(ticker, limit, now):
+def _params(ticker, limit, now, lookback=LOOKBACK):
     params = {"order": "desc", "sort": "published_utc", "limit": max(1, min(int(limit), MAX_LIMIT)),
-              "published_utc.gte": (now - LOOKBACK).strftime("%Y-%m-%dT%H:%M:%SZ")}
+              "published_utc.gte": (now - lookback).strftime("%Y-%m-%dT%H:%M:%SZ")}
     if ticker:
         params["ticker"] = ticker
     return params
@@ -295,8 +295,9 @@ def _parse(response, scope, ticker):
     return _result("ok" if items else "empty", scope, ticker, items, fetched_at=fetched)
 
 
-def _key(ticker, limit):
-    return ("market" if not ticker else "ticker", (ticker or "").upper(), int(limit))
+def _key(ticker, limit, lookback=LOOKBACK):
+    key = ("market" if not ticker else "ticker", (ticker or "").upper(), int(limit))
+    return key if lookback == LOOKBACK else (*key, int(lookback.total_seconds()))
 
 
 def _scope(ticker):
@@ -378,11 +379,13 @@ def fetch_news_sync(ticker: str | None = None, *, limit: int = DEFAULT_LIMIT, tt
         waiter.set()
 
 
-async def fetch_news(ticker: str | None = None, *, limit: int = DEFAULT_LIMIT, ttl: float = DEFAULT_TTL) -> dict:
-    """Async fetch on the pooled AsyncClient. Concurrent identical requests share one call."""
+async def fetch_news(ticker: str | None = None, *, limit: int = DEFAULT_LIMIT, ttl: float = DEFAULT_TTL,
+                     lookback: timedelta = LOOKBACK) -> dict:
+    """Async fetch on the pooled AsyncClient. Concurrent identical requests share one call. ``lookback`` widens the
+    published-since window (the long-term analyzer reads a week of headlines)."""
     ticker = _normalize_ticker(ticker)
     scope = _scope(ticker)
-    key = _key(ticker, limit)
+    key = _key(ticker, limit, lookback)
     api_key = _api_key()
     if not api_key:
         return _result("unconfigured", scope, ticker, error="missing_key")
@@ -405,7 +408,7 @@ async def fetch_news(ticker: str | None = None, *, limit: int = DEFAULT_LIMIT, t
     try:
         try:
             client = _get_async_client(_transport_override[0])
-            response = await client.get(NEWS_PATH, params=_params(ticker, limit, datetime.now(UTC)),
+            response = await client.get(NEWS_PATH, params=_params(ticker, limit, datetime.now(UTC), lookback),
                                         headers=_headers(api_key))
             result = _parse(response, scope, ticker)
         except httpx.TimeoutException:
@@ -532,7 +535,7 @@ REASONS = {
     "other": "Other company news",
     "none": "No material catalyst",
 }
-HORIZONS = ("intraday", "multi_day", "none")
+HORIZONS = ("intraday", "multi_day", "long_term", "none")
 _relevance: dict[tuple, tuple[float, dict]] = {}
 
 
@@ -582,7 +585,7 @@ def _judge_input(symbol, candidates, context):
     lines = summarize_for_prompt({"status": "ok", "items": candidates}, max_items=MAX_CANDIDATES, max_chars=900,
                                  focus=symbol)
     data = {"symbol": symbol, "headlines": lines}
-    for key in ("interval", "signal", "position"):
+    for key in ("interval", "horizon", "signal", "position"):
         if context and context.get(key) is not None:
             data[key] = context[key]
     return data
@@ -691,6 +694,7 @@ def _relevance_questions() -> list[dict]:
             "choices": [
                 {"value": "intraday", "description": "Within this session."},
                 {"value": "multi_day", "description": "Over the next few sessions."},
+                {"value": "long_term", "description": "Changes the outlook over months or longer."},
                 {"value": "none", "description": "Not relevant to price."},
             ],
         },
@@ -779,7 +783,7 @@ judge_relevance = judge_relevance_sync
 async def decision_news_async(
     symbol: str | None, *, news_mode: str = DEFAULT_NEWS_MODE, judge=None,
     context: dict | None = None, fetch=None, now: datetime | None = None,
-    ttl: float = RELEVANCE_TTL, limit: int = 8,
+    ttl: float = RELEVANCE_TTL, limit: int = 8, window: timedelta = RELEVANCE_WINDOW,
 ) -> dict:
     """Async counterpart to decision_news over pooled httpx2 AsyncClients (Massive + OpenAI judge).
 
@@ -798,8 +802,9 @@ async def decision_news_async(
     try:
         targets = ([ticker] if ticker else []) + [None]
         calls = []
+        wide = window > LOOKBACK  # fetch far enough back to cover the relevance window
         for target in targets:
-            res = fetch(target, limit=limit)
+            res = fetch(target, limit=limit, lookback=window) if wide else fetch(target, limit=limit)
             calls.append(res if inspect.isawaitable(res) else asyncio.sleep(0, result=res))
         results = list(await asyncio.gather(*calls))
     except Exception:
@@ -807,7 +812,7 @@ async def decision_news_async(
     statuses = {r.get("status") for r in results if isinstance(r, dict)}
     if statuses and statuses <= {"unconfigured"}:
         return dict(state, status="unconfigured", reason="News is not configured on the backend; price data only.")
-    candidates = prefilter(ticker, results, now=now)
+    candidates = prefilter(ticker, results, now=now, window=window)
     if not candidates:
         if not statuses & {"ok", "stale", "empty"}:
             return dict(state, status="unavailable", reason="News could not be fetched; decided on price data only.")
