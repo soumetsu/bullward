@@ -720,6 +720,12 @@ async function checkWorkstation() {
   await checkVoiceHistory()
   await checkListsAndDesk()
   await checkWelcomeBack()
+  await checkStrategyGateSettings()
+  await checkHorizonPicker()
+  await checkRecommendationsAndGate()
+  await checkBacktestComparison()
+  await checkAnalyzerFlow()
+  await checkSchwabAndNews()
 }
 
 async function checkWelcomeBack() {
@@ -1271,4 +1277,382 @@ async function checkTickerSelection() {
   assert.deepEqual(history.candles.map(row => row.candle.close), [250])
   assert.equal((await fetch(base + '/api/history?symbol=AAPL%20MSFT')).status, 422)
   console.log('Browser PASS: switch tickers, persist on reload, validate input, clear empty charts and restore AAPL.')
+}
+
+async function checkStrategyGateSettings() {
+  await send('Page.navigate', { url: base + '/?source=automation' })
+  await text('h1', 'Paper Trade automation', true)
+  const openAdvanced = async () => {
+    await wait('open Advanced settings with strategy gate controls', () => {
+      const details = document.querySelector('[data-testid="automation-advanced"]')
+      if (!details) return false
+      if (!details.open) details.querySelector('summary')?.click()
+      const pf = details.querySelector('input[data-gate-key="min_profit_factor"]')
+      const tax = details.querySelector('input[data-gate-key="tax_rate"]')
+      return Boolean(pf && !pf.disabled && tax && !tax.disabled)
+    })
+  }
+  await openAdvanced()
+  assert.equal(await evaluate(() => document.querySelector('input[data-gate-key="min_profit_factor"]').value), '1.3')
+  assert.equal(await evaluate(() => document.querySelector('input[data-gate-key="tax_rate"]').value), '0.35')
+
+  await field('input[data-gate-key="min_profit_factor"]', '1.6')
+  await field('input[data-gate-key="tax_rate"]', '0.25')
+  await wait('Save pass bar button enabled', () => {
+    const btn = document.querySelector('[data-testid="strategy-gate-save"]')
+    if (!btn || btn.disabled) return false
+    btn.click()
+    return true
+  })
+  await text('[data-testid="strategy-gate-settings"] .gate-status', 'Pass bar and tax rate saved.')
+  const customDb = await fixture('strategy-gate-db')
+  assert.equal(customDb.present, true)
+  assert.equal(customDb.pass_bar.min_profit_factor, 1.6)
+  assert.equal(customDb.tax_rate, 0.25)
+
+  const beforeReload = await evaluate(() => performance.timeOrigin)
+  await send('Page.reload')
+  await wait('reloaded automation page', origin =>
+    performance.timeOrigin !== origin && document.querySelector('h1')?.innerText.trim() === 'Paper Trade automation',
+    beforeReload)
+  await openAdvanced()
+  assert.equal(await evaluate(() => document.querySelector('input[data-gate-key="min_profit_factor"]').value), '1.6')
+  assert.equal(await evaluate(() => document.querySelector('input[data-gate-key="tax_rate"]').value), '0.25')
+
+  await field('input[data-gate-key="min_profit_factor"]', '0.5')
+  await text('[data-testid="strategy-gate-settings"] [role="alert"]', 'Must be at least 1.')
+  assert.equal(await evaluate(() => document.querySelector('[data-testid="strategy-gate-save"]').disabled), true)
+  const stillCustomDb = await fixture('strategy-gate-db')
+  assert.equal(stillCustomDb.pass_bar.min_profit_factor, 1.6)
+  const invalidPut = await fetch(base + '/api/strategy-gate', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pass_bar: { min_profit_factor: 0.5 } }),
+  })
+  assert.equal(invalidPut.status, 422)
+
+  await wait('Reset to defaults button enabled', () => {
+    const btn = document.querySelector('[data-testid="strategy-gate-reset"]')
+    if (!btn || btn.disabled) return false
+    btn.click()
+    return true
+  })
+  await text('[data-testid="strategy-gate-settings"] .gate-status', 'Pass bar reset to defaults.')
+  await wait('gate inputs reset to defaults', () =>
+    document.querySelector('input[data-gate-key="min_profit_factor"]')?.value === '1.3' &&
+    document.querySelector('input[data-gate-key="tax_rate"]')?.value === '0.35')
+  const resetDb = await fixture('strategy-gate-db')
+  assert.equal(resetDb.pass_bar.min_profit_factor, 1.3)
+  assert.equal(resetDb.tax_rate, 0.35)
+  console.log('Browser PASS: strategy gate settings save, persist across reload, reject invalid values, and reset to defaults.')
+}
+
+async function checkHorizonPicker() {
+  for (const [horizon, expectedInterval] of [['scalp', '1m'], ['intraday', '15m'], ['swing', '1d'], ['intraday', '15m']]) {
+    await wait('select horizon ' + horizon, id => {
+      const btn = document.querySelector(`[data-testid="horizon-picker"] button[data-horizon="${id}"]`)
+      if (!btn || btn.disabled) return false
+      btn.click()
+      return true
+    }, horizon)
+    await wait(`horizon ${horizon} sets interval ${expectedInterval}`, (id, interval) =>
+      document.querySelector(`[data-testid="horizon-picker"] button[data-horizon="${id}"]`)?.getAttribute('aria-pressed') === 'true' &&
+      document.querySelector('[data-testid="automation-interval"]')?.value === interval,
+      horizon, expectedInterval)
+  }
+  console.log('Browser PASS: horizon picker switches scalp (1m), intraday (15m), and swing (1d) with synchronized interval selector.')
+}
+
+async function checkRecommendationsAndGate() {
+  const seeded = await fixture('seed-scorecards', 'POST')
+  assert.equal(seeded.passing_strategy, 'ema_cross')
+  assert.equal(seeded.failing_strategy, 'rsi')
+
+  await labeledField('Paper portfolio', 'live')
+  await field('textarea[placeholder="SPY, AAPL, NVDA"]', 'SPY')
+
+  // Empty horizon (swing) shows the calm none-pass message.
+  await evaluate(() => document.querySelector('[data-testid="horizon-picker"] button[data-horizon="swing"]').click())
+  await text('[data-testid="recommendations-none-pass"]', 'No strategy passes the bar for this horizon')
+  assert.equal(await evaluate(() => document.querySelectorAll('[data-testid="recommendation-item"]').length), 0)
+  assert.equal(await evaluate(() => Boolean(document.querySelector('[data-testid="recommendations-failing"]'))), false)
+
+  // Seeded intraday horizon shows passing green PASSED card and collapsed Failing candidates section.
+  await evaluate(() => document.querySelector('[data-testid="horizon-picker"] button[data-horizon="intraday"]').click())
+  const recState = await wait('passing green scorecard and collapsed failing section', () => {
+    const passItem = document.querySelector('[data-testid="recommendation-item"]')
+    const badge = passItem?.querySelector('[data-testid="strategy-scorecard"].passed .scorecard-badge.passed')
+    const failingDetails = document.querySelector('[data-testid="recommendations-failing"]')
+    const summary = failingDetails?.querySelector('summary')
+    if (!passItem || !badge || !failingDetails || !summary) return false
+    return {
+      text: passItem.innerText,
+      badgeText: badge.innerText.trim(),
+      badgeBg: getComputedStyle(badge).backgroundColor,
+      failingOpen: failingDetails.open,
+      failingSummary: summary.innerText,
+    }
+  })
+  assert.match(recState.badgeText, /PASSED/)
+  assert.equal(recState.badgeBg, 'rgb(21, 128, 61)')
+  assert.ok(recState.text.includes('ema_cross') && recState.text.includes('SPY'), recState.text)
+  assert.equal(recState.failingOpen, false)
+  assert.ok(recState.failingSummary.includes('Failing candidates (not recommended)'), recState.failingSummary)
+  console.log('Browser PASS: seeded recommendations show green PASSED scorecard, collapsed Failing candidates section, and calm none-pass message on empty horizon.')
+
+  // Failing-strategy gate: load failing candidate, assert red banner & blocked Start, toggle confirm with keyboard Space.
+  await evaluate(() => document.querySelector('[data-testid="recommendations-failing"] summary').click())
+  await wait('load failing candidate', () => {
+    const btn = document.querySelector('[data-testid="load-failing-0"]')
+    if (!btn || btn.disabled) return false
+    btn.click()
+    return true
+  })
+  const bannerState = await wait('red failing-strategy banner blocking Start automation', () => {
+    const banner = document.querySelector('[data-testid="failing-strategy-banner"]')
+    const checks = [...document.querySelectorAll('[data-testid="failing-strategy-banner"] .gate-failing-checks li')]
+    const box = document.querySelector('[data-testid="gate-acknowledge-checkbox"]')
+    const startBtn = [...document.querySelectorAll('button')].find(item => item.innerText.trim() === 'Start automation')
+    if (!banner || !checks.length || !box || !startBtn) return false
+    const style = getComputedStyle(banner)
+    return {
+      borderLeftColor: style.borderLeftColor,
+      backgroundColor: style.backgroundColor,
+      checksText: checks.map(el => el.innerText).join(' | '),
+      startDisabled: startBtn.disabled,
+      describedBy: startBtn.getAttribute('aria-describedby'),
+      checked: box.checked,
+    }
+  })
+  assert.equal(bannerState.borderLeftColor, 'rgb(220, 38, 38)')
+  assert.equal(bannerState.backgroundColor, 'rgb(254, 242, 242)')
+  assert.equal(bannerState.startDisabled, true)
+  assert.equal(bannerState.describedBy, 'start-gate-warning')
+  assert.equal(bannerState.checked, false)
+  assert.ok(bannerState.checksText.includes('Profit factor') || bannerState.checksText.includes('trades'), bannerState.checksText)
+
+  // Keyboard toggle on the confirm checkbox (focus + Space).
+  await evaluate(() => {
+    const box = document.querySelector('[data-testid="gate-acknowledge-checkbox"]')
+    box.focus()
+  })
+  assert.equal(await evaluate(() => document.activeElement?.getAttribute('data-testid')), 'gate-acknowledge-checkbox')
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' })
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ' ', code: 'Space', windowsVirtualKeyCode: 32 })
+  await wait('confirm checkbox checked via keyboard and Start automation enabled', () => {
+    const box = document.querySelector('[data-testid="gate-acknowledge-checkbox"]')
+    const startBtn = [...document.querySelectorAll('button')].find(item => item.innerText.trim() === 'Start automation')
+    return Boolean(box?.checked && startBtn && !startBtn.disabled)
+  })
+  await button('Start automation')
+  await text('main [role=status]', '(AUTO TRADING) · Running')
+  const afterFailStart = await fixture('state')
+  const failStart = afterFailStart.automation_starts.at(-1)
+  assert.equal(failStart.symbol, 'SPY')
+  assert.equal(failStart.mode, 'rsi')
+  assert.equal(failStart.horizon, 'intraday')
+  assert.equal(failStart.interval, '15m')
+  assert.equal(failStart.gate_acknowledged, true)
+  await button('Stop automation')
+  await text('main [role=status]', 'Stopped')
+
+  // Passing strategy starts cleanly without the failing banner.
+  await wait('select passing recommendation', () => {
+    const btn = document.querySelector('[data-testid="use-recommendation-0"]')
+    if (!btn || btn.disabled) return false
+    btn.click()
+    return true
+  })
+  await wait('passing strategy selected without failing banner', () => {
+    const strategy = document.querySelector('[data-testid="automation-strategy"]')?.value
+    const banner = document.querySelector('[data-testid="failing-strategy-banner"]')
+    const startBtn = [...document.querySelectorAll('button')].find(item => item.innerText.trim() === 'Start automation')
+    return strategy === 'ema' && !banner && Boolean(startBtn && !startBtn.disabled)
+  })
+  await button('Start automation')
+  await text('main [role=status]', '(AUTO TRADING) · Running')
+  const afterPassStart = await fixture('state')
+  const passStart = afterPassStart.automation_starts.at(-1)
+  assert.equal(passStart.symbol, 'SPY')
+  assert.equal(passStart.mode, 'ema')
+  assert.equal(passStart.horizon, 'intraday')
+  assert.equal(passStart.interval, '15m')
+  assert.ok(!passStart.gate_acknowledged)
+  await button('Stop automation')
+  await text('main [role=status]', 'Stopped')
+  console.log('Browser PASS: failing strategy shows red gate banner, blocks Start until keyboard-toggled confirm sends gate_acknowledged=true; passing strategy starts without banner.')
+}
+
+async function checkBacktestComparison() {
+  await link('Backtest')
+  await text('h1', 'Strategy backtest', true)
+  await wait('comparison table populated with passing and failing scorecards', () => {
+    const rows = [...document.querySelectorAll('[aria-label="Strategy scorecard comparison"] tbody tr')]
+    if (rows.length < 2) return false
+    const joined = rows.map(row => row.innerText).join('\n')
+    return joined.includes('ema_cross') && joined.includes('PASS') &&
+      joined.includes('rsi') && joined.includes('FAIL')
+  })
+  await evaluate(() => {
+    const buttons = [...document.querySelectorAll('[aria-label="Strategy scorecard comparison"] tbody button')]
+    for (const btn of buttons.slice(0, 2)) btn.click()
+  })
+  const layout = await wait('two scorecards rendered side by side', () => {
+    const grid = document.querySelector('[aria-label="Selected scorecards side by side"]')
+    const cards = [...(grid?.querySelectorAll('[data-testid="strategy-scorecard"]') ?? [])]
+    if (cards.length < 2) return false
+    const rects = cards.map(el => el.getBoundingClientRect())
+    return {
+      count: cards.length,
+      display: getComputedStyle(grid).display,
+      hasPassed: Boolean(grid.querySelector('[data-testid="strategy-scorecard"].passed')),
+      hasFailed: Boolean(grid.querySelector('[data-testid="strategy-scorecard"].failed')),
+      sideBySide: rects[0].width > 0 && rects[1].width > 0 &&
+        (rects[0].right <= rects[1].left + 2 || rects[1].right <= rects[0].left + 2),
+    }
+  })
+  assert.equal(layout.count, 2)
+  assert.equal(layout.display, 'grid')
+  assert.equal(layout.hasPassed, true)
+  assert.equal(layout.hasFailed, true)
+  assert.equal(layout.sideBySide, true, JSON.stringify(layout))
+  console.log('Browser PASS: Backtest comparison view renders passing and failing scorecards side by side.')
+}
+
+async function checkAnalyzerFlow() {
+  const cfg = await fixture('analyzer-config')
+  await fixture('analyzer-mode/normal', 'POST')
+  await link('Analyzer')
+  await text('h1', 'Trade Analyzer', true)
+
+  // 1) Stock analysis with reasons + free text -> DO verdict -> Make a paper plan pre-fills Automation without starting.
+  await field('[data-testid="analyzer-target-row-0"] input[type="text"]', 'AAPL')
+  await evaluate(() => document.querySelector('[data-testid="horizon-picker"] button[data-horizon="swing"]').click())
+  await wait('swing horizon selected on Analyzer', () =>
+    document.querySelector('[data-testid="horizon-picker"] button[data-horizon="swing"]')?.getAttribute('aria-pressed') === 'true')
+  for (const label of ['Breakout', 'Momentum']) {
+    await wait('toggle reason ' + label, name => {
+      const btn = [...document.querySelectorAll('button.reason-chip')]
+        .find(item => item.innerText.includes(name))
+      if (!btn || btn.disabled) return false
+      btn.click()
+      return true
+    }, label)
+    await wait('reason active ' + label, name => {
+      const btn = [...document.querySelectorAll('button.reason-chip')]
+        .find(item => item.innerText.includes(name))
+      return btn?.getAttribute('aria-pressed') === 'true'
+    }, label)
+  }
+  await field('#analyzer-reasoning', 'Breakout above prior day high with momentum confirmation and defined ATR stop.')
+  await wait('click Analyze', () => {
+    const btn = document.querySelector('[data-testid="analyzer-submit"]')
+    if (!btn || btn.disabled) return false
+    btn.click()
+    return true
+  })
+  await wait('DO verdict card rendered with passing safety gates and mocked AI', () => {
+    const card = document.querySelector('[data-testid="analyzer-result-card"]')
+    const badge = card?.querySelector('[data-testid="analyzer-verdict-badge"]')
+    const passed = card?.querySelector('[data-testid="analyzer-gate-passed"]')
+    const aiStatus = card?.querySelector('[data-testid="analyzer-ai-status"]')
+    const planBtn = card?.querySelector('[data-testid="make-paper-plan-btn"]')
+    return Boolean(
+      card && badge?.innerText.includes('DO') && passed &&
+      aiStatus?.innerText.includes('AI review used') &&
+      aiStatus?.innerText.includes('fixture-reasoning-model') &&
+      planBtn && !planBtn.disabled,
+    )
+  })
+  const startsBeforePlan = (await fixture('state')).automation_starts.length
+  await evaluate(() => document.querySelector('[data-testid="make-paper-plan-btn"]').click())
+  await wait('Make a paper plan navigates to Automation with AAPL and swing pre-filled and stopped', () =>
+    document.querySelector('h1')?.innerText.trim() === 'Paper Trade automation' &&
+    document.querySelector('textarea[placeholder="SPY, AAPL, NVDA"]')?.value.trim() === 'AAPL' &&
+    document.querySelector('[data-testid="horizon-picker"] button[data-horizon="swing"]')?.getAttribute('aria-pressed') === 'true' &&
+    document.querySelector('[data-testid="automation-interval"]')?.value === '1d' &&
+    document.querySelector('main [role=status]')?.innerText.includes('Stopped'))
+  assert.equal((await fixture('state')).automation_starts.length, startsBeforePlan)
+
+  // 2) Forced gate failure: red GATE FAILED list, verdict never "do", AI overruled badge, no Make a paper plan button.
+  await link('Analyzer')
+  await text('h1', 'Trade Analyzer', true)
+  await fixture('analyzer-mode/gate_fail', 'POST')
+  await field('[data-testid="analyzer-target-row-0"] input[type="text"]', 'AAPL')
+  await wait('toggle reason Earnings', () => {
+    const btn = [...document.querySelectorAll('button.reason-chip')].find(item => item.innerText.includes('Earnings'))
+    if (!btn || btn.disabled) return false
+    btn.click()
+    return true
+  })
+  await field('#analyzer-reasoning', 'Testing forced liquidity gate failure override.')
+  await evaluate(() => document.querySelector('[data-testid="analyzer-submit"]').click())
+  const gateFail = await wait('red GATE FAILED list with non-DO verdict and AI overruled badge', () => {
+    const card = document.querySelector('[data-testid="analyzer-result-card"]')
+    const gateBox = card?.querySelector('[data-testid="analyzer-gate-failed"]')
+    const badge = card?.querySelector('[data-testid="analyzer-verdict-badge"]')
+    const overruled = card?.querySelector('[data-testid="ai-overruled"]')
+    if (!card || !gateBox || !badge || !overruled) return false
+    const style = getComputedStyle(gateBox)
+    return {
+      gateText: gateBox.innerText,
+      borderLeftColor: style.borderLeftColor,
+      backgroundColor: style.backgroundColor,
+      badgeText: badge.innerText.trim(),
+      hasPlanBtn: Boolean(card.querySelector('[data-testid="make-paper-plan-btn"]')),
+    }
+  })
+  assert.ok(gateFail.gateText.includes('GATE FAILED') && gateFail.gateText.includes('Spread too wide'), gateFail.gateText)
+  assert.equal(gateFail.borderLeftColor, 'rgb(185, 28, 28)')
+  assert.equal(gateFail.backgroundColor, 'rgb(254, 242, 242)')
+  assert.ok(!/\bDO\b/.test(gateFail.badgeText), gateFail.badgeText)
+  assert.ok(gateFail.badgeText.includes('AVOID'), gateFail.badgeText)
+  assert.equal(gateFail.hasPlanBtn, false)
+
+  // 3) Option contract analysis showing the contract snapshot table and Greeks.
+  await fixture('analyzer-mode/normal', 'POST')
+  await wait('switch target 0 to Option', () => {
+    const btn = [...document.querySelectorAll('[data-testid="analyzer-target-row-0"] .target-kind-toggle button')]
+      .find(item => item.innerText.trim() === 'Option')
+    if (!btn) return false
+    btn.click()
+    return true
+  })
+  await wait('option target fields rendered', () =>
+    Boolean(document.querySelector('[data-testid="analyzer-target-row-0"] .option-fields input[type="date"]')))
+  await field('[data-testid="analyzer-target-row-0"] .option-fields input[type="text"]', cfg.option_underlying)
+  await field('[data-testid="analyzer-target-row-0"] .option-fields input[type="date"]', cfg.option_expiry)
+  await field('[data-testid="analyzer-target-row-0"] .option-fields input[type="number"]', String(cfg.option_strike))
+  await field('[data-testid="analyzer-target-row-0"] .option-fields select', cfg.option_right)
+  await evaluate(() => document.querySelector('[data-testid="horizon-picker"] button[data-horizon="intraday"]').click())
+  await evaluate(() => document.querySelector('[data-testid="analyzer-submit"]').click())
+  const optionSnap = await wait('option contract snapshot table rendered', () => {
+    const card = document.querySelector('[data-testid="analyzer-result-card"]')
+    const table = card?.querySelector('[data-testid="analyzer-option-table"]')
+    const greeks = card?.querySelector('.analyzer-greeks-grid')
+    const kindChip = card?.querySelector('.analyzer-kind-chip')
+    if (!card || !table || !greeks || !kindChip) return false
+    return {
+      kind: kindChip.innerText.trim(),
+      tableText: table.innerText,
+      greeksText: greeks.innerText,
+    }
+  })
+  assert.equal(optionSnap.kind, 'Option')
+  assert.ok(optionSnap.tableText.includes('$51.00') && optionSnap.tableText.includes('$0.20 / $0.21'), optionSnap.tableText)
+  assert.ok(optionSnap.tableText.includes('1,500') && optionSnap.tableText.includes('3,000'), optionSnap.tableText)
+  assert.ok(optionSnap.tableText.includes('Schwab'), optionSnap.tableText)
+  assert.ok(optionSnap.greeksText.includes('Delta') && optionSnap.greeksText.includes('0.520'), optionSnap.greeksText)
+  console.log('Browser PASS: Analyzer stock review, Make a paper plan pre-fill without auto-start, red GATE FAILED override (never DO), and option contract table.')
+}
+
+async function checkSchwabAndNews() {
+  await link('Dashboard')
+  await text('h1', 'Dashboard', true)
+  await text('[data-testid="schwab-banner"] [data-testid="schwab-status-chip"]', 'Schwab')
+  await text('[data-testid="news-panel"] [data-testid="news-market"]', 'Fixture Macro: Fed minutes keep rate outlook unchanged')
+  await link('Technical')
+  await text('h1', 'Technical', true)
+  await text('[data-testid="schwab-panel"] [data-testid="schwab-status-chip"]', 'Schwab')
+  console.log('Browser PASS: Schwab status chip (Dashboard & Technical) and offline News panel render cleanly.')
 }

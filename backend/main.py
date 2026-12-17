@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from .candles import load_observed_minutes
 from .backtest import BacktestRequest, resolve_strategy, run_backtest_async, strategy_catalog
 from .benchmarks import benchmarks
-from . import stocks, venues, option_routes
+from . import stocks, venues, option_routes, analyzer_routes
 from .chart_agent import ChartAgentRequest, run_chart_agent
 from .chat import ChatError, Question, ask as ask_chat
 from .decisions import (
@@ -205,6 +205,7 @@ app.state.source_label = os.environ.get("INVEST_SOURCE_LABEL", "Webull")
 
 app.include_router(lists_router)
 app.include_router(option_routes.router)
+app.include_router(analyzer_routes.router)
 
 @app.get("/api/health")
 async def health() -> dict[str, str]:
@@ -795,16 +796,50 @@ def read_voice_summary(decision_id: UUID):
     return summary
 
 
+LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+BROWSER_FETCH_HEADERS = ("sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest")
+
+
+def _loopback_url(value: str, *, origin: bool) -> bool:
+    """http(s) URL on a loopback host (any port) with no userinfo. An Origin must also carry no path, query or
+    fragment (a Referer naturally has a path)."""
+    try:
+        parsed = urlsplit(value)
+        parsed.port   # raises ValueError for a malformed port
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or parsed.hostname not in LOOPBACK_HOSTS:
+        return False
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False
+    return not (origin and (parsed.path or parsed.query or parsed.fragment or value.endswith(("?", "#"))))
+
+
+def _loopback_host(host: str) -> bool:
+    return bool(host) and "@" not in host and "/" not in host and _loopback_url(f"http://{host}", origin=True)
+
+
 def require_local_dashboard(request: Request):
-    origin = request.headers.get("origin")
-    if origin:
-        try:
-            parsed = urlsplit(origin)
-            allowed = parsed.scheme in ("http", "https") and parsed.hostname in ("localhost", "127.0.0.1", "::1")
-        except ValueError:
-            allowed = False
-        if not allowed:
-            raise HTTPException(status_code=403, detail="Use the local dashboard.")
+    """Reject requests that a non-local web page could make (cross-site requests and DNS rebinding).
+
+    - Origin, when present, must be a bare loopback origin (no userinfo, path, query or fragment).
+    - Without Origin, a Referer, when present, must be a loopback URL.
+    - A browser-made request (one carrying Origin, Referer or Sec-Fetch-* headers) must also name a loopback Host
+      (any port: the Vite dev proxy forwards the original localhost:5175 Host). Non-browser local clients that send
+      none of those headers are not a cross-site vector and keep working.
+    """
+    headers = request.headers
+    origin, referer = headers.get("origin"), headers.get("referer")
+    allowed = True
+    if origin is not None:
+        allowed = _loopback_url(origin, origin=True)
+    elif referer is not None:
+        allowed = _loopback_url(referer, origin=False)
+    browser = origin is not None or referer is not None or any(h in headers for h in BROWSER_FETCH_HEADERS)
+    if allowed and browser:
+        allowed = _loopback_host(headers.get("host") or "")
+    if not allowed:
+        raise HTTPException(status_code=403, detail="Use the local dashboard.")
 
 
 @app.websocket("/api/chat/voice")

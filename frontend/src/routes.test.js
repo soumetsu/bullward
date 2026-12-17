@@ -30,7 +30,7 @@ test('parseRoute resolves root and every supported workstation view', () => {
     invalidReason: null,
   })
 
-  for (const view of ['dashboard', 'live', 'automation', 'watchlists', 'replay', 'backtest', 'voice', 'technical', 'paper', 'profile']) {
+  for (const view of ['dashboard', 'live', 'automation', 'watchlists', 'replay', 'backtest', 'analyzer', 'voice', 'technical', 'paper', 'profile']) {
     const parsed = parseRoute(`http://127.0.0.1:5175/?source=${view}`)
     assert.equal(parsed.view, view)
     assert.equal(parsed.invalid, false)
@@ -105,7 +105,12 @@ test('routeHref and chartHref build canonical query URLs', () => {
   assert.equal(routeHref('paper'), '/?source=paper')
   assert.equal(routeHref('profile'), '/?source=profile')
   assert.equal(routeHref('automation', { symbol: 'nvda' }), '/?source=automation&symbol=NVDA')
-  assert.equal(routeHref('automation', { symbol: 'BAD TICKER' }), '/?source=automation')
+  assert.equal(
+    routeHref('automation', { symbol: 'aapl', horizon: 'swing', interval: '1d', riskPct: 0.01 }),
+    '/?source=automation&symbol=AAPL&horizon=swing&interval=1d&risk_pct=0.01',
+  )
+  assert.equal(routeHref('automation', { symbol: 'BAD TICKER', horizon: 'bogus', interval: '99m', riskPct: 2 }), '/?source=automation')
+  assert.equal(routeHref('analyzer'), '/?source=analyzer')
   assert.equal(routeHref('voice', { decision: '1111-2222' }), '/?source=voice&decision=1111-2222')
   assert.equal(routeHref('unknown'), '/')
 
@@ -123,6 +128,7 @@ test('routeHref and chartHref build canonical query URLs', () => {
       ['Watchlists', '/?source=watchlists'],
       ['Replay', '/?source=replay'],
       ['Backtest', '/?source=backtest'],
+      ['Analyzer', '/?source=analyzer'],
       ['Chat & voice', '/?source=voice'],
       ['Technical', '/?source=technical'],
     ],

@@ -3,6 +3,7 @@
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
+from itertools import groupby
 import sqlite3
 
 from .candles import load_observed_minutes
@@ -463,11 +464,44 @@ def _live_fills(connection, book):
     return sorted(matches)
 
 
-def _live_candles(db_path, symbol, cutoff, at_id=None):
-    options = {"as_of": cutoff}
-    if at_id is not None:
-        options["at_id"] = at_id
-    minutes, _ = load_observed_minutes(db_path, symbol, **options)
+def _live_candles(db_path, symbol, cutoff, at_id=None, since=None):
+    """One-minute candles from the prints received by ``cutoff`` (and up to observation ``at_id``).
+
+    ``since`` (aware datetime) bounds the read to minutes starting at or after it: one indexed range read on
+    observations(ticker, source_time_ms, id) instead of the symbol's whole history. Rows, revision rule and OHLC are
+    exactly those of candles.load_observed_minutes for those minutes (a revision is honoured even when it falls
+    outside the window); only ``volume`` is left None, since the session-volume delta needs the previous minute and
+    no caller of the bounded form reads it."""
+    if since is None:
+        options = {"as_of": cutoff}
+        if at_id is not None:
+            options["at_id"] = at_id
+        minutes, _ = load_observed_minutes(db_path, symbol, **options)
+        return aggregate_candles(minutes, "1m", cutoff)
+    cutoff = cutoff.astimezone(UTC)
+    ticker = symbol.strip().upper()
+    cutoff_iso, cutoff_ms = cutoff.isoformat(timespec="microseconds"), int(cutoff.timestamp() * 1000)
+    at_id = 9_223_372_036_854_775_807 if at_id is None else at_id
+    since_ms = int(since.astimezone(UTC).replace(second=0, microsecond=0).timestamp() * 1000)
+    minutes = []
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
+        rows = reader.execute(
+            """SELECT o.source_time_ms, o.source_message_json ->> '$.price' FROM observations AS o
+               WHERE o.ticker = ? AND o.source_time_ms >= ? AND o.source_time_ms <= ? AND o.source = ?
+                 AND (o.received_at_utc, o.id) <= (?, ?)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM observations AS r
+                     WHERE o.source_event_id IS NOT NULL AND r.source = o.source AND r.ticker = o.ticker
+                       AND r.source_event_id = o.source_event_id AND r.revision_of_id = o.id
+                       AND (r.received_at_utc, r.id) <= (?, ?) AND r.source_time_ms <= ?)
+               ORDER BY o.source_time_ms, o.received_at_utc, o.id""",
+            (ticker, since_ms, cutoff_ms, SOURCE, cutoff_iso, at_id, cutoff_iso, at_id, cutoff_ms))
+        for minute, group in groupby(rows, key=lambda row: row[0] // 60_000):
+            prices = [float(price) for _, price in group]
+            start = datetime.fromtimestamp(minute * 60, UTC)
+            minutes.append({"candle": {"timestamp": start.strftime("%Y-%m-%dT%H:%M:%SZ"), "open": prices[0],
+                                       "high": max(prices), "low": min(prices), "close": prices[-1], "volume": None},
+                            "ended": cutoff >= start + timedelta(minutes=1)})
     return aggregate_candles(minutes, "1m", cutoff)
 
 
@@ -483,6 +517,18 @@ def process_live_account(db_path):
         ).fetchall()
         if not books:
             return
+    def unmarked(connection, account):
+        # _mark_candles only writes candles that ended after the account's last P&L event for the symbol, so the
+        # read starts one minute before that event (bounded per pass); with no event yet, the full history.
+        last = connection.execute(
+            "SELECT event_time FROM paper_pnl WHERE account_id = ? AND symbol = ? ORDER BY id DESC LIMIT 1",
+            (account["id"], account["symbol"])).fetchone()
+        if not last:
+            return None
+        moment = datetime.fromisoformat(last[0])
+        moment = moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+        return (moment - timedelta(minutes=1)).replace(second=0, microsecond=0)
+
     with transaction(db_path) as connection:
         latest_candles = {}
         cutoff = datetime.now(UTC)
@@ -490,14 +536,15 @@ def process_live_account(db_path):
             for receipt, row_id, _, order, observation, price in _live_fills(connection, book):
                 account = position(connection, book, order["symbol"])
                 if account["shares"]:
-                    candles = _live_candles(db_path, account["symbol"], datetime.fromisoformat(receipt), row_id)
+                    candles = _live_candles(db_path, account["symbol"], datetime.fromisoformat(receipt), row_id,
+                                            since=unmarked(connection, account))
                     _mark_candles(connection, account, candles)
                 _fill(connection, account, order, observation, price)
             for account in holdings(connection, book):
-                symbol = account["symbol"]
-                if symbol not in latest_candles:
-                    latest_candles[symbol] = _live_candles(db_path, symbol, cutoff)
-                _mark_candles(connection, account, latest_candles[symbol])
+                key = (account["symbol"], unmarked(connection, account))
+                if key not in latest_candles:
+                    latest_candles[key] = _live_candles(db_path, key[0], cutoff, since=key[1])
+                _mark_candles(connection, account, latest_candles[key])
 
 
 def paper_state(db_path, book, symbol):

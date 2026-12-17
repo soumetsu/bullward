@@ -1,0 +1,1276 @@
+/**
+ * Pure helpers, request validation, response normalization, formatting, and
+ * defensive HTTP adapters for the Bullward Trade Analyzer (Wave 8).
+ *
+ * Shared Wave 8 HTTP contract:
+ *   GET  /api/analyze/reasons
+ *   POST /api/analyze
+ *
+ * Decision support on paper only — the analyzer never places orders and
+ * client-side normalization defensively enforces that gate failures or
+ * stale/delayed/unauthorized market data cannot present a "do" verdict.
+ */
+
+import { isValidSymbol, normalizeSymbol, routeHref } from './routes.js'
+import {
+  DEFAULT_HORIZON,
+  HORIZONS,
+  formatExitProfile,
+  getHorizon,
+  normalizeHorizon,
+  normalizeScorecard,
+} from './horizons.js'
+
+export const ANALYZE_URL = '/api/analyze'
+export const ANALYZE_REASONS_URL = '/api/analyze/reasons'
+
+export const MIN_TARGETS = 1
+export const MAX_TARGETS = 5
+export const MAX_REASONS = 4
+export const MAX_REASONING_LENGTH = 2000
+export const HOLD_DAYS_MIN = 1
+export const HOLD_DAYS_MAX = 90
+export const MAX_EXPIRY_YEARS = 3
+export const MAX_EXPIRY_DAYS = 366 * MAX_EXPIRY_YEARS
+
+export const ANALYZER_STOCK_SYMBOL_PATTERN = /^[A-Z]{1,5}(?:[.\-][A-Z]{1,2})?$/
+export const ANALYZER_OPTION_ROOT_PATTERN = /^[A-Z]{1,5}(?:\.[A-Z])?$/
+export const PORTFOLIO_ID_PATTERN = /^(live|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/
+export const UNSUPPORTED_PAPER_PLAN_REASON =
+  'Automation can run long stock plans only; contracts and short stock are analysis-only for now'
+
+export const VALID_SIDES = Object.freeze(['long', 'short'])
+export const VALID_RIGHTS = Object.freeze(['call', 'put'])
+
+export const FALLBACK_REASONS = Object.freeze([
+  Object.freeze({ id: 'earnings', label: 'Earnings', description: 'Trade thesis centered on an upcoming or recent earnings release.' }),
+  Object.freeze({ id: 'breakout', label: 'Breakout', description: 'Price moving out of a consolidation range or key level.' }),
+  Object.freeze({ id: 'mean_reversion', label: 'Mean reversion', description: 'Expecting a stretched move to snap back toward average.' }),
+  Object.freeze({ id: 'macro', label: 'Macro', description: 'Driven by rates, inflation, economic data, or broad sector flows.' }),
+  Object.freeze({ id: 'hedge', label: 'Hedge', description: 'Offsetting risk in an existing paper position or portfolio.' }),
+  Object.freeze({ id: 'momentum', label: 'Momentum', description: 'Following strong recent directional price and volume continuation.' }),
+  Object.freeze({ id: 'trend', label: 'Trend', description: 'Aligning with a multi-session directional trend.' }),
+  Object.freeze({ id: 'dip_buy', label: 'Dip buy', description: 'Buying a pullback inside a broader uptrend or support zone.' }),
+  Object.freeze({ id: 'other', label: 'Other', description: 'Custom rationale described in your reasoning notes.' }),
+])
+
+export const VALID_REASON_IDS = Object.freeze(FALLBACK_REASONS.map(item => item.id))
+const REASON_ID_SET = new Set(VALID_REASON_IDS)
+const REASON_BY_ID = Object.freeze(Object.fromEntries(FALLBACK_REASONS.map(item => [item.id, item])))
+
+export const VERDICT_META = Object.freeze({
+  do: Object.freeze({
+    verdict: 'do',
+    label: 'DO',
+    shortLabel: 'Do',
+    icon: '✓',
+    tone: 'good',
+    description: 'Safety gates passed and evidence supports considering this paper setup.',
+  }),
+  wait: Object.freeze({
+    verdict: 'wait',
+    label: 'WAIT',
+    shortLabel: 'Wait',
+    icon: '⏸',
+    tone: 'warn',
+    description: 'Hold off until conditions, liquidity, or data freshness improve.',
+  }),
+  avoid: Object.freeze({
+    verdict: 'avoid',
+    label: 'AVOID',
+    shortLabel: 'Avoid',
+    icon: '✕',
+    tone: 'bad',
+    description: 'Risk gates or trade flaws argue against taking this setup.',
+  }),
+})
+
+export const FLAW_SEVERITY_META = Object.freeze({
+  high: Object.freeze({ severity: 'high', label: 'High', icon: '!', rank: 0 }),
+  medium: Object.freeze({ severity: 'medium', label: 'Medium', icon: '▲', rank: 1 }),
+  low: Object.freeze({ severity: 'low', label: 'Low', icon: '•', rank: 2 }),
+})
+
+const UNAUTHORIZED_SCHWAB_STATES = new Set([
+  'unauthorized',
+  'expired',
+  'needs_login',
+  'reauth_required',
+  'auth_required',
+  'forbidden',
+  'unconfigured',
+  'error',
+  'unavailable',
+])
+
+const STRICT_UNAUTHORIZED_STATES = new Set([
+  'unauthorized',
+  'expired',
+  'needs_login',
+  'reauth_required',
+  'auth_required',
+  'forbidden',
+])
+
+// --------------------------------------------------------------------- primitives
+
+function text(value, max = 400) {
+  return typeof value === 'string' ? value.trim().slice(0, max) : ''
+}
+
+function finiteNumber(value) {
+  if (value === null || value === undefined || value === '') return null
+  if (typeof value === 'boolean') return null
+  const n = Number(value)
+  return Number.isFinite(n) ? n : null
+}
+
+function plainObject(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+}
+
+function safeIso(value) {
+  const s = text(value, 64)
+  if (!s) return null
+  return Number.isFinite(Date.parse(s)) ? s : null
+}
+
+function stringList(value, maxItems = 30, maxLen = 400) {
+  if (!Array.isArray(value)) return []
+  return value
+    .map(item => (typeof item === 'string' ? item.trim().slice(0, maxLen) : ''))
+    .filter(Boolean)
+    .slice(0, maxItems)
+}
+
+function formatNumber(value, digits = 2) {
+  return Number(value).toLocaleString('en-US', {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  })
+}
+
+// --------------------------------------------------------------------- target & form validation
+
+let nextTargetRowId = 1
+
+export function createEmptyTarget(kind = 'stock') {
+  const id = `target-${nextTargetRowId++}`
+  if (kind === 'option') {
+    return {
+      id,
+      kind: 'option',
+      underlying: '',
+      expiry: '',
+      strike: '',
+      right: 'call',
+    }
+  }
+  return {
+    id,
+    kind: 'stock',
+    symbol: '',
+  }
+}
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000
+
+function easternTodayUtcMs(now = new Date()) {
+  const d = now instanceof Date ? now : new Date(now)
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(d)
+  const year = Number(parts.find(p => p.type === 'year')?.value)
+  const month = Number(parts.find(p => p.type === 'month')?.value)
+  const day = Number(parts.find(p => p.type === 'day')?.value)
+  return Date.UTC(year, month - 1, day)
+}
+
+function utcMsToIsoDate(utcMs) {
+  const d = new Date(utcMs)
+  const y = String(d.getUTCFullYear()).padStart(4, '0')
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0')
+  const day = String(d.getUTCDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+function parseExpiryUtcMs(value) {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed)
+  if (!match) return null
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null
+  const parsed = new Date(Date.UTC(year, month - 1, day))
+  if (
+    parsed.getUTCFullYear() !== year ||
+    parsed.getUTCMonth() !== month - 1 ||
+    parsed.getUTCDate() !== day
+  ) {
+    return null
+  }
+  return parsed.getTime()
+}
+
+export function isValidAnalyzerStockSymbol(value) {
+  if (typeof value !== 'string') return false
+  return ANALYZER_STOCK_SYMBOL_PATTERN.test(value.trim().toUpperCase())
+}
+
+export function isValidAnalyzerOptionRoot(value) {
+  if (typeof value !== 'string') return false
+  return ANALYZER_OPTION_ROOT_PATTERN.test(value.trim().toUpperCase())
+}
+
+export function isValidPortfolioId(value) {
+  if (typeof value !== 'string') return false
+  return PORTFOLIO_ID_PATTERN.test(value.trim())
+}
+
+export function expiryDateBounds(now = new Date()) {
+  const minMs = easternTodayUtcMs(now)
+  const maxMs = minMs + MAX_EXPIRY_DAYS * MS_PER_DAY
+  return {
+    min: utcMsToIsoDate(minMs),
+    max: utcMsToIsoDate(maxMs),
+  }
+}
+
+/** Validate a strict YYYY-MM-DD calendar date (rejects e.g. 2026-02-30). */
+export function isValidExpiryDate(value) {
+  return parseExpiryUtcMs(value) !== null
+}
+
+/** Validate an option expiration date against server bounds (Eastern today..+3 years). */
+export function validateExpiryDate(value, { now = new Date() } = {}) {
+  if (typeof value !== 'string' || !value.trim()) {
+    return { ok: false, error: 'Choose an expiration date (YYYY-MM-DD).' }
+  }
+  const expiryMs = parseExpiryUtcMs(value)
+  if (expiryMs === null) {
+    return { ok: false, error: 'Enter a valid calendar date in YYYY-MM-DD format.' }
+  }
+  const todayMs = easternTodayUtcMs(now)
+  if (expiryMs < todayMs) {
+    return { ok: false, error: 'Expiry date cannot be in the past.' }
+  }
+  if (expiryMs > todayMs + MAX_EXPIRY_DAYS * MS_PER_DAY) {
+    return { ok: false, error: `Expiry date cannot be more than ${MAX_EXPIRY_YEARS} years away.` }
+  }
+  return { ok: true, error: '' }
+}
+
+export function validateTarget(rawTarget, { now = new Date() } = {}) {
+  const target = plainObject(rawTarget)
+  const kind = text(target.kind, 16).toLowerCase() === 'option' ? 'option' : 'stock'
+  const errors = {}
+
+  if (kind === 'stock') {
+    const rawSymbol = typeof target.symbol === 'string' ? target.symbol.trim().toUpperCase() : ''
+    if (!rawSymbol) {
+      errors.symbol = 'Enter a stock or ETF ticker (e.g. AAPL).'
+    } else if (!isValidAnalyzerStockSymbol(rawSymbol)) {
+      errors.symbol = 'Enter a valid US ticker symbol such as AAPL or BRK.B.'
+    }
+    return {
+      ok: Object.keys(errors).length === 0,
+      target: { kind: 'stock', symbol: rawSymbol },
+      errors,
+    }
+  }
+
+  const rawUnderlying = typeof target.underlying === 'string' ? target.underlying.trim().toUpperCase() : ''
+  if (!rawUnderlying) {
+    errors.underlying = 'Enter an underlying ticker (e.g. AAPL).'
+  } else if (!isValidAnalyzerOptionRoot(rawUnderlying)) {
+    errors.underlying = 'Enter a valid option underlying ticker such as AAPL or BRK.B.'
+  }
+
+  const rawExpiry = typeof target.expiry === 'string' ? target.expiry.trim() : ''
+  const expiryCheck = validateExpiryDate(rawExpiry, { now })
+  if (!expiryCheck.ok) {
+    errors.expiry = expiryCheck.error
+  }
+
+  const strikeNum = finiteNumber(target.strike)
+  if (strikeNum === null || strikeNum <= 0) {
+    errors.strike = 'Enter a positive strike price.'
+  } else if (strikeNum > 100_000) {
+    errors.strike = 'Strike must be $100,000 or less.'
+  } else if (Math.abs(Math.round(strikeNum * 1000) - strikeNum * 1000) > 1e-6) {
+    errors.strike = 'Strike allows at most 3 decimal places.'
+  }
+
+  const right = text(target.right, 12).toLowerCase()
+  if (!VALID_RIGHTS.includes(right)) {
+    errors.right = 'Choose call or put.'
+  }
+
+  return {
+    ok: Object.keys(errors).length === 0,
+    target: {
+      kind: 'option',
+      underlying: rawUnderlying,
+      expiry: rawExpiry,
+      strike: strikeNum !== null ? Number(strikeNum) : null,
+      right: VALID_RIGHTS.includes(right) ? right : 'call',
+    },
+    errors,
+  }
+}
+
+export function validateAnalyzeInput(input = {}, { now = new Date() } = {}) {
+  const source = plainObject(input)
+  const errors = {}
+  const targetErrors = []
+
+  const rawTargets = Array.isArray(source.targets) ? source.targets : []
+  const validatedTargets = []
+  if (rawTargets.length < MIN_TARGETS) {
+    errors.targets = `Add at least ${MIN_TARGETS} target to analyze.`
+  } else if (rawTargets.length > MAX_TARGETS) {
+    errors.targets = `Analyze at most ${MAX_TARGETS} targets at once.`
+  }
+
+  let hasTargetError = false
+  const seenTargetKeys = new Set()
+  for (let i = 0; i < rawTargets.length; i++) {
+    const check = validateTarget(rawTargets[i], { now })
+    const rowErrors = { ...check.errors }
+    if (check.ok) {
+      const key = check.target.kind === 'option'
+        ? `option:${check.target.underlying}:${check.target.expiry}:${check.target.strike}:${check.target.right}`
+        : `stock:${check.target.symbol}`
+      if (seenTargetKeys.has(key)) {
+        const dupMsg = 'Duplicate target — each target in a request must be unique.'
+        if (check.target.kind === 'option') rowErrors.underlying = dupMsg
+        else rowErrors.symbol = dupMsg
+      } else {
+        seenTargetKeys.add(key)
+      }
+    }
+    targetErrors.push(rowErrors)
+    if (Object.keys(rowErrors).length > 0) hasTargetError = true
+    validatedTargets.push(check.target)
+  }
+  if (hasTargetError && !errors.targets) {
+    errors.targets = 'Fix the highlighted target fields before running analysis.'
+  }
+
+  const rawHorizon = text(source.horizon, 24).toLowerCase()
+  const horizon = rawHorizon in HORIZONS ? rawHorizon : ''
+  if (!horizon) {
+    errors.horizon = 'Choose scalp, intraday, or swing.'
+  }
+
+  let holdDays = null
+  const rawHoldDays = source.hold_days !== undefined ? source.hold_days : source.holdDays
+  if (rawHoldDays !== null && rawHoldDays !== undefined && rawHoldDays !== '') {
+    const parsed = finiteNumber(rawHoldDays)
+    if (parsed === null || !Number.isInteger(parsed) || parsed < HOLD_DAYS_MIN || parsed > HOLD_DAYS_MAX) {
+      errors.hold_days = `Hold days must be a whole number between ${HOLD_DAYS_MIN} and ${HOLD_DAYS_MAX}.`
+    } else {
+      holdDays = parsed
+    }
+  }
+
+  const rawReasons = Array.isArray(source.reasons) ? source.reasons : []
+  const cleanedReasons = []
+  const seenReasons = new Set()
+  const unknownReasons = []
+  for (const r of rawReasons) {
+    const id = text(r, 40).toLowerCase()
+    if (!id) continue
+    if (!REASON_ID_SET.has(id)) {
+      unknownReasons.push(id)
+      continue
+    }
+    if (!seenReasons.has(id)) {
+      seenReasons.add(id)
+      cleanedReasons.push(id)
+    }
+  }
+  if (unknownReasons.length) {
+    errors.reasons = `Unrecognized reason tag: ${unknownReasons.join(', ')}.`
+  } else if (cleanedReasons.length > MAX_REASONS) {
+    errors.reasons = `Select at most ${MAX_REASONS} reasons.`
+  }
+
+  const rawReasoning = typeof source.reasoning === 'string' ? source.reasoning : ''
+  if (rawReasoning.length > MAX_REASONING_LENGTH) {
+    errors.reasoning = `Reasoning must be ${MAX_REASONING_LENGTH.toLocaleString()} characters or fewer.`
+  }
+
+  const hasOptionTarget = validatedTargets.some(t => t.kind === 'option')
+  const rawSide = text(source.side ?? 'long', 16).toLowerCase()
+  let side = 'long'
+  if (!VALID_SIDES.includes(rawSide)) {
+    errors.side = 'Choose long or short.'
+  } else if (hasOptionTarget && rawSide === 'short') {
+    errors.side = 'Options are long call or long put only; switch direction to Long or remove option targets.'
+  } else {
+    side = rawSide
+  }
+
+  const rawPortfolioId = source.portfolio_id !== undefined ? source.portfolio_id : source.portfolioId
+  let portfolioId = ''
+  if (rawPortfolioId !== null && rawPortfolioId !== undefined && rawPortfolioId !== '') {
+    if (typeof rawPortfolioId !== 'string' || !isValidPortfolioId(rawPortfolioId)) {
+      errors.portfolio_id = 'Portfolio ID must be "live" or a valid UUID.'
+    } else {
+      portfolioId = rawPortfolioId.trim()
+    }
+  }
+
+  return {
+    ok: Object.keys(errors).length === 0 && !hasTargetError,
+    errors,
+    targetErrors,
+    normalized: {
+      targets: validatedTargets,
+      horizon: horizon || DEFAULT_HORIZON,
+      hold_days: holdDays,
+      reasons: cleanedReasons,
+      reasoning: rawReasoning,
+      side,
+      ...(portfolioId ? { portfolio_id: portfolioId } : {}),
+    },
+  }
+}
+
+export function buildAnalyzeRequest(input = {}, options = {}) {
+  const checked = validateAnalyzeInput(input, options)
+  return {
+    ok: checked.ok,
+    payload: checked.ok ? checked.normalized : null,
+    errors: checked.errors,
+    targetErrors: checked.targetErrors,
+  }
+}
+
+// --------------------------------------------------------------------- reasons catalog
+
+export function normalizeReasonsCatalog(raw) {
+  const list = Array.isArray(raw)
+    ? raw
+    : Array.isArray(raw?.reasons)
+      ? raw.reasons
+      : Array.isArray(raw?.items)
+        ? raw.items
+        : []
+
+  const out = []
+  const seen = new Set()
+  for (const entry of list) {
+    let id = ''
+    let label = ''
+    let description = ''
+    if (typeof entry === 'string') {
+      id = entry.trim().toLowerCase()
+    } else if (entry && typeof entry === 'object') {
+      id = text(entry.id ?? entry.key ?? entry.code ?? entry.value, 40).toLowerCase()
+      label = text(entry.label ?? entry.name, 80)
+      description = text(entry.description ?? entry.help, 240)
+    }
+    if (!id || !REASON_ID_SET.has(id) || seen.has(id)) continue
+    seen.add(id)
+    const fallback = REASON_BY_ID[id]
+    out.push({
+      id,
+      label: label || fallback.label,
+      description: description || fallback.description,
+    })
+  }
+  return out.length ? out : FALLBACK_REASONS.map(item => ({ ...item }))
+}
+
+export async function fetchAnalyzeReasons(fetchImpl = globalThis.fetch, { signal } = {}) {
+  try {
+    const response = await fetchImpl(ANALYZE_REASONS_URL, { cache: 'no-store', signal })
+    if (!response.ok) {
+      return {
+        available: false,
+        reasons: FALLBACK_REASONS.map(item => ({ ...item })),
+        fallbackUsed: true,
+        error: response.status === 404 || response.status === 501
+          ? 'Using built-in reason tags (backend reason catalog not available).'
+          : `Reason catalog returned HTTP ${response.status}; using built-in reason tags.`,
+      }
+    }
+    const json = await response.json().catch(() => null)
+    const normalized = normalizeReasonsCatalog(json)
+    const fromBackend = Array.isArray(json) || Array.isArray(json?.reasons) || Array.isArray(json?.items)
+    return {
+      available: fromBackend,
+      reasons: normalized,
+      fallbackUsed: !fromBackend,
+      error: '',
+    }
+  } catch (cause) {
+    if (cause?.name === 'AbortError') throw cause
+    return {
+      available: false,
+      reasons: FALLBACK_REASONS.map(item => ({ ...item })),
+      fallbackUsed: true,
+      error: 'Using built-in reason tags (could not reach reason catalog).',
+    }
+  }
+}
+
+// --------------------------------------------------------------------- presentation & formatting
+
+export function presentVerdict(verdict) {
+  const key = text(verdict, 16).toLowerCase()
+  return VERDICT_META[key] ?? VERDICT_META.wait
+}
+
+/**
+ * Presentation-layer verdict guard: never yields green "DO" styling unless
+ * gate.passed === true (with no failures) and suggested quantity > 0.
+ */
+export function presentResultVerdict(result) {
+  const obj = plainObject(result)
+  const rawVerdict = text(obj.verdict ?? obj.verdictMeta?.verdict, 16).toLowerCase()
+  const gateObj = obj.gate && typeof obj.gate === 'object' && !Array.isArray(obj.gate) ? obj.gate : null
+  const gatePassed = Boolean(
+    gateObj &&
+    gateObj.passed === true &&
+    (!Array.isArray(gateObj.failures) || gateObj.failures.length === 0),
+  )
+  const qty = finiteNumber(obj.risk?.quantity)
+  if (rawVerdict === 'do') {
+    if (!gatePassed) return VERDICT_META.avoid
+    if (qty === null || qty <= 0) return VERDICT_META.wait
+    return VERDICT_META.do
+  }
+  return presentVerdict(rawVerdict)
+}
+
+export function formatMoney(value, { signed = false, decimals = 2 } = {}) {
+  const n = finiteNumber(value)
+  if (n === null) return '—'
+  const abs = formatNumber(Math.abs(n), decimals)
+  if (n < 0) return `−$${abs}`
+  if (signed && n > 0) return `+$${abs}`
+  return `$${abs}`
+}
+
+export function formatPercent(value, { isFraction = false, signed = false, decimals = 2 } = {}) {
+  const n = finiteNumber(value)
+  if (n === null) return '—'
+  const scaled = isFraction ? n * 100 : n
+  const abs = formatNumber(Math.abs(scaled), decimals)
+  const sign = scaled < 0 ? '−' : signed && scaled > 0 ? '+' : ''
+  return `${sign}${abs}%`
+}
+
+/** Format spread_pct from backend (always percent units, e.g. 4.878 -> 4.88%). */
+export function formatSpreadPct(value, { decimals = 2 } = {}) {
+  return formatPercent(value, { isFraction: false, decimals })
+}
+
+/** Format implied volatility from backend (always a fraction, e.g. 5.2 -> 520.00%). */
+export function formatImpliedVolatility(value, { decimals = 2 } = {}) {
+  return formatPercent(value, { isFraction: true, decimals })
+}
+
+/** Format iv_percentile from backend (always 0..100 percentile, e.g. 1 -> 1%). */
+export function formatIvPercentile(value, { decimals = 0 } = {}) {
+  return formatPercent(value, { isFraction: false, decimals })
+}
+
+/**
+ * Format a percentage field that may arrive as either a fraction (0.04) or
+ * percentage points (4.0), using a physical reference fraction (e.g.
+ * `(ask - bid) / mid`) when available to disambiguate cleanly.
+ */
+export function formatRatioOrPercent(value, { referenceFraction = null, defaultFraction = false, signed = false, decimals = 2 } = {}) {
+  const n = finiteNumber(value)
+  if (n === null) return '—'
+  let isFraction = defaultFraction
+  const ref = finiteNumber(referenceFraction)
+  if (ref !== null && Math.abs(ref) > 1e-6) {
+    const distAsFraction = Math.abs(Math.abs(n) - Math.abs(ref))
+    const distAsPercent = Math.abs(Math.abs(n) - Math.abs(ref) * 100)
+    isFraction = distAsFraction <= distAsPercent
+  }
+  return formatPercent(n, { isFraction, signed, decimals })
+}
+
+export function normalizeRiskPctFraction(riskPct, { equity = null, riskDollars = null } = {}) {
+  const n = finiteNumber(riskPct)
+  if (n === null || n <= 0) return null
+  const eq = finiteNumber(equity)
+  const dollars = finiteNumber(riskDollars)
+  if (eq !== null && eq > 0 && dollars !== null && dollars > 0) {
+    const expectedFraction = dollars / eq
+    const distAsFraction = Math.abs(n - expectedFraction)
+    const distAsPercent = Math.abs(n / 100 - expectedFraction)
+    return distAsFraction <= distAsPercent ? n : n / 100
+  }
+  // Bullward's engine stores risk_pct as a fraction (e.g. 0.01 = 1%, max 0.05).
+  return n > 0.25 ? n / 100 : n
+}
+
+export function formatGreek(value, { decimals = 4, signed = true } = {}) {
+  const n = finiteNumber(value)
+  if (n === null) return '—'
+  const abs = formatNumber(Math.abs(n), decimals)
+  if (n < 0) return `−${abs}`
+  if (signed && n > 0) return `+${abs}`
+  return abs
+}
+
+export function formatDuration(horizon, holdDays = null) {
+  const info = getHorizon(horizon)
+  const days = finiteNumber(holdDays)
+  if (days !== null && Number.isInteger(days) && days >= 1) {
+    const unit = days === 1 ? 'day' : 'days'
+    return `${info.label} · ${days} ${unit}`
+  }
+  return `${info.label} (${info.intervalText})`
+}
+
+export function formatQuoteAge(ms) {
+  const n = finiteNumber(ms)
+  if (n === null || n < 0) return '—'
+  if (n < 1000) return `${Math.round(n)} ms`
+  const seconds = n / 1000
+  if (seconds < 60) return `${seconds.toFixed(seconds < 10 ? 1 : 0)} s`
+  const minutes = Math.floor(seconds / 60)
+  const remSeconds = Math.round(seconds % 60)
+  if (minutes < 60) return remSeconds ? `${minutes}m ${remSeconds}s` : `${minutes}m`
+  const hours = Math.floor(minutes / 60)
+  const remMinutes = minutes % 60
+  return remMinutes ? `${hours}h ${remMinutes}m` : `${hours}h`
+}
+
+export function formatConfidence(value) {
+  const n = finiteNumber(value)
+  if (n === null) return '—'
+  const clamped = Math.max(0, Math.min(1, n))
+  return `${Math.round(clamped * 100)}%`
+}
+
+export function formatInteger(value) {
+  const n = finiteNumber(value)
+  if (n === null) return '—'
+  return Math.round(n).toLocaleString('en-US')
+}
+
+export function formatTargetLabel(target) {
+  const t = plainObject(target)
+  if (t.kind === 'option') {
+    const underlying = text(t.underlying, 20).toUpperCase() || 'OPTION'
+    const expiry = text(t.expiry, 20)
+    const strike = finiteNumber(t.strike)
+    const strikeText = strike !== null ? `$${Number(strike.toFixed(3))}` : ''
+    const right = text(t.right, 10).toLowerCase() === 'put' ? 'Put' : 'Call'
+    return [underlying, expiry, strikeText, right].filter(Boolean).join(' ')
+  }
+  return text(t.symbol, 20).toUpperCase() || 'Unknown symbol'
+}
+
+export function prettyFactKey(key) {
+  return String(key)
+    .replace(/_/g, ' ')
+    .replace(/\b(pct|iv|dte|oi|rsi|macd|vwap|sma|ema|atr|ms)\b/gi, match => match.toUpperCase())
+    .replace(/^./, ch => ch.toUpperCase())
+}
+
+export function formatFactValue(key, value) {
+  if (value === null || value === undefined || value === '') return '—'
+  if (typeof value === 'boolean') return value ? 'Yes' : 'No'
+  if (typeof value === 'number') {
+    const k = String(key).toLowerCase()
+    if (k.endsWith('_ms') || k.includes('age_ms')) return formatQuoteAge(value)
+    if (k.includes('pct') || k.includes('percent') || k === 'change_pct') {
+      return formatPercent(value, { signed: k.includes('change') || k.includes('distance') })
+    }
+    if (k === 'size' || k.endsWith('_size') || k.includes('volume') || k.includes('interest') || k === 'bars' || k === 'count') {
+      return formatInteger(value)
+    }
+    if (k === 'extension_atr' || (k.endsWith('_atr') && k !== 'atr') || k.includes('atr_multiple')) {
+      const abs = formatNumber(Math.abs(value), 2)
+      const sign = value < 0 ? '−' : k.includes('extension') && value > 0 ? '+' : ''
+      return `${sign}${abs}× ATR`
+    }
+    if (/(price|last|bid|ask|open|high|low|close|support|resistance|vwap|sma|ema|atr|stop|target|level)/.test(k)) {
+      return formatMoney(value)
+    }
+    return Number(value).toLocaleString('en-US', { maximumFractionDigits: 4 })
+  }
+  if (Array.isArray(value)) {
+    return value.map(item => (typeof item === 'object' && item !== null ? JSON.stringify(item) : String(item))).join(', ')
+  }
+  if (typeof value === 'object') {
+    return Object.entries(value)
+      .filter(([, v]) => v !== null && v !== undefined && v !== '')
+      .map(([k, v]) => `${prettyFactKey(k)}: ${formatFactValue(k, v)}`)
+      .join(' · ')
+  }
+  return String(value)
+}
+
+// --------------------------------------------------------------------- response normalization
+
+export function isUnauthorizedSchwabState(state, source = '') {
+  const s = text(state, 40).toLowerCase()
+  if (!s || s === 'ok' || s === 'expiring') return false
+  if (STRICT_UNAUTHORIZED_STATES.has(s)) {
+    return !source || source === 'schwab' || s === 'unauthorized'
+  }
+  return source === 'schwab' && UNAUTHORIZED_SCHWAB_STATES.has(s)
+}
+
+export function normalizeDataStatus(raw, stale = false) {
+  const obj = plainObject(raw)
+  const source = text(obj.source, 32).toLowerCase()
+  const sourceLabel = source === 'schwab' ? 'Schwab' : source === 'webull' ? 'Webull' : source ? source : 'Unknown source'
+  const delayed = obj.delayed === true
+  const quoteAgeMs = finiteNumber(obj.quote_age_ms)
+  const schwabState = text(obj.schwab_state, 40).toLowerCase()
+  const notes = stringList(obj.notes)
+  const unauthorized = isUnauthorizedSchwabState(schwabState, source)
+  const degraded = Boolean(stale) || delayed || unauthorized
+
+  return {
+    source,
+    sourceLabel,
+    delayed,
+    quoteAgeMs,
+    schwabState,
+    notes,
+    unauthorized,
+    degraded,
+  }
+}
+
+export function buildDataBanners(dataStatus, stale = false, results = []) {
+  const status = dataStatus && typeof dataStatus === 'object' ? dataStatus : normalizeDataStatus(null, stale)
+  const banners = []
+
+  if (stale) {
+    banners.push({
+      id: 'stale-data',
+      severity: 'warn',
+      icon: '⏱',
+      title: 'Stale market data',
+      detail: 'Analysis used stale market data. Actionable "DO" verdicts are held back to WAIT until fresh quotes arrive.',
+    })
+  }
+
+  const anyDelayedOption = Array.isArray(results) && results.some(r => r?.facts?.option?.delayed === true)
+  if (status.delayed || anyDelayedOption) {
+    banners.push({
+      id: 'delayed-data',
+      severity: 'warn',
+      icon: '⚠',
+      title: 'Delayed quotes',
+      detail: `${status.sourceLabel} reported delayed quotes${status.quoteAgeMs !== null ? ` (quote age ${formatQuoteAge(status.quoteAgeMs)})` : ''}. Delayed feeds cannot produce a "DO" verdict.`,
+    })
+  }
+
+  if (status.unauthorized) {
+    banners.push({
+      id: 'unauthorized-data',
+      severity: 'bad',
+      icon: '🔒',
+      title: 'Market data authorization required',
+      detail: `Schwab status is "${status.schwabState}". Re-authorize Schwab in Technical settings for real-time quotes; verdicts are held to WAIT.`,
+    })
+  } else if (status.schwabState === 'expiring') {
+    banners.push({
+      id: 'schwab-expiring',
+      severity: 'info',
+      icon: 'ℹ',
+      title: 'Schwab token expiring soon',
+      detail: 'Your Schwab OAuth refresh token is nearing expiry. Re-authorize soon to avoid falling back to delayed data.',
+    })
+  } else if (status.source === 'webull' && status.schwabState && status.schwabState !== 'ok') {
+    banners.push({
+      id: 'webull-fallback',
+      severity: 'info',
+      icon: 'ℹ',
+      title: 'Using Webull market data',
+      detail: `Schwab status is "${status.schwabState}"; quotes were served via Webull.`,
+    })
+  }
+
+  for (let i = 0; i < status.notes.length; i++) {
+    banners.push({
+      id: `status-note-${i}`,
+      severity: status.degraded ? 'warn' : 'info',
+      icon: status.degraded ? '⚠' : 'ℹ',
+      title: 'Data feed note',
+      detail: status.notes[i],
+    })
+  }
+
+  return banners
+}
+
+export function normalizeGate(rawGate) {
+  const hasObject = Boolean(rawGate && typeof rawGate === 'object' && !Array.isArray(rawGate))
+  const g = hasObject ? rawGate : {}
+  const failures = Array.isArray(g.failures)
+    ? g.failures
+        .filter(item => item && typeof item === 'object')
+        .map(item => ({
+          code: text(item.code, 80) || 'gate_failure',
+          label: text(item.label, 140) || text(item.code, 80) || 'Safety gate failed',
+          detail: text(item.detail ?? item.message, 400),
+        }))
+    : []
+  const missing = !hasObject || typeof g.passed !== 'boolean'
+  if (missing && failures.length === 0) {
+    failures.push({
+      code: 'missing_gate',
+      label: 'Safety gate status missing',
+      detail: 'No safety gate result was returned; treated as failed.',
+    })
+  }
+  const passed = failures.length === 0 && g.passed === true
+  return { passed, failures }
+}
+
+function normalizeRisk(rawRisk) {
+  const r = plainObject(rawRisk)
+  const equity = finiteNumber(r.equity)
+  const riskDollars = finiteNumber(r.risk_dollars)
+  const rawRiskPct = finiteNumber(r.risk_pct)
+  const riskPct = normalizeRiskPctFraction(rawRiskPct, { equity, riskDollars })
+  const quantity = finiteNumber(r.quantity)
+  const exitProfile = r.exit_profile && typeof r.exit_profile === 'object' && !Array.isArray(r.exit_profile)
+    ? { ...r.exit_profile }
+    : null
+
+  return {
+    equity,
+    risk_pct: riskPct,
+    risk_dollars: riskDollars,
+    quantity: quantity !== null ? Math.max(0, Math.trunc(quantity)) : null,
+    entry: finiteNumber(r.entry),
+    stop: finiteNumber(r.stop),
+    target: finiteNumber(r.target),
+    max_loss: finiteNumber(r.max_loss),
+    break_even: finiteNumber(r.break_even),
+    exit_profile: exitProfile,
+    exit_profile_text: exitProfile ? formatExitProfile(exitProfile) : '',
+    note: text(r.note, 400) || null,
+  }
+}
+
+function normalizeFlaws(rawFlaws) {
+  if (!Array.isArray(rawFlaws)) return []
+  return rawFlaws
+    .map(item => {
+      if (typeof item === 'string') {
+        const clean = item.trim().slice(0, 400)
+        return clean ? { ...FLAW_SEVERITY_META.medium, text: clean } : null
+      }
+      if (!item || typeof item !== 'object') return null
+      const clean = text(item.text ?? item.detail ?? item.message, 400)
+      if (!clean) return null
+      const sevKey = text(item.severity, 16).toLowerCase()
+      const meta = FLAW_SEVERITY_META[sevKey] ?? FLAW_SEVERITY_META.medium
+      return { ...meta, text: clean }
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.rank - b.rank)
+}
+
+function normalizeOptionFacts(rawOption) {
+  if (!rawOption || typeof rawOption !== 'object' || Array.isArray(rawOption)) return null
+  const o = rawOption
+  return {
+    underlying_price: finiteNumber(o.underlying_price),
+    strike: finiteNumber(o.strike),
+    distance_pct: finiteNumber(o.distance_pct),
+    dte: finiteNumber(o.dte),
+    bid: finiteNumber(o.bid),
+    ask: finiteNumber(o.ask),
+    spread_pct: finiteNumber(o.spread_pct),
+    volume: finiteNumber(o.volume),
+    open_interest: finiteNumber(o.open_interest),
+    iv: finiteNumber(o.iv),
+    iv_percentile: finiteNumber(o.iv_percentile),
+    delta: finiteNumber(o.delta),
+    gamma: finiteNumber(o.gamma),
+    theta: finiteNumber(o.theta),
+    vega: finiteNumber(o.vega),
+    expected_move: finiteNumber(o.expected_move),
+    break_even: finiteNumber(o.break_even),
+    max_loss: finiteNumber(o.max_loss),
+    quote_age_ms: finiteNumber(o.quote_age_ms),
+    source: text(o.source, 40),
+    delayed: o.delayed === true,
+  }
+}
+
+function normalizeFacts(rawFacts) {
+  const f = plainObject(rawFacts)
+  const rawBacktest = plainObject(f.backtest)
+  const rawScorecard = rawBacktest.scorecard && typeof rawBacktest.scorecard === 'object' && !Array.isArray(rawBacktest.scorecard)
+    ? rawBacktest.scorecard
+    : null
+  const backtest = {
+    scorecard: rawScorecard ? normalizeScorecard(rawScorecard) : null,
+    rawScorecard,
+    note: text(rawBacktest.note, 400),
+  }
+
+  return {
+    price: plainObject(f.price),
+    levels: plainObject(f.levels),
+    trend: plainObject(f.trend),
+    backtest,
+    news: plainObject(f.news),
+    option: normalizeOptionFacts(f.option),
+  }
+}
+
+function normalizeTargetEcho(rawTarget) {
+  const t = plainObject(rawTarget)
+  if (text(t.kind, 16).toLowerCase() === 'option' || (t.underlying && t.expiry)) {
+    return {
+      kind: 'option',
+      underlying: text(t.underlying, 20).toUpperCase(),
+      expiry: text(t.expiry, 20),
+      strike: finiteNumber(t.strike),
+      right: text(t.right, 12).toLowerCase() === 'put' ? 'put' : 'call',
+    }
+  }
+  const rawSide = text(t.side, 16).toLowerCase()
+  return {
+    kind: 'stock',
+    symbol: text(t.symbol, 20).toUpperCase(),
+    side: rawSide === 'short' ? 'short' : 'long',
+  }
+}
+
+export function normalizeAnalyzeResult(raw, { dataStatus = null, stale = false } = {}) {
+  const r = plainObject(raw)
+  const target = normalizeTargetEcho(r.target)
+  const gate = normalizeGate(r.gate)
+  const risk = normalizeRisk(r.risk)
+  const facts = normalizeFacts(r.facts)
+  const rawAi = plainObject(r.ai)
+  const ai = {
+    used: rawAi.used === true,
+    model: text(rawAi.model, 120) || null,
+    overridden_by_gate: rawAi.overridden_by_gate === true,
+    error: text(rawAi.error, 300) || null,
+  }
+
+  const status = dataStatus || normalizeDataStatus(null, stale)
+  const dataDegraded = Boolean(stale) || status.degraded || facts.option?.delayed === true
+
+  let verdict = text(r.verdict, 16).toLowerCase()
+  if (!['do', 'wait', 'avoid'].includes(verdict)) {
+    verdict = gate.passed ? 'wait' : 'avoid'
+  }
+
+  let reasoningSummary = text(r.reasoning_summary, 1200)
+  const extraNotes = []
+
+  if (gate.failures.some(f => f.code === 'missing_gate')) {
+    extraNotes.push('Safety gate status was missing from the response and treated as failed.')
+  }
+
+  // Enforce contract invariants defensively: gate failure never yields "do".
+  if (!gate.passed && verdict === 'do') {
+    verdict = dataDegraded ? 'wait' : 'avoid'
+    ai.overridden_by_gate = true
+    extraNotes.push('Verdict downgraded because one or more safety gates failed.')
+  }
+
+  // Stale, delayed, or unauthorized data forces "wait" over "do".
+  if (dataDegraded && verdict === 'do') {
+    verdict = 'wait'
+    extraNotes.push('Verdict held to WAIT because market data is stale, delayed, or unauthorized.')
+  }
+
+  // An actionable "do" requires a positive suggested position size.
+  if (verdict === 'do' && (risk.quantity === null || risk.quantity <= 0)) {
+    verdict = 'wait'
+    extraNotes.push('Verdict held to WAIT because suggested position size is 0 or unavailable.')
+  }
+
+  if (extraNotes.length) {
+    reasoningSummary = [reasoningSummary, ...extraNotes].filter(Boolean).join(' ')
+  }
+
+  const rawConfidence = finiteNumber(r.confidence)
+  const confidence = rawConfidence !== null ? Math.max(0, Math.min(1, rawConfidence)) : null
+
+  const normalized = {
+    target,
+    targetLabel: formatTargetLabel(target),
+    verdict,
+    verdictMeta: presentVerdict(verdict),
+    confidence,
+    headline: text(r.headline, 300) || `${presentVerdict(verdict).label} on ${formatTargetLabel(target)}`,
+    gate,
+    risk,
+    flaws: normalizeFlaws(r.flaws),
+    would_change_if: stringList(r.would_change_if, 20, 300),
+    reasoning_summary: reasoningSummary,
+    facts,
+    ai,
+  }
+  normalized.verdictMeta = presentResultVerdict(normalized)
+  return normalized
+}
+
+export function normalizeAnalyzeResponse(raw) {
+  const obj = plainObject(raw)
+  const stale = obj.stale === true
+  const dataStatus = normalizeDataStatus(obj.data_status, stale)
+  const rawResults = Array.isArray(obj.results) ? obj.results : []
+  const results = rawResults.map(item => normalizeAnalyzeResult(item, { dataStatus, stale }))
+  const banners = buildDataBanners(dataStatus, stale, results)
+  const notes = stringList(obj.notes, 20, 400)
+
+  return {
+    generatedAt: safeIso(obj.generated_at),
+    stale,
+    dataStatus,
+    banners,
+    results,
+    notes,
+  }
+}
+
+function extractHttpError(data, status) {
+  if (typeof data?.detail === 'string' && data.detail.trim()) return data.detail.trim()
+  if (Array.isArray(data?.detail) && data.detail.length) {
+    const parts = data.detail
+      .map(item => {
+        if (typeof item === 'string') return item
+        const loc = Array.isArray(item?.loc) ? item.loc.filter(p => p !== 'body').join('.') : ''
+        const msg = typeof item?.msg === 'string' ? item.msg : ''
+        return [loc, msg].filter(Boolean).join(': ')
+      })
+      .filter(Boolean)
+    if (parts.length) return parts.join('; ')
+  }
+  return `Analysis request failed (HTTP ${status}).`
+}
+
+export async function runAnalyze(payload, fetchImpl = globalThis.fetch, { signal } = {}) {
+  try {
+    const response = await fetchImpl(ANALYZE_URL, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    })
+    const json = await response.json().catch(() => null)
+    if (!response.ok) {
+      if (response.status === 404 || response.status === 501) {
+        return {
+          ok: false,
+          unavailable: true,
+          aborted: false,
+          status: response.status,
+          data: null,
+          error: 'Trade Analyzer is not available on this backend yet. No orders were placed.',
+        }
+      }
+      return {
+        ok: false,
+        unavailable: false,
+        aborted: false,
+        status: response.status,
+        data: null,
+        error: extractHttpError(json, response.status),
+      }
+    }
+    if (!json || typeof json !== 'object' || Array.isArray(json)) {
+      return {
+        ok: false,
+        unavailable: false,
+        aborted: false,
+        status: response.status,
+        data: null,
+        error: 'Trade Analyzer returned an unexpected response format. No orders were placed.',
+      }
+    }
+    return {
+      ok: true,
+      unavailable: false,
+      aborted: false,
+      status: response.status,
+      data: normalizeAnalyzeResponse(json),
+      error: '',
+    }
+  } catch (cause) {
+    if (cause?.name === 'AbortError') {
+      return {
+        ok: false,
+        unavailable: false,
+        aborted: true,
+        status: 0,
+        data: null,
+        error: 'Analysis cancelled.',
+      }
+    }
+    return {
+      ok: false,
+      unavailable: true,
+      aborted: false,
+      status: 0,
+      data: null,
+      error: 'Could not reach the Trade Analyzer service. Check that the backend is running; no orders were placed.',
+    }
+  }
+}
+
+// --------------------------------------------------------------------- Make a paper plan
+
+/**
+ * Determine whether "Make a paper plan" should be visible and enabled for a
+ * normalized analyzer result.
+ * - Hidden for verdict === 'avoid'.
+ * - Enabled ONLY for a long stock target with verdict 'do' or 'wait', a valid
+ *   symbol, and suggested quantity > 0.
+ * - Disabled with a clear explanation for option contracts, short stocks,
+ *   invalid symbols, or zero/missing quantity.
+ */
+export function canMakePaperPlan(result) {
+  if (!result || typeof result !== 'object') {
+    return { visible: false, enabled: false, reason: 'No analysis result.' }
+  }
+  const rawVerdict = text(result.verdict, 16).toLowerCase()
+  if (rawVerdict === 'avoid') {
+    return { visible: false, enabled: false, reason: 'Hidden when verdict is AVOID.' }
+  }
+  if (rawVerdict !== 'do' && rawVerdict !== 'wait') {
+    return { visible: false, enabled: false, reason: 'Unsupported verdict.' }
+  }
+  const effectiveVerdict = presentResultVerdict(result).verdict
+  if (effectiveVerdict === 'avoid') {
+    return { visible: false, enabled: false, reason: 'Hidden when safety gates fail.' }
+  }
+
+  const target = plainObject(result.target)
+  const isOption = target.kind === 'option' || Boolean(target.underlying && target.expiry)
+  const isShortStock = !isOption && text(target.side, 16).toLowerCase() === 'short'
+  if (isOption || target.kind !== 'stock' || isShortStock) {
+    return {
+      visible: true,
+      enabled: false,
+      reason: UNSUPPORTED_PAPER_PLAN_REASON,
+    }
+  }
+
+  if (!isValidSymbol(target.symbol)) {
+    return { visible: true, enabled: false, reason: 'Target symbol is not valid for paper automation.' }
+  }
+
+  const quantity = finiteNumber(result.risk?.quantity)
+  if (quantity === null || quantity <= 0) {
+    return {
+      visible: true,
+      enabled: false,
+      reason: 'Suggested quantity must be at least 1 share before creating a paper plan.',
+    }
+  }
+
+  return {
+    visible: true,
+    enabled: true,
+    reason: 'Opens Paper Trade automation with this symbol and horizon pre-filled (nothing starts automatically).',
+  }
+}
+
+/**
+ * Build the navigation payload for "Make a paper plan":
+ * - symbol (stock symbol or option underlying)
+ * - horizon (normalized scalp | intraday | swing)
+ * - interval (horizon's default interval: 1m | 15m | 1d)
+ * - strategy: null (always left to the user)
+ * - suggestedRiskPct (fraction, e.g. 0.01, or null)
+ * - autoStart: false (never starts automation automatically)
+ * - href (canonical Automation route with pre-fill query params)
+ */
+export function buildPaperPlanPayload(result, { horizon = DEFAULT_HORIZON } = {}) {
+  const eligibility = canMakePaperPlan(result)
+  if (!eligibility.enabled) return null
+
+  const target = plainObject(result.target)
+  const isOption = target.kind === 'option'
+  const symbol = normalizeSymbol(isOption ? target.underlying : target.symbol)
+  const normalizedHorizon = normalizeHorizon(horizon, DEFAULT_HORIZON)
+  const interval = getHorizon(normalizedHorizon).defaultInterval
+  const risk = plainObject(result.risk)
+  const suggestedRiskPct = normalizeRiskPctFraction(risk.risk_pct, {
+    equity: risk.equity,
+    riskDollars: risk.risk_dollars,
+  })
+
+  const href = routeHref('automation', {
+    symbol,
+    horizon: normalizedHorizon,
+    interval,
+    riskPct: suggestedRiskPct,
+  })
+
+  return {
+    symbol,
+    horizon: normalizedHorizon,
+    interval,
+    strategy: null,
+    suggestedRiskPct,
+    targetKind: isOption ? 'option' : 'stock',
+    option: isOption
+      ? {
+          underlying: symbol,
+          expiry: text(target.expiry, 20),
+          strike: finiteNumber(target.strike),
+          right: text(target.right, 12).toLowerCase() === 'put' ? 'put' : 'call',
+        }
+      : null,
+    autoStart: false,
+    href,
+  }
+}
+
+/**
+ * Parse optional Paper Trade automation pre-fill parameters from a URL search
+ * string (e.g. `?source=automation&symbol=AAPL&horizon=swing&interval=1d&risk_pct=0.01`).
+ */
+export function parseAutomationPlanParams(search = '') {
+  const params = new URLSearchParams(typeof search === 'string' ? search : '')
+  const rawSymbol = params.get('symbol')
+  const symbol = rawSymbol && isValidSymbol(rawSymbol) ? normalizeSymbol(rawSymbol) : null
+
+  const rawHorizon = text(params.get('horizon'), 24).toLowerCase()
+  const horizon = rawHorizon in HORIZONS ? rawHorizon : null
+
+  const rawInterval = text(params.get('interval'), 16).toLowerCase()
+  const allowedIntervals = new Set(['1m', '5m', '15m', '1h', '1d'])
+  const interval = allowedIntervals.has(rawInterval)
+    ? rawInterval
+    : horizon
+      ? getHorizon(horizon).defaultInterval
+      : null
+
+  const rawRiskPct = finiteNumber(params.get('risk_pct'))
+  const riskPct = rawRiskPct !== null && rawRiskPct > 0 && rawRiskPct <= 0.25 ? rawRiskPct : null
+
+  return {
+    symbol,
+    horizon,
+    interval,
+    riskPct,
+    prefilled: Boolean(horizon || riskPct !== null),
+  }
+}

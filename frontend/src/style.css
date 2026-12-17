@@ -363,3 +363,68 @@ tr.selected { background: #edf6f0; }
 [data-theme=dark] #app .gate-error { color: #f87171; }
 [data-theme=dark] #app .cmp-badge.passed { background: #052e16; border-color: #166534; color: #86efac; }
 [data-theme=dark] #app .cmp-badge.failed { background: #2a0d0d; border-color: #7f1d1d; color: #fca5a5; }
+
+/* Wave 8: Trade Analyzer form, data banners, verdict cards & supporting sections (dark mode parity). */
+[data-theme=dark] #app .analyzer-fieldset legend,
+[data-theme=dark] #app .analyzer-section h4,
+[data-theme=dark] #app .supporting-box h5,
+[data-theme=dark] #app .supporting-backtest h5,
+[data-theme=dark] #app .reasoning-counter,
+[data-theme=dark] #app .analyzer-disclaimer,
+[data-theme=dark] #app .analyzer-subnote,
+[data-theme=dark] #app .analyzer-summary,
+[data-theme=dark] #app .analyzer-response-meta,
+[data-theme=dark] #app .analyzer-ai-status,
+[data-theme=dark] #app .analyzer-backtest-note { color: #a3a3a3; }
+[data-theme=dark] #app .analyzer-target-row,
+[data-theme=dark] #app .analyzer-risk-grid,
+[data-theme=dark] #app .analyzer-greeks-grid,
+[data-theme=dark] #app .analyzer-flaws li,
+[data-theme=dark] #app .analyzer-supporting,
+[data-theme=dark] #app .analyzer-response-notes { background: #121212; border-color: #2e2e2e; color: #e5e5e5; }
+[data-theme=dark] #app .analyzer-target-row input,
+[data-theme=dark] #app .analyzer-target-row select,
+[data-theme=dark] #app .hold-days-field input,
+[data-theme=dark] #app .analyzer-reasoning-block textarea { background: #171717; border-color: #3a3a3a; color: #f5f5f5; }
+[data-theme=dark] #app .analyzer-form label.invalid input,
+[data-theme=dark] #app .analyzer-form label.invalid select,
+[data-theme=dark] #app .analyzer-reasoning-block textarea[aria-invalid="true"] { border-color: #f87171; }
+[data-theme=dark] #app .field-error { color: #f87171; }
+[data-theme=dark] #app .reasoning-counter.near-limit { color: #fbbf24; }
+[data-theme=dark] #app .target-kind-toggle button[aria-pressed="true"],
+[data-theme=dark] #app .side-chip[aria-pressed="true"] { background: #0f2419; border-color: #4ade80; box-shadow: inset 0 0 0 1px #4ade80; color: #ffffff; }
+[data-theme=dark] #app .reason-chip { background: #141414; border-color: #3a3a3a; color: #d4d4d4; }
+[data-theme=dark] #app .reason-chip[aria-pressed="true"] { background: #15803d; border-color: #22c55e; color: #ffffff; }
+[data-theme=dark] #app .analyzer-data-banner.banner-warn,
+[data-theme=dark] #app .analyzer-data-banner.banner-warn :is(strong, p, span) { background: #2a1f05; border-color: #854d0e; border-left-color: #fbbf24; color: #fcd34d; }
+[data-theme=dark] #app .analyzer-data-banner.banner-bad,
+[data-theme=dark] #app .analyzer-data-banner.banner-bad :is(strong, p, span) { background: #2a0d0d; border-color: #7f1d1d; border-left-color: #f87171; color: #fca5a5; }
+[data-theme=dark] #app .analyzer-data-banner.banner-info,
+[data-theme=dark] #app .analyzer-data-banner.banner-info :is(strong, p, span) { background: #141414; border-color: #333333; border-left-color: #737373; color: #d4d4d4; }
+[data-theme=dark] #app .analyzer-result-card.verdict-good { border-color: #166534; }
+[data-theme=dark] #app .analyzer-result-card.verdict-warn { border-color: #854d0e; }
+[data-theme=dark] #app .analyzer-result-card.verdict-bad { border-color: #7f1d1d; }
+[data-theme=dark] #app .analyzer-result-header.verdict-good,
+[data-theme=dark] #app .analyzer-result-header.verdict-good :is(h3, span, strong) { background: #052e16; border-bottom-color: #166534; color: #86efac; }
+[data-theme=dark] #app .analyzer-result-header.verdict-warn,
+[data-theme=dark] #app .analyzer-result-header.verdict-warn :is(h3, span, strong) { background: #2a1f05; border-bottom-color: #854d0e; color: #fcd34d; }
+[data-theme=dark] #app .analyzer-result-header.verdict-bad,
+[data-theme=dark] #app .analyzer-result-header.verdict-bad :is(h3, span, strong) { background: #2a0d0d; border-bottom-color: #7f1d1d; color: #fca5a5; }
+[data-theme=dark] #app .analyzer-verdict-badge.verdict-good,
+[data-theme=dark] #app .analyzer-verdict-badge.verdict-good span { background: #15803d; color: #ffffff; }
+[data-theme=dark] #app .analyzer-verdict-badge.verdict-warn,
+[data-theme=dark] #app .analyzer-verdict-badge.verdict-warn span { background: #b45309; color: #ffffff; }
+[data-theme=dark] #app .analyzer-verdict-badge.verdict-bad,
+[data-theme=dark] #app .analyzer-verdict-badge.verdict-bad span { background: #dc2626; color: #ffffff; }
+[data-theme=dark] #app .analyzer-gate-failed,
+[data-theme=dark] #app .analyzer-gate-failed :is(strong, span, li, code) { background: #2a0d0d; border-color: #ef4444; color: #fecaca; }
+[data-theme=dark] #app .analyzer-gate-passed,
+[data-theme=dark] #app .analyzer-gate-passed span { color: #4ade80; }
+[data-theme=dark] #app .flaw-badge.flaw-high { background: #450a0a; color: #fca5a5; }
+[data-theme=dark] #app .flaw-badge.flaw-medium { background: #422006; color: #fcd34d; }
+[data-theme=dark] #app .flaw-badge.flaw-low { background: #1f2937; color: #d1d5db; }
+[data-theme=dark] #app .analyzer-delayed-chip { background: #422006; border-color: #854d0e; color: #fcd34d; }
+[data-theme=dark] #app .ai-overruled-badge,
+[data-theme=dark] #app .ai-overruled-badge span { background: #450a0a; color: #fca5a5; }
+[data-theme=dark] #app .supporting-backtest,
+[data-theme=dark] #app .analyzer-result-footer { border-color: #262626; }

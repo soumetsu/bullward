@@ -30,9 +30,11 @@ import {
   triggerRecommendationsRefresh,
   unavailableRecommendations,
 } from '../horizons'
+import { parseAutomationPlanParams } from '../analyzer'
 const props=defineProps({profile:Object,portfolio:Object,portfolios:Array})
 const emit=defineEmits(['select','changed'])
-const tickers=ref(new URLSearchParams(location.search).get('symbol') || 'SPY')
+const initialPlan = parseAutomationPlanParams(location.search)
+const tickers=ref(initialPlan.symbol || new URLSearchParams(location.search).get('symbol') || 'SPY')
 const symbols=computed(()=>[...new Set(tickers.value.toUpperCase().split(/[\s,;]+/).filter(Boolean))])
 const invalid=computed(()=>symbols.value.filter(s=>!/^[A-Z][A-Z0-9.-]{0,15}$/.test(s)))
 function append(items) { tickers.value=[...new Set([...symbols.value,...items])].join(', ') }
@@ -42,7 +44,9 @@ function addList(event) {
   event.target.value=''
 }
 const strategies = BUILTIN_MODES
-const horizon = ref(horizonForInterval('1m') || DEFAULT_HORIZON)
+const initialInterval = initialPlan.interval || '1m'
+const horizon = ref(initialPlan.horizon || horizonForInterval(initialInterval) || DEFAULT_HORIZON)
+let pendingPlanRiskPct = initialPlan.riskPct
 const recommendations = ref(unavailableRecommendations(DEFAULT_HORIZON))
 const recommendationsBySymbol = ref({})
 const recommendationsKnownAvailable = ref(false)
@@ -68,7 +72,7 @@ const intervalChoices = computed(() => {
   }
   return base
 })
-const mode=ref('sma'), interval=ref('1m'), short=ref(2), long=ref(3), lists=ref([]), state=ref(null)
+const mode=ref('sma'), interval=ref(initialInterval), short=ref(2), long=ref(3), lists=ref([]), state=ref(null)
 // Wave 2 engine settings. The backend evaluates signals, gates, sizing and exits; the page only sends choices.
 const engineOptions=ref(normalizeAutomationOptions(null)), optionsError=ref('')
 // News is decided automatically by the backend (auto). "off" is an override inside Advanced settings only.
@@ -253,7 +257,12 @@ async function loadEngineOptions(){
     engineOptions.value=next
     optionsError.value=''
     if(!newsModeTouched)newsMode.value=next.newsModeDefault
-    riskValues.value={...next.riskDefaults,...riskCheck.value.overrides}
+    const nextRisk = { ...next.riskDefaults, ...riskCheck.value.overrides }
+    if (pendingPlanRiskPct !== null && 'risk_pct' in next.riskDefaults) {
+      nextRisk.risk_pct = pendingPlanRiskPct
+      pendingPlanRiskPct = null
+    }
+    riskValues.value = nextRisk
     if(combined.value&&!next.combined.some(s=>s.name===combined.value))choice.value='sma'
   } catch(e) { optionsError.value='Engine options unavailable. Combined strategies and advanced thresholds are hidden. '+e.message }
 }

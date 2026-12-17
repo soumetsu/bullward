@@ -26,6 +26,7 @@ export const WORKSTATION_VIEWS = Object.freeze([
   'watchlists',
   'replay',
   'backtest',
+  'analyzer',
   'voice',
   'technical',
   'paper',
@@ -35,6 +36,8 @@ export const WORKSTATION_VIEWS = Object.freeze([
 const VALID_VIEWS = new Set(WORKSTATION_VIEWS)
 const VALID_POPOUTS = new Set(POPOUT_PANELS)
 const POPOUT_VIEWS = new Set(['live', 'replay'])
+const VALID_HORIZONS = new Set(['scalp', 'intraday', 'swing'])
+const VALID_AUTOMATION_INTERVALS = new Set(['1m', '5m', '15m', '1h', '1d'])
 const FALLBACK_ORIGIN = 'http://localhost'
 
 export const PRIMARY_NAV_ITEMS = Object.freeze([
@@ -44,6 +47,7 @@ export const PRIMARY_NAV_ITEMS = Object.freeze([
   { view: 'watchlists', label: 'Watchlists', href: routeHref('watchlists') },
   { view: 'replay', label: 'Replay', href: routeHref('replay') },
   { view: 'backtest', label: 'Backtest', href: routeHref('backtest') },
+  { view: 'analyzer', label: 'Analyzer', href: routeHref('analyzer') },
   { view: 'voice', label: 'Chat & voice', href: routeHref('voice') },
   { view: 'technical', label: 'Technical', href: routeHref('technical') },
 ])
@@ -180,6 +184,20 @@ export function routeHref(view = 'dashboard', options = {}) {
   } else if (normalizedView === 'automation') {
     if (options.symbol && isValidSymbol(options.symbol)) {
       params.set('symbol', normalizeSymbol(options.symbol))
+    }
+    const rawHorizon = typeof options.horizon === 'string' ? options.horizon.trim().toLowerCase() : ''
+    if (VALID_HORIZONS.has(rawHorizon)) {
+      params.set('horizon', rawHorizon)
+    }
+    const rawInterval = typeof options.interval === 'string' ? options.interval.trim().toLowerCase() : ''
+    if (VALID_AUTOMATION_INTERVALS.has(rawInterval)) {
+      params.set('interval', rawInterval)
+    }
+    if (options.riskPct !== null && options.riskPct !== undefined && options.riskPct !== '') {
+      const riskPct = Number(options.riskPct)
+      if (Number.isFinite(riskPct) && riskPct > 0 && riskPct <= 0.25) {
+        params.set('risk_pct', String(Number(riskPct.toFixed(6))))
+      }
     }
   } else if (normalizedView === 'replay') {
     if (options.panel && VALID_POPOUTS.has(options.panel)) {

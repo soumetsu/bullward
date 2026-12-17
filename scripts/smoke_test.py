@@ -244,7 +244,8 @@ def main():
 
                     run_browser(node, frontend_url, Path(temp), log)
                     with urlopen(frontend_url + '/api/workstation-smoke/state', timeout=5) as response:
-                        check(database, json.load(response)['calls'])
+                        smoke_state = json.load(response)
+                        check(database, smoke_state['calls'], state=smoke_state)
                     if options.verify_live_chart:
                         from scripts.check_desk import live_chart
                         live_chart(database)

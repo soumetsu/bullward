@@ -1,0 +1,162 @@
+"""Deterministic unit tests for the Wave 7 & Wave 8 SmokeTest fixtures and SQLite verifiers."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from backend import analyzer, paper_automation as pa, recommend
+from backend.database import migrate_database
+from scripts.workstation_wave78 import (
+    AnalyzerFixture,
+    check_wave78_sqlite,
+    fixture_news,
+    read_strategy_gate_row,
+    seed_scorecards,
+)
+
+FIXED_NOW = datetime(2026, 12, 16, 15, 0, tzinfo=UTC)
+
+
+class WorkstationWave78Tests(unittest.TestCase):
+    def setUp(self):
+        tmp_root = Path(".bullward-local/tmp")
+        tmp_root.mkdir(parents=True, exist_ok=True)
+        self.tmpdir = TemporaryDirectory(dir=tmp_root, prefix="wave78-fixture-")
+        self.db = Path(self.tmpdir.name) / "smoke.sqlite3"
+        migrate_database(self.db)
+        analyzer.clear_cache()
+
+    def tearDown(self):
+        analyzer.clear_cache()
+        self.tmpdir.cleanup()
+
+    def test_seed_scorecards_uses_real_save_sweep_and_leaves_swing_empty(self):
+        seeded = seed_scorecards(self.db, now=FIXED_NOW)
+        self.assertEqual(seeded["passing_strategy"], "ema_cross")
+        self.assertEqual(seeded["failing_strategy"], "rsi")
+
+        intraday = recommend.load_recommendations(self.db, "intraday", "SPY", now=FIXED_NOW)
+        self.assertFalse(intraday["none_pass"])
+        self.assertEqual([item["strategy"] for item in intraday["items"]], ["ema_cross"])
+        self.assertTrue(intraday["items"][0]["scorecard"]["passed"])
+        self.assertEqual([item["strategy"] for item in intraday["failing"]], ["rsi"])
+        self.assertFalse(intraday["failing"][0]["scorecard"]["passed"])
+
+        swing = recommend.load_recommendations(self.db, "swing", "SPY", now=FIXED_NOW)
+        self.assertTrue(swing["none_pass"])
+        self.assertEqual(swing["items"], [])
+        self.assertEqual(swing["failing"], [])
+
+    def test_analyzer_fixture_stock_gate_fail_override_and_option_contract(self):
+        fx = AnalyzerFixture(clock=lambda: FIXED_NOW)
+
+        stock_ok = asyncio.run(analyzer.analyze({
+            "targets": [{"kind": "stock", "symbol": "AAPL", "side": "long"}],
+            "horizon": "swing",
+            "hold_days": None,
+            "reasons": ["breakout", "momentum"],
+            "reasoning": "Breakout above prior day high.",
+            "side": "long",
+            "portfolio_id": "live",
+        }, db_path=self.db, sources=fx.sources(), use_cache=False))
+        res_ok = stock_ok["results"][0]
+        self.assertEqual(res_ok["verdict"], "do")
+        self.assertTrue(res_ok["gate"]["passed"])
+        self.assertTrue(res_ok["ai"]["used"])
+        self.assertFalse(res_ok["ai"]["overridden_by_gate"])
+        self.assertGreaterEqual(res_ok["risk"]["quantity"], 1)
+
+        fx.set_mode("gate_fail")
+        stock_bad = asyncio.run(analyzer.analyze({
+            "targets": [{"kind": "stock", "symbol": "AAPL", "side": "long"}],
+            "horizon": "intraday",
+            "hold_days": None,
+            "reasons": ["earnings"],
+            "reasoning": "Forced wide spread check.",
+            "side": "long",
+            "portfolio_id": "live",
+        }, db_path=self.db, sources=fx.sources(), use_cache=False))
+        res_bad = stock_bad["results"][0]
+        self.assertFalse(res_bad["gate"]["passed"])
+        self.assertNotEqual(res_bad["verdict"], "do")
+        self.assertEqual(res_bad["verdict"], "avoid")
+        self.assertTrue(res_bad["ai"]["overridden_by_gate"])
+        self.assertTrue(any(f["code"] == "spread_abs_too_wide" for f in res_bad["gate"]["failures"]))
+
+        fx.set_mode("normal")
+        opt = asyncio.run(analyzer.analyze({
+            "targets": [{
+                "kind": "option",
+                "underlying": "AAPL",
+                "expiry": fx.expiry,
+                "strike": 51.0,
+                "right": "call",
+            }],
+            "horizon": "intraday",
+            "hold_days": None,
+            "reasons": [],
+            "reasoning": "",
+            "side": "long",
+            "portfolio_id": "live",
+        }, db_path=self.db, sources=fx.sources(), use_cache=False))
+        res_opt = opt["results"][0]
+        self.assertIsNotNone(res_opt["facts"]["option"])
+        self.assertEqual(res_opt["facts"]["option"]["volume"], 1500)
+        self.assertEqual(res_opt["facts"]["option"]["open_interest"], 3000)
+        self.assertTrue(res_opt["gate"]["passed"], res_opt["gate"])
+        self.assertGreaterEqual(res_opt["risk"]["quantity"], 1)
+
+    def test_fixture_news_offline_shapes(self):
+        market = asyncio.run(fixture_news(None, limit=4))
+        ticker = asyncio.run(fixture_news("AAPL", limit=4))
+        self.assertEqual(market["status"], "ok")
+        self.assertTrue(market["items"][0]["macro"])
+        self.assertEqual(ticker["status"], "ok")
+        self.assertEqual(ticker["ticker"], "AAPL")
+
+    def test_check_wave78_sqlite_verifies_persisted_state_and_rejects_missing_ack(self):
+        recommend.set_gate(self.db, {"pass_bar": {"min_profit_factor": 1.6}, "tax_rate": 0.25}, now=FIXED_NOW)
+        custom_row = read_strategy_gate_row(self.db)
+        self.assertTrue(custom_row["present"])
+        self.assertAlmostEqual(custom_row["pass_bar"]["min_profit_factor"], 1.6)
+        self.assertAlmostEqual(custom_row["tax_rate"], 0.25)
+
+        recommend.set_gate(self.db, {"pass_bar": {"min_profit_factor": 1.3}, "tax_rate": 0.35}, now=FIXED_NOW)
+        seed_scorecards(self.db, now=FIXED_NOW)
+
+        fail_run = pa.start_automation(self.db, pa.AutomationStart(
+            symbol="SPY", symbols=["SPY"], mode="rsi", interval="15m",
+            horizon="intraday", gate_acknowledged=True, book="live",
+        ))
+        pa.stop_automation(self.db, fail_run["run"]["id"])
+        pass_run = pa.start_automation(self.db, pa.AutomationStart(
+            symbol="SPY", symbols=["SPY"], mode="ema", short=9, long=21, interval="15m",
+            horizon="intraday", gate_acknowledged=False, book="live",
+        ))
+        pa.stop_automation(self.db, pass_run["run"]["id"])
+
+        state = {
+            "gate_db_custom": custom_row,
+            "automation_starts": [
+                {"symbol": "SPY", "mode": "rsi", "horizon": "intraday", "interval": "15m", "gate_acknowledged": True},
+                {"symbol": "SPY", "mode": "ema", "horizon": "intraday", "interval": "15m", "gate_acknowledged": False},
+            ],
+            "analyzer_calls": [
+                {"mode": "normal", "horizon": "swing", "reasons": ["Breakout"], "reasoning": "ok", "targets": [{"kind": "stock"}]},
+                {"mode": "gate_fail", "horizon": "intraday", "reasons": ["Earnings"], "reasoning": "bad", "targets": [{"kind": "stock"}]},
+                {"mode": "normal", "horizon": "intraday", "reasons": [], "reasoning": "", "targets": [{"kind": "option"}]},
+            ],
+        }
+        check_wave78_sqlite(self.db, state)
+
+        bad_state = {**state, "gate_db_custom": {"present": False}}
+        with self.assertRaises(AssertionError):
+            check_wave78_sqlite(self.db, bad_state)
+
+
+if __name__ == "__main__":
+    unittest.main()

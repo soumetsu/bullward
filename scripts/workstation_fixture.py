@@ -19,16 +19,25 @@ from urllib.error import HTTPError
 
 import uvicorn
 
+from backend import analyzer_routes
 from backend.chart_capture import decode_capture
 from backend.chart_agent import run_chart_agent
 from backend.live_feed import SYMBOL as LIVE_SYMBOL
 from backend.main import app
 from backend.observations import initialize_database, record_observation
 from backend.paper import LIVE_BOOK, process_live_account
+from backend.paper_automation import start_automation as real_start_automation
 from backend.webull import WebullError
 from scripts.check_prompt9 import at, save
 from scripts.check_chart_agent import ScriptedModel
 from scripts.check_options import browser_chain
+from scripts.workstation_wave78 import (
+    AnalyzerFixture,
+    check_wave78_sqlite,
+    fixture_news,
+    read_strategy_gate_row,
+    seed_scorecards,
+)
 
 SYMBOL = "SMOKE"
 EVENTS = [
@@ -61,6 +70,21 @@ def serve(port, database):
         assert row_id == index + 1
     calls = []
     agent_snapshots = set()
+    automation_starts = []
+    smoke_extra = {}
+    analyzer_fixture = AnalyzerFixture()
+
+    def tracked_start_automation(db_path, settings):
+        automation_starts.append({
+            "symbol": settings.symbol,
+            "symbols": list(settings.symbols),
+            "mode": settings.mode,
+            "strategy": settings.strategy,
+            "interval": settings.interval,
+            "horizon": settings.horizon,
+            "gate_acknowledged": settings.gate_acknowledged,
+        })
+        return real_start_automation(db_path, settings)
 
     async def chart_agent_fixture(database, question):
         if question.question == "Should I wait?":
@@ -93,7 +117,36 @@ def serve(port, database):
                 key: connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] if table in present else 0
                 for key, table in [("orders", "paper_orders"), ("fills", "paper_fills"), ("observations", "observations")]
             }
-        return {**counts, "calls": calls}
+        return {
+            **counts,
+            "calls": calls,
+            "automation_starts": automation_starts,
+            "analyzer_calls": analyzer_fixture.calls,
+            "gate_db_custom": smoke_extra.get("gate_db_custom"),
+        }
+
+    @app.post("/api/workstation-smoke/seed-scorecards")
+    def smoke_seed_scorecards():
+        return seed_scorecards(database)
+
+    @app.get("/api/workstation-smoke/strategy-gate-db")
+    def smoke_strategy_gate_db():
+        row = read_strategy_gate_row(database)
+        if (
+            row.get("present")
+            and abs(row["pass_bar"].get("min_profit_factor", 0) - 1.6) < 1e-9
+            and abs((row.get("tax_rate") or 0) - 0.25) < 1e-9
+        ):
+            smoke_extra["gate_db_custom"] = row
+        return row
+
+    @app.get("/api/workstation-smoke/analyzer-config")
+    def smoke_analyzer_config():
+        return analyzer_fixture.config()
+
+    @app.post("/api/workstation-smoke/analyzer-mode/{mode}")
+    def smoke_analyzer_mode(mode: Literal["normal", "gate_fail"]):
+        return analyzer_fixture.set_mode(mode)
 
     @app.post("/api/workstation-smoke/long-chart")
     def long_chart():
@@ -243,34 +296,48 @@ def serve(port, database):
         kwargs.pop("client", None)
         return browser_chain(*args, **kwargs)
 
-    with (patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-only"}),
-          patch("backend.option_chain.chain", browser_chain),
-          patch("backend.option_chain.chain_async", browser_chain_async),
-          patch("backend.main.run_chart_agent", chart_agent_fixture),
-          patch("backend.decisions.urlopen", transport),
-          patch("backend.stocks.read_listings", return_value={
-              "AAPL": "Apple Inc.", "MSFT": "Microsoft Corporation",
-              "GOOG": "Alphabet Inc. - Class C", "GOOGL": "Alphabet Inc. - Class A",
-              "FUND": "Google ecosystem ETF",
-          }),
-          patch("backend.stocks.logo", return_value=None),
-          patch("backend.stocks._market_request", return_value=[
-              dict(symbol="MSFT", price="250", pre_close="200", last_trade_time=1794236400000),
-              dict(symbol="AAPL", price="150", pre_close="125", last_trade_time=1794236400000),
-          ]),
-          patch("backend.benchmarks.daily_price", return_value=dict(price=100, previous=99, observed_at="2026-11-09",
-              history=[dict(day="2026-11-08",price=99),dict(day="2026-11-09",price=100)])),
-          patch("backend.benchmarks.crypto_prices", return_value={
-              "BTCUSD": dict(price=200, previous=205, observed_at="2026-11-09T15:00:00Z"),
-          }),
-          patch("backend.live_feed.stock_minutes", chart_minutes)):
-        uvicorn.run(app, host="127.0.0.1", port=port)
+    analyzer_routes.set_sources(analyzer_fixture.sources())
+    try:
+        with (patch.dict(os.environ, {
+                  "OPENAI_API_KEY": "fixture-only",
+                  "SCHWAB_CLIENT_ID": "",
+                  "SCHWAB_CLIENT_SECRET": "",
+                  "SCHWAB_LIVE_ORDERS": "0",
+                  "MASSIVE_API_KEY": "",
+              }),
+              patch("backend.option_chain.chain", browser_chain),
+              patch("backend.option_chain.chain_async", browser_chain_async),
+              patch("backend.main.run_chart_agent", chart_agent_fixture),
+              patch("backend.main.start_automation", tracked_start_automation),
+              patch("backend.news.fetch_news", fixture_news),
+              patch("backend.decisions.urlopen", transport),
+              patch("backend.stocks.read_listings", return_value={
+                  "AAPL": "Apple Inc.", "MSFT": "Microsoft Corporation",
+                  "GOOG": "Alphabet Inc. - Class C", "GOOGL": "Alphabet Inc. - Class A",
+                  "FUND": "Google ecosystem ETF",
+              }),
+              patch("backend.stocks.logo", return_value=None),
+              patch("backend.stocks._market_request", return_value=[
+                  dict(symbol="MSFT", price="250", pre_close="200", last_trade_time=1794236400000),
+                  dict(symbol="AAPL", price="150", pre_close="125", last_trade_time=1794236400000),
+              ]),
+              patch("backend.benchmarks.daily_price", return_value=dict(price=100, previous=99, observed_at="2026-11-09",
+                  history=[dict(day="2026-11-08",price=99),dict(day="2026-11-09",price=100)])),
+              patch("backend.benchmarks.crypto_prices", return_value={
+                  "BTCUSD": dict(price=200, previous=205, observed_at="2026-11-09T15:00:00Z"),
+              }),
+              patch("backend.live_feed.stock_minutes", chart_minutes)):
+            uvicorn.run(app, host="127.0.0.1", port=port)
+    finally:
+        analyzer_routes.set_sources(None)
 
 
-def check(database, calls):
+def check(database, calls, state=None):
     with closing(read_database(database)) as connection:
         assert connection.execute("SELECT COUNT(*) FROM observations").fetchone() == (len(EVENTS) + 2,)
-        book, enabled, test_mode = connection.execute("SELECT book, enabled, test_mode FROM paper_automation_runs").fetchone()
+        book, enabled, test_mode = connection.execute(
+            "SELECT book, enabled, test_mode FROM paper_automation_runs WHERE test_mode = 1"
+        ).fetchone()
         assert (enabled, test_mode) == (0, 1)
         account, cash, shares, realized = connection.execute(
             "SELECT id, cash, shares, realized FROM paper_accounts WHERE id = ?", (book,)
@@ -355,6 +422,7 @@ def check(database, calls):
     assert not roles, roles
     print("SQLite PASS: 3 fills, $1,025 cash, $25 realized; 7 automation captures and 2 manual attempts.", flush=True)
     print("SQLite PASS: profile edits and portfolio ownership persisted; one live portfolio owns its 2-share fill.", flush=True)
+    check_wave78_sqlite(database, state=state)
 
 
 if __name__ == "__main__":

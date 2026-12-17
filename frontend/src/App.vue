@@ -17,6 +17,7 @@ import ProfileSettings from './components/ProfileSettings.vue'
 import ReplayControls from './components/ReplayControls.vue'
 import Overview from './components/Overview.vue'
 import Backtest from './components/Backtest.vue'
+import Analyzer from './components/Analyzer.vue'
 import EngineStatus from './components/EngineStatus.vue'
 import WelcomeBack from './components/WelcomeBack.vue'
 import { savedReplay } from './replaySession'
@@ -98,6 +99,7 @@ const desk = computed(() => view.value === 'automation')
 const listsPage = computed(() => view.value === 'watchlists')
 const replay = computed(() => view.value === 'replay')
 const backtest = computed(() => view.value === 'backtest')
+const analyzerView = computed(() => view.value === 'analyzer')
 const technical = computed(() => view.value === 'technical')
 const dashboard = computed(() => view.value === 'dashboard')
 const paper = computed(() => view.value === 'paper')
@@ -150,7 +152,7 @@ const refreshing = ref(false)
 const workspace = ref(null)
 const workspaceError = ref('')
 const workspaceCheckedAtMs = ref(null)
-const workspacePolled = computed(() => !replay.value && !profilePage.value && !voice.value && !backtest.value && !popout.value)
+const workspacePolled = computed(() => !replay.value && !profilePage.value && !voice.value && !backtest.value && !analyzerView.value && !popout.value)
 const engineTelemetry = ref(initialEngineTelemetryState())
 let telemetryPoller
 function refreshEngineTelemetry() {
@@ -698,6 +700,7 @@ onBeforeUnmount(() => {
   </main>
   <main v-else-if="voice"><DecisionVoice /></main>
   <main v-else-if="backtest"><Backtest /></main>
+  <main v-else-if="analyzerView"><Analyzer :portfolio="portfolio" :portfolios="portfolios" @select="selectPortfolio" /></main>
   <main v-else-if="profilePage || paper">
     <ProfileSettings v-if="profilePage && profile" :profile="profile" :profiles="workspace.profiles"
                      @select="selectProfile" @changed="refreshWorkspace({ profile: $event })" />

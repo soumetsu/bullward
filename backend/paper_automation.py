@@ -387,6 +387,10 @@ def _apply_indicator(connection, run_id, job_id, snapshot, label, *, cfg=None, l
                 return dict(_job(connection, run_id, job_id))
             qty = _exit_quantity(connection, run_id, job["symbol"], facts["account"]["shares"])
         if live and side == "buy":
+            refusal = _entry_time_refusal(cfg, datetime.now(UTC))
+            if refusal:
+                _skip(connection, job_id, refusal, "no_order")
+                return dict(_job(connection, run_id, job_id))
             if _managed(connection, run_id, job["symbol"]):
                 _skip(connection, job_id, "Already holding a position managed by the exit engine.", "no_order")
                 return dict(_job(connection, run_id, job_id))
@@ -473,8 +477,8 @@ def _apply_saved(db_path,run_id,job_id,decision_id):
         cfg = _settings(connection, run_id)
         live = bool(cfg) and run["replay_start"] is None
         # Refusals that must happen before ANY order, including Webull-routed and option entries.
-        refusal = (_overnight_refusal(cfg) if action == "buy" else _sell_refusal(connection, run_id, job["symbol"])) \
-            if live else None
+        refusal = ((_overnight_refusal(cfg) or _entry_time_refusal(cfg, datetime.now(UTC))) if action == "buy"
+                   else _sell_refusal(connection, run_id, job["symbol"])) if live else None
         if refusal:
             _skip(connection, job_id, refusal, "no_order")
             return
@@ -757,11 +761,13 @@ def automation_state(db_path, run_id):
 
 from dataclasses import fields as _dc_fields, replace as _dc_replace
 from decimal import Decimal
+from itertools import groupby as _groupby
 import math
 import time as _time
 
 from . import indicators, risk as risk_rules
-from .paper import _last_trade, _live_candles, holdings as paper_holdings
+from .observations import SOURCE as OBSERVATION_SOURCE
+from .paper import _last_trade, holdings as paper_holdings
 from .timeframes import INTERVAL_MINUTES, trading_bounds
 
 MODE_STRATEGIES = {
@@ -1142,8 +1148,10 @@ def _previous_signal(connection, run_id, symbol):
 # --- Entries: sizing, exit plans and managed positions ------------------------
 
 def _managed(connection, run_id, symbol):
+    """True while the exit engine owns a position on ``symbol`` in this run, so no new entry opens on it. ``error``
+    (exit failed MAX_EXIT_ATTEMPTS times) stays owned: the exit engine retries it every ERROR_RETRY_SECONDS."""
     return connection.execute(
-        "SELECT 1 FROM automation_positions WHERE run=? AND symbol=? AND status IN ('pending','open','exiting')",
+        "SELECT 1 FROM automation_positions WHERE run=? AND symbol=? AND status IN ('pending','open','exiting','error')",
         (run_id, symbol)).fetchone() is not None
 
 
@@ -1273,8 +1281,11 @@ def _sell_refusal(connection, run_id, symbol):
     rule), and no second exit order is sent while one exit order for a managed position is still pending."""
     rows = connection.execute(
         "SELECT status, exit_state FROM automation_positions WHERE run=? AND symbol=? "
-        "AND status IN ('pending','open','exiting')", (run_id, symbol)).fetchall() if venues.exists(
+        "AND status IN ('pending','open','exiting','error')", (run_id, symbol)).fetchall() if venues.exists(
             connection, "automation_positions") else []
+    if any(row["status"] == "error" for row in rows):
+        return ("The exit engine owns this position: its exit failed and the exit engine retries it "
+                "(manual action may be required).")
     if any(row["exit_state"] for row in rows):
         return "The exit engine manages this position's exits under its exit profile."
     if any(row["status"] == "exiting" for row in rows):
@@ -1369,6 +1380,47 @@ def _overnight_refusal(cfg):
     return OVERNIGHT_REFUSAL if profile and _holds_overnight(profile) and not overnight_allowed() else None
 
 
+# No new live entry inside this lead before the profile's flatten time: a position opened later would be flattened
+# almost at once (a pure round trip of spread and slippage) or would leave the exit engine no time to manage it.
+ENTRY_CUTOFF_LEAD = timedelta(minutes=5)
+
+
+def entry_deadline(cfg, now):
+    """(entry cutoff, flatten time) in UTC for a live run on ``now``'s trading day, or None when the run's exit
+    profile may hold overnight (or the run has no profile). A flat-by-close profile flattens at the session close
+    minus SESSION_FLATTEN_LEAD (15:55 ET), a zero_dte profile at 15:30 ET (or earlier on a half day); entries stop
+    ENTRY_CUTOFF_LEAD before that. On a non-trading day both are ``now`` (no entry)."""
+    profile = _run_profile(cfg)
+    if not profile:
+        return None
+    flatten = "session_close" if _holds_overnight(profile) and not overnight_allowed() else profile.flatten
+    if flatten not in ("session_close", "zero_dte"):
+        return None
+    now = now.astimezone(UTC)
+    bounds = trading_bounds(now, "RTH")
+    if not bounds:
+        return now, now
+    deadline = bounds[1] - SESSION_FLATTEN_LEAD
+    if flatten == "zero_dte":
+        deadline = min(deadline, exits.zero_dte_flatten_time(now).astimezone(UTC))
+    return deadline - ENTRY_CUTOFF_LEAD, deadline
+
+
+def _entry_time_refusal(cfg, now):
+    """Why a live entry must not be opened at ``now`` (the profile's flatten time is too close or has passed), or
+    None. Checked before any entry order on every live path (stock, routed, option, saved decisions); replay runs
+    keep their own clock and are exempt."""
+    window = entry_deadline(cfg, now)
+    if window is None or now.astimezone(UTC) < window[0]:
+        return None
+    cutoff, deadline = window
+    if cutoff == deadline:
+        return "No new entries: the regular session is closed and this exit profile stays flat outside it."
+    et = lambda moment: risk_rules.to_eastern(moment).strftime("%H:%M")
+    return (f"No new entries from {et(cutoff)} ET: this exit profile flattens at {et(deadline)} ET, and an entry needs "
+            f"at least {int(ENTRY_CUTOFF_LEAD.total_seconds() // 60)} minutes to be managed before then.")
+
+
 def _requantify(exit_state, quantity):
     if not exit_state or quantity is None:
         return exit_state
@@ -1435,8 +1487,12 @@ TERMINAL_TICKET = ("cancelled", "canceled", "rejected", "expired", "failed")
 OPTION_POLL_SECONDS = 5.0
 EXIT_RETRY_SECONDS = 10.0
 MAX_EXIT_ATTEMPTS = 10
+ERROR_RETRY_SECONDS = 300.0       # an error position (exit failed MAX_EXIT_ATTEMPTS times) is retried this often
 EXIT_QUOTE_MAX_AGE_MS = 60_000   # older option quotes never move stops, targets, trails or the high-water mark
 FORCED_EXITS = ("time_cutoff", "zero_dte_flatten")
+# Stock exits that act on time alone and may route while the last print is stale (price exits may not).
+STOCK_TIME_EXITS = FORCED_EXITS + ("session_flatten", "event_flatten", "max_hold", "signal_reversal",
+                                   "regime_exit")
 _option_polled = {}
 
 
@@ -1559,8 +1615,10 @@ def _settle_exit(db_path, row, now):
 
 def _exit_failed(c, position_id, attempts, reason):
     final = attempts >= MAX_EXIT_ATTEMPTS
+    retry = f"Exit failed; manual action required (the exit engine retries every {int(ERROR_RETRY_SECONDS // 60)} " \
+        "minutes): "
     _update(c, position_id, "exiting", status="error" if final else "open", exit_order=None, exit_ref=None,
-            note=("Exit failed; manual action required: " if final else "Exit retry pending: ") + str(reason)[:300])
+            note=(retry if final else "Exit retry pending: ") + str(reason)[:300])
     # A failed scale-out leaves its level unbooked; a later bar touching the level may retry it.
     c.execute("UPDATE automation_positions SET exit_state=json_set(exit_state, '$.pending', json('null')) "
               "WHERE id=? AND exit_state IS NOT NULL", (position_id,))
@@ -1598,6 +1656,75 @@ def _zero_dte(row, plan, now):
     return False
 
 
+_BAR_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _completed_bars(reader, symbol, lower, now):
+    """Completed one-minute trade bars starting in [lower, now) built from prints received by ``now``, oldest first,
+    each as (candle, late) where ``late`` is True when any print of the bar reached us more than
+    EXIT_QUOTE_MAX_AGE_MS after its market time (a late-delivered print). Bounded: one indexed range read on
+    observations(ticker, source_time_ms) from the position's last processed bar, never the symbol's whole history.
+    Same rows and revision rule as paper._live_candles (candles.load_observed_minutes)."""
+    now = now.astimezone(UTC)
+    lower = lower.astimezone(UTC).replace(second=0, microsecond=0)
+    latest_closed = now.replace(second=0, microsecond=0)
+    if latest_closed <= lower:
+        return []
+    cutoff = stamp(now)
+    rows = reader.execute(
+        """SELECT o.source_time_ms, o.received_at_utc, o.source_message_json ->> '$.price' FROM observations AS o
+           WHERE o.ticker = ? AND o.source_time_ms >= ? AND o.source_time_ms < ? AND o.source = ?
+             AND o.received_at_utc <= ?
+             AND NOT EXISTS (
+                 SELECT 1 FROM observations AS r
+                 WHERE o.source_event_id IS NOT NULL AND r.source = o.source AND r.ticker = o.ticker
+                   AND r.source_event_id = o.source_event_id AND r.revision_of_id = o.id AND r.received_at_utc <= ?)
+           ORDER BY o.source_time_ms, o.received_at_utc, o.id""",
+        (symbol, int(lower.timestamp() * 1000), int(latest_closed.timestamp() * 1000), OBSERVATION_SOURCE,
+         cutoff, cutoff))
+    bars = []
+    for minute, group in _groupby(rows, key=lambda r: r[0] // 60_000):
+        prices, late = [], False
+        for source_ms, received, price in group:
+            try:
+                value = float(price)
+            except (TypeError, ValueError):
+                continue
+            prices.append(value)
+            late = late or datetime.fromisoformat(received).timestamp() * 1000 - source_ms > EXIT_QUOTE_MAX_AGE_MS
+        if prices:
+            start = datetime.fromtimestamp(minute * 60, UTC)
+            bars.append(({"timestamp": start.strftime(_BAR_FORMAT), "open": prices[0], "high": max(prices),
+                          "low": min(prices), "close": prices[-1], "volume": None}, late))
+    return bars
+
+
+def _fresh_trade(reader, row, now, opened):
+    """The latest trade print when it may drive price-based exits (stamped after the entry and at most
+    EXIT_QUOTE_MAX_AGE_MS old at ``now``), else None. Stale or late-delivered prints never trigger a stop, target,
+    trail or scale-out; only time, session, 0DTE and event flattens act without a fresh print."""
+    trade = _last_trade(reader, row["code"])
+    if not trade or trade["price"] is None or trade["source_time_ms"] < int(opened.timestamp() * 1000):
+        return None
+    return trade if abs(now.timestamp() * 1000 - trade["source_time_ms"]) <= EXIT_QUOTE_MAX_AGE_MS else None
+
+
+def _new_bars(db_path, row, now, opened, last_bar):
+    """(fresh trade or None, new completed bars after ``last_bar`` as (candle, late)). Bars delivered on time are
+    always evaluated, including bars that closed while the engine was down or the position was exiting (catch-up);
+    a bar holding a late-delivered print (``late``) must never drive a price exit. Bounded per pass: the read starts
+    at the position's last processed bar."""
+    first = opened.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    latest_closed = now.replace(second=0, microsecond=0) - timedelta(minutes=1)
+    with _reader(db_path) as reader:
+        trade = _fresh_trade(reader, row, now, opened)
+        if latest_closed < first or (last_bar and latest_closed.strftime(_BAR_FORMAT) <= last_bar):
+            return trade, []
+        lower = max(first, datetime.strptime(last_bar, _BAR_FORMAT).replace(tzinfo=UTC) + timedelta(minutes=1)) \
+            if last_bar else first
+        return trade, _completed_bars(reader, row["code"], lower, now)
+
+
 def _evaluate(db_path, row, now, quotes):
     """Run risk.evaluate_exit over new completed bars and the latest quote. Returns (decision, high_water, last_bar)."""
     plan = _plan_of(row)
@@ -1616,24 +1743,23 @@ def _evaluate(db_path, row, now, quotes):
             return risk_rules.ExitDecision("exit", "time_cutoff", None, water, plan.stop_loss), water, last_bar
         return None, water, last_bar
     opened = datetime.fromisoformat(row["opened_at"])
-    first = (opened.replace(second=0, microsecond=0) + timedelta(minutes=1))
-    first_key = first.strftime("%Y-%m-%dT%H:%M:%SZ")
-    latest_closed = now.replace(second=0, microsecond=0) - timedelta(minutes=1)
-    if latest_closed >= first and (last_bar is None or latest_closed.strftime("%Y-%m-%dT%H:%M:%SZ") > last_bar):
-        for item in _live_candles(db_path, row["code"], now):
-            candle = item["candle"]
-            if not item["ended"] or candle["timestamp"] < first_key or (last_bar and candle["timestamp"] <= last_bar):
-                continue
-            result = risk_rules.evaluate_exit(plan, candle, high_water=water)
-            water, last_bar = result.high_water, candle["timestamp"]
-            if result.action == "exit":
-                return result, water, last_bar
-    with _reader(db_path) as reader:
-        trade = _last_trade(reader, row["code"])
-    if trade and trade["price"] is not None and trade["source_time_ms"] >= int(opened.timestamp() * 1000):
+    trade, bars = _new_bars(db_path, row, now, opened, last_bar)
+    for candle, late in bars:
+        last_bar = candle["timestamp"]
+        if late:
+            continue        # a late-delivered print never moves the high-water mark or triggers an exit
+        result = risk_rules.evaluate_exit(plan, candle, high_water=water)
+        water = result.high_water
+        if result.action == "exit":
+            return result, water, last_bar
+    if trade is not None:
         result = risk_rules.evaluate_exit(plan, {"last": trade["price"], "time": trade["source_time_ms"]},
                                           now=now, high_water=water)
         return result, result.high_water, last_bar
+    # No fresh print: stale prices never trigger price exits; the plan's time cutoff still applies.
+    if plan.time_cutoff is not None and now >= plan.time_cutoff:
+        reason = "zero_dte_flatten" if plan.zero_dte else "time_cutoff"
+        return risk_rules.ExitDecision("exit", reason, None, water, plan.stop_loss), water, last_bar
     return None, water, last_bar
 
 
@@ -1728,38 +1854,34 @@ def _evaluate_profile(db_path, row, now):
         return (decision, state.high_water, last_bar, json.dumps(dict(data, state=state.to_dict())), reduce)
 
     opened = datetime.fromisoformat(row["opened_at"])
-    first = opened.replace(second=0, microsecond=0) + timedelta(minutes=1)
-    first_key = first.strftime("%Y-%m-%dT%H:%M:%SZ")
-    latest_closed = now.replace(second=0, microsecond=0) - timedelta(minutes=1)
-    if latest_closed >= first and (last_bar is None or latest_closed.strftime("%Y-%m-%dT%H:%M:%SZ") > last_bar):
-        for item in _live_candles(db_path, row["code"], now):
-            candle = item["candle"]
-            if not item["ended"] or candle["timestamp"] < first_key or (last_bar and candle["timestamp"] <= last_bar):
-                continue
-            end = datetime.fromisoformat(candle["timestamp"].replace("Z", "+00:00")) + timedelta(minutes=1)
-            ctx = dict(base, now=end, session_close=_session_flatten_time(end - timedelta(seconds=1)))
-            actions = exits.evaluate(profile, state, candle, ctx)
-            action, reduces = _first_exit(actions)
-            # Stop moves apply for the next bar; quantities change only when the routed SELL fills.
-            state = exits.apply_actions(profile, state, candle, [a for a in actions if a.kind == "move_stop"])
+    trade, bars = _new_bars(db_path, row, now, opened, last_bar)
+    for candle, late in bars:
+        if late:
+            # A bar holding a late-delivered print is consumed without acting on its prices (no stop move, no
+            # price exit); it still counts toward max hold.
+            state = _dc_replace(state, bars_held=state.bars_held + 1)
             last_bar = candle["timestamp"]
-            if action is None and reduces and not sum(a.quantity for a in reduces):
-                # Levels too small to sell a whole share are booked without an order.
-                state = _dc_replace(state, scaled_levels_done=state.scaled_levels_done + len(reduces))
-                continue
-            if action is not None or reduces:
-                return result(*decide(action, reduces))
+            continue
+        end = datetime.fromisoformat(candle["timestamp"].replace("Z", "+00:00")) + timedelta(minutes=1)
+        ctx = dict(base, now=end, session_close=_session_flatten_time(end - timedelta(seconds=1)))
+        actions = exits.evaluate(profile, state, candle, ctx)
+        action, reduces = _first_exit(actions)
+        # Stop moves apply for the next bar; quantities change only when the routed SELL fills.
+        state = exits.apply_actions(profile, state, candle, [a for a in actions if a.kind == "move_stop"])
+        last_bar = candle["timestamp"]
+        if action is None and reduces and not sum(a.quantity for a in reduces):
+            # Levels too small to sell a whole share are booked without an order.
+            state = _dc_replace(state, scaled_levels_done=state.scaled_levels_done + len(reduces))
+            continue
+        if action is not None or reduces:
+            return result(*decide(action, reduces))
     # Between bars: the latest fresh trade can trigger stops, targets, scale-outs and state exits, and the session
     # flatten fires on time alone. Ticks never move stops or count toward max hold.
     tick_profile = _dc_replace(profile, max_hold_bars=None)
     ctx = dict(base, now=now, session_close=_session_flatten_time(now))
     if risk_rules.to_eastern(opened).date() < risk_rules.to_eastern(now).date():
         ctx["session_close"] = now          # carried past a session close: flatten unless the profile holds overnight
-    with _reader(db_path) as reader:
-        trade = _last_trade(reader, row["code"])
-    fresh = trade and trade["price"] is not None and trade["source_time_ms"] >= int(opened.timestamp() * 1000) \
-        and now.timestamp() * 1000 - trade["source_time_ms"] <= EXIT_QUOTE_MAX_AGE_MS
-    if fresh:
+    if trade is not None:
         actions = exits.evaluate(tick_profile, state, {"close": float(trade["price"])}, ctx)
         action, reduces = _first_exit(actions)
         if action is not None or sum(a.quantity for a in reduces):
@@ -1787,6 +1909,9 @@ def _exit_price(db_path, row, quotes, reason=None, now=None):
         trade = _last_trade(reader, row["code"])
     if not trade or trade["price"] is None:
         return None
+    age = (now or datetime.now(UTC)).timestamp() * 1000 - trade["source_time_ms"]
+    if reason not in STOCK_TIME_EXITS and abs(age) > EXIT_QUOTE_MAX_AGE_MS:
+        return None   # a price-based exit never sends a limit priced off a stale last print
     # Marketable sell limit for the Webull paper venue.
     return (Decimal(str(trade["price"])) * Decimal("0.995")).quantize(Decimal(".01"), rounding="ROUND_DOWN")
 
@@ -1843,6 +1968,22 @@ def _route_exit(db_path, row, decision, quotes, submit, now, quantity=None, leve
     return settled or status
 
 
+def _recover_error(db_path, row, now):
+    """An error position stays with the exit engine: closed when its shares were sold outside the engine, otherwise
+    reopened every ERROR_RETRY_SECONDS so the exit is evaluated and routed again (attempts are already at
+    MAX_EXIT_ATTEMPTS, so one more failure returns it to error). Never abandoned, never adopted by strategy sells."""
+    with transaction(db_path) as c:
+        held = _held(c, row)
+        if held == 0:
+            _update(c, row["id"], "error", status="closed", closed_at=stamp(now), exit_reason="position_closed",
+                    note="Closed outside the exit engine after a failed exit (manual order).")
+            return "closed"
+        if row["exit_at"] and (now - datetime.fromisoformat(row["exit_at"])).total_seconds() < ERROR_RETRY_SECONDS:
+            return None
+        note = f"Retrying the failed exit ({row['exit_reason'] or 'exit'}); last: {row['note'] or ''}"[:400]
+        return "error_retry" if _update(c, row["id"], "error", status="open", note=note) else None
+
+
 def monitor_exits(db_path, *, now=None, option_quotes=None, submit=None):
     """One Tier 1 pass over managed positions: activate fills, settle exits, evaluate stops/targets/time and
     force-flatten 0DTE from 15:30 ET. Called every few seconds by the backend engine task. Returns events."""
@@ -1852,13 +1993,20 @@ def monitor_exits(db_path, *, now=None, option_quotes=None, submit=None):
         if not venues.exists(reader, "automation_positions"):
             return []
         rows = [dict(r) for r in reader.execute(
-            """SELECT * FROM automation_positions WHERE status IN ('pending', 'open', 'exiting')
+            """SELECT * FROM automation_positions WHERE status IN ('pending', 'open', 'exiting', 'error')
                ORDER BY created_at""")]
     events = []
     active = []
     for row in rows:
         try:
-            if row["status"] == "pending":
+            if row["status"] == "error":
+                result = _recover_error(db_path, row, now)
+                if result == "error_retry":
+                    row = dict(row, status="open")
+                    active.append(row)
+                if result:
+                    events.append((row["id"], result))
+            elif row["status"] == "pending":
                 result = _activate(db_path, row, now)
                 if result:
                     events.append((row["id"], result))
