@@ -1128,7 +1128,7 @@ async def run_backtest_async(db_path, request, *, ask=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("symbol")
-    parser.add_argument("source", help="Recorded provider identifier, e.g. webull or yahoo_finance")
+    parser.add_argument("source", help="Recorded provider identifier, e.g. webull")
     parser.add_argument("start", help="Inclusive receipt time, ISO 8601 with timezone")
     parser.add_argument("end", help="Exclusive receipt time, ISO 8601 with timezone")
     parser.add_argument("--short", type=int, default=2)

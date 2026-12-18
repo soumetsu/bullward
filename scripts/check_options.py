@@ -1,5 +1,5 @@
 """Offline integration tests. All HTTP calls are replaced before creating a run."""
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -14,15 +14,43 @@ from backend.observations import record_observation
 from scripts import check_automation as fixture
 
 
-def quote(kind="C"):
+def stamp():
+    # Quotes are stamped on the fixture clock; option_chain's wall clock is patched to the same clock below.
+    return int((Clock.current or datetime.now(UTC)).timestamp()*1000)
+
+
+# One $1 contract risks (35% stop + slippage) x 100 = about $40: inside a 5% budget on $1,000 (the most a run
+# may override), so risk-based sizing buys exactly one contract.
+FIXTURE_RISK = {"risk_pct": 0.05}
+
+
+def level1(price, instant):
+    ms=int(instant.timestamp()*1000)
+    return dict(id="SPY",time=ms,price=price,last=price,bid=round(price*0.9999,4),ask=round(price*1.0001,4),
+                bid_size=100,ask_size=100,quote_time_ms=ms,recv_ts_ms=ms)
+
+
+class FixtureTime:
+    @staticmethod
+    def time():
+        return Clock.current.timestamp() if Clock.current else time.time()
+
+
+def quote(kind="C",delay=0,ask="1",bid="0.95"):
     code="SPY391216"+kind+"00019000"
-    return dict(option_chain.contract(code),ask="2",bid="1.9",time=int(time.time()*1000),delay=15,
-                history=[.2,.21],imp_vol=.21,volume=12,open_interest=22,delta=.5,price=2,change=.1)
+    return dict(option_chain.contract(code),ask=ask,bid=bid,time=stamp(),delay=delay,bid_size=20,ask_size=20,
+                history=[.2,.21],imp_vol=.21,volume=1200,open_interest=2500,delta=.5,price=float(ask),change=.05)
 
 
-def browser_chain(*args,**kwargs):
+def browser_chain(*args,delay=0,ask="1",bid="0.95",**kwargs):
     expiry=(args[2] if len(args)>2 else kwargs.get("expiry")) or "2039-12-16"
-    return dict(spot=19,dates=["2039-12-16","2039-12-23"],expiry=expiry,contracts=[dict(quote(k),expiry=expiry) for k in ("C","P")])
+    return dict(spot=19,spot_time=stamp(),dates=["2039-12-16","2039-12-23"],expiry=expiry,
+                contracts=[dict(quote(k,delay,ask,bid),expiry=expiry) for k in ("C","P")])
+
+
+def delayed_browser_chain(*args,**kwargs):
+    """The SmokeTest's chain: 15-minute delayed $2 quotes, so the UI must label the delay."""
+    return browser_chain(*args,delay=15,ask="2",bid="1.9",**kwargs)
 
 
 class Clock(datetime):
@@ -67,33 +95,38 @@ def run(db,remote,options,mixed=None):
         return {"accepted":True}
 
     with patch.object(webull,"_market_request",transport),patch.object(bot,"datetime",Clock),patch.object(venues,"datetime",Clock), \
-         patch.object(option_chain,"chain",browser_chain),patch.object(option_chain,"listed",return_value=[quote()]), \
-         patch.object(option_chain,"quotes",return_value={quote()["symbol"]:quote()}):
+         patch.object(option_chain,"datetime",Clock),patch.object(option_chain,"time",FixtureTime), \
+         patch.object(option_chain,"chain",browser_chain),patch.object(option_chain,"listed",side_effect=lambda *a,**k:[quote()]), \
+         patch.object(option_chain,"quotes",side_effect=lambda *a,**k:{quote()["symbol"]:quote()}):
         workspace.initialize_workspace(db)
         book=venues.link(db,workspace.DEFAULT_PROFILE_ID) if remote else "live"
         Clock.current=fixture.at("14:34:30")
-        run_id=bot.start_automation(db,bot.AutomationStart(book=book,mode="openai",symbol="SPY",options=options,mixed=bool(mixed),webull_paper=remote))["run"]["id"]
+        run_id=bot.start_automation(db,bot.AutomationStart(book=book,mode="openai",symbol="SPY",options=options,mixed=bool(mixed),webull_paper=remote,
+                                               risk_overrides=FIXTURE_RISK))["run"]["id"]
         for minute,price in enumerate([13,10,7,13,19],30):
             instant=fixture.at(f"14:{minute}:05")
-            record_observation(db,dict(id="SPY",time=int(instant.timestamp()*1000),price=price),instant)
+            record_observation(db,level1(price,instant),instant)
         Clock.current=fixture.at("14:35:06")
+        record_observation(db,level1(19,Clock.current),Clock.current)  # fresh quote for the Level 1 entry gate
         request=decisions.SnapshotRequest(symbol="SPY",book=book,timestamp=fixture.at("14:34:00"))
         job=bot.claim_candle(db,run_id,request,"Fixture")
         facts=job["snapshot"]["facts"]
+        facts.setdefault("risk_pct",FIXTURE_RISK["risk_pct"])  # direct candidate() calls below skip run settings
         assert Decimal(facts["account"]["value"])==1000
         if options:
-            assert facts["option_plan"]["action"]=="buy"
+            assert facts["option_plan"].get("action")=="buy", facts["option_plan"]
             assert decisions._validate("sell",facts)[1]
             facts["sma"]["crossover"]="down"
-            assert option_strategy.candidate(db,facts)["quote"]["kind"]=="PUT"
+            assert option_strategy.candidate(db,facts,Clock.current)["quote"]["kind"]=="PUT"
         if mixed:
             result=fixture.analyze(db,run_id,job,lambda *a,**kw:decide(*a,choice=mixed,**kw))
             assert result["status"]==("filled" if mixed=="option" else "pending"),result
             for minute,price in [(35,20),(36,21),(37,22),(38,23)]:
                 instant=fixture.at(f"14:{minute}:05")
-                record_observation(db,dict(id="SPY",time=int(instant.timestamp()*1000),price=price),instant)
+                record_observation(db,level1(price,instant),instant)
             Clock.current=fixture.at("14:38:01")
-            resumed=bot.start_automation(db,bot.AutomationStart(book=book,mode="openai",symbol="SPY",options=True,mixed=True))["run"]["id"]
+            resumed=bot.start_automation(db,bot.AutomationStart(book=book,mode="openai",symbol="SPY",options=True,mixed=True,
+                                                                  risk_overrides=FIXTURE_RISK))["run"]["id"]
             with bot._reader(db) as c:
                 assert bot.run_handoff.settings(c,book)["mixed"]
             Clock.current=fixture.at("14:39:04")
@@ -113,7 +146,9 @@ def run(db,remote,options,mixed=None):
             assert result["status"]==("unconfirmed" if options else "submitted"),result
             assert len(sent)==1 and sent[0]["instrument_type"]==("OPTION" if options else "EQUITY")
             try:
-                venues.submit(db,book,"SPY",False,"BUY",1,Decimal("19"),uuid4().hex)
+                # The fence is per instrument: retry the same one while its submission is unconfirmed.
+                code=quote()["symbol"] if options else "SPY"
+                venues.submit(db,book,code,options,"BUY",1,Decimal("1") if options else Decimal("19"),uuid4().hex)
             except ValueError as e:
                 assert "unresolved" in str(e)
             else:
@@ -127,17 +162,17 @@ def run(db,remote,options,mixed=None):
         else:
             assert result["status"]=="filled" and not sent,result
             a=option_strategy.account(db,book,"SPY")
-            assert Decimal(a["cash"])==800 and Decimal(a["value"])==990
+            assert Decimal(a["cash"])==900 and Decimal(a["value"])==995, a
             summary=next(p for p in workspace.workspace(db)["portfolios"] if p["id"]==book)
             assert summary["tickets"][0]["automated"]
-            assert Decimal(summary["day_change"])==-10 and summary["day_change_percent"]==-1
+            assert Decimal(summary["day_change"])==-5 and summary["day_change_percent"]==-0.5, summary
             facts["account"]=a
-            assert option_strategy.candidate(db,facts)["action"]=="sell"
+            assert option_strategy.candidate(db,facts,Clock.current)["action"]=="sell"
             def sell():
-                venues.submit(db,book,quote()["symbol"],True,"SELL",1,Decimal("1.90"),uuid4().hex)
+                venues.submit(db,book,quote()["symbol"],True,"SELL",1,Decimal("0.95"),uuid4().hex)
             from backend import liquidation
             with venues.transaction(db) as c:
-                assert venues.option_baseline(c,book,"2040-01-01")==-10
+                assert venues.option_baseline(c,book,"2040-01-01")==-5
                 c.execute("DELETE FROM option_marks")
                 assert venues.option_baseline(c,book,"2040-01-01") is None
             orders=liquidation.preview(db,book)
@@ -152,7 +187,7 @@ def run(db,remote,options,mixed=None):
             assert "SELL" in liquidation.close(db,book,orders)[0]
             assert not liquidation.preview(db,book)
             with venues.transaction(db) as c:
-                assert venues.option_baseline(c,book,"2040-01-01")==-10
+                assert venues.option_baseline(c,book,"2040-01-01")==-5
             assert not bot.automation_state(db,run_id)["run"]["enabled"]
             try:
                 sell()
@@ -160,7 +195,7 @@ def run(db,remote,options,mixed=None):
                 pass
             else:
                 raise AssertionError("Oversell accepted")
-            assert Decimal(option_strategy.account(db,book,"SPY")["cash"])==990
+            assert Decimal(option_strategy.account(db,book,"SPY")["cash"])==995
         print("PASS", "mock sandbox" if remote else "local", "options" if options else "shares")
 
 

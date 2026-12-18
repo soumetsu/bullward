@@ -15,7 +15,9 @@ from .observations import record_observation
 from .market_bars import SESSIONS, store_bars
 from .webull import WebullError, WebullStreamAdapter, snapshot_async, stock_minutes, valid_ms
 
-SYMBOL = "AAPL"
+# Always-on quote/bar feed and the Dashboard market mark. SPY is the broad-market benchmark; every other
+# symbol gets an on-demand chart feed while it is viewed.
+SYMBOL = "SPY"
 STREAM_CHECK_SECONDS = 15.0
 STREAM_RETRY_SECONDS = (1.0, 30.0)   # first and maximum wait before retrying a stream that raised
 logger = logging.getLogger(__name__)

@@ -66,7 +66,7 @@ def setup_review_market(database, hour, scale):
         }, received_at))
     book = str(uuid4())
     execute_action(database, book, "AAPL", "buy", str(uuid4()), 1, ids[0])
-    return {"timestamp": f"2026-11-09T{hour}:04:00Z",
+    return {"timestamp": f"2026-11-09T{hour}:04:00Z", "symbol": "AAPL",
             "replay": {"start": f"2026-11-09T{hour}:00:00Z", "cursor": ids[-1],
                        "through_id": ids[-1], "book": book}}
 

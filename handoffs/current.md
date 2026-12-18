@@ -1,31 +1,30 @@
 # Current project state
 
-Updated: 2026-12-17 (about 16:10 ET)
+Updated: 2026-12-17 (about 19:50 ET)
 
 ## Where things stand
 
-Branch `main` committed and pushed to `origin/main` on 2026-12-17 with owner approval. `prompts/BIG.md` stays untracked and untouched. Live local services were restarted and verified healthy: FastAPI Uvicorn on `127.0.0.1:8001` (`INVEST_LIVE_FEED=1`, `/api/health` ok, 0 active automation runs, 0 pending local orders) and Vite on `127.0.0.1:5175` (`/api/health` proxy ok). Schwab is authorized (refresh token valid until ~2026-12-23 14:02 ET).
+Branch `main` at `0b4f0f6` plus **uncommitted Prompt 75 changes awaiting owner review** (do not commit without approval). `prompts/BIG.md` and `.vite/` stay untracked and untouched. Local services were restarted and verified: FastAPI Uvicorn `127.0.0.1:8001` (`INVEST_LIVE_FEED=1`) and Vite `127.0.0.1:5175`, started with `.bullward-local/start-services.sh`. Schwab refresh token valid until about 2026-12-23 14:02 ET.
 
-## Recently landed (2026-12-17)
+## Prompt 75 (uncommitted) — fixes from testing and classroom cleanup
 
-1. **Prompt 74 — Editable dashboard Markets, Daily portfolio label, and Webull strategies:**
-   - `Overview.vue` & `dashboardMarkets.js`: Replaced failing FRED CSV / crypto benchmark fetches with `GET /api/stocks/tape` (Schwab batch quotes with Webull fallback; defaults `SPY`, `QQQ`, `DIA`, `USO`, `IBIT`) and added an **Edit** panel (`localStorage` up to 12 stock or paper-portfolio cards, including built-in `portfolio:live`).
-   - `Overview.vue`: Dashboard Paper portfolios cards consistently use the `Daily` label instead of `Since import`.
-   - `backend/paper_automation.py`, `backend/indicators.py`, `backend/signal_params.py`, `backend/decisions.py`, `frontend/src/automationOptions.js`, `AutomationDesk.vue`: Unlocked all stock strategies for Webull PaperTrade (commits SQLite state before `option_strategy.route(...)`, records evaluated Level 1 quote gates, and attaches/releases pre-claimed Webull `SELL` exits cleanly; options remain OpenAI-reviewed). Exposed specialized single signals (`rsi_reversion`, `adx`, `orb`, `vwap`) in the Strategy dropdown and added regime-filtered trend confluence `EMA+MACD+ADX`.
-2. **Webull option leg sync, Analyzer autocomplete, and blotter pop-out:**
-   - `backend/venues.py` & `backend/tests/test_venue_option_code.py`: `option_code()` reconstructs single-leg OCC option codes when Webull omits `option_symbol`.
-   - `SymbolSuggestInput.vue` & `Analyzer.vue`: Company/ticker autocomplete on Analyzer stock input.
-   - `routes.js`, `AutomationDesk.vue`, `PaperPortfolios.vue`: `blotter` pop-out panel (`?source=automation&panel=blotter`).
+1. **Intermittent failures fixed:** `backend/webull.py` `_HttpPool._start` race started two event-loop threads sharing one httpx client, so about half of Webull REST calls failed ("bound to a different event loop"): Dashboard 500s, stock details 500s, empty chart candle refreshes. Regression test in `test_webull_fast.py`.
+2. **Frontend links and pop-outs:** unsupported `?symbol=` shows a notice (`routes.parseRoute().symbolNotice`, shown on the chart page); pop-outs read the opener's snapshot (`readPopoutSnapshot`), survive storage quota errors, and fall back to same-tab when a pop-up is blocked; Watchlists link encoded via `chartHref`.
+3. **AAPL-only removed:** default/always-on symbol is SPY (`backend/live_feed.SYMBOL`, `frontend/src/routes.DEFAULT_SYMBOL`); Technical labels follow `/api/status.symbol`. Legacy `live` account seed stays AAPL on purpose.
+4. **Classroom/Yahoo cleanup:** removed yfinance requirement, Yahoo archive label/row, class reports (`report*.md`), demo checklist + `check_demo.py`, retired chart-exercise doc and screenshots; docs updated in place.
+5. **Stale check scripts repaired** (`check_webull`, `check_desk`, `check_options`, plus default-symbol updates in other checks and the SmokeTest browser script).
 
-## Latest checks
+## Latest checks (Prompt 75)
 
-- Frontend: `node --test frontend/src/*.test.js` 131 pass; Vite production build OK (110 modules).
-- Backend targeted suites: `pytest` 136 passed (`test_live_params.py` 22 passed, `test_signals.py`, `test_signal_param_parity.py`, `test_review_fixes_w7_live.py`, `test_wave2_automation.py`, `test_decisions_prompt.py`, `test_strategy_picker.py`, `test_backtest_engine.py`); `test_venue_option_code.py` + `test_webull_fast.py` 14 passed.
-- Browser & SQLite SmokeTest: `INVEST_SMOKE_BROWSER=/usr/bin/brave PYTHONPATH=.bullward-local/python python3 -B -m scripts.smoke_test --workstation` exit 0 (21 Browser PASS, 7 Chart PASS, 3 SQLite PASS).
-- Live proxy checks (`http://127.0.0.1:5175`): `/api/health` returns `{"status":"ok"}`; `/api/stocks/tape?symbols=SPY,QQQ,DIA,USO,IBIT` returns 5 live Schwab quotes; `/api/automation/options` returns 14 strategies. `git diff --check` clean.
+- `pytest`: 1,114 passed, 279 subtests. `node --test frontend/src/*.test.js`: 133 pass. Vite build OK.
+- All `scripts/check_*.py` exit 0 except `check_gemini_live` (opt-in paid live call needing Windows `powershell.exe`; not run).
+- SmokeTest: `INVEST_SMOKE_BROWSER=/usr/bin/brave PYTHONPATH=$PWD/.bullward-local/python python3 -B -m scripts.smoke_test --workstation` exit 0 (31 PASS).
+- Live: 24 concurrent `/api/benchmarks` + `/api/stocks/details` all 200, 0 loop errors, one `webull-httpx` thread.
 
 ## Open items and owner decisions
 
-- Open from Wave 9: a live market-hours paper trade exercise (the 60-min 9/21 EMA open check had 0 crossovers and 2 transient Schwab REST comparison errors); restoring a previous run in the desk does not resend `params`; optional `beats_buy_hold` pass gate.
+- Owner review and commit approval for Prompt 75.
+- `scripts/check_gemini_live.py` is Windows-only (PowerShell speech); port or retire it if still wanted.
+- Wave 9 carry-overs: live market-hours paper trade exercise; restoring a previous run does not resend `params`; optional `beats_buy_hold` gate.
 
-Older milestones (Waves 1 to 8) are in `handoffs/archive.md`.
+Older milestones (Waves 1 to 9, Prompt 74) are in `handoffs/archive.md` and `git log`.

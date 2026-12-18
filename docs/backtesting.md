@@ -2,27 +2,9 @@
 
 Open **Backtest**, select one recording, choose inclusive UTC dates and set two positive windows with the short one smaller. **Run backtest** shows signals, skipped actions, order status, fills, balances and final performance. Runs read SQLite without modifying any portfolio. Results last in the page. The CLI prints JSON for saving or inspection.
 
-## Reproduce the two-hour AAPL audit
+## Independent check
 
-From the project root with the original local database, run the following command. The CLI and `POST /api/backtest` take an exclusive end timestamp. The receipt ceiling fixes the recording against subsequent inserts. Omit `--summary` for every candle, signal and fill.
-
-```powershell
-python -m backend.backtest AAPL yahoo_finance 2026-12-03T14:30Z 2026-12-03T16:30Z --through-id 207555 --summary
-python -m scripts.check_backtest --recorded
-```
-
-| Measure | Observed |
-| --- | ---: |
-| Archived receipts / excluded | 8,133 / 294 |
-| Completed one-minute candles | 119 |
-| SMA 2 / 3 crosses, orders, fills | 42 / 42 / 42 |
-| Starting cash | $1,000 |
-| Final cash and equity | $999.8276 |
-| Shares held | 0 |
-| Realized / unrealized P&L | −$0.1724 / $0 |
-| Return | −0.01724% |
-
-The independent check recomputes each average from slices of the same completed closes using decimal arithmetic and compares crossover directions and timestamps. Without the private recording, run `python -m scripts.check_backtest` for constructed data, including an open position, a stale quote, a second provider, a frozen prefix and a closed trade.
+`python -m scripts.check_backtest` runs constructed data and recomputes each average from slices of the same completed closes using decimal arithmetic, then compares crossover directions and timestamps. It covers an open position, a stale quote, a second (test-only) provider, a frozen prefix and a closed trade. The CLI and `POST /api/backtest` take an exclusive end timestamp, for example `python -m backend.backtest SPY webull 2026-12-03T14:30Z 2026-12-03T16:30Z --summary`.
 
 ## What the simulation assumes
 

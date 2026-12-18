@@ -30,7 +30,7 @@ from backend.paper_automation import start_automation as real_start_automation
 from backend.webull import WebullError
 from scripts.check_prompt9 import at, save
 from scripts.check_chart_agent import ScriptedModel
-from scripts.check_options import browser_chain
+from scripts.check_options import delayed_browser_chain as browser_chain
 from scripts.workstation_wave78 import (
     AnalyzerFixture,
     check_wave78_sqlite,

@@ -17,6 +17,7 @@ from backend.workspace import (
 )
 
 TICKER = "AAPL"
+from backend.live_feed import SYMBOL as DEFAULT_SYMBOL  # noqa: E402
 
 
 def at(day, time):
@@ -25,6 +26,10 @@ def at(day, time):
 
 def observe(database, day, time, price):
     receipt = at(day, time)
+    if DEFAULT_SYMBOL != TICKER:
+        # The always-on market feed's marks set the Dashboard's trading-day clock (daily change); mirror them here.
+        record_observation(database, {"id": DEFAULT_SYMBOL, "time": int(receipt.timestamp() * 1000), "price": 500},
+                           receipt)
     return record_observation(
         database, {"id": TICKER, "time": int(receipt.timestamp() * 1000), "price": price}, receipt,
     )
@@ -77,7 +82,8 @@ def check(database):
         book = str(alternate["id"])
         update_portfolio(database, default_profile, book, PortfolioSettings(name="Momentum", symbol="◇"))
         renamed = portfolios(database)[book]
-        assert (renamed["name"], renamed["symbol"], renamed["ticker"]) == ("Momentum", "◇", TICKER)
+        # New portfolios start on the app's default chart symbol, not the fixture ticker.
+        assert (renamed["name"], renamed["symbol"], renamed["ticker"]) == ("Momentum", "◇", DEFAULT_SYMBOL)
         try:
             update_portfolio(database, profile_id, book, PortfolioSettings(name="Wrong profile"))
         except LookupError:
@@ -112,14 +118,15 @@ def check(database):
         process_live_account(database)
         summary = portfolios(database)
         active, original, flat = summary[book], summary[LIVE_BOOK], summary[str(second_default["id"])]
-        assert (active["shares"], Decimal(active["cash"]), Decimal(active["value"])) == (2, 780, 1040)
+        held = {row["symbol"]: row["shares"] for row in active["position_details"]}
+        assert (held[TICKER], Decimal(active["cash"]), Decimal(active["value"])) == (2, 780, 1040), active
         assert isclose(float(active["day_change_percent"]), 4, abs_tol=0.005)
         assert (original["shares"], Decimal(original["cash"]), Decimal(original["value"])) == (1, 900, 1030)
         assert isclose(float(original["day_change_percent"]), 100 * (1030 - 1010) / 1010, abs_tol=0.005)
         assert (flat["shares"], Decimal(flat["cash"]), Decimal(flat["value"])) == (0, 1000, 1000)
         assert float(flat["day_change_percent"]) == 0
 
-        snapshot = create_snapshot(database, SnapshotRequest(book=book, timestamp=at(10, "15:00:00")), "Fixture")
+        snapshot = create_snapshot(database, SnapshotRequest(symbol=TICKER, book=book, timestamp=at(10, "15:00:00")), "Fixture")
         frozen = snapshot["facts"]["account"]
         assert (frozen["book"], frozen["shares"], Decimal(frozen["cash"])) == (book, 2, 780)
 

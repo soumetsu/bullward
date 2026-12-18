@@ -13,7 +13,7 @@ from math import isfinite
 from pathlib import Path
 from queue import Queue
 import re
-from threading import Event, RLock, Thread
+from threading import RLock, Thread
 import time
 from typing import Awaitable, Callable, Protocol
 from urllib.parse import quote
@@ -78,24 +78,23 @@ class _HttpPool:
 
     def __init__(self):
         self._lock = RLock()
-        self._ready = Event()
         self._loop = None
         self._thread = None
         self._transport = None
         self._jobs = Queue()
 
     def _start(self):
+        # Create the loop and thread under one lock hold. Publishing the loop from inside the new thread let a
+        # second concurrent caller see `_loop is None` and start a second thread: two loops then shared one
+        # AsyncClient, and about half of all later requests failed with "bound to a different event loop".
         with self._lock:
             if self._loop is not None and self._thread and self._thread.is_alive():
                 return self._loop
-            self._ready.clear()
+            loop = asyncio.new_event_loop()
+            self._loop = loop
 
             def serve():
-                loop = asyncio.new_event_loop()
                 asyncio.set_event_loop(loop)
-                with self._lock:
-                    self._loop = loop
-                self._ready.set()
                 while True:
                     job = self._jobs.get()
                     if job is None:
@@ -110,8 +109,7 @@ class _HttpPool:
 
             self._thread = Thread(target=serve, name="webull-httpx", daemon=True)
             self._thread.start()
-        self._ready.wait()
-        return self._loop
+            return loop
 
     async def client(self):
         global _client
@@ -551,7 +549,7 @@ class WebullStreamAdapter:
                     pass
 
 
-def check_paper():
+def check_paper(symbol="SPY"):
     """Return only sanitized sandbox results. No identifiers, trading calls or storage."""
     def accounts():
         rows = _market_request("/trading/accounts/list", {}, paper=True)
@@ -560,12 +558,12 @@ def check_paper():
         return {"count": len(rows)}
 
     def bars():
-        rows = stock_minutes("AAPL", "RTH", 5, paper=True)
+        rows = stock_minutes(symbol, "RTH", 5, paper=True)
         try:
             latest = max(datetime.fromisoformat(row["time"]) for row in rows)
         except (KeyError, TypeError, ValueError):
             raise WebullError("invalid") from None
-        return {"count": len(rows), "latest": latest.isoformat()}
+        return {"count": len(rows), "latest": latest.isoformat(), "symbol": symbol}
 
     result = {}
     for name, probe in (("accounts", accounts), ("bars", bars)):
@@ -579,10 +577,10 @@ def check_paper():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("ticker", nargs="?", default="AAPL")
+    parser.add_argument("ticker", nargs="?", default="SPY")
     parser.add_argument("--record", action="store_true", help="Also save this observation to SQLite")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
-    parser.add_argument("--paper-check", action="store_true", help="Check sandbox accounts and AAPL bars, read only")
+    parser.add_argument("--paper-check", action="store_true", help="Check sandbox accounts and minute bars, read only")
     args = parser.parse_args()
     if args.paper_check:
         print(json.dumps(check_paper()))

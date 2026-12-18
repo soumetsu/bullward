@@ -8,6 +8,7 @@ from uuid import uuid4
 import os
 import sys
 
+from backend.live_feed import SYMBOL
 from backend import paper, workspace as w, paper_automation as bot
 from backend.lists import parse_csv
 from backend.observations import record_observation
@@ -43,7 +44,7 @@ def imports(db, data):
     assert len(result["positions"]) == len(parsed["rows"])
     assert Decimal(result["opening_gain"]) == gain
     assert abs(Decimal(result["gain_loss"]) - gain) < Decimal(".001")
-    assert not paper.paper_state(db, book, "AAPL")["orders"]
+    assert not paper.paper_state(db, book, SYMBOL)["orders"]
     with paper.transaction(db) as conn:
         for row in parsed["rows"]:
             account = _historical_account(conn, row["symbol"], book, paper.stamp(datetime.now(UTC)), 0, 0)
@@ -160,6 +161,12 @@ def replay(db):
     print("PASS SMA crossover buy and sell, duplicate suppression, no provider calls")
 
 
+def level1(price, when):
+    ms = int(when.timestamp()*1000)
+    return dict(id=SYMBOL, time=ms, price=price, last=price, bid=round(price*0.9999, 4), ask=round(price*1.0001, 4),
+                bid_size=100, ask_size=100, quote_time_ms=ms, recv_ts_ms=ms)
+
+
 def indicator_run(db, mode):
     from backend.indicators import trading_signal
     assert not trading_signal(mode,[100],2,3)["ready"]
@@ -175,15 +182,17 @@ def indicator_run(db, mode):
         for i,price in enumerate([100]*35+[99,120,50,50,50]):
             candle = start + timedelta(minutes=i)
             Clock.current = candle + timedelta(seconds=5)
-            record_observation(db,dict(id="AAPL",time=int(Clock.current.timestamp()*1000),price=price),Clock.current)
+            record_observation(db,level1(price,Clock.current),Clock.current)
             paper.process_live_account(db)
             if i < 35:
                 continue
             Clock.current = candle + timedelta(minutes=1,seconds=1)
-            req = SnapshotRequest(symbol="AAPL",timestamp=candle)
+            # Entries pass the Level 1 gate only on a fresh two-sided quote, so quote again at claim time.
+            record_observation(db,level1(price,Clock.current),Clock.current)
+            req = SnapshotRequest(symbol=SYMBOL,timestamp=candle)
             bot.claim_candle(db,run,req,"Fixture")
             assert bot.claim_candle(db,run,req,"Fixture")["status"] == "already_handled"
-        orders = paper.paper_state(db,"live","AAPL")["orders"]
+        orders = paper.paper_state(db,"live",SYMBOL)["orders"]
         assert len(orders)==2 and all(o["origin"]==mode.upper() and o["status"]=="filled" for o in orders), orders
         state = bot.automation_state(db,run)
         assert state["account"]["shares"]==0
@@ -201,7 +210,7 @@ def multi(db, ai=False):
             return cls.current
     def tick(symbol,time,price):
         instant = fixture.at(time)
-        record_observation(db,dict(id=symbol,time=int(instant.timestamp()*1000),price=price),instant)
+        record_observation(db,dict(level1(price,instant),id=symbol),instant)
     w.initialize_workspace(db)
     with patch.object(bot,"datetime",Clock), patch.object(paper,"datetime",Clock):
         run = bot.start_automation(db,bot.AutomationStart(mode="openai" if ai else "sma",symbol="SPY",symbols=["SPY","MSFT"]))["run"]["id"]
@@ -210,6 +219,8 @@ def multi(db, ai=False):
             for minute,price in enumerate([13,10,7,13,19],30):
                 tick(symbol,f"14:{minute}:05",price)
         Clock.current=fixture.at("14:35:06")
+        for symbol in ("SPY","MSFT"):
+            tick(symbol,"14:35:06",19)  # fresh two-sided quote for the Level 1 entry gate
         if ai:
             check_risk_chat(db)
         sized={}

@@ -2,6 +2,7 @@
 import { ref, onMounted } from 'vue'
 import { requestJson, postJson } from '../api'
 import { money } from '../portfolioFormatting'
+import { chartHref } from '../routes'
 import HoldingsImport from './HoldingsImport.vue'
 const props = defineProps({ profile:Object, portfolios:Array })
 const path = '/api/profiles/' + props.profile.id + '/watchlists'
@@ -49,7 +50,7 @@ onMounted(load)
       <button :disabled="!!draft" @click="edit(list)">Edit watchlist</button></div>
     <small>Prices and P&amp;L reflect the CSV snapshot. Select a ticker for its live chart.</small>
     <div class="table-scroll"><table><thead><tr><th>Ticker</th><th>Shares</th><th>Price</th><th>Value</th><th>Gain / loss</th></tr></thead>
-      <tbody><tr v-for="r in list.rows" :key="r.symbol"><td><a :href="'/?source=live&symbol='+r.symbol">{{ r.symbol }}</a></td>
+      <tbody><tr v-for="r in list.rows" :key="r.symbol"><td><a :href="chartHref({ symbol: r.symbol })">{{ r.symbol }}</a></td>
         <td>{{ r.shares ?? '—' }}</td><td>{{ r.price == null ? '—' : money(r.price) }}</td>
         <td>{{ r.value == null ? '—' : money(r.value) }}</td><td>{{ r.gain == null ? '—' : money(r.gain) }}</td></tr></tbody></table></div>
   </section>

@@ -487,7 +487,7 @@ class LiveFeedTests(unittest.TestCase):
         self.assertEqual(recorded[0][1], "connecting")  # status is set after the write
         self.assertEqual(feed.status, "polling")
         self.assertIn("stopped", adapter.calls)
-        self.assertIn(("unsubscribe", "AAPL"), adapter.calls)
+        self.assertIn(("unsubscribe", live_feed.SYMBOL), adapter.calls)
 
     def test_shared_feed_subscribes_and_reports_stream_status(self):
         adapter = FakeAdapter()
@@ -696,7 +696,7 @@ class WiringTests(unittest.TestCase):
                 async with self.main.app.router.lifespan_context(self.main.app):
                     await asyncio.sleep(0)
                     state = self.main.app.state
-                    shared = self.main.chart_feed(self.main.app, "SPY", False)
+                    shared = self.main.chart_feed(self.main.app, "QQQ", False)  # any non-default symbol
                     inside = data_source.get_resolver()._loop is asyncio.get_running_loop()
                     result = (state.stream_venue, state.feed.stream, state.feed.stream_ok, shared, inside)
             return result, venues, data_source.get_resolver()._loop

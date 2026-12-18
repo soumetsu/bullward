@@ -62,6 +62,35 @@ class WebullHttpTests(unittest.TestCase):
         self.assertGreater(first["AAPL"]["recv_ts_ms"], 0)
         self.assertEqual(second["id"], "SPY")
 
+    def test_concurrent_first_calls_start_one_pool_loop(self):
+        """Regression: simultaneous first requests used to start two pool threads sharing one client, so about
+        half of all later requests failed with "bound to a different event loop"."""
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        webull.close_http_client()
+
+        async def handler(request):
+            await asyncio.sleep(0.01)
+            symbols = request.url.params["symbols"].split(",")
+            return webull.httpx.Response(200, json=[raw(symbol) for symbol in symbols])
+
+        webull._http_pool._transport = webull.httpx.MockTransport(handler)
+        with patch.dict(os.environ, {"WEBULL_API_KEY": "test-key", "WEBULL_API_SECRET": "test-secret"}):
+            start = threading.Barrier(8)
+
+            def call(_):
+                start.wait()
+                return webull.snapshot("SPY")["id"]
+
+            with ThreadPoolExecutor(8) as pool:
+                first = list(pool.map(call, range(8)))
+            later = [webull.snapshot("SPY")["id"] for _ in range(4)]
+
+        threads = [thread for thread in threading.enumerate() if thread.name == "webull-httpx"]
+        self.assertEqual(len(threads), 1)
+        self.assertEqual(first + later, ["SPY"] * 12)
+
     def test_http_errors_are_sanitized(self):
         async def handler(_request):
             return webull.httpx.Response(429, text="sensitive upstream detail")

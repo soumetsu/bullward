@@ -35,9 +35,11 @@ import {
   chartHref,
   isHashOnlyNavigation,
   liveSocketUrl,
+  POPOUT_SNAPSHOT_KEY,
   openPopoutWindow,
   parseRoute,
   popoutHref,
+  readPopoutSnapshot,
   routeHref,
   withSymbolHref,
 } from './routes'
@@ -68,6 +70,7 @@ const popout = computed(() => route.value.popout)
 const panelPopout = computed(() => Boolean(popout.value) && !CHART_POPOUTS.includes(popout.value))
 const view = computed(() => route.value.view)
 const invalidRoute = computed(() => route.value.invalid ? route.value.invalidReason : '')
+const symbolNotice = ref(route.value.symbolNotice || '')
 const popoutReturnHref = computed(() =>
   replay.value
     ? routeHref('replay')
@@ -82,7 +85,13 @@ function openPanel(panel) {
     sandbox: sandbox.value,
   })
   if (!href) return
-  sessionStorage.setItem('invest-popout', JSON.stringify({ rows: rows.value, context: replayContext.value, indicators: indicators.value, enabledIndicators: enabledIndicators.value, selected: selectedTime.value, interval: interval.value, range: range.value }))
+  const settings = { enabledIndicators: enabledIndicators.value, selected: selectedTime.value, interval: interval.value, range: range.value }
+  try {
+    sessionStorage.setItem(POPOUT_SNAPSHOT_KEY, JSON.stringify({ ...settings, rows: rows.value, context: replayContext.value, indicators: indicators.value }))
+  } catch {
+    // Long histories can exceed the storage quota. Live pop-outs reload their own candles, so keep the view settings.
+    try { sessionStorage.setItem(POPOUT_SNAPSHOT_KEY, JSON.stringify(settings)) } catch { /* storage unavailable */ }
+  }
   openPopoutWindow(href, panel)
 }
 function openOrderPopout() {
@@ -429,6 +438,7 @@ function selectSymbol(next) {
   const nextHref = withSymbolHref(location.href, next)
   if (!nextHref) return
   symbol.value = next
+  symbolNotice.value = ''
   history.replaceState(history.state, '', nextHref)
   lastRouteHref = location.href
   sourceTime.value = null
@@ -448,6 +458,7 @@ function handlePopstate() {
   const previousSandbox = route.value.sandbox
   const previousPopout = route.value.popout
   route.value = next
+  symbolNotice.value = next.symbolNotice || ''
   if (next.view !== previousView || next.sandbox !== previousSandbox || next.popout !== previousPopout) {
     location.reload()
     return
@@ -635,7 +646,7 @@ onMounted(() => {
     window.addEventListener('online', onTelemetryOnline)
   }
   if (popout.value) {
-    const saved = JSON.parse(sessionStorage.getItem('invest-popout') || '{}')
+    const saved = readPopoutSnapshot()
     if (saved.range in ranges) range.value = saved.range
     if (saved.interval in intervals) interval.value = saved.interval
     if (saved.enabledIndicators) enabledIndicators.value = { ...enabledIndicators.value, ...saved.enabledIndicators }
@@ -743,6 +754,7 @@ onBeforeUnmount(() => {
     <p v-else-if="!profile || (paper && !portfolio)" role="status">Loading workspace…</p>
   </main>
   <main v-else :class="popout === 'order' ? 'panel-popout popout-order' : popout ? `popout popout-${popout}` : ''">
+    <p v-if="symbolNotice && !popout" class="notice route-notice" role="status">{{ symbolNotice }}</p>
     <div class="page-heading">
       <div><p class="eyebrow">MARKET RESEARCH</p><h1>{{ replay ? 'Replay' : sandbox ? 'PaperTrade chart' : 'Price & volume' }}</h1>
         <span v-if="!replay && !sandbox && portfolio" class="auto-label"

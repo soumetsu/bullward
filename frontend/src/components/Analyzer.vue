@@ -4,6 +4,7 @@ import HorizonPicker from './HorizonPicker.vue'
 import AnalyzerResult from './AnalyzerResult.vue'
 import SymbolSuggestInput from './SymbolSuggestInput.vue'
 import { portfolioLabel } from '../portfolioFormatting'
+import { DEFAULT_SYMBOL } from '../routes'
 import { ANALYZER_HORIZON_LIST, DEFAULT_HORIZON, formatTimestamp } from '../horizons'
 import {
   FALLBACK_REASONS,
@@ -28,7 +29,7 @@ const props = defineProps({
 })
 const emit = defineEmits(['select'])
 
-const targets = ref([{ ...createEmptyTarget('stock'), symbol: 'AAPL' }])
+const targets = ref([{ ...createEmptyTarget('stock'), symbol: DEFAULT_SYMBOL }])
 const horizon = ref(DEFAULT_HORIZON)
 const holdDays = ref('')
 const selectedReasons = ref([])
@@ -177,7 +178,7 @@ function cancelAnalysis() {
 
 function resetForm() {
   if (running.value) cancelAnalysis()
-  targets.value = [{ ...createEmptyTarget('stock'), symbol: 'AAPL' }]
+  targets.value = [{ ...createEmptyTarget('stock'), symbol: DEFAULT_SYMBOL }]
   horizon.value = DEFAULT_HORIZON
   holdDays.value = ''
   selectedReasons.value = []

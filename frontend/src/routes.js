@@ -5,7 +5,8 @@
  * navigation so paper automation lifecycles and component mounts are unchanged.
  */
 
-export const DEFAULT_SYMBOL = 'AAPL'
+// Broad-market default when a page has no ticker. Matches the backend's always-on feed (live_feed.SYMBOL).
+export const DEFAULT_SYMBOL = 'SPY'
 export const DEFAULT_SESSION = 'ALL'
 export const STOCK_SYMBOL_PATTERN = /^[A-Z][A-Z0-9.\-]{0,15}$/
 
@@ -108,6 +109,7 @@ export function parseRoute(input) {
       session: DEFAULT_SESSION,
       popout: null,
       decision: '',
+      symbolNotice: '',
       invalid: true,
       invalidReason: 'Unrecognized URL format. Showing Dashboard.',
     }
@@ -127,6 +129,7 @@ export function parseRoute(input) {
       session: DEFAULT_SESSION,
       popout: null,
       decision: '',
+      symbolNotice: '',
       invalid: true,
       invalidReason: `Unknown path “${url.pathname}”. Showing Dashboard.`,
     }
@@ -148,7 +151,12 @@ export function parseRoute(input) {
 
   const rawFeed = params.get('feed')?.trim().toLowerCase() ?? ''
   const sandbox = view === 'live' && rawFeed === 'paper'
-  const symbol = normalizeSymbol(params.get('symbol'), DEFAULT_SYMBOL)
+  const rawSymbol = params.get('symbol')
+  const symbol = normalizeSymbol(rawSymbol, DEFAULT_SYMBOL)
+  // A ticker the app cannot chart (e.g. "/ES", "$SPX", "BRK/B") used to open the default chart without a word.
+  const symbolNotice = rawSymbol !== null && rawSymbol.trim() && !isValidSymbol(rawSymbol)
+    ? `“${rawSymbol.trim().slice(0, 24)}” is not a supported US stock or ETF ticker. Showing ${symbol}.`
+    : ''
   const session = normalizeSession(params.get('session'), DEFAULT_SESSION)
 
   const rawPanel = params.get('panel')?.trim().toLowerCase() ?? ''
@@ -165,6 +173,7 @@ export function parseRoute(input) {
     decision,
     invalid,
     invalidReason,
+    symbolNotice,
   }
 }
 
@@ -283,6 +292,33 @@ export function liveSocketUrl(currentHref, { symbol = DEFAULT_SYMBOL, interval =
 export function openPopoutWindow(href, panel, { width = 1100, height = 760 } = {}) {
   if (!href || typeof window === 'undefined') return null
   const handle = window.open(href, 'bullward-' + panel, `popup=yes,width=${width},height=${height},resizable=yes,scrollbars=yes`)
-  handle?.focus()
+  if (!handle) {
+    // Pop-up blocked: open the panel here instead of silently doing nothing.
+    window.location.assign(href)
+    return null
+  }
+  handle.focus()
   return handle
+}
+
+export const POPOUT_SNAPSHOT_KEY = 'invest-popout'
+
+/**
+ * Chart pop-out snapshot. Prefer the opener's sessionStorage: a named pop-out window that is already open keeps
+ * its own copy from when it was first opened, so reading only local storage showed stale (or no) replay data.
+ */
+export function readPopoutSnapshot(win = typeof window === 'undefined' ? null : window) {
+  const sources = [() => win?.opener?.sessionStorage, () => win?.sessionStorage]
+  for (const source of sources) {
+    try {
+      const raw = source()?.getItem(POPOUT_SNAPSHOT_KEY)
+      if (raw) {
+        const value = JSON.parse(raw)
+        if (value && typeof value === 'object' && !Array.isArray(value)) return value
+      }
+    } catch {
+      // Opener closed, navigated cross-origin, or storage blocked/corrupt: try the next source.
+    }
+  }
+  return {}
 }

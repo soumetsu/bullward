@@ -6,7 +6,7 @@ import TickerTextarea from './TickerTextarea.vue'
 import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { postJson, requestJson } from '../api'
 import { dayChange, money } from '../portfolioFormatting'
-import { chartHref, routeHref } from '../routes'
+import { DEFAULT_SYMBOL, chartHref, routeHref } from '../routes'
 import {
   DASHBOARD_MARKET_LIMIT, defaultMarketKeys, normalizeMarketKeys, parseMarketKey,
   parseStockDraft, portfolioMarketKey, stockMarketKey,
@@ -143,7 +143,8 @@ const describe = code => ({
 const savedMinutes = computed(() => status.value?.saved_minutes && typeof status.value.saved_minutes === 'object' ? status.value.saved_minutes : {})
 const historyMap = computed(() => status.value?.history && typeof status.value.history === 'object' ? status.value.history : {})
 const total = computed(() => Object.values(savedMinutes.value).reduce((a, b) => a + (Number(b) || 0), 0))
-const archive = computed(() => status.value?.recordings && typeof status.value.recordings === 'object' ? status.value.recordings.yahoo_finance : null)
+const feedSymbol = computed(() => typeof status.value?.symbol === 'string' ? status.value.symbol : DEFAULT_SYMBOL)
+const feedChartHref = computed(() => chartHref({ symbol: feedSymbol.value }))
 const hasRecordings = computed(() => Boolean(status.value?.recordings && typeof status.value.recordings === 'object' && Object.keys(status.value.recordings).length))
 const statusHeading = computed(() => {
   if (!status.value) return ''
@@ -211,10 +212,8 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
               <dt>Webull history · {{ sessions[key] }}</dt>
               <dd>{{ describe(code) }} · {{ (savedMinutes[key] || 0).toLocaleString() }} saved minutes</dd>
             </div>
-            <div><dt><a :href="liveHref">AAPL chart</a></dt><dd>{{ total.toLocaleString() }} saved Webull minutes
+            <div><dt><a :href="feedChartHref">{{ feedSymbol }} chart</a></dt><dd>{{ total.toLocaleString() }} saved Webull minutes
               <small v-if="market?.observed_at">Latest price as of {{ time(market.observed_at) }}</small></dd></div>
-            <div><dt>Yahoo Finance (archive)</dt><dd>{{ archive ? archive.count.toLocaleString() + ' recorded observations' : 'No local recording' }}
-              <small v-if="archive">{{ time(archive.first) }} – {{ time(archive.last) }}</small></dd></div>
           </dl>
           <p>These are the backend’s latest polling results. Saved candles remain available during an outage. Use Refresh Webull on the live chart to request new data.</p>
         </section>
@@ -226,7 +225,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
           <p v-if="paperError" role="alert">{{ paperError }}</p>
           <dl v-if="paperResult" role="status">
             <div><dt>Sandbox accounts</dt><dd>{{ paperStatus(paperResult.accounts) }}</dd></div>
-            <div><dt>AAPL minute bars</dt><dd>{{ paperStatus(paperResult.bars) }}
+            <div><dt>{{ paperResult.bars?.symbol || feedSymbol }} minute bars</dt><dd>{{ paperStatus(paperResult.bars) }}
               <small v-if="paperResult.bars.latest">Latest sample {{ time(paperResult.bars.latest) }}</small></dd></div>
             <div><dt>Checked</dt><dd>{{ time(paperResult.checked_at) }}</dd></div>
           </dl>

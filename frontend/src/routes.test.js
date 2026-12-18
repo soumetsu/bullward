@@ -15,6 +15,7 @@ import {
   popoutHref,
   routeHref,
   withSymbolHref,
+  readPopoutSnapshot,
 } from './routes.js'
 
 test('parseRoute resolves root and every supported workstation view', () => {
@@ -29,6 +30,7 @@ test('parseRoute resolves root and every supported workstation view', () => {
     decision: '',
     invalid: false,
     invalidReason: null,
+    symbolNotice: '',
   })
 
   for (const view of ['dashboard', 'live', 'automation', 'watchlists', 'replay', 'backtest', 'analyzer', 'voice', 'technical', 'paper', 'profile']) {
@@ -56,6 +58,7 @@ test('parseRoute preserves live feed, session, symbol, voice decision, and valid
     decision: '',
     invalid: false,
     invalidReason: null,
+    symbolNotice: '',
   })
 
   const replayPopout = parseRoute('http://127.0.0.1:5175/?source=replay&panel=inspector&feed=paper')
@@ -85,7 +88,8 @@ test('parseRoute handles unknown sources, unknown paths, and invalid query value
   const badParams = parseRoute('http://127.0.0.1:5175/?source=live&symbol=AAPL%20MSFT&session=NOPE&feed=other&panel=invalid')
   assert.equal(badParams.view, 'live')
   assert.equal(badParams.invalid, false)
-  assert.equal(badParams.symbol, 'AAPL')
+  assert.equal(badParams.symbol, DEFAULT_SYMBOL)
+  assert.match(badParams.symbolNotice, /AAPL MSFT.*not a supported.*Showing SPY/)
   assert.equal(badParams.session, 'ALL')
   assert.equal(badParams.sandbox, false)
   assert.equal(badParams.popout, null)
@@ -183,7 +187,8 @@ test('symbol and session validation helpers reject malformed values', () => {
   assert.equal(isValidSymbol('AAPL MSFT'), false)
   assert.equal(isValidSymbol('123'), false)
   assert.equal(normalizeSymbol(' msft '), 'MSFT')
-  assert.equal(normalizeSymbol('bad!'), 'AAPL')
+  assert.equal(normalizeSymbol('bad!'), DEFAULT_SYMBOL)
+  assert.equal(DEFAULT_SYMBOL, 'SPY')
   assert.equal(normalizeSession('ath'), 'ATH')
   assert.equal(normalizeSession('invalid'), 'ALL')
 })
@@ -223,4 +228,23 @@ test('panel pop-outs are valid only on the view that owns them', () => {
   assert.equal(routeHref('automation', { panel: 'order' }), '/?source=automation')
   assert.equal(routeHref('live', { symbol: 'msft', panel: 'order' }), '/?source=live&symbol=MSFT&panel=order')
   assert.equal(popoutHref('http://127.0.0.1:5175/?source=replay', { replay: true, panel: 'order' }), null)
+})
+
+test('valid or missing tickers raise no symbol notice', () => {
+  assert.equal(parseRoute('http://127.0.0.1:5175/?source=live&symbol=brk.b').symbolNotice, '')
+  assert.equal(parseRoute('http://127.0.0.1:5175/?source=live').symbolNotice, '')
+  assert.equal(parseRoute('http://127.0.0.1:5175/?source=live&symbol=').symbolNotice, '')
+  assert.match(parseRoute('http://127.0.0.1:5175/?source=live&symbol=%2FES').symbolNotice, /“\/ES”/)
+})
+
+test('readPopoutSnapshot prefers the opener, then local storage, and survives bad data', () => {
+  const storage = (value) => ({ getItem: () => value })
+  const fresh = { range: '1d', rows: [1] }
+  assert.deepEqual(readPopoutSnapshot({ opener: { sessionStorage: storage(JSON.stringify(fresh)) }, sessionStorage: storage('{"range":"old"}') }), fresh)
+  assert.deepEqual(readPopoutSnapshot({ opener: null, sessionStorage: storage('{"range":"own"}') }), { range: 'own' })
+  const crossOrigin = { get sessionStorage() { throw new Error('SecurityError') } }
+  assert.deepEqual(readPopoutSnapshot({ opener: crossOrigin, sessionStorage: storage('{"range":"own"}') }), { range: 'own' })
+  assert.deepEqual(readPopoutSnapshot({ opener: null, sessionStorage: storage('{not json') }), {})
+  assert.deepEqual(readPopoutSnapshot({ opener: null, sessionStorage: storage('[1,2]') }), {})
+  assert.deepEqual(readPopoutSnapshot(null), {})
 })

@@ -1,5 +1,18 @@
 # Handoff archive
 
+## Prompt 74 and Webull option sync (committed `0b4f0f6`, pushed 2026-12-17)
+
+1. **Prompt 74 — Editable dashboard Markets, Daily portfolio label, and Webull strategies:**
+   - `Overview.vue` & `dashboardMarkets.js`: Replaced failing FRED CSV / crypto benchmark fetches with `GET /api/stocks/tape` (Schwab batch quotes with Webull fallback; defaults `SPY`, `QQQ`, `DIA`, `USO`, `IBIT`) and added an **Edit** panel (`localStorage` up to 12 stock or paper-portfolio cards, including built-in `portfolio:live`).
+   - `Overview.vue`: Dashboard Paper portfolios cards consistently use the `Daily` label instead of `Since import`.
+   - `backend/paper_automation.py`, `backend/indicators.py`, `backend/signal_params.py`, `backend/decisions.py`, `frontend/src/automationOptions.js`, `AutomationDesk.vue`: Unlocked all stock strategies for Webull PaperTrade (commits SQLite state before `option_strategy.route(...)`, records evaluated Level 1 quote gates, and attaches/releases pre-claimed Webull `SELL` exits cleanly; options remain OpenAI-reviewed). Exposed specialized single signals (`rsi_reversion`, `adx`, `orb`, `vwap`) in the Strategy dropdown and added regime-filtered trend confluence `EMA+MACD+ADX`.
+2. **Webull option leg sync, Analyzer autocomplete, and blotter pop-out:**
+   - `backend/venues.py` & `backend/tests/test_venue_option_code.py`: `option_code()` reconstructs single-leg OCC option codes when Webull omits `option_symbol`.
+   - `SymbolSuggestInput.vue` & `Analyzer.vue`: Company/ticker autocomplete on Analyzer stock input.
+   - `routes.js`, `AutomationDesk.vue`, `PaperPortfolios.vue`: `blotter` pop-out panel (`?source=automation&panel=blotter`).
+
+## Latest checks
+
 # Moved from current.md on 2026-12-17
 
 ## Wave 8 (committed `92de179`, pushed 2026-12-17)

@@ -5,9 +5,10 @@ from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from backend.backtest import BacktestRequest, run_backtest
-from backend.observations import DEFAULT_DB_PATH, SOURCE, initialize_database, record_observation
+from backend.observations import SOURCE, SOURCE_LABELS, initialize_database, record_observation
 from scripts.check_prompt9 import at, save
 
 
@@ -51,7 +52,7 @@ def check(db):
     record_observation(db, {"id": "AAPL", "price": 999, "time": int(at("14:34:55").timestamp()*1000)},
                        at("14:35:06"))
     record_observation(db, {"id": "AAPL", "price": 888, "time": int(at("14:35:07").timestamp()*1000)},
-                       at("14:35:07"), source="yahoo_finance")
+                       at("14:35:07"), source="other_feed")
     save(db, "AAPL", "14:35:15", 8)
     save(db, "AAPL", "14:36:05", 11)
     opened = run_backtest(db, request)
@@ -70,12 +71,7 @@ def check(db):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--recorded", action="store_true", help="Also verify the local December 3 AAPL audit.")
-    args = parser.parse_args()
-    with TemporaryDirectory() as directory:
+    argparse.ArgumentParser(description=__doc__).parse_args()
+    # A second, test-only source proves the backtest ignores receipts from other feeds.
+    with TemporaryDirectory() as directory, patch.dict(SOURCE_LABELS, other_feed="Other feed (test)"):
         check(Path(directory) / "test.sqlite3")
-    if args.recorded:
-        reference(run_backtest(DEFAULT_DB_PATH, BacktestRequest(
-            symbol="AAPL", source="yahoo_finance", start="2026-12-03T14:30:00Z",
-            end="2026-12-03T16:30:00Z", through_id=207555)))

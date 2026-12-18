@@ -58,16 +58,16 @@ Chart history can be retrospective. Automated decisions restrict versions to tho
 
 ## Replay and simulation (Prompt 24)
 
-The backend polls Webull over signed HTTPS and keeps the original Yahoo archive isolated by source. Replay pins the provider, receipt range and highest visible ID. An indexed seek advances to the first observation of the next receipt minute or the final receipt. Candle reconstruction still applies all known updates through that cursor. A pending paper order forces exact receipt stepping. The account cursor in SQLite takes precedence when recovering an interrupted write. The browser remembers only the selection and progress in this tab. Return to Replay to restore the player.
+The backend records Webull (and Schwab-stream) quotes over signed HTTPS; every observation keeps its source. Replay pins the provider, receipt range and highest visible ID. An indexed seek advances to the first observation of the next receipt minute or the final receipt. Candle reconstruction still applies all known updates through that cursor. A pending paper order forces exact receipt stepping. The account cursor in SQLite takes precedence when recovering an interrupted write. The browser remembers only the selection and progress in this tab. Return to Replay to restore the player.
 
-Backtest streams one recording in receipt order. It shares the rolling SMA pair and average-cost fill calculation with the workstation. It uses a separate in-memory account and a stricter fill timestamp rule documented in [backtesting](backtesting.md). The model workflow stays opt-in. The vision analyst and reviewer receive a frozen chart and evidence. Python checks allowed answers, independently computed crossover, cash, shares, expiry and duplicate processing. Chat and speech receive a read-only saved summary and linked outcome. See [demo checks](demo.md) and [Webull access](webull.md).
+Backtest streams one recording in receipt order. It shares the rolling SMA pair and average-cost fill calculation with the workstation. It uses a separate in-memory account and a stricter fill timestamp rule documented in [backtesting](backtesting.md). The model workflow stays opt-in. The vision analyst and reviewer receive a frozen chart and evidence. Python checks allowed answers, independently computed crossover, cash, shares, expiry and duplicate processing. Chat and speech receive a read-only saved summary and linked outcome. See [Webull access](webull.md).
 
-Earlier prompt sections below describe the implementation at the time. The Yahoo receiver and old replay controls have been superseded.
+Earlier prompt sections below describe the implementation at the time. The old replay controls have been superseded.
 
 ## Chart flow
 
 ```text
-Webull snapshots or a selected archive in SQLite
+Webull/Schwab snapshots or a selected recording in SQLite
   -> regular-session candles -> WebSocket and GET /api/history
   -> Vite /api proxy -> Vue App.vue (loading/error/empty states)
   -> chartData.js (validate, sort, UTC ISO -> Unix seconds)
@@ -84,18 +84,9 @@ SQLite stores profile settings and portfolio metadata. The first workspace read 
 
 Live orders use each portfolio's existing order and fill path. Live automation pins the portfolio when a run starts and checks that each submitted candle uses the same portfolio. Replay accounts continue to advance with their own observation cursors. The dashboard polls portfolio summaries and displays equity and daily change using the latest recorded price and the start of its Eastern market date. A cash-only portfolio displays 0%.
 
-## Yahoo Finance receiver and SQLite recorder (Prompts 5–6)
+## SQLite observation recorder (Prompts 5–6)
 
-```text
-Yahoo Finance stream -> yfinance AsyncWebSocket (one ticker)
-  -> backend/yahoo_stream.py (first price update, source and receipt times)
-  -> backend/observations.py -> local SQLite observations table
-  -> terminal output with receipt and storage status
-```
-
-The command runs separately from FastAPI. It uses the pinned yfinance client's socket and decoder after subscribing so it can end on a clean remote close and enforce a read deadline. The AAPL subscription returned a price update in the live check. Yahoo's reported cumulative daily volume stays separate from its last trade size .
-
-The recorder stores the decoded payload as JSON with its original field names and values. The unique key combines source, optional provider event ID, and the canonical JSON. Receipt time is excluded from the unique key so resending the same payload preserves the first receipt. When an event ID establishes a revision, the new row links to the previous row via `revision_of_id`. Yahoo's receiver does not infer a correction from matching timestamps, so distinct same-time messages keep separate IDs. Source time and receipt time are stored independently for late arrivals, with the row ID available to break ties.
+The recorder stores the decoded payload as JSON with its original field names and values. The unique key combines source, optional provider event ID, and the canonical JSON. Receipt time is excluded from the unique key so resending the same payload preserves the first receipt. When an event ID establishes a revision, the new row links to the previous row via `revision_of_id`. Source time and receipt time are stored independently for late arrivals, with the row ID available to break ties.
 
 ## One-minute candle calculation (Prompt 7)
 
@@ -115,7 +106,7 @@ Volume uses changes in `day_volume` between successive effective observations, a
 ## Session timeframes and the dashboard (Prompts 7A–8)
 
 ```text
-Yahoo Finance -> one AAPL subscription per FastAPI process -> SQLite
+Live quote feed -> one always-on SPY feed per FastAPI process (plus on-demand chart feeds) -> SQLite
   -> effective UTC minutes -> Nasdaq regular-session buckets
   -> HTTP history or WebSocket snapshot and changes -> Vue chart, inspector, and table
 ```
@@ -128,7 +119,7 @@ Each bucket uses the first open, maximum high, minimum low, and last close. The 
 
 ## Recorded session replay (Prompt 9)
 
-The Replay view lists symbols from SQLite and selects a UTC receipt range. The API reads one observation at a time in `received_at_utc, id` order and fixes the maximum selected row ID on the first step. Rows added later appear in a new run. Each step sends its original source timestamp, recorded receipt timestamp, and the chart as of that receipt and row ID. The one-minute and timeframe calculators are shared with live history. Late observations and revisions change their original candle only once their receipt is reached. Replay uses read-only SQLite connections and the browser never opens a live socket in Replay mode. With the live feed disabled, FastAPI opens no Yahoo connection and skips initialization of an existing store.
+The Replay view lists symbols from SQLite and selects a UTC receipt range. The API reads one observation at a time in `received_at_utc, id` order and fixes the maximum selected row ID on the first step. Rows added later appear in a new run. Each step sends its original source timestamp, recorded receipt timestamp, and the chart as of that receipt and row ID. The one-minute and timeframe calculators are shared with live history. Late observations and revisions change their original candle only once their receipt is reached. Replay uses read-only SQLite connections and the browser never opens a live socket in Replay mode. With the live feed disabled, FastAPI opens no market-data connection and skips initialization of an existing store.
 
 ## Indicators and the paper account (Prompts 9A–9D)
 
@@ -214,7 +205,7 @@ Trader  <---- input and visible results ---->  Vue browser UI
                                   Python application services
                                   /          |             \
                                  v           v              v
-                         yfinance       TradingView     Webull API
+                         Schwab API     TradingView     Webull API
                          candidate      candidate       possible
                                  \           |              /
                                   +---- normalized results -+

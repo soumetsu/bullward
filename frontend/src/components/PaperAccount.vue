@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { postJson, requestJson } from '../api'
 import { dayChange } from '../portfolioFormatting'
+import { DEFAULT_SYMBOL } from '../routes'
 import { easternDateKey, formatMoney, formatPrice, formatUtcTimestamp } from '../orderTicket'
 import OptionChain from './OptionChain.vue'
 import OrderTicket from './OrderTicket.vue'
@@ -9,7 +10,7 @@ import TradingBlotter from './TradingBlotter.vue'
 
 const props = defineProps({
   book: { type: String, default: 'live' },
-  symbol: { type: String, default: 'AAPL' },
+  symbol: { type: String, default: DEFAULT_SYMBOL },
   cursor: Number,
   replayPrice: [Number, String],
   finished: Boolean,

@@ -619,7 +619,7 @@ def fill_at_cursor(order_id: int, selection: PausedFill):
 @app.get("/api/status")
 def service_status():
     feed = app.state.feed
-    return {**coverage(feed.db_path), "snapshot": feed.status, "history": dict(feed.bars),
+    return {**coverage(feed.db_path, getattr(feed, "symbol", SYMBOL)), "snapshot": feed.status, "history": dict(feed.bars),
             "quote_provider": getattr(feed, "provider", None), "stream_venue": getattr(app.state, "stream_venue", None),
             "quote_fallback_reason": getattr(feed, "fallback_reason", None), "data_source": data_source.get_resolver().status(),
             "checked_at": datetime.now(UTC).isoformat()}
@@ -868,7 +868,7 @@ async def chart_voice(socket: WebSocket):
 def paper_access(request: Request, response: Response):
     require_local_dashboard(request)
     response.headers["Cache-Control"] = "no-store"
-    return check_paper()
+    return check_paper(SYMBOL)
 
 
 @app.post("/api/chart-agent")

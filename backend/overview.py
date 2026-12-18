@@ -50,7 +50,7 @@ def latest_mark(db, symbol, before, *, regular=False):
     return best or (None, None, None, None)
 
 
-def coverage(path):
+def coverage(path, symbol="SPY"):
     with closing(sqlite3.connect(path)) as db:
         recordings = {source: dict(count=count, first=first, last=last)
                       for source, count, first, last in db.execute(
@@ -59,5 +59,5 @@ def coverage(path):
         counts = {}
         if has_bars(db):
             counts = dict(db.execute("""SELECT session, COUNT(DISTINCT minute) FROM webull_bars
-                                        WHERE symbol='AAPL' GROUP BY session"""))
-    return {"recordings": recordings, "saved_minutes": counts}
+                                        WHERE symbol=? GROUP BY session""", (symbol,)))
+    return {"recordings": recordings, "saved_minutes": counts, "symbol": symbol}

@@ -11,7 +11,7 @@ from .database import migrate_database
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "data" / "market-observations.sqlite3"
 SOURCE = "webull"
-SOURCE_LABELS = {SOURCE: "Webull", "yahoo_finance": "Yahoo Finance (archive)"}
+SOURCE_LABELS = {SOURCE: "Webull"}
 
 
 def initialize_database(db_path: Path) -> None:

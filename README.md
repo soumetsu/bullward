@@ -45,14 +45,14 @@ For **Paper automation**, use Replay or a regular-session live chart in OpenAI m
 
 Bullward is a local stock workstation built with FastAPI, Vue, SQLite and Lightweight Charts. It displays recorded market activity, indicators, paper accounts and historical strategy results. **Every order and fill is simulated.** External orders are restricted to Webull’s sandbox.
 
-- [Webull setup and permissions](docs/webull.md). Open **Live chart** and use **Trading session** to view regular, premarket, after-hours, overnight or combined candles. Saved Webull history remains visible when direct refresh fails. The December 6 connector import is local to this machine. Existing Yahoo recordings remain available in Replay and Backtest.
+- [Webull setup and permissions](docs/webull.md). Open **Live chart** and use **Trading session** to view regular, premarket, after-hours, overnight or combined candles. Saved Webull history remains visible when direct refresh fails. The December 6 connector import is local to this machine.
 - [Historical SMA results and assumptions](docs/backtesting.md)
-- [Short demo checklist](docs/demo.md) and [observed verification results](docs/verification.md)
+- [Observed verification results](docs/verification.md)
 - [Feature inventory](docs/feature-inventory.md) and [owner preferences](docs/user_preferences.md)
 
 ## Dependencies
 
-Reuse the existing Python 3.14 and Node 24 environments. The backend uses standard-library HTTPS for Webull and OpenAI. The unchanged Python manifest still lists yfinance, which the application no longer imports. Its installed dependency tree currently supplies WebSocket support and Windows timezone data. The frontend uses the existing npm lockfile. Follow AGENTS.md before installing software or editing dependency files.
+Reuse the existing Python 3.14 and Node 24 environments. The backend uses pooled `httpx` clients for Webull, Schwab and news, and declares `websockets` directly. The frontend uses the existing npm lockfile. Follow AGENTS.md before installing software or editing dependency files.
 
 ## Setup and run
 
@@ -77,7 +77,7 @@ Build the frontend from `frontend/` with `npm run build`. The exact checks and o
 
 Both Webull charts start on **All sessions** and retain history outside regular hours. Use [PaperTrade chart](http://127.0.0.1:5175/?source=live&feed=paper) for automatically refreshed sandbox candles. **Technical → Check PaperTrade** tests read access. Sandbox chart bars stay separate. Option quotes may use delayed sandbox data. For local automation choose **Regular** on the production chart.
 
-Home shows the active profile’s simulated portfolios, the Eastern market clock and the last known AAPL price with its comparison time. Select a portfolio to open its ledger. **Live chart** and **Replay** open their respective charts. **Technical** reports local archive coverage and recent Webull access results.
+Home shows the active profile’s simulated portfolios, the Eastern market clock and the last known SPY (market benchmark) price with its comparison time. Select a portfolio to open its ledger. **Live chart** and **Replay** open their respective charts. **Technical** reports local archive coverage and recent Webull access results.
 
 ## Chart workflow and SmokeTest
 
@@ -89,7 +89,7 @@ The inspector stays visible. **Refresh** beside Candle interval sets the chart u
 
 In **Paper order**, select a portfolio, enter a ticker and press Enter to select it for orders. **Show in chart** displays that stock. The ticket shows its last recorded trade and time. Changing stocks through chart search also updates the ticket. Stocks share portfolio cash and have separate positions. Webull snapshots are polled for the displayed production ticker and additional stocks with open positions or pending orders. A pending order needs an eligible trade. Use the regular session for automated orders.
 
-Open the dashboard to view AAPL at one minute by default. The timeframe selector also offers 5 minutes, 15 minutes, 1 hour, and Daily. Each switch receives a history snapshot and then updates for that interval on a new WebSocket. Hover the chart, use the candle-time selector, or select a table row to inspect OHLC and volume. The inspector shows whether the interval is forming and how many minutes have observations. The dashboard reports Webull feed status separately from its FastAPI socket and shows the UTC time and age of the newest source observation.
+Open **Live chart** to view SPY at one minute by default (any ticker via search or `?symbol=`; an unsupported ticker shows a notice). The timeframe selector also offers 5 minutes, 15 minutes, 1 hour, and Daily. Each switch receives a history snapshot and then updates for that interval on a new WebSocket. Hover the chart, use the candle-time selector, or select a table row to inspect OHLC and volume. The inspector shows whether the interval is forming and how many minutes have observations. The dashboard reports Webull feed status separately from its FastAPI socket and shows the UTC time and age of the newest source observation.
 
 The chart uses the exchange-calendars U.S. equity schedule for Nasdaq regular sessions, including holidays and early closes. It starts recording when FastAPI runs and builds history from the local store. An empty database starts with an empty chart. Unknown volume appears as **Unknown** with no bar. `GET /api/history?symbol=AAPL&interval=5m` returns the matching stored history. Set `INVEST_LIVE_FEED=0` before starting FastAPI to view previously stored data with the Webull connection disabled. `INVEST_OBSERVATIONS_DB` overrides the SQLite file.
 

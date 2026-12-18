@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { routeHref } from '../routes'
+import { DEFAULT_SYMBOL, routeHref } from '../routes'
 import { summarizeEngineTelemetry } from '../engineTelemetry'
 
 const props = defineProps({
@@ -102,7 +102,7 @@ onBeforeUnmount(() => {
           <dt>Market feed</dt>
           <dd>
             <span>{{ summary.feedLabel }}</span>
-            <small v-if="summary.savedMinutes !== null">{{ summary.savedMinutes.toLocaleString('en-US') }} saved AAPL minutes</small>
+            <small v-if="summary.savedMinutes !== null">{{ summary.savedMinutes.toLocaleString('en-US') }} saved {{ DEFAULT_SYMBOL }} minutes</small>
           </dd>
         </div>
         <div>
