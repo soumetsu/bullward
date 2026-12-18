@@ -1494,3 +1494,39 @@ Worktree: `bullward/accounts-onboarding`, branch `soumetsu/accounts-onboarding`.
 - Headed Brave or other browsers, and screen-reader output beyond the native `<select>` semantics.
 - Expired-cookie behaviour after 14 days in the UI. The backend expiry is unit-tested.
 - **Coordinator review and merge (Claude Opus, 2026-12-17 ~22:50 ET):** read `backend/auth.py`, the v9 migration, every new authorization call in `backend/main.py`/`lists.py`/`option_routes.py`, `workspace.profile_positions`, the `App.vue` sign-in gate and the screenshots. Applied to `main` (`git apply`); `scripts/workstation_browser.mjs` conflicted with Task A on the same reload fix, so A's stricter hunk was kept and C's other two hunks applied. Coordinator fix in `backend/auth.py` `sign_in`: the scrypt check now runs on a read-only connection outside the `BEGIN IMMEDIATE` write lock (it previously held the lock for the hash time), and unknown logins hash a dummy salt so timing does not reveal which logins exist. `pytest backend/tests/test_auth_accounts.py`: 16 passed. Live database backed up before the v9 migration with the SQLite backup API to `.bullward-local/backups/market-observations.pre-p76-v8.sqlite3` (user_version 8, `quick_check` ok, 1.8 GB) so a rollback to v8 code stays possible.
+
+## 2026-12-17 — Prompt 77: services died again, passwordless sign-in note, DeepSeek check
+
+- **Commit:** Prompt 76 committed as `7c5c005` (owner approved; not pushed). Child worktrees `svc-reload`, `training-archive`, `accounts-onboarding` removed with `orca worktree rm --force --delete-branch` (no unique commits; their changes were already in the commit).
+- **Root cause (services down again at 22:12 ET):** Orca runs each agent chat in its own systemd scope (`orca_provider_…_N.scope`). When the coordinator's chat session restarted, systemd stopped that scope (`journalctl --user`: scope ended 22:12:30) and killed every process in it, including both servers: `setsid`/`start_new_session` does not leave a cgroup. Backend log ends mid-traffic with no shutdown line. The 19:57 outage had the same cause. Task A's check ("servers survive the shell that started them") did not cover scope teardown.
+- **Fix:** `scripts/services.py` `_scope_prefix()` starts each server with `systemd-run --user --scope --quiet --collect --unit=bullward-<name>-<port>-…` when `systemd-run` works (probed once); falls back to the plain detached start on Windows, macOS or without a user manager; `BULLWARD_SERVICES_SCOPE=0` opts out. `--scope` execs in place, so the pid file still names uvicorn/vite.
+- **Checks:** `pytest backend/tests/test_services.py`: 7 passed (2 new). Real teardown test on ports 8021/5195 inside a live throwaway `systemd-run --user --scope` "agent" (kept alive with `sleep`), then `systemctl --user stop` on it: with `BULLWARD_SERVICES_SCOPE=0` the backend died (HTTP 000, pid dead; reproduces the bug); with the fix the backend kept answering 200 and its pid stayed alive. Main services restarted with the fix: backend and Vite in `bullward-backend-8001-….scope` / `bullward-frontend-5175-….scope`; `/api/health` through Vite 200.
+- **Passwordless sign-in:** the owner's profile ("1st Portfolio") has no username or password (legacy local profile). The sign-in screen hid the current profile from its "no password" list, so it showed only a username/password form. `AuthScreen.vue` now shows a note for a passwordless current profile with "Back to workstation" and "Set a password for <name>" (claim flow); `App.vue` passes `current-profile`. Headless Brave screenshot of `/?source=signin` shows the note. `vite build` OK; `node --test src/accounts.test.js src/routes.test.js`: 20 pass.
+- **DeepSeek (read-only, no credits used):** `GET https://api.deepseek.com/models` HTTP 200 in 621 ms (key accepted; models `deepseek-flash`, `deepseek-v4-pro`); `GET /user/balance` HTTP 200 in 395 ms, `is_available: false`, USD total 0.00. Completion calls would fail until credits are added. Not wired into the app yet.
+
+## 2026-12-18 — Prompt 78 (coordinator part): AGENTS.md rules, Proxmox notes, workers started
+
+- **Workers started** (Orca run `run_f665cb0f3b56`, Claude Opus 5.5 high, child worktrees): D `p78-deepseek` (DeepSeek router, Tier-2 routing, Chat agent typed chat on DeepSeek, AI providers panel) and E `p78-auto-strategy` (AI-selected strategies replacing the Strategy dropdown and "OpenAI + SMA"). E's design note was reviewed and approved with changes (unmanaged shares sell only on the primary strategy's down edge, no pyramiding, refresh action for untested tickers, paid preview only on a button press, routes in their own router). E confirmed from `decisions._validate` that today's AI reduce/close needs a down crossover, so skipping review calls on edge-free candles changes no orders. Both workers hit the Claude usage limit at about 00:20 ET and resumed automatically at 00:30 ET. Their results are not merged yet.
+- **Owner decisions:** voice removed from the Chat agent with the Gemini voice code kept (sent to D); spoken-alerts reminder added to `docs/open-ideas.md` and the handoff; all reviewed AGENTS.md changes applied, with the real-money checklist marked temporary.
+- **AGENTS.md:** the following changes were made.
+  - **Added:**
+    - an AI providers and model output section: routing, no personal data to providers, spend caps and fallback, untrusted model output, Python computes and models choose or propose;
+    - a temporary real-money checklist;
+    - a route guard rule;
+    - one engine per database;
+    - a backup before schema bumps;
+    - a test rhythm;
+    - a Proxmox pointer.
+  - **Changed:**
+    - Tier 2 may propose and select, not only veto;
+    - the cross-model review rule no longer names specific vendors;
+    - the httpx rule now matches the local `httpx2`, and existing `urllib` sites may stay;
+    - the Schwab callback rule allows a later tailnet callback.
+  - **Fixed:** the `handoffs/create-handoff.md` contradiction with the 80-line handoff rule.
+- **Proxmox notes:** `Proxmox/README.md`, `preferences.md` and `migration-plan.md` were added. The plan's code facts were checked against the code:
+  - the session cookie is `secure=False` at `backend/main.py:477`;
+  - `require_local_dashboard` appears in `main.py`, `option_routes.py` and `analyzer_routes.py`;
+  - market times use `ZoneInfo("America/New_York")` and `exchange_calendars`, and there is no naive `datetime.now()` in `backend/`;
+  - the Schwab paste fallback exists in `backend/schwab_callback.py`;
+  - the data folder is 1.7 GB.
+- **Checks before the commit:** `git diff --check` clean; `pytest backend/tests/test_services.py`: 7 passed. Frontend files in this commit (`AuthScreen.vue`, `App.vue`) are unchanged since the Prompt 77 checks (Vite build OK, node accounts/routes tests 20 pass).

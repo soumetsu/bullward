@@ -831,7 +831,7 @@ onBeforeUnmount(() => {
                     :preferences="activePreferences" :editing="Boolean(activePreferences?.updated_at)" :dark="dark"
                     @saved="onboardingSaved" @skip="skipOnboarding" @toggle-dark="dark = !dark" />
   <AuthScreen v-else-if="accountScreen" :mode="accountScreen" :target="authTarget" :local-profiles="localProfiles"
-              :account="account" :dark="dark" @authenticated="authenticated" @mode="changeAuthMode"
+              :account="account" :current-profile="profile" :dark="dark" @authenticated="authenticated" @mode="changeAuthMode"
               @use-profile="useProfile" @cancel="leaveAccountScreen" @toggle-dark="dark = !dark" />
   <main v-else-if="ACCOUNT_VIEWS.includes(view)" role="status">Loading account…</main>
   <main v-else-if="!authLoaded && profile?.has_credentials" role="status">Checking session…</main>

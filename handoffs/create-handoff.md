@@ -4,7 +4,7 @@
 
 Update `handoffs/current.md` with the current project purpose and root path, files created or changed, checks run with commands and observed results (including failures), outstanding questions or approvals, and the next concrete task. Do not include credentials or other secrets.
 
-For branch or submission work, record the observed local and remote refs, which commit the report points to, and whether that commit has been published. Keep previous status notes under dated historical headings.
+For branch or submission work, record the observed local and remote refs, which commit the report points to, and whether that commit has been published. Overwrite `current.md` in place and keep it under about 80 lines; move older dated status notes to `handoffs/archive.md`.
 
 ## When resuming work
 

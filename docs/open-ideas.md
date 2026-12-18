@@ -2,6 +2,9 @@
 
 Unbuilt items kept from the retired `training/` audit (reviewed 2026-12-17; full original text in `archive/training/`, which agents must not read unless the owner names it). These are ideas, not owner decisions: ask the owner before building any of them, and check the code first because this list can go stale.
 
+## Owner-requested, not yet built (keep until implemented)
+- **Spoken alerts (owner request 2026-12-18).** A voice setting that reads alerts and events aloud as notifications, the way advanced brokerage platforms do: for example fills, stop or target hits, automation start/stop/errors, price or indicator alerts, Schwab token expiry and provider outages. Open-ended; design it to fit Bullward (per-event toggles, quiet hours, volume, a short-phrase style, no secrets or account IDs spoken). The Gemini Live voice code (`backend/gemini_voice.py`, `frontend/src/geminiVoice.js`, `/api/chat/voice`) is kept, unmounted from the Chat agent, as a possible starting point; browser speech synthesis is another option. Remove this entry when the feature ships.
+
 ## Brokers and data
 - Webull trade-event streaming (gRPC) to replace order polling; bracket/OCO/OTOCO and multi-leg combo orders through the Webull Trade API.
 - Per-symbol/per-strategy order and buying-power accounting instead of the single `open_orders` count in `backend/venues.py` (check whether it still freezes other tickers).

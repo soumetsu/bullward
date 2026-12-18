@@ -70,3 +70,42 @@ def test_start_spawns_frontend_in_frontend_dir_and_respects_live_env(monkeypatch
         ("backend", services.ROOT, "0", "http://127.0.0.1:8011"),
         ("frontend", services.FRONTEND, "0", "http://127.0.0.1:8011"),
     ]
+
+
+def test_scope_prefix_uses_a_separate_systemd_user_scope_when_available(monkeypatch):
+    # Agent runtimes stop their per-session systemd scope on exit; servers must start in their own scope.
+    monkeypatch.delenv("BULLWARD_SERVICES_SCOPE", raising=False)
+    monkeypatch.setattr(services, "_scope_runner", False)
+    monkeypatch.setattr(services.os, "name", "posix")
+    monkeypatch.setattr(services, "_which", lambda program: "/usr/bin/systemd-run")
+    probes = []
+
+    def fake_run(argv, **kwargs):
+        probes.append(argv)
+        return type("R", (), {"returncode": 0})()
+
+    monkeypatch.setattr(services.subprocess, "run", fake_run)
+    first = services._scope_prefix("backend", 8001)
+    second = services._scope_prefix("frontend", 5175)
+    assert first[:5] == ["/usr/bin/systemd-run", "--user", "--scope", "--quiet", "--collect"]
+    assert first[-1] == "--" and first[5].startswith("--unit=bullward-backend-8001-")
+    assert second[5].startswith("--unit=bullward-frontend-5175-")
+    assert len(probes) == 1  # probed once, then cached
+
+
+def test_scope_prefix_falls_back_without_systemd_or_when_disabled(monkeypatch):
+    monkeypatch.setattr(services, "_scope_runner", False)
+    monkeypatch.setattr(services.os, "name", "posix")
+    monkeypatch.setattr(services, "_which", lambda program: None)
+    assert services._scope_prefix("backend", 8001) == []
+
+    monkeypatch.setattr(services, "_scope_runner", "/usr/bin/systemd-run")
+    monkeypatch.setenv("BULLWARD_SERVICES_SCOPE", "0")
+    assert services._scope_prefix("backend", 8001) == []
+
+    monkeypatch.delenv("BULLWARD_SERVICES_SCOPE")
+    monkeypatch.setattr(services, "_scope_runner", False)
+    monkeypatch.setattr(services, "_which", lambda program: "/usr/bin/systemd-run")
+    monkeypatch.setattr(services.subprocess, "run",
+                        lambda argv, **kwargs: type("R", (), {"returncode": 1})())
+    assert services._scope_prefix("backend", 8001) == []

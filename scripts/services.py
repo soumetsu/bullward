@@ -192,8 +192,41 @@ def _wait_healthy(name: str, port: int, process: subprocess.Popen, timeout: floa
     raise ServiceError(f"timed out waiting for {name} on 127.0.0.1:{port}; see {_paths(name)[2]}")
 
 
+_scope_runner: str | None | bool = False  # False = not probed yet.
+
+
+def _scope_prefix(name: str, port: int) -> list[str]:
+    """Run a server in its own transient systemd user scope when one is available (Linux).
+
+    Agent runtimes such as Orca put every child of a chat or terminal into a per-session systemd scope and stop
+    that scope when the session ends. A new process session (setsid) does not leave the scope, so the servers
+    would die with the agent; a separate user scope survives that teardown. Elsewhere (Windows, macOS, Linux
+    without a systemd user manager) the plain detached start is used. Opt out with BULLWARD_SERVICES_SCOPE=0.
+    """
+    global _scope_runner
+    if os.name == "nt" or os.environ.get("BULLWARD_SERVICES_SCOPE") == "0":
+        return []
+    if _scope_runner is False:
+        _scope_runner = None
+        runner = _which("systemd-run")
+        if runner:
+            try:
+                probe = subprocess.run([runner, "--user", "--scope", "--quiet", "--collect", "--", "true"],
+                                       stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+                if probe.returncode == 0:
+                    _scope_runner = runner
+            except (OSError, subprocess.SubprocessError):
+                pass
+    if not _scope_runner:
+        return []
+    unit = f"bullward-{name}-{port}-{os.getpid()}-{time.time_ns() % 10**9}"
+    # --scope executes the command in place, so the recorded pid is the server itself.
+    return [_scope_runner, "--user", "--scope", "--quiet", "--collect", f"--unit={unit}", "--"]
+
+
 def _spawn(name: str, command: list[str], env: dict[str, str], port: int, tokens: list[str],
            cwd: Path = ROOT) -> subprocess.Popen:
+    command = _scope_prefix(name, port) + list(command)
     LOCAL.mkdir(parents=True, exist_ok=True)
     _, state_path, log_path = _paths(name)
     log = log_path.open("ab", buffering=0)

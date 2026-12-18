@@ -4,6 +4,7 @@ import { computed, nextTick, onMounted, ref, useId, watch } from 'vue'
 import {
   authErrorField, broadcastAuthChange, normalizeLogin, passwordStrength, signIn, signUp, validateSignIn, validateSignUp,
 } from '../accounts.js'
+import { routeHref } from '../routes'
 
 const props = defineProps({
   mode: { type: String, default: 'signin' }, // signin | signup | claim
@@ -11,6 +12,8 @@ const props = defineProps({
   target: { type: Object, default: null },
   localProfiles: { type: Array, default: () => [] },
   account: { type: Object, default: null },
+  // The profile the workstation currently has open; a passwordless one needs no sign-in.
+  currentProfile: { type: Object, default: null },
   dark: Boolean,
 })
 const emit = defineEmits(['authenticated', 'mode', 'use-profile', 'cancel', 'toggle-dark'])
@@ -28,6 +31,9 @@ const busy = ref(false)
 const submitted = ref(false)
 
 const creating = computed(() => props.mode !== 'signin')
+const passwordlessCurrent = computed(() => props.mode === 'signin' && !props.target
+  && props.currentProfile && !props.currentProfile.has_credentials ? props.currentProfile : null)
+const claimHref = routeHref('signup') + '&claim=1'
 const strength = computed(() => passwordStrength(password.value))
 const title = computed(() => props.mode === 'claim'
   ? 'Set a password'
@@ -119,6 +125,15 @@ const described = (name, extra = '') => [errors.value[name] ? id(name + '-error'
         <div v-if="mode !== 'claim'" class="auth-tabs" role="tablist" aria-label="Account action">
           <button type="button" role="tab" :aria-selected="mode === 'signin'" @click="emit('mode', 'signin')">Sign in</button>
           <button type="button" role="tab" :aria-selected="mode === 'signup'" @click="emit('mode', 'signup')">Create account</button>
+        </div>
+
+        <div v-if="passwordlessCurrent" class="auth-local-note" role="note">
+          <p><strong>“{{ passwordlessCurrent.name }}” has no username or password.</strong> It is a local profile that opens
+            without signing in. Sign in here only with an account you created.</p>
+          <p class="auth-local-actions">
+            <button type="button" @click="emit('cancel')">Back to workstation</button>
+            <a :href="claimHref">Set a password for {{ passwordlessCurrent.name }}</a>
+          </p>
         </div>
 
         <p v-if="formError" class="auth-alert" role="alert">{{ formError }}</p>
@@ -240,6 +255,11 @@ body:has(.auth-shell) .app-header, body:has(.auth-shell) .chat-launch { display:
 .auth-strength[data-score="3"] .auth-meter i.on, .auth-strength[data-score="4"] .auth-meter i.on { background: var(--term-pos); }
 .auth-strength-label { font-family: var(--term-mono); font-weight: 700; color: var(--term-text); }
 .auth-help { margin: 0; font-size: 12px; color: var(--term-text-dim); }
+.auth-local-note { margin: 0 0 14px; padding: 10px 12px; border: 1px solid var(--term-border, #cbd5e1); border-left: 3px solid #2563eb; font-size: 13px; line-height: 1.45; }
+.auth-local-note p { margin: 0; }
+.auth-local-actions { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-top: 8px !important; }
+.auth-local-actions button { font: inherit; font-weight: 600; padding: 4px 10px; cursor: pointer; }
+.auth-local-actions a { font-weight: 600; }
 .auth-error { margin: 0; font-size: 12.5px; color: var(--term-neg); font-weight: 600; }
 .auth-alert { margin: 0 0 14px; padding: 9px 12px; border: 1px solid var(--term-neg); border-left-width: 3px; border-radius: var(--term-radius); background: var(--term-sell-soft); color: var(--term-neg); font-size: 13px; font-weight: 600; }
 .auth-submit { height: 40px; border: 1px solid var(--term-accent); border-radius: var(--term-radius); background: var(--term-accent); color: #fff; font-weight: 700; font-size: 14px; cursor: pointer; }
