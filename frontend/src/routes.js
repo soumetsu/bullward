@@ -39,7 +39,12 @@ export const WORKSTATION_VIEWS = Object.freeze([
   'technical',
   'paper',
   'profile',
+  // Full-screen account pages (no header, tape or chat).
+  'signin',
+  'signup',
+  'onboarding',
 ])
+export const ACCOUNT_VIEWS = Object.freeze(['signin', 'signup', 'onboarding'])
 
 const VALID_VIEWS = new Set(WORKSTATION_VIEWS)
 const VALID_POPOUTS = new Set(POPOUT_PANELS)

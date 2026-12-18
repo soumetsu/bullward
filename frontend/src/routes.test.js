@@ -109,6 +109,9 @@ test('routeHref and chartHref build canonical query URLs', () => {
   assert.equal(routeHref('live'), '/?source=live')
   assert.equal(routeHref('paper'), '/?source=paper')
   assert.equal(routeHref('profile'), '/?source=profile')
+  assert.equal(routeHref('signup'), '/?source=signup')
+  assert.equal(parseRoute('/?source=onboarding').view, 'onboarding')
+  assert.equal(parseRoute('/?source=SignIn').view, 'signin')
   assert.equal(routeHref('automation', { symbol: 'nvda' }), '/?source=automation&symbol=NVDA')
   assert.equal(
     routeHref('automation', { symbol: 'aapl', horizon: 'swing', interval: '1d', riskPct: 0.01 }),

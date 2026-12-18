@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from .paper import transaction, stamp
+from . import auth
 from .workspace import Name
 
 router = APIRouter()
@@ -151,6 +152,10 @@ def lists(profile: UUID, request: Request):
 def save(profile: UUID, item: ListEdit, request: Request):
     path = request.app.state.feed.db_path
     owner, key = str(profile), str(item.id or uuid4())
+    try:
+        auth.require_profile_write(path, owner, request.cookies.get(auth.COOKIE_NAME))
+    except auth.AuthError as error:
+        raise HTTPException(error.status, str(error)) from error
     with transaction(path) as db:
         if not db.execute("SELECT 1 FROM workstation_profiles WHERE id=?", (owner,)).fetchone():
             raise HTTPException(404, "Unknown profile.")

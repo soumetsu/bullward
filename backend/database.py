@@ -8,7 +8,7 @@ import time
 
 PRIMARY = "primary"
 BARS = "bars"
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 BUSY_TIMEOUT_MS = 30_000
 
 
@@ -406,6 +406,42 @@ def _migrate_bars_v8(connection):
     """Automation settings live in the primary database only."""
 
 
+# Version 9: local workstation credentials, revocable server-side sessions and
+# versioned onboarding preferences. auth.py supplies scrypt password digests
+# and SHA-256 token digests, so raw passwords and bearer tokens never reach disk.
+AUTH_V9_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS profile_credentials (
+        profile_id TEXT PRIMARY KEY REFERENCES workstation_profiles(id) ON DELETE CASCADE,
+        login TEXT NOT NULL COLLATE NOCASE UNIQUE,
+        password_salt BLOB NOT NULL,
+        password_hash BLOB NOT NULL,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_login_at TEXT
+    )""",
+    """CREATE TABLE IF NOT EXISTS auth_sessions (
+        token_hash TEXT PRIMARY KEY,
+        profile_id TEXT NOT NULL REFERENCES workstation_profiles(id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT
+    )""",
+    """CREATE INDEX IF NOT EXISTS auth_sessions_profile_expiry
+       ON auth_sessions(profile_id, expires_at)""",
+    """CREATE TABLE IF NOT EXISTS account_preferences (
+        profile_id TEXT PRIMARY KEY REFERENCES workstation_profiles(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL CHECK(version > 0),
+        preferences_json TEXT NOT NULL CHECK(json_valid(preferences_json)),
+        updated_at TEXT NOT NULL
+    )""",
+)
+
+
+def _migrate_primary_v9(connection):
+    for statement in AUTH_V9_SCHEMA:
+        connection.execute(statement)
+
+
+def _migrate_bars_v9(connection):
+    """Accounts live in the primary database only."""
+
+
 PRIMARY_MIGRATIONS = {
     1: _migrate_primary_v1,
     2: _migrate_primary_v2,
@@ -415,6 +451,7 @@ PRIMARY_MIGRATIONS = {
     6: _migrate_primary_v6,
     7: _migrate_primary_v7,
     8: _migrate_primary_v8,
+    9: _migrate_primary_v9,
 }
 BARS_MIGRATIONS = {
     1: _migrate_bars_v1,
@@ -425,6 +462,7 @@ BARS_MIGRATIONS = {
     6: _migrate_bars_v6,
     7: _migrate_bars_v7,
     8: _migrate_bars_v8,
+    9: _migrate_bars_v9,
 }
 
 

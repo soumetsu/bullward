@@ -11,10 +11,14 @@ import {
   DASHBOARD_MARKET_LIMIT, defaultMarketKeys, normalizeMarketKeys, parseMarketKey,
   parseStockDraft, portfolioMarketKey, stockMarketKey,
 } from '../dashboardMarkets'
+import { accountKind } from '../accounts.js'
 
 const props = defineProps({
   technical: Boolean, market: Object, profile: Object, portfolios: Array, holdings: Array,
   sessions: Object, labels: Object, resume: Boolean, engineTelemetry: Object, symbol: String,
+  currentPortfolioId: String,
+  // Account onboarding tickers; used as market cards only until this browser saves its own card selection.
+  preferredSymbols: { type: Array, default: null },
 })
 const emit = defineEmits(['select', 'refresh-telemetry'])
 const expanded = ref(false)
@@ -70,6 +74,10 @@ function savedMarketKeys() {
   catch { return defaultMarketKeys() }
 }
 const marketKeys = ref(savedMarketKeys())
+const customMarkets = () => { try { return localStorage.getItem(MARKET_PREF_KEY) !== null } catch { return true } }
+watch(() => props.preferredSymbols?.join(','), joined => {
+  if (joined && !customMarkets()) marketKeys.value = normalizeMarketKeys(props.preferredSymbols.map(stockMarketKey))
+}, { immediate: true })
 const marketDraft = ref([])
 const stockDraft = ref('')
 const editingMarkets = ref(false)
@@ -292,7 +300,9 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
       <p v-if="!profile">Waiting for workspace…</p>
       <template v-else>
         <div class="books">
-          <a v-for="book in portfolios" :key="book.id" class="panel book" :href="paperHref" @click="$emit('select', book.id)">
+          <a v-for="book in portfolios" :key="book.id" class="panel book" :class="{ current: book.id === currentPortfolioId }" :href="paperHref"
+             :aria-current="book.id === currentPortfolioId ? 'true' : undefined" @click="$emit('select', book.id)">
+            <span class="book-kind" :data-kind="accountKind(book).id">{{ accountKind(book).short }}<template v-if="book.id === currentPortfolioId"> · CURRENT</template></span>
             <h2><img v-if="book.webull" class="webull-logo" src="/webull.png" alt="Webull"><template v-else>{{ book.symbol }}</template> {{ book.name }} <span>↗</span></h2>
             <div class="price">{{ money(book.value) }}</div>
             <strong v-if="book.day_change != null" :class="tone(book.day_change)">Daily {{ signed(book.day_change) }}
@@ -350,6 +360,14 @@ p.eyebrow { font-size:11px; text-transform:uppercase; }
 .primary { padding:12px 20px; background:#245640; color:white; text-decoration:none; border-radius:8px; font-weight:600; }
 .books { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr)); gap:16px; }
 .book { text-decoration:none; color:inherit; margin:0; }
+.book.current { border-color:var(--term-accent); box-shadow:inset 0 3px 0 var(--term-accent); }
+.book-kind { display:inline-block; margin-bottom:6px; padding:1px 6px; border:1px solid currentColor; border-radius:2px; font:700 10px/1.5 var(--term-mono); letter-spacing:.06em; color:var(--term-text-muted); }
+.book-kind[data-kind="webull_paper"] { color:#0b5cad; }
+.book.current .book-kind { color:var(--term-accent); }
+[data-theme=dark] #app .book.current { border-color:var(--term-accent); }
+[data-theme=dark] #app .book-kind { color:var(--term-text-muted); }
+[data-theme=dark] #app .book-kind[data-kind="webull_paper"] { color:#60a5fa; }
+[data-theme=dark] #app .book.current .book-kind { color:var(--term-accent-hover); }
 .book:hover { border-color:#64907b; }
 .book .line, dl div { border-top:1px solid #e4ebe5; padding-top:14px; margin-top:18px; }
 .gain { color:#087247; }

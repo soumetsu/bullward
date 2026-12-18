@@ -79,6 +79,9 @@ tr.selected { background: #edf6f0; }
 [data-theme=dark] #app .ticker-suggestions :is(li div span, .ticker-hint, kbd) { color: #a5a5a5; border-color: #2c2c2c; }
 .profile-button { display: inline-grid; place-items: center; width: 44px; height: 44px; border: 1px solid #d5e2d7; border-radius: 8px; background: #f7faf7; text-decoration: none; }
 .profile-button:hover, .profile-button[aria-current="page"] { background: #e9f3eb; border-color: #9ebdac; }
+.profile-button { position: relative; }
+.profile-button.protected::after { content: ""; position: absolute; right: 3px; bottom: 3px; width: 9px; height: 9px; border: 2px solid #fff; border-radius: 50%; background: #94a3b8; }
+.profile-button.signed-in::after { background: #15803d; }
 .profile-avatar { display: inline-grid; flex: none; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: #dcecdf; color: #245640; font-size: 15px; }
 .large-avatar { width: 52px; height: 52px; font-size: 26px; }
 .profile-preview, .account-tools { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }

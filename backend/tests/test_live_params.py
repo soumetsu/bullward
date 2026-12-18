@@ -38,7 +38,7 @@ class MigrationV8Tests:
             with closing(sqlite3.connect(path)) as connection:
                 columns = {row[1]: row[2] for row in connection.execute(
                     "PRAGMA table_info(automation_run_settings)")}
-                assert connection.execute("PRAGMA user_version").fetchone()[0] == 8
+                assert connection.execute("PRAGMA user_version").fetchone()[0] == database.SCHEMA_VERSION
                 assert columns["params_json"] == "TEXT"
                 assert connection.execute(
                     "SELECT strategy, params_json FROM automation_run_settings WHERE run='run-v7'"

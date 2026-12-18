@@ -22,11 +22,18 @@ import EngineStatus from './components/EngineStatus.vue'
 import WelcomeBack from './components/WelcomeBack.vue'
 import NavDrawer from './components/NavDrawer.vue'
 import TickerTape from './components/TickerTape.vue'
+import AuthScreen from './components/AuthScreen.vue'
+import OnboardingWizard from './components/OnboardingWizard.vue'
+import PortfolioSwitcher from './components/PortfolioSwitcher.vue'
+import {
+  AUTH_CHANGED_KEY, PROFILE_KEY, analyzerHorizon, automationHorizon, broadcastAuthChange, dashboardSymbols,
+  fetchCurrentAccount, loadPreferences, onboardingSkippedKey, portfolioKey, resolveActiveProfile, signOut,
+} from './accounts.js'
 import { savedReplay } from './replaySession'
 import { postJson, requestJson } from './api'
 import { candleIndex, indicatorColor, mergeCandleDelta, utcDate, utcTime } from './chartData'
-import { portfolioLabel } from './portfolioFormatting'
 import {
+  ACCOUNT_VIEWS,
   CHART_POPOUTS,
   PRIMARY_NAV_ITEMS,
   SETTINGS_NAV_ITEMS,
@@ -134,7 +141,7 @@ const paper = computed(() => view.value === 'paper')
 const profilePage = computed(() => view.value === 'profile')
 const voice = computed(() => view.value === 'voice')
 const liveView = computed(() => view.value === 'live')
-const tapeShown = computed(() => tapeOn.value && !popout.value && !profilePage.value && !replay.value && !backtest.value && !voice.value)
+const tapeShown = computed(() => tapeOn.value && !popout.value && !profilePage.value && !replay.value && !backtest.value && !voice.value && !accountScreen.value)
 const stockSymbolPattern = STOCK_SYMBOL_PATTERN
 const symbol = ref(route.value.symbol)
 const cadence=ref(Number(localStorage.getItem('chart-refresh'))||5)
@@ -181,7 +188,7 @@ const refreshing = ref(false)
 const workspace = ref(null)
 const workspaceError = ref('')
 const workspaceCheckedAtMs = ref(null)
-const workspacePolled = computed(() => !replay.value && !profilePage.value && !voice.value && !backtest.value && !analyzerView.value && (!popout.value || panelPopout.value))
+const workspacePolled = computed(() => !replay.value && !profilePage.value && !voice.value && !backtest.value && !analyzerView.value && !ACCOUNT_VIEWS.includes(view.value) && (!popout.value || panelPopout.value))
 const engineTelemetry = ref(initialEngineTelemetryState())
 let telemetryPoller
 function refreshEngineTelemetry() {
@@ -193,9 +200,87 @@ function onTelemetryVisibility() {
 function onTelemetryOnline() {
   telemetryPoller?.handleOnline()
 }
-const profileId = ref(localStorage.getItem('invest-workspace-profile'))
+const storedProfileAtStart = Boolean(localStorage.getItem(PROFILE_KEY))
+const profileId = ref(localStorage.getItem(PROFILE_KEY))
 const portfolioId = ref(null)
 const profile = computed(() => workspace.value?.profiles.find(item => item.id === profileId.value))
+// Local accounts: the session is an HttpOnly cookie; the page only learns which account it belongs to.
+const account = ref(null)
+const authLoaded = ref(false)
+const preferences = ref(null)
+const authMode = ref(view.value === 'signup' ? 'signup' : 'signin')
+const claimRequested = new URLSearchParams(location.search).get('claim') === '1'
+const needsSignIn = computed(() => authLoaded.value && Boolean(profile.value?.has_credentials) && account.value?.id !== profile.value?.id)
+const localProfiles = computed(() => (workspace.value?.profiles ?? []).filter(item => !item.has_credentials && item.id !== profile.value?.id))
+const accountScreen = computed(() => {
+  if (view.value === 'onboarding') return needsSignIn.value ? 'signin' : profile.value ? 'onboarding' : ''
+  if (view.value === 'signin' || view.value === 'signup') {
+    if (claimRequested && authMode.value === 'signup' && profile.value && !profile.value.has_credentials) return 'claim'
+    return authMode.value
+  }
+  return needsSignIn.value ? authMode.value : ''
+})
+const authTarget = computed(() => accountScreen.value === 'claim' || (needsSignIn.value && accountScreen.value === 'signin') ? profile.value : null)
+const activePreferences = computed(() => preferences.value?.profile_id === profileId.value ? preferences.value : null)
+async function refreshAccount() {
+  try {
+    const current = await fetchCurrentAccount()
+    account.value = current.account
+  } catch { /* Keep the last known state; protected writes still fail safely on the server. */ }
+  authLoaded.value = true
+}
+let preferencesRead = 0
+async function refreshPreferences(id = profileId.value) {
+  if (!id) return
+  const ticket = ++preferencesRead
+  try {
+    const next = await loadPreferences(id)
+    if (ticket === preferencesRead) preferences.value = { ...next, profile_id: id }
+  } catch { if (ticket === preferencesRead) preferences.value = null }
+}
+watch(profileId, id => { preferences.value = null; refreshPreferences(id) })
+function goTo(href) { location.assign(href) }
+async function authenticated(result) {
+  account.value = result.account
+  preferences.value = result.preferences ? { ...result.preferences, profile_id: result.account.id } : null
+  await refreshWorkspace({ profile: result.account.id })
+  if (result.created && !result.preferences?.completed) goTo(routeHref('onboarding'))
+  else if (ACCOUNT_VIEWS.includes(view.value)) goTo(dashboardHref)
+}
+function changeAuthMode(mode) {
+  authMode.value = mode
+  if (view.value === 'signin' || view.value === 'signup') history.replaceState(history.state, '', routeHref(mode))
+}
+function useProfile(id) {
+  selectProfile(id)
+  if (ACCOUNT_VIEWS.includes(view.value)) goTo(dashboardHref)
+}
+function leaveAccountScreen() {
+  if (needsSignIn.value && localProfiles.value.length) return useProfile(localProfiles.value[0].id)
+  goTo(view.value === 'onboarding' && activePreferences.value?.updated_at ? profileHref : dashboardHref)
+}
+function onboardingSaved(saved) {
+  preferences.value = { ...saved, profile_id: profileId.value }
+  goTo(dashboardHref)
+}
+function skipOnboarding() {
+  try { localStorage.setItem(onboardingSkippedKey(profileId.value), '1') } catch { /* storage blocked */ }
+  goTo(activePreferences.value?.updated_at ? profileHref : dashboardHref)
+}
+async function signOutAccount() {
+  try { await signOut() } catch { /* The cookie may already be gone; refresh state either way. */ }
+  account.value = null
+  broadcastAuthChange()
+  authMode.value = 'signin'
+  await refreshAccount()
+}
+function onStorage(event) {
+  if (event.key === AUTH_CHANGED_KEY) { refreshAccount(); return }
+  if (portfolioLocked.value || !event.newValue) return
+  // Keep profile and portfolio choices consistent across tabs and pop-outs of this workstation.
+  if (event.key === PROFILE_KEY && event.newValue !== profileId.value) selectProfile(event.newValue, { persist: false })
+  else if (event.key === portfolioKey(profileId.value) && event.newValue !== portfolioId.value) selectPortfolio(event.newValue, { persist: false })
+}
 const portfolios = computed(() => workspace.value?.portfolios.filter(item => item.profile_id === profileId.value) ?? [])
 const portfolio = computed(() => portfolios.value.find(item => item.id === portfolioId.value))
 const chartAutomation = computed(() => {
@@ -521,20 +606,20 @@ function rangeStart(timestamp) {
     : rows.value.filter((row) => row.timestamp <= timestamp).slice(-60)[0]?.timestamp
 }
 
-function selectPortfolio(id) {
+function selectPortfolio(id, { persist = true } = {}) {
   if (portfolioLocked.value || !portfolios.value.some(item => item.id === id)) return
   if (side.value === 'analysis') closeSide()
   portfolioId.value = id
-  localStorage.setItem(`invest-workspace-portfolio-${profileId.value}`, id)
+  if (persist) localStorage.setItem(portfolioKey(profileId.value), id)
 }
 
-function selectProfile(id) {
+function selectProfile(id, { persist = true } = {}) {
   if (portfolioLocked.value || !workspace.value?.profiles.some(item => item.id === id)) return
   profileId.value = id
-  localStorage.setItem('invest-workspace-profile', id)
-  const preferred = localStorage.getItem(`invest-workspace-portfolio-${id}`)
+  if (persist) localStorage.setItem(PROFILE_KEY, id)
+  const preferred = localStorage.getItem(portfolioKey(id))
   const next = portfolios.value.find(item => item.id === preferred) ?? portfolios.value[0]
-  if (next) selectPortfolio(next.id)
+  if (next) selectPortfolio(next.id, { persist })
 }
 
 async function refreshWorkspace({ profile: nextProfile, portfolio: nextPortfolio } = {}) {
@@ -547,7 +632,8 @@ async function refreshWorkspace({ profile: nextProfile, portfolio: nextPortfolio
     workspace.value = next
     workspaceError.value = ''
     workspaceCheckedAtMs.value = Date.now()
-    if (nextProfile || !profile.value) selectProfile(nextProfile ?? next.default_profile_id)
+    if (nextProfile || !profile.value) selectProfile(nextProfile ?? resolveActiveProfile({
+      profiles: next.profiles, account: account.value, defaultId: next.default_profile_id }).profileId)
     else if (!portfolio.value) selectProfile(profileId.value)
     if (nextPortfolio) selectPortfolio(nextPortfolio)
   } catch (cause) {
@@ -630,7 +716,17 @@ function askAboutChart() {
 
 onMounted(() => {
   window.addEventListener('popstate', handlePopstate)
-  refreshWorkspace()
+  window.addEventListener('storage', onStorage)
+  // Workspace first: every page needs it. Account and preferences follow and only refine the choice.
+  refreshWorkspace().finally(() => {
+    refreshPreferences()
+    refreshAccount().then(() => {
+      // A tab with no stored profile choice opens the signed-in account instead of the default profile.
+      if (!storedProfileAtStart && account.value && workspace.value?.profiles.some(item => item.id === account.value.id)) {
+        selectProfile(account.value.id)
+      }
+    })
+  })
   if (workspacePolled.value) {
     workspacePolling = setInterval(() => {
       if (!document.hidden && !workspaceRead) refreshWorkspace()
@@ -669,6 +765,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   window.removeEventListener('popstate', handlePopstate)
+  window.removeEventListener('storage', onStorage)
   document.removeEventListener('visibilitychange', onTelemetryVisibility)
   window.removeEventListener('online', onTelemetryOnline)
   telemetryPoller?.dispose()
@@ -714,39 +811,53 @@ onBeforeUnmount(() => {
             <path v-else d="M20.5 14.1A8.8 8.8 0 0 1 9.9 3.5a8.8 8.8 0 1 0 10.6 10.6Z"/>
           </svg>
         </button>
-        <a class="profile-button" :href="profileHref" aria-label="User accounts"
+        <a class="profile-button" :class="{ 'signed-in': account && account.id === profile?.id, protected: profile?.has_credentials }"
+           :href="profileHref" aria-label="User accounts"
            :title="profile?.name || 'User accounts'" :aria-current="profilePage ? 'page' : undefined">
           <span class="profile-avatar" aria-hidden="true">{{ profile?.avatar || '👤' }}</span>
         </a>
       </div>
     </nav>
   </header>
-  <NavDrawer v-if="!popout" :open="drawerOpen" :view="view" :invalid-route="invalidRoute" :nav-items="navItems" :settings-items="settingsItems"
-             :profile="profile" :portfolio="portfolio" :portfolios="portfolios" :portfolio-locked="portfolioLocked"
+  <NavDrawer v-if="!popout && !accountScreen" :open="drawerOpen" :view="view" :invalid-route="invalidRoute" :nav-items="navItems" :settings-items="settingsItems"
+             :profile="profile" :profiles="workspace?.profiles ?? []" :account="account" :portfolio="portfolio" :portfolios="portfolios" :portfolio-locked="portfolioLocked"
              :profile-href="profileHref" :paper-href="paperHref" :dark="dark" :tape="tapeOn"
-             @close="closeDrawer" @select-portfolio="selectPortfolio" @toggle-dark="dark = !dark" @toggle-tape="tapeOn = !tapeOn" />
+             @close="closeDrawer" @select-portfolio="selectPortfolio" @select-profile="selectProfile" @sign-out="signOutAccount"
+             @toggle-dark="dark = !dark" @toggle-tape="tapeOn = !tapeOn" />
   <TickerTape v-if="tapeShown" :holdings="portfolio?.position_details ?? []" />
-  <FillAlerts v-if="profile && !popout" :key="profile.id" :profile="profile.id" :portfolios="portfolios" :desk="desk"/>
-  <WelcomeBack v-if="profile && !popout" :key="'welcome-' + profile.id" :profile="profile.id"/>
-  <main v-if="desk || listsPage" :class="panelPopout ? `panel-popout popout-${popout}` : ''">
+  <FillAlerts v-if="profile && !popout && !accountScreen" :key="profile.id" :profile="profile.id" :portfolios="portfolios" :desk="desk"/>
+  <WelcomeBack v-if="profile && !popout && !accountScreen" :key="'welcome-' + profile.id" :profile="profile.id"/>
+  <OnboardingWizard v-if="accountScreen === 'onboarding'" :key="'onboarding-' + profile.id" :profile="profile"
+                    :preferences="activePreferences" :editing="Boolean(activePreferences?.updated_at)" :dark="dark"
+                    @saved="onboardingSaved" @skip="skipOnboarding" @toggle-dark="dark = !dark" />
+  <AuthScreen v-else-if="accountScreen" :mode="accountScreen" :target="authTarget" :local-profiles="localProfiles"
+              :account="account" :dark="dark" @authenticated="authenticated" @mode="changeAuthMode"
+              @use-profile="useProfile" @cancel="leaveAccountScreen" @toggle-dark="dark = !dark" />
+  <main v-else-if="ACCOUNT_VIEWS.includes(view)" role="status">Loading account…</main>
+  <main v-else-if="!authLoaded && profile?.has_credentials" role="status">Checking session…</main>
+  <main v-else-if="desk || listsPage" :class="panelPopout ? `panel-popout popout-${popout}` : ''">
     <p v-if="workspaceError" role="alert">{{ workspaceError }}</p>
     <Watchlists v-if="listsPage && profile" :key="profile.id" :profile="profile" :portfolios="portfolios"/>
-    <AutomationDesk v-if="desk && portfolio" :key="profile.id" :profile="profile" :portfolio="portfolio" :portfolios="portfolios" :section="popout || ''" @select="selectPortfolio" @changed="refreshWorkspace()"/>
+    <AutomationDesk v-if="desk && portfolio" :key="profile.id" :profile="profile" :portfolio="portfolio" :portfolios="portfolios" :section="popout || ''"
+                    :preferred-horizon="automationHorizon(activePreferences)" :preferred-risk-percent="activePreferences?.completed ? activePreferences.default_risk_percent : null"
+                    @select="selectPortfolio" @changed="refreshWorkspace()"/>
     <p v-else-if="desk && !workspaceError" role="status">Loading workspace…</p>
   </main>
   <main v-else-if="dashboard || technical">
     <p v-if="invalidRoute" class="notice route-notice" role="status">{{ invalidRoute }} <a :href="dashboardHref">Open Dashboard</a></p>
     <p v-if="workspaceError" role="alert">Workspace unavailable. {{ workspaceError }} <button @click="refreshWorkspace()">Retry</button></p>
     <Overview :holdings="workspace?.holdings" :technical="technical" :market="workspace?.market" :profile="profile" :portfolios="portfolios"
+              :current-portfolio-id="portfolioId" :preferred-symbols="dashboardSymbols(activePreferences)"
               :sessions="sessions" :labels="feedLabels" :resume="!!restored" :engine-telemetry="engineTelemetry" :symbol="symbol"
               @select="selectPortfolio" @refresh-telemetry="refreshEngineTelemetry" />
   </main>
   <main v-else-if="voice"><DecisionVoice /></main>
   <main v-else-if="backtest"><Backtest /></main>
-  <main v-else-if="analyzerView"><Analyzer :portfolio="portfolio" :portfolios="portfolios" @select="selectPortfolio" /></main>
+  <main v-else-if="analyzerView"><Analyzer :portfolio="portfolio" :portfolios="portfolios" :preferred-horizon="analyzerHorizon(activePreferences)" @select="selectPortfolio" /></main>
   <main v-else-if="profilePage || paper">
-    <ProfileSettings v-if="profilePage && profile" :profile="profile" :profiles="workspace.profiles"
-                     @select="selectProfile" @changed="refreshWorkspace({ profile: $event })" />
+    <ProfileSettings v-if="profilePage && profile" :profile="profile" :profiles="workspace.profiles" :account="account"
+                     :preferences="activePreferences" :locked="portfolioLocked"
+                     @select="selectProfile" @changed="refreshWorkspace({ profile: $event })" @sign-out="signOutAccount" />
     <PaperPortfolios v-if="paper && profile && portfolio" :key="profile.id" :profile="profile"
                      :portfolio="portfolio" :portfolios="portfolios" @select="selectPortfolio"
                      @changed="refreshWorkspace({ portfolio: $event })" @ordered="refreshWorkspace()" />
@@ -762,12 +873,9 @@ onBeforeUnmount(() => {
           (AUTO TRADING) · {{ chartAutomation }}
         </span>
       </div>
-      <label v-if="!sandbox && !replay && !popout && portfolio" class="book-picker portfolio-picker">
-        <span><img v-if="portfolio.webull" class="webull-logo" src="/webull.png" alt="Webull"> Paper portfolio</span>
-        <select :value="portfolio.id" :disabled="portfolioLocked" @change="selectPortfolio($event.target.value)">
-          <option v-for="item in portfolios" :key="item.id" :value="item.id">{{ portfolioLabel(item) }}</option>
-        </select>
-      </label>
+      <PortfolioSwitcher v-if="!sandbox && !replay && !popout && portfolio" class="book-picker portfolio-picker"
+                         :portfolios="portfolios" :model-value="portfolio.id" :disabled="portfolioLocked"
+                         @change="selectPortfolio" />
       <p v-else-if="!replay && !popout && workspaceError" role="alert">
         {{ workspaceError }} <button @click="refreshWorkspace()">Retry</button>
       </p>
@@ -934,11 +1042,8 @@ onBeforeUnmount(() => {
         <button v-if="!popout" type="button" class="quiet popout-button" aria-label="Pop out order ticket" title="Pop out order ticket" @click="openOrderPopout">↗</button>
       </template>
       <form class="term-context-bar" @submit.prevent="chooseOrderStock">
-        <label>Paper account
-          <select :value="portfolio.id" :disabled="portfolioLocked" @change="selectPortfolio($event.target.value)">
-            <option v-for="item in portfolios" :key="item.id" :value="item.id">{{ item.name }}</option>
-          </select>
-        </label>
+        <PortfolioSwitcher class="term-context-switch" label="Paper account" compact :portfolios="portfolios"
+                           :model-value="portfolio.id" :disabled="portfolioLocked" @change="selectPortfolio" />
         <label>Stock ticker<input v-model="draft" maxlength="16" autocomplete="off" :disabled="portfolioLocked" @focus="$event.target.select()" /></label>
         <button v-if="!popout" type="button" :disabled="portfolioLocked || !stockSymbolPattern.test(targetTicker)" @click="showOrderChart">Show in chart</button>
         <small class="term-context-hint">{{ targetTicker !== orderSymbol ? 'Press Enter to select this order ticker.' : 'Active order ticker: ' + orderSymbol }}</small>

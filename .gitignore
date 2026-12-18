@@ -2,9 +2,12 @@
 .env
 .env.*
 !.env.example
+# Plain-text credential dumps (an untracked env.txt was captured by Orca checkpoints on 2026-12-11)
+env.txt
 
 # Tools, packages, and caches installed in this checkout
 /.bullward-local/
+/conf/
 
 # Local desktop metadata
 .DS_Store

@@ -34,7 +34,11 @@ import {
 } from '../horizons'
 import { parseAutomationPlanParams } from '../analyzer'
 import { openPopoutWindow, routeHref } from '../routes'
-const props=defineProps({profile:Object,portfolio:Object,portfolios:Array,section:{type:String,default:''}})
+import PortfolioSwitcher from './PortfolioSwitcher.vue'
+import { ALL_PORTFOLIOS, aggregatePositions, readPositionsScope, sortPositionRows, writePositionsScope } from '../accounts.js'
+const props=defineProps({profile:Object,portfolio:Object,portfolios:Array,section:{type:String,default:''},
+  // Onboarding defaults: preselect a horizon before the user chooses; show the preferred risk as a hint only.
+  preferredHorizon:{type:String,default:null},preferredRiskPercent:{type:Number,default:null}})
 // A pop-out window shows one section; the full desk shows all of them with pop-out buttons.
 const shows = name => !props.section || props.section === name
 const POPOUT_SIZES = { setup: { width: 1180, height: 860 }, decisions: { width: 1000, height: 640 }, positions: { width: 1180, height: 820 }, blotter: { width: 1100, height: 820 } }
@@ -51,8 +55,11 @@ function addList(event) {
   event.target.value=''
 }
 const strategies = BUILTIN_MODES
-const initialInterval = initialPlan.interval || '1m'
-const horizon = ref(initialPlan.horizon || horizonForInterval(initialInterval) || DEFAULT_HORIZON)
+const planned = Boolean(initialPlan.horizon || initialPlan.interval)
+const startHorizon = !planned && props.preferredHorizon ? props.preferredHorizon : null
+const initialInterval = initialPlan.interval || (startHorizon ? getHorizon(startHorizon).defaultInterval : '1m')
+const horizon = ref(initialPlan.horizon || startHorizon || horizonForInterval(initialInterval) || DEFAULT_HORIZON)
+let horizonTouched = planned
 let pendingPlanRiskPct = initialPlan.riskPct
 const recommendations = ref(unavailableRecommendations(DEFAULT_HORIZON))
 const recommendationsBySymbol = ref({})
@@ -199,6 +206,14 @@ async function refreshRecommendations() {
     recRefreshTracker.finish(controller)
   }
 }
+function pickHorizon(nextHorizon) {
+  horizonTouched = true
+  onHorizonChange(nextHorizon)
+}
+// Preferences load after the desk; apply the account's default horizon once if the user has not chosen yet.
+watch(() => props.preferredHorizon, value => {
+  if (value && !horizonTouched && !active.value && !busy.value) onHorizonChange(value)
+})
 function onHorizonChange(nextHorizon) {
   const normalized = normalizeHorizon(nextHorizon)
   if (normalized === horizon.value) return
@@ -386,6 +401,36 @@ async function start() {
     emit('changed')
   } catch(e) { error.value=e.message } finally { busy.value=false }
 }
+function switchPortfolio(id) {
+  if (id === props.portfolio.id) return
+  observe(null)
+  emit('select', id)
+}
+// Positions panel scope: the active portfolio or every portfolio of this account (saved per account).
+const positionsScope=ref(readPositionsScope(props.profile.id))
+const positionsAll=computed(()=>positionsScope.value===ALL_PORTFOLIOS)
+const positionsChoice=computed(()=>positionsAll.value?ALL_PORTFOLIOS:props.portfolio.id)
+function choosePositions(value){
+  positionsScope.value=value===ALL_PORTFOLIOS?ALL_PORTFOLIOS:'current'
+  writePositionsScope(props.profile.id,positionsScope.value)
+  if(value!==ALL_PORTFOLIOS)switchPortfolio(value)
+}
+const allSort=ref({key:'marketValue',dir:'desc'})
+const allPositions=computed(()=>aggregatePositions(props.portfolios??[]))
+const allRows=computed(()=>sortPositionRows(allPositions.value.rows,allSort.value))
+function sortAll(key){allSort.value=allSort.value.key===key?{key,dir:allSort.value.dir==='asc'?'desc':'asc'}:{key,dir:['symbol','portfolioName'].includes(key)?'asc':'desc'}}
+const sortMark=key=>allSort.value.key===key?(allSort.value.dir==='asc'?' ↑':' ↓'):''
+const usd=v=>v==null?'—':Number(v).toLocaleString('en-US',{style:'currency',currency:'USD'})
+// Row actions act on the row's own portfolio: select it here (and in other tabs), then open its ticket.
+function tradeRow(row){
+  switchPortfolio(row.portfolioId)
+  window.open(routeHref('live',{symbol:row.symbol})+'#manual-order','_blank','noopener')
+}
+function viewRow(row){
+  positionsScope.value='current'
+  writePositionsScope(props.profile.id,'current')
+  switchPortfolio(row.portfolioId)
+}
 const more=ref(false), result=ref('')
 const closedPeriod=ref('daily'), closedPositions=ref(null), closedError=ref('')
 const signedUSD=new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',signDisplay:'exceptZero'})
@@ -445,15 +490,16 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
     </strong></div>
   <SchwabStatus v-if="!section" mode="compact"/>
   <div v-if="section" class="popout-titlebar"><strong>{{ { setup: 'Automation setup', decisions: 'Latest decisions', positions: 'Account & positions', blotter: 'Portfolio blotter' }[section] }}</strong>
-    <span>{{ portfolio.name }}</span>
+    <PortfolioSwitcher v-if="section !== 'positions'" class="popout-switch" compact hide-label label="Pop-out portfolio" :portfolios="portfolios"
+                       :model-value="portfolio.id" :disabled="active || busy" @change="switchPortfolio" />
     <span role="status" class="auto-label" :class="{running: active || portfolio.automated_symbols?.length}">(AUTO TRADING) · {{ active ? 'Running' : portfolio.automated_symbols?.length ? 'Running' : 'Stopped' }}</span></div>
   <section v-if="shows('setup')" class="panel tool-panel automation-setup has-popout">
     <button v-if="!section" type="button" class="quiet popout-button section-popout" aria-label="Pop out automation setup" title="Pop out automation setup" @click="popOut('setup')">↗</button>
     <div class="setup-col setup-config">
-    <HorizonPicker :model-value="horizon" :disabled="active || busy || savingRisk" @update:model-value="onHorizonChange" />
+    <HorizonPicker :model-value="horizon" :disabled="active || busy || savingRisk" @update:model-value="pickHorizon" />
     <fieldset :disabled="active || busy || savingRisk" class="tool-form">
-      <label><span><img v-if="portfolio.webull" class="webull-logo" src="/webull.png" alt="Webull">Paper portfolio</span><select :value="portfolio.id" @change="observe(null);$emit('select',$event.target.value)">
-        <option v-for="p in portfolios" :key="p.id" :value="p.id">{{ p.name }}</option></select></label>
+      <PortfolioSwitcher class="setup-portfolio" :portfolios="portfolios" :model-value="portfolio.id" :disabled="active || busy || savingRisk"
+                         @change="switchPortfolio" />
       <label>Strategy<select v-model="choice" data-testid="automation-strategy">
         <option v-for="s in strategies" :key="s.id" :value="s.id">{{ s.name }}</option>
         <optgroup v-if="signalChoices.length" label="Specialized signals · server engine">
@@ -503,6 +549,7 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
         <option :value="false">Shares</option><option :value="true">Options</option><option value="both">Shares + options</option>
       </select></label>
       <div data-testid="automation-risk-help">{{ riskHelp }}
+        <small v-if="preferredRiskPercent != null" data-testid="preferred-risk-hint">Your account preference: {{ preferredRiskPercent }}% per trade. Not applied automatically; adjust Risk per trade in Advanced settings to use it.</small>
         <small>Saved for {{ portfolio.name }}. Applies to future entries, including during a run. Existing orders stay unchanged. Exits close the managed position; an AI reduce sells a fraction of it. Crossover, review and balance checks still apply.</small>
       </div>
     </div>
@@ -595,10 +642,48 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
     </PaperAccount>
     <div v-if="section !== 'blotter'" class="positions-column">
       <aside class="panel tool-panel positions" aria-labelledby="positions-heading">
-        <h2 id="positions-heading">Positions <small>{{ portfolio.position_details.length }}</small>
+        <h2 id="positions-heading">Positions <small>{{ positionsAll ? allPositions.totals.positions : portfolio.position_details.length }}</small>
           <button v-if="!section" type="button" class="quiet popout-button" aria-label="Pop out account and positions" title="Pop out account and positions" @click="popOut('positions')">↗</button></h2>
-        <small>{{ portfolio.name }}</small>
-        <p v-if="!portfolio.position_details.length">No open positions.</p>
+        <PortfolioSwitcher class="positions-switch" compact label="Show positions for" aria-label="Positions portfolio" include-all
+                           :portfolios="portfolios" :model-value="positionsChoice" :disabled="busy" @change="choosePositions" />
+        <div v-if="positionsAll" class="all-positions" data-testid="all-positions">
+          <dl class="all-totals">
+            <div><dt>Mkt value</dt><dd>{{ usd(allPositions.totals.marketValue) }}</dd></div>
+            <div><dt>Open P&amp;L</dt><dd :class="{ 'positive-change': allPositions.totals.gain > 0, 'negative-change': allPositions.totals.gain < 0 }">
+              {{ allPositions.totals.gain.toLocaleString('en-US',{style:'currency',currency:'USD',signDisplay:'exceptZero'}) }}<template v-if="allPositions.totals.gainPct != null"> ({{ dayChange(allPositions.totals.gainPct) }})</template></dd></div>
+            <div><dt>Books</dt><dd>{{ allPositions.totals.portfolios }} / {{ portfolios.length }}</dd></div>
+          </dl>
+          <div class="all-sort" role="group" aria-label="Sort all positions">
+            <span>Sort</span>
+            <button v-for="[key,label] in [['marketValue','Value'],['gain','P&L'],['symbol','Symbol'],['portfolioName','Portfolio']]" :key="key"
+                    type="button" :aria-pressed="allSort.key===key" @click="sortAll(key)">{{ label }}{{ sortMark(key) }}</button>
+          </div>
+          <p v-if="!allRows.length">No open positions in any portfolio.</p>
+          <ul v-else>
+            <li v-for="row in allRows" :key="row.key">
+              <div>
+                <strong v-if="row.isOption" :title="row.symbol">{{ contractLabel(row.symbol) }}</strong>
+                <a v-else :href="'/?source=live&symbol='+encodeURIComponent(row.symbol)" target="_blank" rel="noopener">{{ row.symbol }} ↗</a>
+                <small>{{ row.shares.toLocaleString('en-US') }} {{ row.isOption ? (row.shares === 1 ? 'contract' : 'contracts') : row.shares === 1 ? 'share' : 'shares' }}</small>
+                <span class="row-book" :data-kind="row.kind.id" :title="row.kind.label + ' · ' + row.portfolioName">
+                  <img v-if="row.kind.id==='webull_paper'" class="webull-logo" src="/webull.png" alt=""><i v-else aria-hidden="true">{{ row.portfolioSymbol }}</i>{{ row.portfolioName }}
+                </span>
+              </div>
+              <div class="valuation">
+                <strong>{{ usd(row.marketValue) }}</strong>
+                <small v-if="!row.priced">At cost</small>
+                <small v-else :class="{ 'positive-change': row.gain>0, 'negative-change': row.gain<0 }">
+                  {{ Number(row.gain).toLocaleString('en-US',{style:'currency',currency:'USD',signDisplay:'exceptZero'}) }} open P&amp;L
+                </small>
+                <span class="row-actions">
+                  <button v-if="!row.isOption" type="button" class="quiet" :aria-label="'Trade ' + row.symbol + ' in ' + row.portfolioName" @click="tradeRow(row)">Trade</button>
+                  <button type="button" class="quiet" :aria-label="'View ' + row.portfolioName" @click="viewRow(row)">View</button>
+                </span>
+              </div>
+            </li>
+          </ul>
+        </div>
+        <p v-else-if="!portfolio.position_details.length">No open positions.</p>
         <ul v-else>
           <li v-for="item in portfolio.position_details" :key="item.symbol">
             <div>
@@ -614,7 +699,7 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
             </div>
           </li>
         </ul>
-        <small v-if="portfolio.estimated">Some values use imported prices or cost until a market price is available.</small>
+        <small v-if="!positionsAll && portfolio.estimated">Some values use imported prices or cost until a market price is available.</small>
       </aside>
       <section class="panel tool-panel positions closed-positions" aria-labelledby="closed-positions-heading">
         <div class="closed-heading">
@@ -702,8 +787,31 @@ section { margin-bottom:18px; }
 .positions a { font-weight:600; }
 .positions small { display:block; margin-top:4px; font-weight:400; }
 .valuation { text-align:right; font-variant-numeric:tabular-nums; }
+.positions-switch { margin:8px 0 4px; }
+.setup-portfolio { flex:1 1 280px; }
+.popout-switch { min-width:min(420px,100%); }
+.all-totals { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); margin:10px 0 0; border:1px solid var(--term-border); border-radius:var(--term-radius); }
+.all-totals div { padding:6px 8px; border-left:1px solid var(--term-border); }
+.all-totals div:first-child { border-left:0; }
+.all-totals dt { font:700 10px/1.4 var(--term-mono); letter-spacing:.06em; text-transform:uppercase; color:var(--term-text-muted); }
+.all-totals dd { margin:2px 0 0; font:600 13px/1.3 var(--term-mono); }
+.all-sort { display:flex; flex-wrap:wrap; align-items:center; gap:4px; margin-top:8px; font-size:12px; }
+.all-sort span { margin-right:4px; color:var(--term-text-muted); }
+.all-sort button { padding:3px 8px; border-radius:var(--term-radius); font-size:12px; font-weight:600; }
+.all-sort button[aria-pressed="true"] { border-color:var(--term-accent); color:var(--term-accent); }
+.row-book { display:inline-flex; align-items:center; gap:5px; margin-top:5px; padding:1px 6px; border:1px solid var(--term-border-strong); border-radius:2px; font-size:11.5px; color:var(--term-text-muted); max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.row-book[data-kind="webull_paper"] { border-color:#0b5cad66; }
+.row-book i { font-style:normal; }
+.row-book .webull-logo { width:12px; height:12px; }
+.row-actions { display:inline-flex; gap:4px; margin-top:6px; }
+.row-actions button { padding:2px 8px; font-size:12px; }
+.positions .all-positions li { padding:12px 0; }
 @media(max-width:850px) {
   .portfolio-grid { grid-template-columns:minmax(0,1fr); gap:12px; }
   .positions-column { grid-row:1; }
 }
+</style>
+<style scoped>
+[data-theme=dark] #app .row-book, [data-theme=dark] #app .all-sort span, [data-theme=dark] #app .all-totals dt { color: var(--term-text-muted); }
+[data-theme=dark] #app .all-sort button[aria-pressed="true"] { border-color: var(--term-accent); color: var(--term-accent-hover); }
 </style>

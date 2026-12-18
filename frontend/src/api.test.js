@@ -30,3 +30,32 @@ test('requestJson throws the backend validation message instead of a generic 422
     globalThis.fetch = original
   }
 })
+
+test('requestJson turns a network outage into a calm recoverable state', async () => {
+  const original = globalThis.fetch
+  globalThis.fetch = async () => { throw new TypeError('fetch failed') }
+  try {
+    await assert.rejects(requestJson('/api/health'), error =>
+      error.code === 'backend_unavailable' && error.message === 'Backend unavailable (restarting or stopped). Try again shortly.')
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('requestJson turns a Vite 502/503/504 non-JSON proxy outage into a calm recoverable state', async () => {
+  const original = globalThis.fetch
+  for (const status of [502, 503, 504]) {
+    globalThis.fetch = async () => ({
+      ok: false,
+      status,
+      json: async () => { throw new SyntaxError('Unexpected end of JSON input') },
+    })
+    try {
+      await assert.rejects(requestJson('/api/paper'), error =>
+        error.code === 'backend_unavailable' && error.status === status
+        && error.message === 'Backend unavailable (restarting or stopped). Try again shortly.')
+    } finally {
+      globalThis.fetch = original
+    }
+  }
+})

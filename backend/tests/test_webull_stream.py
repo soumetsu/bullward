@@ -6,8 +6,11 @@ from threading import Event, current_thread
 import time
 import unittest
 from unittest.mock import patch
+from tempfile import TemporaryDirectory
+from pathlib import Path
 
 from backend.webull_stream import WebullSDKStreamTransport, WebullStreamError, make_transport
+from backend.webull_token import load_verified_sdk_token, save_verified_sdk_token
 
 try:
     import pytest
@@ -34,6 +37,8 @@ class FakeClient:
         self.subscriptions = []
         self.unsubscriptions = []
         self.worker_name = None
+        self.api_client = SimpleNamespace(set_token=lambda token: setattr(self, "access_token", token))
+        self._init_client = lambda: (_ for _ in ()).throw(AssertionError("vendor token initialization ran"))
 
     def connect_and_loop_forever(self, logger_enable=True):
         self.worker_name = current_thread().name
@@ -199,6 +204,7 @@ class FactoryTests(unittest.TestCase):
     def test_returns_none_when_sdk_is_unavailable(self):
         values = {"WEBULL_API_KEY": "key", "WEBULL_API_SECRET": "secret"}
         with patch("backend.webull_stream.setting", side_effect=values.get), patch(
+            "backend.webull_stream.load_verified_sdk_token", return_value="verified"), patch(
             "backend.webull_stream._load_sdk", side_effect=ImportError
         ):
             self.assertIsNone(make_transport())
@@ -207,10 +213,46 @@ class FactoryTests(unittest.TestCase):
         values = {"WEBULL_API_KEY": "key", "WEBULL_API_SECRET": "secret"}
         components = (FakeClient, "US_STOCK", ("QUOTE", "SNAPSHOT", "TICK"), "us", object())
         with patch("backend.webull_stream.setting", side_effect=values.get), patch(
+            "backend.webull_stream.load_verified_sdk_token", return_value="verified"), patch(
             "backend.webull_stream._load_sdk", return_value=components
         ):
             transport = make_transport()
         self.assertIsInstance(transport, WebullSDKStreamTransport)
+
+    def test_factory_refuses_to_load_sdk_without_explicitly_verified_token(self):
+        values = {"WEBULL_API_KEY": "key", "WEBULL_API_SECRET": "secret"}
+        with patch("backend.webull_stream.setting", side_effect=values.get), patch(
+            "backend.webull_stream.load_verified_sdk_token", return_value=None), patch(
+            "backend.webull_stream._load_sdk") as loader:
+            with self.assertRaisesRegex(WebullStreamError, "scripts.verify_webull"):
+                make_transport()
+        loader.assert_not_called()
+
+    def test_verified_token_file_round_trip_and_rejects_pending(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "token.txt"
+            save_verified_sdk_token("fixture-token", 1999999999, path)
+            self.assertEqual(load_verified_sdk_token(path), "fixture-token")
+            path.write_text("fixture-token\n1999999999\nPENDING\n", encoding="utf-8")
+            self.assertIsNone(load_verified_sdk_token(path))
+
+    def test_check_webull_stream_and_feed_compare_refuse_sdk_without_verified_token(self):
+        from backend import feed_compare
+        from scripts import check_webull_stream
+        values = {"WEBULL_API_KEY": "key", "WEBULL_API_SECRET": "secret"}
+        with patch("backend.webull_stream.setting", side_effect=values.get), patch(
+            "backend.settings.setting", side_effect=values.get), patch(
+            "backend.webull_stream.load_verified_sdk_token", return_value=None), patch(
+            "backend.webull_stream._load_sdk") as loader:
+            result = asyncio.run(check_webull_stream.check(1.0))
+            self.assertEqual(result["status"], "rejected")
+            self.assertIn("scripts.verify_webull", result["reason"])
+            stream_source = next(s for s in feed_compare.default_sources() if s.name == "webull_stream")
+            compared = asyncio.run(feed_compare.compare_feeds(("AAPL",), 1.0, sources=[stream_source],
+                                                              clock=lambda: 1_000_000))
+            self.assertEqual(compared["sources"]["webull_stream"]["status"], feed_compare.NOT_AVAILABLE)
+            self.assertIn("scripts.verify_webull", compared["sources"]["webull_stream"]["detail"])
+        loader.assert_not_called()
 
 
 if __name__ == "__main__":

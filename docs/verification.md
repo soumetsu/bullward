@@ -1339,3 +1339,158 @@ Owner direction (2026-12-17): calibrate costs slightly for high-liquidity ticker
   - Targeted `pytest` (`test_live_params.py`, `test_signals.py`, `test_signal_param_parity.py`, `test_review_fixes_w7_live.py`, `test_wave2_automation.py`, `test_decisions_prompt.py`, `test_strategy_picker.py`, `test_backtest_engine.py`): 136 passed, 0 failed (including end-to-end deterministic Webull BUY gate recording and deterministic Webull SELL claim release/attach tests, plus `EMA+MACD+ADX` trend allow / sideways block tests).
   - `INVEST_SMOKE_BROWSER=/usr/bin/brave PYTHONPATH=.bullward-local/python python3 -B -m scripts.smoke_test --workstation`: exit 0 (21 Browser PASS, 7 Chart PASS, 3 SQLite PASS, verifying default Markets quote cards and editing Markets to add `MSFT` `$250.00` + Default portfolio `$1,000.00`).
   - Live loopback verification after restarting Uvicorn (`127.0.0.1:8001`, `INVEST_LIVE_FEED=1`, 0 active runs / 0 pending orders) and Vite (`127.0.0.1:5175`): `GET http://127.0.0.1:5175/api/stocks/tape?symbols=SPY,QQQ,DIA,USO,IBIT` returned all 5 live real-time Schwab quotes; `GET http://127.0.0.1:5175/api/automation/options` returned all 14 built-in, specialized, and combined strategies. `git diff --check` passed.
+
+## 2026-12-17 — Prompt 76 B: training review and archive
+
+Reviewed: `training/AGENTS.md`, `ISSUES_AND_SOLUTIONS.md`, `MULTI_MODEL_WORKFLOW.md`, four `visuals/*.html`, against `backend/` (timeframes, database, webull, schwab, risk, exits, backtest, scorecard, strategy_picker, venues, option_chain, automation_engine), `AutomationDesk.vue`, `docs/user_preferences.md`, `handoffs/archive.md`.
+
+Classification: implemented — 2026 calendar cliff (exchange_calendars), WAL/busy_timeout/central DDL, server-side EntryEngine, httpx pooling (webull/schwab), Level 1 quote fields, ATR/dollar-risk sizing (`risk.py`), exits/0DTE flatten (`exits.py`), backtest costs/metrics (`costs.py`, `backtest.py`, `scorecard.py`), Schwab chains and token expiry, Webull batch snapshots and streaming, ORB/RSI+ADX strategies. Outdated — AAPL-only backtest teardown, 2026 snapshot status note, training/AGENTS.md copy, multi-model playbook (duplicated in root AGENTS.md), prompt-checklist. Partly/open — gRPC trade events, brackets/combos, per-symbol order accounting, OCC normalization, venue heartbeats, IV-rank verticals, 0DTE option scalp gating, ThetaData, multi-broker traps (moved to `docs/open-ideas.md`; some not individually re-verified in code).
+
+Moves: `git mv training archive/training` (7 files, all renames). New: `archive/README.md`, `.ignore`, `docs/open-ideas.md`. Edited: `AGENTS.md`, `docs/design-pipeline.md`. `training/` removed (empty).
+
+Checks: `git status` (7 R, 4 A/M); `git diff --cached --stat -M` shows renames only for moved files; `git diff --check` clean; grep for `training/` outside archive/prompts leaves only historical records (`docs/verification.md`, `handoffs/archive.md`) and intentional mentions in AGENTS.md and docs/open-ideas.md. No code touched; nothing committed (changes staged).
+- **Coordinator review (Claude Opus, 2026-12-17 ~21:10 ET):** diff read in full; applied to `main` with `git apply --index` (renames preserved, staged, not committed); `rg -l ISSUES_AND_SOLUTIONS` from the repo root now lists only historical records, confirming `.ignore` hides `archive/` from ripgrep search.
+- **Owner follow-up (2026-12-17 ~21:20 ET):** owner asked to remove the outdated agent file; `archive/training/AGENTS.md` deleted with `git rm` (staged as deletion of `training/AGENTS.md`), listed under "Removed" in `archive/README.md`; `AGENTS.md` and `archive/README.md` now say archived files are deleted only when the owner asks.
+
+## 2026-12-17 — Prompt 76 A: Durable local services, reload and multi-tab robustness, Webull token-request audit
+
+### Root causes
+1. **Services dying on agent exit (`ERR_CONNECTION_REFUSED` on `127.0.0.1:5175`):** The previous git-ignored `.bullward-local/start-services.sh` hardcoded the main checkout path, ran Uvicorn and Vite as background children of the calling shell, and blocked on `wait`. When the launching agent session exited, its process group was terminated, cleanly shutting down both servers. It also launched Vite before the backend was ready, producing proxy `ECONNREFUSED 127.0.0.1:8001` noise in `live-frontend.log`.
+2. **Launcher defects found during takeover review:** `scripts/services.py` initially spawned Vite with `cwd=ROOT` instead of `cwd=FRONTEND` (preventing Vite from picking up `frontend/vite.config.js` and `frontend/index.html`) and defaulted `--live` to `True` unconditionally, overriding `INVEST_LIVE_FEED=0` from the environment.
+3. **Reload / multi-tab robustness:**
+   - Multiple tabs duplicated `GET /api/profiles/<id>/fills?after=` and `POST /api/profiles/<id>/presence` traffic.
+   - `frontend/src/api.js` converted network `fetch()` failures to `Backend unavailable · retrying.`, but Vite's proxy returns HTTP `502` (or `503`/`504`) with an empty body while the backend is restarting, which previously fell through to the generic non-JSON error.
+   - `FillAlerts.vue` and `WelcomeBack.vue` released cross-tab leases only in `onBeforeUnmount`, which does not fire on hard page reload/close, risking a stranded lease until TTL expiry.
+   - `scripts/workstation_browser.mjs` (`checkVoiceHistory`) clicked `.chat-launch` immediately after `Page.reload` without waiting for `:disabled="!profile"` to clear (dropping the click when `/api/workspace` had not yet resolved).
+4. **Webull token creation and SDK path:** The Webull SDK's `DataStreamingClient._init_client()` calls `ClientInitializer.initializer()` → `TokenManager`, which defaults to `./conf/token.txt` (relative to cwd) and calls `/auth/tokens/create` when missing. `DataStreamingClient.__init__` itself does not invoke `ClientInitializer`. `scripts/check_webull_stream.py` also called `make_transport()` outside its `try/except WebullStreamError` block.
+
+### Changes (uncommitted in `svc-reload` worktree)
+- `scripts/services.py` (new): Durable, portable `python -m scripts.services start|stop|restart|status` launcher. Resolves checkout root from module path, detaches into separate sessions/process groups (`start_new_session=True` on POSIX; `CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS` on Windows), stores logs/pid/metadata in `.bullward-local/`, preflights both ports against actual Bullward health signatures before spawning, waits for `/api/health` before starting Vite in `frontend/`, reuses healthy services idempotently, respects `INVEST_LIVE_FEED` when `--live`/`--no-live` is omitted, and refuses to stop reused or mismatched PIDs.
+- `backend/webull_token.py` (new): Pins `WEBULL_OPENAPI_TOKEN_DIR` to `.bullward-local/webull-openapi/` and reads/writes only explicitly verified `NORMAL` three-line SDK tokens with atomic replacement and no network calls.
+- `backend/webull_stream.py`: `make_transport()` pins the token dir, refuses to load the SDK with a clear `WebullStreamError` naming `python -m scripts.verify_webull` when no verified local token exists, injects the verified token via `api_client.set_token()`, and bypasses `_client._init_client` before the worker thread runs.
+- `scripts/verify_webull.py`: Remains the single explicit token-creation/check path; prints an explicit warning that it will create a Webull OpenAPI token and trigger a phone approval request, and saves verified tokens to both `.env` and `.bullward-local/webull-openapi/token.txt`.
+- `scripts/check_webull_stream.py`: Catches `WebullStreamError` from `make_transport()` and returns `{"status": "rejected", ...}` cleanly.
+- `.gitignore`: Added `/conf/`.
+- `frontend/src/pollLease.js` (new), `frontend/src/components/FillAlerts.vue`, `frontend/src/components/WelcomeBack.vue`: Cross-tab `localStorage` polling lease so only one visible tab polls fills/presence; pauses when hidden; releases lease on both `pagehide` (reload/close) and `onBeforeUnmount`.
+- `frontend/src/api.js`: Converts network errors and non-JSON HTTP `502`/`503`/`504` proxy responses into `Backend unavailable · retrying.` (`code: 'backend_unavailable'`).
+- `scripts/workstation_browser.mjs`: Waits for `.chat-launch` to be enabled and `aria-expanded === 'true'` after `Page.reload` in `checkVoiceHistory`.
+- Docs updated in place: `README.md`, `docs/design-pipeline.md`, `docs/webull.md` (`AGENTS.md` and `docs/verification.md` untouched). Removed duplicate untracked `prompts/76-durable-services-reload-webull-token.md`.
+- Tests added/updated: `backend/tests/test_services.py`, `backend/tests/test_webull_stream.py`, `frontend/src/pollLease.test.js`, `frontend/src/api.test.js`.
+- Parallel-worker boundary: Did **not** touch `App.vue`, `backend/main.py`, `backend/database.py`, `NavDrawer.vue`, `ProfileSettings.vue`, `PaperPortfolios.vue`, `PaperAccount.vue`, `TradingBlotter.vue`, `AutomationDesk.vue`, `OrderTicket.vue`, `AGENTS.md`, `training/`, or `archive/`.
+
+### How the owner starts and stops services
+```text
+python -m scripts.services start
+python -m scripts.services status
+python -m scripts.services restart
+python -m scripts.services stop
+```
+Use `--no-live` (or `INVEST_LIVE_FEED=0`) to disable live market polling, and `--backend-port` / `--frontend-port` for isolated stacks.
+
+### Checks run and observed results
+1. **Targeted backend tests** (`pytest -q -p no:cacheprovider backend/tests/test_services.py backend/tests/test_webull_stream.py backend/tests/test_feed_compare.py`): `45 passed in 1.62s`.
+2. **Targeted frontend tests** (`node --test --test-isolation=none frontend/src/pollLease.test.js frontend/src/api.test.js`): `5 passed`.
+3. **Launcher lifecycle (isolated ports `8011`/`5185`, temp DB, `INVEST_LIVE_FEED=0`):**
+   - `start`: started backend PID `1433946` and frontend PID `1433964` after `/api/health` passed.
+   - Second `start`: reused both without duplicates (same PIDs `1433946`, `1433964`).
+   - Separate shell survival check: `ps -o pid,ppid,pgid,sid,cmd` confirmed both survived parent shell exit with `PGID == SID == PID`; proxied `GET http://127.0.0.1:5185/api/health` returned `{"status":"ok"}`.
+   - `stop`: cleanly stopped both; subsequent `status` exited `1` reporting both `closed`. Main checkout `8001`/`5175` remained healthy.
+4. **Headless Brave multi-tab reload + backend restart (`8011`/`5185`, 4 tabs: 2× `/?source=automation`, `/`, `/?source=chart`, 3 reloads each, then backend SIGTERM + 3s pause + restart):**
+   - Phase 1 (4 tabs + 12 reloads, healthy): `consoleErrors(0)`, `exceptions(0)`, `badHttp(0)`, `failedReq(0)`, `wsErrs(0)`.
+   - Phase 2 (intentional backend stop/restart): 9 expected `502 Bad Gateway` responses while backend was stopped, `exceptions(0)`, `wsErrs(0)`, clean recovery after restart.
+   - Isolated `backend.log`: 0 tracebacks, 0 `4xx`/`5xx`, 0 `database is locked`; only 6 `fills?after=` and 1 `/presence` POST across the entire ~29s 4-tab run (confirming lease deduplication).
+5. **Full gate:**
+   - Full pytest (`PYTHONPATH=/home/henry/orca/bullward/.bullward-local/python python3 -B -m pytest -q -p no:cacheprovider`): `1122 passed, 279 subtests passed in 191.92s`.
+   - Controlled Webull check (`python3 -B -m scripts.check_webull`, mocked transport, zero network): `PASS`.
+   - All frontend Node tests (`cd frontend && node --test --test-isolation=none src/*.test.js`): `137 passed, 0 failed` (re-run after `pagehide` edit).
+   - Vite production build (`vite build --outDir ../.bullward-local/tmp-dist`, output deleted after): built in `590ms` (re-run after `pagehide` edit).
+   - Workstation SmokeTest (`INVEST_SMOKE_BROWSER=/usr/bin/brave ... python3 -B -m scripts.smoke_test --workstation`): initially failed at `scripts/workstation_browser.mjs:866` (`checkVoiceHistory`) because `.chat-launch` was clicked while disabled after reload; after the 2-line wait fix and `pagehide` lease release, **PASS (exit 0 in 49s)** including voice transcript restore, fill alerts, welcome-back reload check, and SQLite assertions.
+6. **Clean teardown:** Removed all temporary files under `.bullward-local/`; verified zero remaining processes matching `svc-reload`; main `8001` and `5175` remained untouched and healthy.
+
+### Webull token-request audit & secret-history check
+- **All token/SDK paths found:**
+  1. `scripts/verify_webull.py`: calls `POST /auth/tokens/create` and `POST /auth/tokens/check` (only when explicitly invoked).
+  2. `scripts/check_webull.py`: imports only `save_token` from `scripts.verify_webull` and writes to a temp file; uses `httpx.MockTransport` — never creates/checks tokens.
+  3. `backend/webull_stream.py`: only module importing Webull SDK (`DataStreamingClient`). Reached via `backend/live_feed.py` (only when `INVEST_WEBULL_STREAM=1`), `backend/feed_compare.py` (`webull_stream` source), `GET /api/feeds/compare` in `backend/main.py`, `scripts/compare_feeds.py`, and `scripts/check_webull_stream.py`. All now gated by `make_transport()` requiring a verified local token and bypassing `_init_client()`.
+  4. `backend/webull.py`: signed REST calls only (snapshots, bars, paper accounts/options). Never calls `/auth/tokens/*`.
+  5. `DataClient` and `TradeClient` from the SDK are not imported anywhere in the repo.
+- **Owner clarification & likely cause of today's notice:** The owner clarified the Webull message stated their account *"is currently being accessed using the OpenAPI"* (not an approval request, and no key rotation planned). That informational notice matches ordinary signed OpenAPI REST/stream access using this app's own credentials—e.g. `INVEST_LIVE_FEED=1` polling snapshots/bars/candles via `backend/webull.py` (visible in main `.bullward-local/backend.log` and `live-backend.log`), `scripts/compare_feeds.py` runs (which also attempt `webull_stream` / `DataStreamingClient` when keys are set), or option-chain/paper checks. No live Webull call was made during this task.
+- **Tracked files & git-history check (counts only, zero values printed):** Checked 12 credential-like keys from main `.env`:
+  - `tracked_files=0` for all 11 actual secrets (`OPEN_API_KEY`, `WEBULL_API_KEY`, `WEBULL_API_SECRET`, `WEBULL_ACCESS_TOKEN`, `WEBULL_PAPER_API_KEY`, `WEBULL_PAPER_API_SECRET`, `GEMINI_API_KEY`, `SCHWAB_CLIENT_ID`, `SCHWAB_CLIENT_SECRET`, `DEEPSEEK_API_KEY`, `MASSIVE_API_KEY`). (`SCHWAB_TOKEN_PATH` matched 6 tracked files / 3 commits because it is a relative path string, not a secret.)
+  - `git_history_commits=2` for 8 keys (`OPEN_API_KEY`, `WEBULL_API_KEY`, `WEBULL_API_SECRET`, `WEBULL_ACCESS_TOKEN`, `WEBULL_PAPER_API_KEY`, `WEBULL_PAPER_API_SECRET`, `GEMINI_API_KEY`, `MASSIVE_API_KEY`). Both hits are **local-only Orca checkpoint refs** from `2026-12-11` (`833fff3`, `2503211` under `refs/orca/checkpoints/...`) that captured an untracked `env.txt` file; `git branch -a --contains` and `git tag --contains` confirmed **neither commit is reachable from any local/remote branch or tag**. `SCHWAB_CLIENT_ID`, `SCHWAB_CLIENT_SECRET`, and `DEEPSEEK_API_KEY` had `0` history hits.
+
+### Open risks / not verified
+- Windows process-group detachment (`CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS`) and `CTRL_BREAK_EVENT` / `wmic` paths in `scripts/services.py` were not executed on Windows (verified on Linux only).
+- `scripts/verify_webull.py` and live Webull MQTT streaming were intentionally not executed against live Webull endpoints (per task rules).
+- The 2 local-only `refs/orca/checkpoints/...` commits containing `2026-12-11` `env.txt` remain in main's local `.git` object store (not on any branch/tag); pruning those refs is left to the owner/coordinator.
+- In `backend/webull_stream.py`, `WebullSDKStreamTransport` still accepts `access_token=None` for direct unit-test construction; production code must construct transports via `make_transport()`.
+- Main `.bullward-local/backend.log` still showed earlier `Webull candle refresh failed (RuntimeError)` and `GET /api/benchmarks` 500 tracebacks from before this task (separate from service durability/reload).
+- Note on `scripts/services.py`: optional supervisor/auto-restart and pop-out browser-tab testing beyond `workstation_browser.mjs` were skipped in favor of the minimal detached launcher.
+
+### One-line `AGENTS.md` suggestion
+> Start and stop the local workstation from the project root with `python -m scripts.services start|status|restart|stop` (never background raw `uvicorn`/`vite` inside an agent shell).
+- **Coordinator review and merge (Claude Opus, 2026-12-17 ~22:10 ET):** read the full diff; confirmed the SDK `DataStreamingClient._init_client()` only calls `ClientInitializer.initializer()` (token setup), so bypassing it after injecting a verified token does not skip stream setup. Confirmed the 8 `.env` values are only in Orca checkpoint commits `833fff3`/`2503211` (an untracked `env.txt` captured on 2026-12-11) under local `refs/orca/checkpoints/*`; `git ls-remote origin` lists 8 refs and none are `refs/orca/*`, so nothing reached GitHub. Applied to `main` (`git apply`, unstaged). Two coordinator fixes: `FillAlerts.vue` no longer skips hidden tabs (the lease alone keeps one poller per profile; skipping hidden tabs would stop desktop fill notifications for a background tab), and the network-error message is now "Backend unavailable (restarting or stopped). Try again shortly." because one-shot actions such as orders do not retry. Checks in main: `node --test src/api.test.js src/pollLease.test.js` 6 pass; `pytest backend/tests/test_services.py backend/tests/test_webull_stream.py` 18 passed; `git check-ignore` covers `conf/token.txt` and `.bullward-local/webull-openapi/token.txt`. Main services moved from the interim `start-services.sh` (its process group stopped) to `python3 -m scripts.services start`: backend and Vite started, a second `start` reported both already healthy, `status` shows launcher pids, `/api/status` through the Vite proxy 200. No automation run was enabled at restart (read-only check: `paper_automation_runs.enabled` all 0).
+- **Credential cleanup (owner approved, 2026-12-17 ~22:25 ET):** deleted the 4 local Orca checkpoint refs under `refs/orca/checkpoints/6c96490583b69f3762ea0ded/` that reached commits `2503211` (added `env.txt`) and `833fff3` (2026-12-11); ran `git reflog expire --expire-unreachable=now --all` and `git gc --prune=now`. Checks: the `env.txt` blob and both commits are gone (`git cat-file -e` fails); `git rev-list --all --objects` has no `env.txt`; `git fsck --unreachable --no-reflogs` reports 0 objects; none of the 11 secret-like `.env` values appear in `git log --all -p` (counts only printed); 132 other Orca checkpoint refs untouched; GitHub never had `refs/orca/*`. A 0-byte `env.txt` in the desktop Trash (trashed 2026-12-11) was also removed. `.gitignore` now lists `env.txt`.
+
+## 2026-12-17 — Prompt 76 C: accounts, onboarding and portfolio switching
+
+Worktree: `bullward/accounts-onboarding`, branch `soumetsu/accounts-onboarding`. Uncommitted. Took over from a Codex worker (usage limit) and built on its backend.
+
+### Changes
+
+- **Schema v9** (`backend/database.py` startup migration only): `profile_credentials` (case-insensitive unique login, 16-byte salt, scrypt n=2^14 r=8 p=1 hash), `auth_sessions` (SHA-256 of the token, expiry, revocation, profile/expiry index), `account_preferences` (versioned JSON, `json_valid` check). v8 data is untouched; no profile gets a password through migration.
+- **API** (`backend/auth.py`, `backend/main.py`):
+  - `POST /api/auth/sign-up|sign-in|sign-out` and `GET /api/auth/current` (account plus preferences).
+  - `GET|PUT /api/profiles/{id}/preferences`.
+  - Read-only `GET /api/profiles/{id}/positions`.
+  - The session cookie is HttpOnly, SameSite=Lax and lasts 14 days.
+  - Failed sign-ins are throttled in memory: 5 per 60 s per client and login, then 429.
+  - Errors are specific and inline. TODO(server-auth) hook for email and reset.
+- **Authorization:** credentialed profiles need their own session (401 when there is none, 403 for the wrong account). Covered writes:
+  - profile, preferences, risk and presence
+  - portfolios: create, rename, fund and delete
+  - watchlists and the Webull link
+  - paper order submit, cancel and replay fill
+  - option tickets and AI close
+  - automation start and stop, resolved from the book or run to its owner
+
+  Passwordless profiles, the Default profile, the SmokeTest and the engine are unchanged.
+- **Positions aggregation:** `workspace._position_details` was extracted and shared by `/api/workspace` and the new positions endpoint, so both use the same marks. Zero-share rows are skipped, and there are no history scans or DDL in handlers.
+- **Frontend:**
+  - Full-screen `AuthScreen.vue` handles sign-up, sign-in and claim, plus the gate for protected profiles. It has a strength meter, Show/Hide password and an "Or continue with" list of passwordless profiles.
+  - `OnboardingWizard.vue` has six steps: goals and horizons, experience, brokerages (link later only), risk with a default %, markets (instruments, tickers with autocomplete, watchlist seed, dashboard cards) and review. It is skippable, saved per account and editable from Profile & accounts.
+  - `PortfolioSwitcher.vue` is the single switcher, shown on: Live chart, order ticket, left menu, Paper portfolios, Analyzer sizing, automation setup and pop-outs, and the Positions panel. The Positions panel includes **All portfolios**.
+  - `accounts.js` holds the helpers and has unit tests.
+  - Profile & accounts has an Account & security panel. The left menu shows the account state, Switch account and Sign out.
+  - Dashboard and watchlist tags show type badges.
+  - Profile, portfolio and auth state stay in sync across tabs.
+  - Preferences only preselect the Analyzer and automation horizon, seed a watchlist and set the default dashboard cards. The risk preference is shown as a hint, never applied. Nothing auto-starts.
+- **SmokeTest:** two new browser checks (All portfolios; sign-up, onboarding, sign-out and sign-in) and one SQLite check (scrypt only, sessions revoked, versioned preferences, default profile still passwordless). I also fixed a latent race in `checkVoiceHistory`: it now waits for the chat launcher to be enabled.
+- **Docs:** `docs/design-pipeline.md` has a new "Local accounts, onboarding and portfolio switching (Prompt 76)" section with the gaps. `docs/feature-inventory.md` rows are updated.
+- **Screenshots:** `docs/screenshots/prompt-76-accounts/` (9 PNGs, fictional fixture data only).
+- **Not touched:** `frontend/src/api.js` and every Task A file. `App.vue` only gates the rendering of `FillAlerts` and `WelcomeBack` while an account screen is shown. `prompts/` and `handoffs/current.md` were not updated; that is left to the coordinator.
+
+### Checks and results
+
+- Full pytest, `python3 -B -m pytest -q -p no:cacheprovider backend/tests`: **1130 passed, 279 subtests** (195.6 s). This includes the 16 tests in `test_auth_accounts.py`: v8→v9 migration with WAL, no plaintext in an iterdump, cookie flags, throttle, revocation, expiry, 401/403 on book writes, legacy passwordless writes, and that positions match the workspace.
+- All node tests, `node --test --test-isolation=none src/*.test.js`: **143 passed, 0 failed**.
+- Vite build into a temporary directory: **built OK**. The existing chunk-size warning remains. The output was deleted.
+- SmokeTest, `python -m scripts.smoke_test --workstation` with Brave headless: **exit 0, 34 PASS lines**, including the 3 new ones.
+- Earlier SmokeTest runs during development:
+  - **Runs 1–4 failed.** In `checkVoiceHistory` the chat launcher was clicked while still disabled, because my auth fetch delayed the workspace load.
+  - **Baseline:** a `git archive` of HEAD passed, which confirmed my change caused the failure.
+  - **Fix:** the workspace loads first and the account after it, and the smoke waits for an enabled launcher.
+  - **All portfolios check:** it needed a second holding book, so the smoke now creates one through the API.
+- Manual browser review: headless Brave on isolated ports with a temporary database, at 1600×900 and 430×932, in light and dark mode. Covered sign-up (empty, errors), onboarding (all steps, review, portrait), dashboard, wrong password, automation setup, Positions All (light, dark, portrait), drawer, Paper portfolios, Live chart switcher, profile, the sign-out gate and sign-up in dark mode.
+  - Portrait mode has no horizontal overflow (scrollWidth 430 equals innerWidth).
+  - The row View action switches portfolio and persists the choice.
+- All processes I started were stopped. The temporary data directories were removed.
+
+### Not verified
+
+- Cross-tab sync of profile, portfolio and auth across real, separate tabs. The `storage` handler is in place but was only reasoned about.
+- Automation pop-out windows with the compact switcher, in a real multi-window session.
+- Webull-linked (WB PAPER) rows in All portfolios against a real Webull snapshot. No broker calls were made.
+- Headed Brave or other browsers, and screen-reader output beyond the native `<select>` semantics.
+- Expired-cookie behaviour after 14 days in the UI. The backend expiry is unit-tested.
+- **Coordinator review and merge (Claude Opus, 2026-12-17 ~22:50 ET):** read `backend/auth.py`, the v9 migration, every new authorization call in `backend/main.py`/`lists.py`/`option_routes.py`, `workspace.profile_positions`, the `App.vue` sign-in gate and the screenshots. Applied to `main` (`git apply`); `scripts/workstation_browser.mjs` conflicted with Task A on the same reload fix, so A's stricter hunk was kept and C's other two hunks applied. Coordinator fix in `backend/auth.py` `sign_in`: the scrypt check now runs on a read-only connection outside the `BEGIN IMMEDIATE` write lock (it previously held the lock for the hash time), and unknown logins hash a dummy salt so timing does not reveal which logins exist. `pytest backend/tests/test_auth_accounts.py`: 16 passed. Live database backed up before the v9 migration with the SQLite backup API to `.bullward-local/backups/market-observations.pre-p76-v8.sqlite3` (user_version 8, `quick_check` ok, 1.8 GB) so a rollback to v8 code stays possible.

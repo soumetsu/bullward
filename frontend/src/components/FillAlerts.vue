@@ -2,10 +2,13 @@
 import { contractLabel } from '../contractLabel'
 import { ref,watch,onMounted,onBeforeUnmount } from 'vue'
 import { requestJson } from '../api'
+import { claimLease, releaseLease } from '../pollLease'
 import { money } from '../portfolioFormatting'
 const props=defineProps({profile:String,desk:Boolean,portfolios:Array})
 const messages=ref([]), enabled=ref(window.Notification?.permission==='granted')
 const key='bullward-fill-cursor:'+props.profile
+const leaseKey='bullward-fill-poller:'+props.profile
+const owner=globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36)
 let timer,closed=false
 const seen=new Map()
 watch(()=>props.portfolios,books=>{
@@ -26,6 +29,11 @@ async function enable() {
   enabled.value=window.Notification && await Notification.requestPermission()==='granted'
 }
 async function poll() {
+  // One tab per profile polls (hidden tabs too, so desktop fill notifications keep working in the background).
+  if(!claimLease(localStorage,leaseKey,owner)) {
+    if(!closed)timer=setTimeout(poll,3000)
+    return
+  }
   try {
     const cursor=localStorage.getItem(key) ?? '-1'
     const data=await requestJson('/api/profiles/'+props.profile+'/fills?after='+cursor)
@@ -41,8 +49,10 @@ async function poll() {
   } catch { /* Retry when the workstation reconnects. */ }
   finally { if(!closed) timer=setTimeout(poll,3000) }
 }
-onMounted(poll)
-onBeforeUnmount(()=>{closed=true;clearTimeout(timer)})
+function onVisibility(){if(!document.hidden){clearTimeout(timer);poll()}}
+function onPageHide(){releaseLease(localStorage,leaseKey,owner)}
+onMounted(()=>{poll();document.addEventListener('visibilitychange',onVisibility);window.addEventListener('pagehide',onPageHide)})
+onBeforeUnmount(()=>{closed=true;clearTimeout(timer);document.removeEventListener('visibilitychange',onVisibility);window.removeEventListener('pagehide',onPageHide);releaseLease(localStorage,leaseKey,owner)})
 </script>
 <template>
   <aside class="alerts" aria-live="polite">

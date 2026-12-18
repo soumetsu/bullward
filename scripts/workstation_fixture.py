@@ -428,6 +428,28 @@ def check(database, calls, state=None):
     print("SQLite PASS: 3 fills, $1,025 cash, $25 realized; 7 automation captures and 2 manual attempts.", flush=True)
     print("SQLite PASS: profile edits and portfolio ownership persisted; one live portfolio owns its 2-share fill.", flush=True)
     check_wave78_sqlite(database, state=state)
+    check_accounts_sqlite(database)
+
+
+def check_accounts_sqlite(database):
+    with closing(read_database(database)) as connection:
+        login, salt, digest = connection.execute(
+            "SELECT login, password_salt, password_hash FROM profile_credentials").fetchone()
+        assert login == "smoke.trader" and len(salt) == 16 and len(digest) == 32
+        assert b"Smoke!Trader-2026" not in bytes(digest)
+        profile = connection.execute("SELECT profile_id FROM profile_credentials").fetchone()[0]
+        sessions = connection.execute(
+            "SELECT count(*), sum(revoked_at IS NULL) FROM auth_sessions WHERE profile_id=?", (profile,)).fetchone()
+        assert sessions[0] >= 1 and sessions[1] == 0, sessions
+        version, raw = connection.execute(
+            "SELECT version, preferences_json FROM account_preferences WHERE profile_id=?", (profile,)).fetchone()
+        saved = json.loads(raw)
+        assert version == 1 and saved["completed"] and saved["default_horizon"] == "swing"
+        assert saved["preferred_tickers"] == ["NVDA", "MSFT"]
+        default_profile = connection.execute(
+            "SELECT count(*) FROM profile_credentials WHERE profile_id='00000000-0000-4000-8000-000000000001'").fetchone()[0]
+        assert default_profile == 0
+    print("SQLite PASS: one scrypt credential (no plaintext), revoked sessions, versioned preferences; default profile stays passwordless.", flush=True)
 
 
 if __name__ == "__main__":

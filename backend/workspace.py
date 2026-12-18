@@ -60,13 +60,17 @@ def initialize_workspace(db_path):
     migrate_database(db_path)
 
 
-def _portfolio_balances(connection, portfolio, marks, day_start):
-    positions = list(open_positions(connection, portfolio["id"]))
-    cash = Decimal(portfolio["cash"])
-    value = cash
+def _position_details(connection, book, marks):
+    """Current equity positions of one local book, marked like the workspace cards.
+
+    Returns (positions, details, opening, marked_value, estimated). Reads only open positions and import rows, never
+    order or P&L history, so the All-portfolios view can reuse it cheaply.
+    """
+    positions = list(open_positions(connection, book))
+    value = Decimal(0)
     estimated = False
     opening = {r["symbol"]: r for r in connection.execute(
-        "SELECT * FROM opening_positions WHERE book=?", (portfolio["id"],))}
+        "SELECT * FROM opening_positions WHERE book=?", (book,))}
     details = []
     for item in positions:
         mark, when = marks(item["symbol"])
@@ -88,6 +92,12 @@ def _portfolio_balances(connection, portfolio, marks, day_start):
                             gain=str(marked - basis) if marked is not None else None))
         estimated |= marked is None
         value += marked if marked is not None else basis
+    return positions, details, opening, value, estimated
+
+
+def _portfolio_balances(connection, portfolio, marks, day_start):
+    positions, details, opening, marked_value, estimated = _position_details(connection, portfolio["id"], marks)
+    value = Decimal(portfolio["cash"]) + marked_value
     starting = Decimal(portfolio["starting_cash"])
     contributions = connection.execute(
         "SELECT amount, added_at FROM portfolio_contributions WHERE portfolio_id = ?",
@@ -153,7 +163,9 @@ def workspace(db_path):
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as reader, reader:
         reader.row_factory = sqlite3.Row
         reader.execute("BEGIN")
-        profiles = [dict(row) for row in reader.execute("SELECT * FROM workstation_profiles ORDER BY rowid")]
+        credential_profiles = {row[0] for row in reader.execute("SELECT profile_id FROM profile_credentials")}
+        profiles = [dict(row) | {"has_credentials": row["id"] in credential_profiles}
+                    for row in reader.execute("SELECT * FROM workstation_profiles ORDER BY rowid")]
         portfolios = reader.execute(
             """SELECT p.*, a.symbol AS ticker, a.cash, a.shares, a.cost_basis
                FROM paper_portfolios p JOIN paper_accounts a ON a.id = p.id ORDER BY p.rowid"""
@@ -202,6 +214,62 @@ def workspace(db_path):
                 holdings[ticker]["shares"] += item["shares"]
     return {"default_profile_id": DEFAULT_PROFILE_ID, "profiles": profiles, "portfolios": summaries,
             "market": market, "holdings": list(holdings.values())}
+
+
+def profile_positions(db_path, profile_id):
+    """Open positions across every portfolio of one profile (read-only, no order or P&L history scans).
+
+    Values use the same marks as `/api/workspace`: latest recorded price, import value until a newer price exists,
+    last option mark for local contracts and the latest synced snapshot for a linked Webull paper account.
+    """
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as reader, reader:
+        reader.row_factory = sqlite3.Row
+        reader.execute("BEGIN")
+        if not reader.execute("SELECT 1 FROM workstation_profiles WHERE id=?", (profile_id,)).fetchone():
+            raise LookupError("Profile not found.")
+        portfolios = reader.execute(
+            "SELECT id, name, symbol FROM paper_portfolios WHERE profile_id=? ORDER BY rowid", (profile_id,)
+        ).fetchall()
+        moment = datetime.now(UTC)
+        cache = {}
+
+        def marks(ticker):
+            if ticker not in cache:
+                cache[ticker] = latest_mark(reader, ticker, moment)[:2]
+            return cache[ticker]
+
+        items = []
+        for portfolio in portfolios:
+            book = {"id": portfolio["id"], "position_details": _position_details(reader, portfolio["id"], marks)[1]}
+            venues.decorate(reader, book)
+            account_type = "webull_paper" if book.get("webull") else "local_paper"
+            for detail in book["position_details"]:
+                if not detail.get("shares"):
+                    continue  # A flat line is not an open position.
+                basis = Decimal(str(detail.get("basis") or 0))
+                value = Decimal(str(detail["value"])) if detail.get("value") is not None else basis
+                gain = Decimal(str(detail["gain"])) if detail.get("gain") is not None else value - basis
+                items.append({
+                    "symbol": detail["symbol"], "shares": detail["shares"],
+                    "instrument": detail.get("instrument", "EQUITY"), "price": detail.get("price"),
+                    "observed_at": detail.get("observed_at"), "source": detail.get("source"),
+                    "basis": str(basis), "value": str(value), "gain": str(gain),
+                    "priced": detail.get("value") is not None,
+                    "portfolio_id": portfolio["id"], "portfolio_name": portfolio["name"],
+                    "portfolio_symbol": portfolio["symbol"], "account_type": account_type,
+                })
+        value_total = sum((Decimal(item["value"]) for item in items), Decimal(0))
+        basis_total = sum((Decimal(item["basis"]) for item in items), Decimal(0))
+        return {
+            "profile_id": profile_id,
+            "portfolio_count": len(portfolios),
+            "items": items,
+            "totals": {
+                "market_value": str(value_total),
+                "cost_basis": str(basis_total),
+                "open_pnl": str(value_total - basis_total),
+            },
+        }
 
 
 def create_profile(db_path, settings):

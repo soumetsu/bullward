@@ -7,7 +7,7 @@ from fastapi import APIRouter, Request, HTTPException, Query
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
-from . import data_source, option_chain, schwab, venues, webull
+from . import auth, data_source, option_chain, schwab, venues, webull
 
 router=APIRouter(prefix="/api")
 
@@ -23,10 +23,21 @@ def checked(fn,*args):
         raise HTTPException(503,"Paper data unavailable. Check order history before retrying.") from None
 
 
+def _book_write(request:Request,book):
+    try:
+        auth.require_book_write(request.app.state.feed.db_path,str(book),request.cookies.get(auth.COOKIE_NAME))
+    except auth.AuthError as error:
+        raise HTTPException(error.status,str(error)) from error
+
+
 @router.post("/profiles/{profile}/webull-paper")
 def link(profile:UUID,request:Request):
     from .main import require_local_dashboard
     require_local_dashboard(request)
+    try:
+        auth.require_profile_write(request.app.state.feed.db_path, str(profile), request.cookies.get(auth.COOKIE_NAME))
+    except auth.AuthError as error:
+        raise HTTPException(error.status, str(error)) from error
     return {"id":checked(venues.link,request.app.state.feed.db_path,str(profile))}
 
 
@@ -198,6 +209,7 @@ class Ticket(BaseModel):
 def order(ticket:Ticket,request:Request):
     from .main import require_local_dashboard
     require_local_dashboard(request)
+    _book_write(request,ticket.book)
     status,message=checked(venues.submit,request.app.state.feed.db_path,str(ticket.book),ticket.code,ticket.option,
                            ticket.side,ticket.quantity,ticket.limit,ticket.request_id.hex)
     return dict(status=status,message=message)
@@ -219,4 +231,5 @@ def confirm_close(book:str,body:Confirmation,request:Request):
     from .main import require_local_dashboard
     from . import liquidation
     require_local_dashboard(request)
+    _book_write(request,book)
     return checked(liquidation.close,request.app.state.feed.db_path,book,body.orders)

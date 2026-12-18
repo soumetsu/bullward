@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { postJson, requestJson } from '../api'
+import { claimLease, releaseLease } from '../pollLease'
 import {
   HEARTBEAT_MS, SEVERITY_LABELS, THRESHOLD_EVENT, THRESHOLD_KEY, dueForCheck, exitItems, exitTotal, formatAway,
   formatMoney, presenceUrl, readThreshold, runLabel, runTone, severityClass, toneClass, welcomeUrl,
@@ -18,6 +19,8 @@ let lastBeat = NaN
 let heartbeat
 let checking = false
 let restoreFocus = null
+const presenceLeaseKey = `bullward-presence-poller:${props.profile}`
+const presenceOwner = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36)
 
 const exits = computed(() => exitItems(summary.value?.exits))
 const exitCount = computed(() => exitTotal(summary.value?.exits))
@@ -28,7 +31,8 @@ const activeRuns = computed(() => runs.value.filter(run => run.status === 'runni
 const since = computed(() => summary.value?.since ? new Date(summary.value.since).toLocaleString() : '')
 
 async function beat() {
-  if (open.value || document.hidden) return
+  if (open.value || document.hidden || !claimLease(globalThis.localStorage, presenceLeaseKey, presenceOwner,
+    Date.now(), HEARTBEAT_MS * 2)) return
   try {
     await postJson(presenceUrl(props.profile), {})
     lastBeat = Date.now()
@@ -101,14 +105,18 @@ onMounted(() => {
   check()
   heartbeat = setInterval(beat, HEARTBEAT_MS)
   document.addEventListener('visibilitychange', onVisibility)
+  window.addEventListener('pagehide', onPageHide)
   window.addEventListener(THRESHOLD_EVENT, onThreshold)
   window.addEventListener('storage', onStorage)
 })
+function onPageHide() { releaseLease(globalThis.localStorage, presenceLeaseKey, presenceOwner) }
 onBeforeUnmount(() => {
   clearInterval(heartbeat)
   document.removeEventListener('visibilitychange', onVisibility)
+  window.removeEventListener('pagehide', onPageHide)
   window.removeEventListener(THRESHOLD_EVENT, onThreshold)
   window.removeEventListener('storage', onStorage)
+  onPageHide()
 })
 </script>
 

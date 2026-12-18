@@ -1,6 +1,8 @@
 <script setup>
-import { nextTick, ref, watch } from 'vue'
-import { portfolioLabel } from '../portfolioFormatting'
+import { computed, nextTick, ref, watch } from 'vue'
+import PortfolioSwitcher from './PortfolioSwitcher.vue'
+import { profileKindLabel } from '../accounts.js'
+import { routeHref } from '../routes'
 
 const props = defineProps({
   open: Boolean,
@@ -9,6 +11,8 @@ const props = defineProps({
   navItems: { type: Array, default: () => [] },
   settingsItems: { type: Array, default: () => [] },
   profile: Object,
+  profiles: { type: Array, default: () => [] },
+  account: Object,
   portfolio: Object,
   portfolios: { type: Array, default: () => [] },
   portfolioLocked: Boolean,
@@ -17,7 +21,15 @@ const props = defineProps({
   dark: Boolean,
   tape: Boolean,
 })
-const emit = defineEmits(['close', 'select-portfolio', 'toggle-dark', 'toggle-tape'])
+const emit = defineEmits(['close', 'select-portfolio', 'select-profile', 'sign-out', 'toggle-dark', 'toggle-tape'])
+const signedIn = computed(() => Boolean(props.account && props.account.id === props.profile?.id))
+const others = computed(() => props.profiles.filter(item => item.id !== props.profile?.id))
+const signInHref = routeHref('signin')
+const signUpHref = routeHref('signup')
+function switchTo(id) {
+  emit('select-profile', id)
+  emit('close')
+}
 
 const panel = ref(null)
 const current = item => (props.view === item.view && !props.invalidRoute ? 'page' : undefined)
@@ -51,17 +63,33 @@ function trapFocus(event) {
 
       <section class="drawer-section drawer-profile" aria-label="Profile">
         <div class="drawer-identity">
-          <span class="drawer-avatar" aria-hidden="true">{{ profile?.avatar || '👤' }}</span>
+          <span class="drawer-avatar" :class="{ protected: profile?.has_credentials }" aria-hidden="true">{{ profile?.avatar || '👤' }}</span>
           <div>
             <strong>{{ profile?.name || 'Loading profile…' }}</strong>
-            <small>{{ portfolio ? portfolioLabel(portfolio) : 'No portfolio selected' }}</small>
+            <small class="drawer-account-kind" :data-signed-in="signedIn">{{ profileKindLabel(profile, account) }}<template v-if="signedIn"> · {{ account.login }}</template></small>
           </div>
         </div>
-        <label v-if="portfolios.length" class="drawer-field">Active portfolio
-          <select :value="portfolio?.id" :disabled="portfolioLocked" @change="emit('select-portfolio', $event.target.value)">
-            <option v-for="item in portfolios" :key="item.id" :value="item.id">{{ item.name }}</option>
-          </select>
-        </label>
+        <div class="drawer-account-actions">
+          <button v-if="signedIn" type="button" class="drawer-mini" @click="emit('sign-out'); emit('close')">Sign out</button>
+          <template v-else>
+            <a class="drawer-mini" :href="signInHref">Sign in</a>
+            <a class="drawer-mini" :href="signUpHref">Create account</a>
+          </template>
+        </div>
+        <PortfolioSwitcher v-if="portfolios.length" class="drawer-field" label="Active portfolio" compact
+                           :portfolios="portfolios" :model-value="portfolio?.id" :disabled="portfolioLocked"
+                           @change="emit('select-portfolio', $event)" />
+        <details v-if="others.length" class="drawer-switch-account">
+          <summary>Switch account <small>{{ others.length }}</small></summary>
+          <ul>
+            <li v-for="item in others" :key="item.id">
+              <button type="button" :disabled="portfolioLocked" @click="switchTo(item.id)">
+                <span class="drawer-avatar small" aria-hidden="true">{{ item.avatar || '👤' }}</span>
+                <span><strong>{{ item.name }}</strong><small>{{ profileKindLabel(item, account) }}</small></span>
+              </button>
+            </li>
+          </ul>
+        </details>
         <a class="drawer-link" :href="profileHref" :aria-current="view === 'profile' ? 'page' : undefined">Profile &amp; accounts</a>
         <a class="drawer-link" :href="paperHref" :aria-current="view === 'paper' ? 'page' : undefined">Paper portfolios</a>
       </section>
@@ -113,7 +141,18 @@ function trapFocus(event) {
 .drawer-identity small { color: #5e7267; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .drawer-avatar { display: grid; place-items: center; flex: none; width: 42px; height: 42px; border: 1px solid #d5e2d7; border-radius: 10px; background: #f3f8f4; font-size: 22px; }
 .drawer-field { display: grid; gap: 4px; margin: 0 8px 8px; font-size: 12px; color: #5e7267; }
-.drawer-field select { width: 100%; }
+.drawer-account-actions { display: flex; gap: 6px; margin: 0 8px 10px; }
+.drawer-mini { display: inline-flex; align-items: center; height: 28px; padding: 0 10px; border: 1px solid #c7d6cb; border-radius: 3px; background: transparent; color: inherit; font-size: 12.5px; font-weight: 600; text-decoration: none; }
+.drawer-mini:hover { border-color: #286b55; }
+.drawer-account-kind[data-signed-in="true"]::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 5px; border-radius: 50%; background: #15803d; }
+.drawer-avatar.protected { box-shadow: inset 0 0 0 2px #1d4ed8; }
+.drawer-avatar.small { width: 28px; height: 28px; font-size: 15px; border-radius: 6px; }
+.drawer-switch-account { margin: 0 8px 6px; font-size: 13px; }
+.drawer-switch-account summary { padding: 7px 2px; cursor: pointer; font-weight: 600; }
+.drawer-switch-account ul { display: grid; gap: 4px; margin: 4px 0 0; padding: 0; list-style: none; }
+.drawer-switch-account button { display: flex; align-items: center; gap: 9px; width: 100%; padding: 6px 8px; border: 1px solid #dfe7e1; border-radius: 4px; background: transparent; color: inherit; text-align: left; font-weight: 400; }
+.drawer-switch-account button span:last-child { display: grid; gap: 1px; min-width: 0; }
+.drawer-switch-account small { color: #5e7267; font-size: 11.5px; }
 .drawer-link { display: block; padding: 9px 10px; border-radius: 7px; color: inherit; text-decoration: none; font-size: 14px; }
 .drawer-link:hover { background: #eef5f0; }
 .drawer-link[aria-current="page"] { background: #e3f0e7; font-weight: 700; box-shadow: inset 3px 0 0 #286b55; }
@@ -137,5 +176,6 @@ function trapFocus(event) {
 [data-theme=dark] #app :is(.drawer-link, .drawer-switch):hover { background: #1a1a1a; }
 [data-theme=dark] #app .drawer-link[aria-current="page"] { background: #1f1f1f; box-shadow: inset 3px 0 0 #a3a3a3; }
 [data-theme=dark] #app .drawer-switch i { background: #3a3a3a; }
+[data-theme=dark] #app :is(.drawer-mini, .drawer-switch-account button) { background: transparent; border-color: #333; color: #e5e5e5; }
 [data-theme=dark] #app .drawer-switch[aria-checked="true"] i { background: #4f9e7f; }
 </style>

@@ -58,17 +58,18 @@ Reuse the existing Python 3.14 and Node 24 environments. The backend uses pooled
 
 For a fresh machine, after setup approval, restore dependencies from the project root with `python -m pip install -r backend/requirements.txt`, then run `npm ci` from `frontend/` to restore the locked Vue packages.
 
-Run each service in its own terminal:
+Start both services from the project root with the durable launcher:
 
-```powershell
-# Terminal 1: from the project root
-python -m uvicorn backend.main:app --host 127.0.0.1 --port 8001
-
-# Terminal 2: from frontend/
-npm run dev -- --host 127.0.0.1 --port 5175
+```text
+python -m scripts.services start
+python -m scripts.services status
+python -m scripts.services restart
+python -m scripts.services stop
 ```
 
-Open the Vue app at `http://127.0.0.1:5175/`. The backend health route is at `http://127.0.0.1:8001/api/health`; the same route through Vite is `http://127.0.0.1:5175/api/health`. Stop each server with Ctrl+C in its terminal. Ports 8000, 5173, and 5174 were unavailable during setup, so the verified commands use 8001 and 5175.
+The launcher starts FastAPI first, waits for `/api/health`, then starts Vite. Each process is detached from the calling terminal, so closing an Orca agent or shell does not stop the workstation. Logs and ownership metadata stay in the checkout's ignored `.bullward-local/` directory. A repeated `start` reuses healthy services; it refuses a port owned by something else. `stop` signals only matching processes recorded by this launcher.
+
+Open the Vue app at `http://127.0.0.1:5175/`. The backend health route is at `http://127.0.0.1:8001/api/health`; the same route through Vite is `http://127.0.0.1:5175/api/health`. Use `--no-live` for an offline/local-data backend or `--backend-port` and `--frontend-port` for an isolated stack.
 
 
 Build the frontend from `frontend/` with `npm run build`. The exact checks and observed results are in `docs/verification.md`.

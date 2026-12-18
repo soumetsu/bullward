@@ -1,11 +1,11 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import HorizonPicker from './HorizonPicker.vue'
 import AnalyzerResult from './AnalyzerResult.vue'
 import SymbolSuggestInput from './SymbolSuggestInput.vue'
-import { portfolioLabel } from '../portfolioFormatting'
 import { DEFAULT_SYMBOL } from '../routes'
 import { ANALYZER_HORIZON_LIST, DEFAULT_HORIZON, formatTimestamp } from '../horizons'
+import PortfolioSwitcher from './PortfolioSwitcher.vue'
 import {
   FALLBACK_REASONS,
   holdDaysMax,
@@ -26,11 +26,18 @@ import {
 const props = defineProps({
   portfolio: { type: Object, default: null },
   portfolios: { type: Array, default: () => [] },
+  // Account onboarding default (scalp, intraday, swing or long_term). Applied once, before the user picks.
+  preferredHorizon: { type: String, default: null },
 })
 const emit = defineEmits(['select'])
 
 const targets = ref([{ ...createEmptyTarget('stock'), symbol: DEFAULT_SYMBOL }])
-const horizon = ref(DEFAULT_HORIZON)
+const horizon = ref(props.preferredHorizon || DEFAULT_HORIZON)
+let horizonTouched = false
+watch(() => props.preferredHorizon, value => {
+  if (value && !horizonTouched && !running.value && !response.value) horizon.value = value
+})
+watch(horizon, value => { if (value !== (props.preferredHorizon || DEFAULT_HORIZON)) horizonTouched = true })
 const holdDays = ref('')
 const selectedReasons = ref([])
 const reasoning = ref('')
@@ -179,7 +186,8 @@ function cancelAnalysis() {
 function resetForm() {
   if (running.value) cancelAnalysis()
   targets.value = [{ ...createEmptyTarget('stock'), symbol: DEFAULT_SYMBOL }]
-  horizon.value = DEFAULT_HORIZON
+  horizon.value = props.preferredHorizon || DEFAULT_HORIZON
+  horizonTouched = false
   holdDays.value = ''
   selectedReasons.value = []
   reasoning.value = ''
@@ -224,12 +232,8 @@ onBeforeUnmount(() => {
         Decision support only, paper trading only — no orders are ever placed from this page.
       </p>
     </div>
-    <label v-if="portfolios.length && portfolio" class="book-picker portfolio-picker">
-      <span>Sizing paper portfolio</span>
-      <select :value="portfolio.id" :disabled="running" @change="emit('select', $event.target.value)">
-        <option v-for="item in portfolios" :key="item.id" :value="item.id">{{ portfolioLabel(item) }}</option>
-      </select>
-    </label>
+    <PortfolioSwitcher v-if="portfolios.length && portfolio" class="book-picker portfolio-picker" label="Sizing paper portfolio"
+                       :portfolios="portfolios" :model-value="portfolio.id" :disabled="running" @change="emit('select', $event)" />
   </div>
 
   <section class="panel tool-panel analyzer-form-panel" aria-labelledby="analyzer-form-heading">

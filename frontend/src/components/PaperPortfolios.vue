@@ -1,7 +1,8 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import { requestJson, patchJson, postJson } from '../api'
-import { money, portfolioLabel, dayChange } from '../portfolioFormatting'
+import { money, dayChange } from '../portfolioFormatting'
+import PortfolioSwitcher from './PortfolioSwitcher.vue'
 import { contractLabel } from '../contractLabel'
 import PaperAccount from './PaperAccount.vue'
 import { openPopoutWindow, routeHref } from '../routes'
@@ -128,12 +129,8 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
       <p class="intro">Simulated trading accounts for <a href="/?source=profile">{{ profile.name }}</a>.</p>
     </div>
     <div class="account-tools portfolio-tools">
-      <label class="book-picker portfolio-picker">
-        <span><img v-if="portfolio.webull" class="webull-logo" src="/webull.png" alt="Webull"> Paper portfolio</span>
-        <select :value="portfolio.id" :disabled="locked || editingNew" @change="emit('select', $event.target.value)">
-          <option v-for="item in portfolios" :key="item.id" :value="item.id">{{ portfolioLabel(item) }}</option>
-        </select>
-      </label>
+      <PortfolioSwitcher class="book-picker portfolio-picker" :portfolios="portfolios" :model-value="portfolio.id"
+                         :disabled="locked || editingNew" @change="emit('select', $event)" />
       <button v-if="!portfolios.some(p => p.webull)" :disabled="locked || editingNew" @click="linkPaper">
         <img class="webull-logo" src="/webull.png" alt="">Link Webull Paper
       </button>

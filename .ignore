@@ -1,0 +1,2 @@
+# Keep archive/ out of default ripgrep-based search (Claude Code, Codex). Use --no-ignore to include it.
+archive/

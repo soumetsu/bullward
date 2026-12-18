@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import logging
 from math import isfinite
 import re
 from threading import Event, Lock, Thread
@@ -17,10 +18,12 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from .settings import setting
+from .webull_token import configure_sdk_token_dir, load_verified_sdk_token
 
 
 _SYMBOL = re.compile(r"[A-Z][A-Z0-9.\-]{0,15}")
 _REQUIRED_L1 = ("bid", "ask", "bid_size", "ask_size", "last", "quote_time_ms")
+log = logging.getLogger("bullward.webull_stream")
 
 
 class WebullStreamError(RuntimeError):
@@ -168,6 +171,7 @@ class WebullSDKStreamTransport:
         sub_types: tuple[str, ...] = ("QUOTE", "SNAPSHOT", "TICK"),
         region: str = "us",
         retry_policy: Any = None,
+        access_token: str | None = None,
         mqtt_port: int = 1883,
         mqtt_transport: str = "tcp",
         connect_timeout: float = 25.0,
@@ -184,6 +188,7 @@ class WebullSDKStreamTransport:
         self._sub_types = tuple(sub_types)
         self._region = region
         self._retry_policy = retry_policy
+        self._access_token = access_token
         self._mqtt_port = mqtt_port
         self._mqtt_transport = mqtt_transport
         self._connect_timeout = connect_timeout
@@ -314,6 +319,18 @@ class WebullSDKStreamTransport:
                 uuid4().hex,
                 **kwargs,
             )
+            if self._access_token is not None:
+                # The vendor's default _init_client() always calls
+                # /auth/tokens/create (and then possibly /check). The only
+                # allowed creator in Bullward is scripts.verify_webull, so a
+                # verified local token is injected and that initializer is
+                # bypassed before the SDK worker thread can run it.
+                api_client = getattr(self._client, "api_client", None)
+                setter = getattr(api_client, "set_token", None)
+                if not callable(setter) or not hasattr(self._client, "_init_client"):
+                    raise WebullStreamError("Webull SDK token injection is unavailable; stream not started.")
+                setter(self._access_token)
+                self._client._init_client = lambda: None
             self._client.on_connect_success = self._on_connect
             self._client.on_quotes_message = self._on_message
             self._client.on_disconnect = self._on_disconnect
@@ -429,6 +446,13 @@ def make_transport() -> WebullSDKStreamTransport | None:
     app_secret = setting("WEBULL_API_SECRET")
     if not app_key or not app_secret:
         return None
+    configure_sdk_token_dir()
+    access_token = load_verified_sdk_token()
+    if access_token is None:
+        message = ("Webull stream refused: no checkout-local verified SDK token. "
+                   "Run `python -m scripts.verify_webull` intentionally to trigger phone approval.")
+        log.warning(message)
+        raise WebullStreamError(message)
     try:
         factory, category, sub_types, region, retry_policy = _load_sdk()
     except (ImportError, AttributeError):
@@ -441,4 +465,5 @@ def make_transport() -> WebullSDKStreamTransport | None:
         sub_types=sub_types,
         region=region,
         retry_policy=retry_policy,
+        access_token=access_token,
     )

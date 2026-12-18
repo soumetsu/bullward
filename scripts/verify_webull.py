@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from backend.settings import ENV_FILE, setting
 from backend.webull import HOST, signed_headers
+from backend.webull_token import configure_sdk_token_dir, save_verified_sdk_token
 
 
 def token_request(token=None):
@@ -60,6 +61,10 @@ def save_token(token, path=ENV_FILE):
 
 
 def main():
+    configure_sdk_token_dir()
+    print("This explicit verification will create a Webull OpenAPI token and trigger a phone approval request.",
+          flush=True)
+    print("Continue only if you intentionally started `python -m scripts.verify_webull`.", flush=True)
     data = token_request()
     token = data.get("token")
     if not token:
@@ -71,8 +76,13 @@ def main():
         data = token_request(token)
     if data.get("status") != "NORMAL":
         raise SystemExit("Verification was not completed. Local credentials are unchanged.")
-    save_token(data.get("token") or token)
-    print("Webull verified the token. Saved locally in .env.")
+    verified_token = data.get("token") or token
+    save_token(verified_token)
+    try:
+        save_verified_sdk_token(verified_token, data.get("expires"))
+    except ValueError:
+        raise SystemExit("Webull verified the token but returned no usable expiry; SDK token was not saved.") from None
+    print("Webull verified the token. Saved locally in .env and the checkout SDK token store.")
 
 
 if __name__ == "__main__":

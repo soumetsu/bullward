@@ -761,6 +761,8 @@ async function checkWorkstation() {
   await checkBacktestComparison()
   await checkAnalyzerFlow()
   await checkSchwabAndNews()
+  await checkAllPortfoliosPositions()
+  await checkAccountsAndOnboarding()
 }
 
 async function checkWelcomeBack() {
@@ -859,8 +861,8 @@ async function checkVoiceHistory() {
   await wait('chat launcher in the reloaded document', (beforeReload) => {
     if (performance.timeOrigin === beforeReload) return false
     const launcher = document.querySelector('.chat-launch')
-    if (!launcher) return false
-    if (launcher.getAttribute('aria-expanded') !== 'true') launcher.click()
+    if (!launcher || launcher.disabled) return false
+    if (launcher.getAttribute('aria-expanded') !== 'true') { launcher.click(); return false }
     return true
   }, previousDocument)
   await text('#chart-agent-chat','Fixture spoken reply')
@@ -1681,6 +1683,137 @@ async function checkAnalyzerFlow() {
   assert.ok(optionSnap.tableText.includes('Schwab'), optionSnap.tableText)
   assert.ok(optionSnap.greeksText.includes('Delta') && optionSnap.greeksText.includes('0.520'), optionSnap.greeksText)
   console.log('Browser PASS: Analyzer stock review, Make a paper plan pre-fill without auto-start, red GATE FAILED override (never DO), and option contract table.')
+}
+
+async function checkAllPortfoliosPositions() {
+  const defaultProfile = (await workspace()).default_profile_id
+  // A second imported book guarantees positions in at least two portfolios of the passwordless default profile.
+  const created = await fetch(base + '/api/profiles/' + defaultProfile + '/portfolios', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(5000),
+    body: JSON.stringify({ name: 'All-view book', symbol: '★', starting_cash: '100',
+      holdings_csv: 'Symbol,Quantity,Price,Value $,Gain/Loss $\nNVDA,3,100,300,0' }),
+  })
+  assert.equal(created.status, 201)
+  const state = await workspace()
+  const holding = state.portfolios.filter(book => book.profile_id === defaultProfile &&
+    book.position_details.some(item => item.shares))
+  assert.ok(holding.length >= 2, 'expected positions in at least two default-profile portfolios')
+  await evaluate(id => localStorage.setItem('invest-workspace-profile', id), defaultProfile)
+  await send('Page.navigate', { url: base + '/?source=automation' })
+  await labeledField('Positions portfolio', '__all__')
+  const all = await wait('All portfolios positions with one portfolio badge per row', () => {
+    const box = document.querySelector('[data-testid="all-positions"]')
+    const rows = [...(box?.querySelectorAll('li') ?? [])]
+    if (!rows.length || rows.some(row => !row.querySelector('.row-book'))) return false
+    return { books: [...new Set(rows.map(row => row.querySelector('.row-book').innerText.trim()))],
+             totals: box.querySelector('.all-totals')?.innerText ?? '', first: document.querySelector('[aria-label="Positions portfolio"]').options[0].textContent }
+  })
+  assert.ok(all.books.length >= 2, JSON.stringify(all))
+  assert.match(all.first, /^All portfolios · \d+ · \$/)
+  assert.match(all.totals, /MKT VALUE/i)
+  const active = (await labeledField('Paper portfolio')).value
+  const target = holding.find(book => book.id !== active) ?? holding[0]
+  // Sorting by portfolio, then a per-row action acts on that row's own portfolio.
+  await button('Portfolio')
+  await wait('row action for ' + target.name, name => {
+    const row = [...document.querySelectorAll('[data-testid="all-positions"] li')].find(item => item.querySelector('.row-book').innerText.includes(name))
+    const view = row && [...row.querySelectorAll('button')].find(item => item.innerText.trim() === 'View')
+    if (!view) return false
+    view.click()
+    return true
+  }, target.name)
+  await wait('setup switched to the row portfolio and positions back to one portfolio', id =>
+    document.querySelector('[aria-label="Paper portfolio"]')?.value === id && !document.querySelector('[data-testid="all-positions"]') &&
+    document.querySelector('[aria-label="Positions portfolio"]')?.value === id, target.id)
+  console.log('Browser PASS: Positions "All portfolios" lists every book with a portfolio badge, totals and sorting; row View switches to that portfolio.')
+}
+
+async function submitAuth() {
+  // The tab strip also has "Sign in" / "Create account" buttons; press the form's submit button.
+  await wait('auth submit', () => {
+    const submit = document.querySelector('.auth-form .auth-submit')
+    if (!submit || submit.disabled) return false
+    submit.click()
+    return true
+  })
+}
+
+async function checkAccountsAndOnboarding() {
+  const password = 'Smoke!Trader-2026'
+  await send('Page.navigate', { url: base + '/?source=signup' })
+  await text('.auth-card h1', 'Create your account', true)
+  await submitAuth()
+  await wait('specific inline sign-up errors', () => document.querySelectorAll('.auth-card .auth-error').length === 4)
+  await labeledField('Display name', 'Smoke trader')
+  await labeledField('Username or email', 'Smoke.Trader')
+  await labeledField('Password', 'weak')
+  await labeledField('Confirm password', 'weak')
+  await text('.auth-strength', 'Too weak')
+  await labeledField('Password', password)
+  await labeledField('Confirm password', password)
+  await text('.auth-strength', 'Very strong')
+  await submitAuth()
+  await text('[data-testid="onboarding"] h1', 'What are you trading for?', true)
+  await evaluate(() => {
+    const tile = label => [...document.querySelectorAll('.onb-tile')].find(item => item.innerText.includes(label)).querySelector('input')
+    for (const label of ['Active trading', 'Intraday', 'Swing']) tile(label).click()
+  })
+  await wait('default horizon Swing', () => {
+    const radio = [...document.querySelectorAll('.onb-segment label')].find(item => item.innerText.trim() === 'Swing')?.querySelector('input')
+    if (!radio) return false
+    radio.click()
+    return radio.checked
+  })
+  for (const title of ['How much experience do you have?', 'Do you already use a brokerage?', 'Risk and instruments', 'Tickers and AI assistance']) {
+    await button('Next')
+    await text('[data-testid="onboarding"] h1', title, true)
+  }
+  await field('.onb-card textarea', 'NVDA, MSFT')
+  await button('Next')
+  await text('.onb-review', 'NVDA, MSFT')
+  await text('.onb-review', 'Swing')
+  const startsBefore = (await fixture('state')).automation_starts.length
+  await button('Save preferences')
+  await wait('dashboard after onboarding', () => location.search === '' && document.querySelector('h1')?.innerText.trim() === 'Dashboard' &&
+    document.querySelector('.profile-button.signed-in')?.title === 'Smoke trader')
+  const account = (await workspace()).profiles.find(profile => profile.name === 'Smoke trader')
+  assert.equal(account.has_credentials, true)
+  const lists = await (await fetch(base + '/api/profiles/' + account.id + '/watchlists')).json()
+  assert.deepEqual(lists.find(list => list.name === 'Getting started').rows.map(row => row.symbol), ['NVDA', 'MSFT'])
+  await link('Analyzer')
+  await wait('Analyzer preselects the account horizon', () =>
+    document.querySelector('[data-testid="horizon-picker"] button[data-horizon="swing"]')?.getAttribute('aria-pressed') === 'true')
+  await link('Paper Trade automation')
+  await wait('Automation preselects swing (1d) without starting', () =>
+    document.querySelector('[data-testid="horizon-picker"] button[data-horizon="swing"]')?.getAttribute('aria-pressed') === 'true' &&
+    document.querySelector('[data-testid="automation-interval"]')?.value === '1d' &&
+    document.querySelector('main [role=status]')?.innerText.includes('Stopped'))
+  assert.equal((await fixture('state')).automation_starts.length, startsBefore, 'onboarding must never start automation')
+
+  await link('User accounts')
+  await text('[data-testid="account-security"]', 'smoke.trader')
+  await button('Sign out')
+  await text('.auth-card h1', 'Sign in to Smoke trader', true)
+  await labeledField('Username or email', 'smoke.trader')
+  await labeledField('Password', 'Wrong!Password-1')
+  await submitAuth()
+  await text('.auth-alert', 'Username/email or password is incorrect.')
+  await labeledField('Password', password)
+  await submitAuth()
+  await wait('signed in again without leaving the page', () => !document.querySelector('.auth-shell') &&
+    document.querySelector('.profile-button.signed-in')?.title === 'Smoke trader')
+  await evaluate(() => fetch('/api/auth/sign-out', { method: 'POST' }).then(() => localStorage.setItem('bullward-auth-changed', String(Date.now()))))
+  await send('Page.reload')
+  await text('.auth-card h1', 'Sign in to Smoke trader', true)
+  await wait('continue with the passwordless default profile', () => {
+    const choice = [...document.querySelectorAll('.auth-alt button')].find(item => item.innerText.includes('Local profile'))
+    if (!choice) return false
+    choice.click()
+    return true
+  })
+  await wait('workstation on a passwordless profile', () => !document.querySelector('.auth-shell') && document.querySelector('.profile-button') &&
+    !document.querySelector('.profile-button.protected'))
+  console.log('Browser PASS: sign-up with inline errors and strength meter, onboarding saved per account (watchlist seed, Analyzer and automation horizon, no auto-start), sign-out gate, wrong password, sign-in and passwordless fallback.')
 }
 
 async function checkSchwabAndNews() {

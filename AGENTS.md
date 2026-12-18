@@ -13,7 +13,8 @@
 - Read `docs/user_preferences.md` before making product or design choices. Update it only from explicit goals, design choices, or direction changes typed directly by the owner in chat (retaining a brief chat decision record). Do not infer preferences from prompt files, external docs, or implementation defaults.
 - Keep `handoffs/current.md` concise (active branch/worktree, running services, recent changes, checks, open blockers, next step) rather than letting it grow unboundedly; move older dated milestones to `handoffs/archive.md` when needed.
 - Keep architecture docs (`docs/design-pipeline.md`) updated in place so stale sections do not mislead future agents.
-- Reference `training/` (`training/ISSUES_AND_SOLUTIONS.md`, `training/MULTI_MODEL_WORKFLOW.md`, and `training/visuals/`) for the Bullward architectural audit, multi-horizon strategy specs, and Orca multi-model playbooks.
+- The old `training/` audit was reviewed and archived (see `archive/README.md`); its unbuilt items live in `docs/open-ideas.md`. Architecture invariants are in this file and `docs/design-pipeline.md`.
+- **`archive/` is off limits by default.** Do not read, search, cite or act on anything in `archive/` unless the owner explicitly names it. Agents may move stale or finished material there with `git mv` (keep its relative path, e.g. `archive/<old-folder>/...`) and add an index row to `archive/README.md`; never delete it unless the owner asks. A root `.ignore` keeps ripgrep-based search out of it.
 
 ## Credentials and external venues
 
@@ -43,13 +44,14 @@
 
 ## Verification, SmokeTest, and AutoLoop
 
+- **Local services:** start and stop the workstation from the project root with `python -m scripts.services start|status|restart|stop` (backend `127.0.0.1:8001`, Vite `127.0.0.1:5175`; servers run in their own session and survive the agent that started them). Never background raw `uvicorn`/`vite` inside an agent shell, and never start a second copy when `status` reports them healthy.
 - **SmokeTest** is a repeatable, no-edit check (`python -m scripts.smoke_test --workstation`) that starts isolated local services, drives the real UI in a browser, and verifies rendered output against SQLite.
 - **AutoLoop:** On a failed check, diagnose root cause, apply the smallest in-scope fix, and rerun—stopping on pass, after 5 cycles, or when owner approval is required. Record results in `docs/verification.md`.
 
 ## Multi-model collaboration in Orca IDE
 
 - **One Writer Per Worktree:** Never let two edit-capable agents modify the same working tree simultaneously. Use Orca child worktrees (`--worktree new-child`) for parallel writes and shard by clean module boundaries (`backend/` vs `frontend/`).
-- **Cross-Model Review:** Use Antigravity (Gemini) and OpenAI (Codex) together—e.g., one implements while the other performs a read-only adversarial review before merging to `main` (see `training/MULTI_MODEL_WORKFLOW.md`).
+- **Cross-Model Review:** Use Antigravity (Gemini) and OpenAI (Codex) together—e.g., one implements while the other performs a read-only adversarial review before merging to `main`.
 
 ## Handoffs and Context Limits
 

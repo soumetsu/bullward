@@ -10,11 +10,26 @@ export function responseErrorMessage(data, status) {
 }
 
 export async function requestJson(url, options) {
-  const response = await fetch(url, { cache: 'no-store', ...options })
+  let response
+  try {
+    response = await fetch(url, { cache: 'no-store', ...options })
+  } catch (cause) {
+    if (cause?.name === 'AbortError') throw cause
+    const error = new Error('Backend unavailable (restarting or stopped). Try again shortly.')
+    error.code = 'backend_unavailable'
+    error.cause = cause
+    throw error
+  }
   let data
   try { data = await response.json() }
   catch (cause) {
     if (cause.name === 'AbortError') throw cause
+    if (response.status === 502 || response.status === 503 || response.status === 504) {
+      const error = new Error('Backend unavailable (restarting or stopped). Try again shortly.')
+      error.code = 'backend_unavailable'
+      error.status = response.status
+      throw error
+    }
     const error = new Error(`Workstation returned HTTP ${response.status} without readable JSON. Check service status and order history.`)
     error.status = response.status
     throw error

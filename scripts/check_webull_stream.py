@@ -18,7 +18,10 @@ def _metric(values):
 
 
 async def check(seconds: float) -> dict:
-    transport = make_transport()
+    try:
+        transport = make_transport()
+    except WebullStreamError as error:
+        return {"status": "rejected", "reason": str(error)}
     if transport is None:
         return {"status": "unavailable", "reason": "Webull stream is unconfigured or SDK unavailable."}
     arrivals = {symbol: [] for symbol in SYMBOLS}

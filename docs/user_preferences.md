@@ -123,6 +123,8 @@ The owner has not yet specified the final AI provider mix, alert thresholds or c
 
 ## Chat decision record
 
+- December 17, 2026. Keep an `archive/` folder that AI agents ignore unless the owner explicitly names it, for material that is no longer needed but should not be deleted; agents may move suitable material there later. The reviewed `training/` folder was archived and its outdated `AGENTS.md` copy removed.
+
 - December 14, 2026. Start the revamp on `improved-backend` with two supervised child worktrees covering the exchange calendar, SQLite startup, frontend routing and server telemetry. Review the work before merging.
 
 - December 8, 2026. Requested Chart chat history, comparisons with an earlier assessment of the same ticker and data mode within one conversation, a New chat control, and screenshots of the verified flow.

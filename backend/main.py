@@ -8,6 +8,7 @@ import re
 import logging
 import os
 from pathlib import Path
+import time
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
@@ -18,7 +19,7 @@ from pydantic import BaseModel, Field
 from .candles import load_observed_minutes
 from .backtest import BacktestRequest, resolve_strategy, run_backtest_async, strategy_catalog
 from .benchmarks import benchmarks
-from . import stocks, venues, option_routes, analyzer_routes
+from . import auth, stocks, venues, option_routes, analyzer_routes
 from .chart_agent import ChartAgentRequest, run_chart_agent
 from .chat import ChatError, Question, ask as ask_chat
 from .decisions import (
@@ -44,7 +45,7 @@ from .timeframes import aggregate_candles
 from .voice import VoiceConnectionError, VoiceRequest, decision_voice_summary, exchange_voice_offer
 from .workspace import (
     Contribution, PortfolioCreate, PortfolioSettings, ProfileSettings, add_contribution, create_portfolio,
-    create_profile, delete_portfolio, update_portfolio, update_profile, workspace,
+    create_profile, delete_portfolio, profile_positions, update_portfolio, update_profile, workspace,
 )
 
 Interval = Literal["1m", "5m", "15m", "1h", "1d"]
@@ -463,6 +464,105 @@ def read_workspace():
     return workspace(app.state.feed.db_path)
 
 
+def _auth_error(error: auth.AuthError):
+    raise HTTPException(status_code=error.status, detail=str(error)) from error
+
+
+def _set_session_cookie(response: Response, token: str, expires: datetime):
+    response.set_cookie(
+        auth.COOKIE_NAME,
+        token,
+        httponly=True,
+        samesite="lax",
+        secure=False,  # Local HTTP compatibility. A future remote deployment must require TLS.
+        expires=expires,
+        path="/",
+    )
+
+
+def _authorize_profile_write(request: Request, profile_id: str):
+    try:
+        return auth.require_profile_write(
+            app.state.feed.db_path, profile_id, request.cookies.get(auth.COOKIE_NAME)
+        )
+    except auth.AuthError as error:
+        _auth_error(error)
+
+
+def _authorize_book_write(request: Request, book):
+    try:
+        return auth.require_book_write(app.state.feed.db_path, str(book), request.cookies.get(auth.COOKIE_NAME))
+    except auth.AuthError as error:
+        _auth_error(error)
+
+
+def _authorize_run_write(request: Request, run_id):
+    try:
+        return auth.require_run_write(app.state.feed.db_path, str(run_id), request.cookies.get(auth.COOKIE_NAME))
+    except auth.AuthError as error:
+        _auth_error(error)
+
+
+@app.post("/api/auth/sign-up", status_code=201)
+def sign_up_account(settings: auth.SignUp, response: Response):
+    try:
+        account = auth.create_account(app.state.feed.db_path, settings)
+        token, expires = auth.create_session(app.state.feed.db_path, account["id"])
+    except auth.AuthError as error:
+        _auth_error(error)
+    _set_session_cookie(response, token, expires)
+    return {"account": account, "preferences": auth.load_preferences(app.state.feed.db_path, account["id"])}
+
+
+@app.post("/api/auth/sign-in")
+def sign_in_account(settings: auth.SignIn, request: Request, response: Response):
+    client = request.client.host if request.client else "local"
+    try:
+        account = auth.sign_in(app.state.feed.db_path, settings, client, time.monotonic())
+        token, expires = auth.create_session(app.state.feed.db_path, account["id"])
+    except auth.AuthError as error:
+        _auth_error(error)
+    _set_session_cookie(response, token, expires)
+    return {"account": account, "preferences": auth.load_preferences(app.state.feed.db_path, account["id"])}
+
+
+@app.post("/api/auth/sign-out", status_code=204)
+def sign_out_account(request: Request):
+    auth.sign_out(app.state.feed.db_path, request.cookies.get(auth.COOKIE_NAME))
+    response = Response(status_code=204)
+    response.delete_cookie(auth.COOKIE_NAME, path="/", httponly=True, samesite="lax")
+    return response
+
+
+@app.get("/api/auth/current")
+def current_account(request: Request):
+    account = auth.account_for_token(app.state.feed.db_path, request.cookies.get(auth.COOKIE_NAME))
+    preferences = auth.load_preferences(app.state.feed.db_path, account["id"]) if account else None
+    return {"account": account, "preferences": preferences}
+
+
+@app.get("/api/profiles/{profile_id}/preferences")
+def account_preferences(profile_id: UUID):
+    return auth.load_preferences(app.state.feed.db_path, str(profile_id))
+
+
+@app.put("/api/profiles/{profile_id}/preferences")
+def update_account_preferences(profile_id: UUID, preferences: auth.Preferences, request: Request):
+    _authorize_profile_write(request, str(profile_id))
+    try:
+        return auth.save_preferences(app.state.feed.db_path, str(profile_id), preferences)
+    except auth.AuthError as error:
+        _auth_error(error)
+
+
+@app.get("/api/profiles/{profile_id}/positions")
+def all_profile_positions(profile_id: UUID):
+    try:
+        return profile_positions(app.state.feed.db_path, str(profile_id))
+    except LookupError as error:
+        raise HTTPException(404, str(error)) from error
+
+
 class RiskChange(BaseModel):
     level: Literal["conservative", "balanced", "aggressive"]
 
@@ -472,6 +572,7 @@ def change_risk(profile_id: UUID, book: UUID | Literal["live"], change: RiskChan
     from .paper import transaction
     from .risk import risk_level
     require_local_dashboard(request)
+    _authorize_profile_write(request, str(profile_id))
     with transaction(app.state.feed.db_path) as db:
         if not db.execute("SELECT 1 FROM paper_portfolios WHERE profile_id=? AND id=?",
                           (str(profile_id),str(book))).fetchone():
@@ -482,6 +583,7 @@ def change_risk(profile_id: UUID, book: UUID | Literal["live"], change: RiskChan
 @app.post("/api/profiles/{profile_id}/presence")
 def profile_heartbeat(profile_id: UUID, request: Request):
     require_local_dashboard(request)
+    _authorize_profile_write(request, str(profile_id))
     try:
         return presence.record_presence(app.state.feed.db_path, str(profile_id))
     except LookupError as error:
@@ -491,6 +593,7 @@ def profile_heartbeat(profile_id: UUID, request: Request):
 @app.post("/api/profiles/{profile_id}/presence/dismiss")
 def dismiss_welcome_back(profile_id: UUID, request: Request):
     require_local_dashboard(request)
+    _authorize_profile_write(request, str(profile_id))
     try:
         return presence.dismiss_welcome(app.state.feed.db_path, str(profile_id))
     except LookupError as error:
@@ -511,7 +614,8 @@ def add_profile(settings: ProfileSettings):
 
 
 @app.patch("/api/profiles/{profile_id}")
-def edit_profile(profile_id: UUID, settings: ProfileSettings):
+def edit_profile(profile_id: UUID, settings: ProfileSettings, request: Request):
+    _authorize_profile_write(request, str(profile_id))
     try:
         return update_profile(app.state.feed.db_path, str(profile_id), settings)
     except LookupError as error:
@@ -519,7 +623,8 @@ def edit_profile(profile_id: UUID, settings: ProfileSettings):
 
 
 @app.post("/api/profiles/{profile_id}/portfolios", status_code=201)
-def add_portfolio(profile_id: UUID, settings: PortfolioCreate):
+def add_portfolio(profile_id: UUID, settings: PortfolioCreate, request: Request):
+    _authorize_profile_write(request, str(profile_id))
     try:
         return create_portfolio(app.state.feed.db_path, str(profile_id), settings, starting_cash=settings.starting_cash)
     except (ValueError, csv.Error) as error:
@@ -531,6 +636,7 @@ def add_portfolio(profile_id: UUID, settings: PortfolioCreate):
 @app.post("/api/profiles/{profile_id}/portfolios/{book}/contributions")
 def fund_portfolio(profile_id: UUID, book: UUID | Literal["live"], contribution: Contribution, request: Request):
     require_local_dashboard(request)
+    _authorize_profile_write(request, str(profile_id))
     try:
         add_contribution(app.state.feed.db_path, str(profile_id), str(book), contribution)
     except LookupError as error:
@@ -543,6 +649,7 @@ def fund_portfolio(profile_id: UUID, book: UUID | Literal["live"], contribution:
 @app.delete("/api/profiles/{profile_id}/portfolios/{book}")
 def remove_portfolio(profile_id: UUID, book: UUID | Literal["live"], request: Request):
     require_local_dashboard(request)
+    _authorize_profile_write(request, str(profile_id))
     try:
         return delete_portfolio(app.state.feed.db_path, str(profile_id), str(book))
     except LookupError as error:
@@ -552,7 +659,8 @@ def remove_portfolio(profile_id: UUID, book: UUID | Literal["live"], request: Re
 
 
 @app.patch("/api/profiles/{profile_id}/portfolios/{book}")
-def edit_portfolio(profile_id: UUID, book: UUID | Literal["live"], settings: PortfolioSettings):
+def edit_portfolio(profile_id: UUID, book: UUID | Literal["live"], settings: PortfolioSettings, request: Request):
+    _authorize_profile_write(request, str(profile_id))
     try:
         return update_portfolio(app.state.feed.db_path, str(profile_id), str(book), settings)
     except LookupError as error:
@@ -576,7 +684,8 @@ def paper_closed_positions(
 
 
 @app.post("/api/paper/orders")
-def submit_paper_order(order: PaperOrderRequest):
+def submit_paper_order(order: PaperOrderRequest, request: Request):
+    _authorize_book_write(request, order.book)
     if order.cursor is None and not re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,15}", order.symbol.upper()):
         raise HTTPException(status_code=422, detail="Enter one US stock ticker.")
     if order.book == LIVE_BOOK and order.cursor is not None:
@@ -594,7 +703,8 @@ class CancelOrder(BaseModel):
 
 
 @app.post("/api/paper/orders/{order_id}/cancel")
-def cancel_paper_order(order_id: int, selection: CancelOrder):
+def cancel_paper_order(order_id: int, selection: CancelOrder, request: Request):
+    _authorize_book_write(request, selection.book)
     try:
         return cancel_manual(app.state.feed.db_path, str(selection.book), order_id)
     except ValueError as error:
@@ -608,7 +718,8 @@ class PausedFill(BaseModel):
 
 
 @app.post("/api/paper/orders/{order_id}/fill")
-def fill_at_cursor(order_id: int, selection: PausedFill):
+def fill_at_cursor(order_id: int, selection: PausedFill, request: Request):
+    _authorize_book_write(request, selection.book)
     try:
         return fill_paused_order(app.state.feed.db_path, str(selection.book), selection.symbol,
                                  order_id, selection.cursor)
@@ -715,7 +826,8 @@ def automation_options():
 
 
 @app.post("/api/paper/automation/start", status_code=201)
-def start_paper_automation(settings: AutomationStart):
+def start_paper_automation(settings: AutomationStart, request: Request):
+    _authorize_book_write(request, settings.book)
     try:
         return start_automation(app.state.feed.db_path, settings)
     except ValueError as error:
@@ -744,7 +856,8 @@ def read_paper_automation(run_id: UUID):
 
 
 @app.post("/api/paper/automation/{run_id}/stop")
-def stop_paper_automation(run_id: UUID):
+def stop_paper_automation(run_id: UUID, request: Request):
+    _authorize_run_write(request, run_id)
     try:
         return stop_automation(app.state.feed.db_path, str(run_id))
     except ValueError as error:
