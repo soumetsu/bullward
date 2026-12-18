@@ -56,7 +56,7 @@
 
 ## Verification, SmokeTest, and AutoLoop
 
-- **Local services:** start and stop the workstation from the project root with `python -m scripts.services start|status|restart|stop` (backend `127.0.0.1:8001`, Vite `127.0.0.1:5175`; servers run in their own session and survive the agent that started them). Never background raw `uvicorn`/`vite` inside an agent shell, and never start a second copy when `status` reports them healthy. Stop only processes you started.
+- **Local services:** start and stop the workstation from the project root with `python -m scripts.services start|status|restart|stop` (backend `127.0.0.1:8001`, Vite `127.0.0.1:5175`; on Linux they run as systemd user services `bullward-backend-8001`/`bullward-frontend-5175` that survive the agent that started them and restart after a crash). Never background raw `uvicorn`/`vite` inside an agent shell, and never start a second copy when `status` reports them healthy. Stop only processes you started.
 - **Test rhythm:** run targeted tests while working, then one full gate at a stopping point: full pytest, all node tests, the Vite build, and the SmokeTest when UI flows change.
 - **SmokeTest** is a repeatable, no-edit check (`python -m scripts.smoke_test --workstation`) that starts isolated local services, drives the real UI in a browser, and verifies rendered output against SQLite.
 - **AutoLoop:** On a failed check, diagnose root cause, apply the smallest in-scope fix, and rerun—stopping on pass, after 5 cycles, or when owner approval is required. Record results in `docs/verification.md`.

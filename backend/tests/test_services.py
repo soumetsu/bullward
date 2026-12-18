@@ -72,12 +72,12 @@ def test_start_spawns_frontend_in_frontend_dir_and_respects_live_env(monkeypatch
     ]
 
 
-def test_scope_prefix_uses_a_separate_systemd_user_scope_when_available(monkeypatch):
-    # Agent runtimes stop their per-session systemd scope on exit; servers must start in their own scope.
-    monkeypatch.delenv("BULLWARD_SERVICES_SCOPE", raising=False)
-    monkeypatch.setattr(services, "_scope_runner", False)
+def test_systemd_probe_runs_once_and_can_be_disabled(monkeypatch):
+    # Agent runtimes adopt and kill orphaned chat descendants; servers must run as systemd user services.
+    monkeypatch.delenv("BULLWARD_SERVICES_SYSTEMD", raising=False)
+    monkeypatch.setattr(services, "_systemd_runner", False)
     monkeypatch.setattr(services.os, "name", "posix")
-    monkeypatch.setattr(services, "_which", lambda program: "/usr/bin/systemd-run")
+    monkeypatch.setattr(services, "_which", lambda program: "/usr/bin/" + program)
     probes = []
 
     def fake_run(argv, **kwargs):
@@ -85,27 +85,63 @@ def test_scope_prefix_uses_a_separate_systemd_user_scope_when_available(monkeypa
         return type("R", (), {"returncode": 0})()
 
     monkeypatch.setattr(services.subprocess, "run", fake_run)
-    first = services._scope_prefix("backend", 8001)
-    second = services._scope_prefix("frontend", 5175)
-    assert first[:5] == ["/usr/bin/systemd-run", "--user", "--scope", "--quiet", "--collect"]
-    assert first[-1] == "--" and first[5].startswith("--unit=bullward-backend-8001-")
-    assert second[5].startswith("--unit=bullward-frontend-5175-")
-    assert len(probes) == 1  # probed once, then cached
+    assert services._systemd() == "/usr/bin/systemd-run"
+    assert services._systemd() == "/usr/bin/systemd-run"
+    assert probes == [["/usr/bin/systemd-run", "--user", "--quiet", "--collect", "--wait", "--", "true"]]
+
+    monkeypatch.setenv("BULLWARD_SERVICES_SYSTEMD", "0")
+    assert services._systemd() is None
 
 
-def test_scope_prefix_falls_back_without_systemd_or_when_disabled(monkeypatch):
-    monkeypatch.setattr(services, "_scope_runner", False)
+def test_systemd_falls_back_without_a_user_manager(monkeypatch):
+    monkeypatch.delenv("BULLWARD_SERVICES_SYSTEMD", raising=False)
     monkeypatch.setattr(services.os, "name", "posix")
+    monkeypatch.setattr(services, "_systemd_runner", False)
     monkeypatch.setattr(services, "_which", lambda program: None)
-    assert services._scope_prefix("backend", 8001) == []
+    assert services._systemd() is None
+    monkeypatch.setattr(services, "_systemd_runner", False)
+    monkeypatch.setattr(services, "_which", lambda program: "/usr/bin/" + program)
+    monkeypatch.setattr(services.subprocess, "run", lambda argv, **kwargs: type("R", (), {"returncode": 1})())
+    assert services._systemd() is None
 
-    monkeypatch.setattr(services, "_scope_runner", "/usr/bin/systemd-run")
-    monkeypatch.setenv("BULLWARD_SERVICES_SCOPE", "0")
-    assert services._scope_prefix("backend", 8001) == []
 
-    monkeypatch.delenv("BULLWARD_SERVICES_SCOPE")
-    monkeypatch.setattr(services, "_scope_runner", False)
-    monkeypatch.setattr(services, "_which", lambda program: "/usr/bin/systemd-run")
-    monkeypatch.setattr(services.subprocess, "run",
-                        lambda argv, **kwargs: type("R", (), {"returncode": 1})())
-    assert services._scope_prefix("backend", 8001) == []
+def test_spawn_runs_a_transient_service_with_config_env_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(services, "LOCAL", tmp_path)
+    monkeypatch.setattr(services, "_systemd_runner", "/usr/bin/systemd-run")
+    monkeypatch.setattr(services.os, "name", "posix")
+    monkeypatch.delenv("BULLWARD_SERVICES_SYSTEMD", raising=False)
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(services.subprocess, "run", fake_run)
+    monkeypatch.setattr(services, "_unit_pid", lambda unit: 4242)
+    env = {"PATH": "/usr/bin", "PYTHONPATH": "/x", "INVEST_LIVE_FEED": "1", "OPENAI_API_KEY": "sk-secret",
+           "HOME": "/home/u"}
+    handle = services._spawn("backend", ["python", "-m", "uvicorn"], env, 8001, ["uvicorn"])
+    run = calls[-1]
+    assert run[:5] == ["/usr/bin/systemd-run", "--user", "--quiet", "--collect", "--unit=bullward-backend-8001.service"]
+    assert "--property=Restart=on-failure" in run and run[-4:] == ["--", "python", "-m", "uvicorn"]
+    assert "--setenv=INVEST_LIVE_FEED=1" in run and "--setenv=PYTHONPATH=/x" in run
+    assert not any("OPENAI_API_KEY" in part or "sk-secret" in part for part in run)
+    assert handle.unit == "bullward-backend-8001.service" and handle.pid == 4242
+    state = json.loads((tmp_path / "backend.json").read_text(encoding="utf-8"))
+    assert state["unit"] == "bullward-backend-8001.service" and state["pid"] == 4242
+    assert (tmp_path / "backend.pid").read_text(encoding="ascii").strip() == "4242"
+
+
+def test_stop_uses_systemctl_for_a_recorded_unit(tmp_path, monkeypatch):
+    monkeypatch.setattr(services, "LOCAL", tmp_path)
+    (tmp_path / "frontend.pid").write_text("777\n", encoding="ascii")
+    (tmp_path / "frontend.json").write_text(json.dumps(
+        {"command_tokens": ["vite"], "unit": "bullward-frontend-5175.service"}), encoding="utf-8")
+    monkeypatch.setattr(services, "_unit_pid", lambda unit: 778)  # restarted once: a new main pid
+    monkeypatch.setattr(services, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(services, "_command_line", lambda pid: "node vite.js --port 5175")
+    stopped = []
+    monkeypatch.setattr(services, "_systemctl", lambda *args, **kwargs: stopped.append(args))
+    assert services._stop_owned("frontend", quiet=True)
+    assert stopped == [("stop", "bullward-frontend-5175.service")]
+    assert not (tmp_path / "frontend.json").exists()

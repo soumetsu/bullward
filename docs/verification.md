@@ -1530,3 +1530,24 @@ Worktree: `bullward/accounts-onboarding`, branch `soumetsu/accounts-onboarding`.
   - the Schwab paste fallback exists in `backend/schwab_callback.py`;
   - the data folder is 1.7 GB.
 - **Checks before the commit:** `git diff --check` clean; `pytest backend/tests/test_services.py`: 7 passed. Frontend files in this commit (`AuthScreen.vue`, `App.vue`) are unchanged since the Prompt 77 checks (Vite build OK, node accounts/routes tests 20 pass).
+
+## 2026-12-18 — Prompt 79: services died a third time (real root cause), launcher moved to systemd user services
+
+- **Symptom:** the owner still saw "Nothing is running on 127.0.0.1:5175". `python -m scripts.services status` at 01:53 ET: both closed. `journalctl --user`: `bullward-frontend-5175-….scope` and `bullward-backend-8001-….scope` ended at 23:12:30 ET on Dec 17, in the same second as the coordinator chat's `orca_provider_…_7.scope`. The app had been down for about 2 h 40 min.
+- **Root cause:** a probe started exactly like the servers (`systemd-run --user --scope` plus `setsid`) showed PPID `orca-provider-exec`. Orca's per-chat runner is a child subreaper, so every orphaned descendant is re-parented to it and killed when the chat ends, whatever its session or cgroup. The Prompt 77 "real teardown" test only ran `systemctl --user stop` on a fake scope, which is not how Orca ends a chat, so it passed wrongly.
+- **Fix:** `scripts/services.py` runs each server as a transient systemd user service (`systemd-run --user --collect --unit=bullward-<name>-<port>.service`). Settings:
+  - working directory set;
+  - stdout and stderr appended to `.bullward-local/<name>.log`;
+  - `Restart=on-failure`, `RestartSec=2`, `StartLimitBurst=4` over 60 s, `TimeoutStopSec=15`;
+  - only configuration environment variables are passed (`INVEST_*`, `BULLWARD_*`, `VITE_*`, `WEBULL_OPENAPI_*`, `PATH`, `PYTHONPATH`, locale), so keys stay in `.env`.
+
+  Status, stop and restart are unit-aware: they read the unit's current MainPID, and stop uses `systemctl --user stop` on the whole cgroup. The fallback is the detached process (Windows, macOS, no user manager, or `BULLWARD_SERVICES_SYSTEMD=0`). The scope code was removed.
+- **Checks:**
+  - **Probe:** a transient service's PPID is 1174 (`systemd --user`), and its cgroup is `app.slice/<unit>.service`.
+  - **Real start at 01:56 ET:**
+    - Backend and frontend: PPID 1174, cgroups `app.slice/bullward-backend-8001.service` and `app.slice/bullward-frontend-5175.service`.
+    - Status: both healthy (showing the units).
+    - `/api/health` through Vite: 200.
+  - **Crash recovery:** after `kill -9` on the backend, health returned 200 about 5 s later (`NRestarts=1`), and status showed the new pid.
+  - **Spare ports (8031/5197) with a temp DB and `--no-live`:** start, status, stop and unit cleanup all OK.
+  - **Tests:** `pytest backend/tests/test_services.py`: 9 passed. The scope tests were replaced by systemd probe/fallback, spawn and stop tests, and the spawn test asserts that `OPENAI_API_KEY` is not passed.

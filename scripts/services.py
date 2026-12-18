@@ -10,6 +10,15 @@ Run from any directory::
 The launcher resolves the checkout from this file, keeps logs and ownership
 metadata in its ignored ``.bullward-local`` directory, and detaches both
 servers from the calling terminal/session.
+
+On Linux with a systemd user manager each server runs as a transient user
+service (``bullward-backend-8001.service``, ``bullward-frontend-5175.service``).
+systemd itself is then the parent process, so agent runtimes that adopt and
+kill every orphaned descendant of a chat (Orca's ``orca-provider-exec`` is a
+child subreaper) cannot take the servers down, and a crashed server restarts on
+its own. Inspect them with ``systemctl --user status bullward-backend-8001``.
+Elsewhere, or with ``BULLWARD_SERVICES_SYSTEMD=0``, both run as detached
+processes in their own session.
 """
 
 from __future__ import annotations
@@ -76,6 +85,11 @@ def _port_open(port: int) -> bool:
 
 
 def _read_pid(name: str) -> int | None:
+    unit = _read_state(name).get("unit")
+    if isinstance(unit, str) and unit.startswith("bullward-") and unit.endswith(".service"):
+        current = _unit_pid(unit)
+        if current is not None:
+            return current
     pid_path, _, _ = _paths(name)
     try:
         pid = int(pid_path.read_text(encoding="ascii").strip())
@@ -192,43 +206,120 @@ def _wait_healthy(name: str, port: int, process: subprocess.Popen, timeout: floa
     raise ServiceError(f"timed out waiting for {name} on 127.0.0.1:{port}; see {_paths(name)[2]}")
 
 
-_scope_runner: str | None | bool = False  # False = not probed yet.
+_systemd_runner: str | None | bool = False  # False = not probed yet.
+# Environment passed into a systemd service (it does not inherit the caller's environment). Only configuration:
+# API keys stay in the git-ignored .env that the backend reads itself, never in unit properties.
+PASS_ENV_PREFIXES = ("INVEST_", "BULLWARD_", "VITE_", "WEBULL_OPENAPI_")
+PASS_ENV_NAMES = ("PATH", "PYTHONPATH", "LANG", "LC_ALL", "TZ", "NODE_OPTIONS")
 
 
-def _scope_prefix(name: str, port: int) -> list[str]:
-    """Run a server in its own transient systemd user scope when one is available (Linux).
+def _systemd() -> str | None:
+    """The systemd-run path when transient user services work (Linux with a user manager), else None.
 
-    Agent runtimes such as Orca put every child of a chat or terminal into a per-session systemd scope and stop
-    that scope when the session ends. A new process session (setsid) does not leave the scope, so the servers
-    would die with the agent; a separate user scope survives that teardown. Elsewhere (Windows, macOS, Linux
-    without a systemd user manager) the plain detached start is used. Opt out with BULLWARD_SERVICES_SCOPE=0.
+    Agent runtimes such as Orca run each chat under a process that is a child subreaper: every orphaned descendant
+    (setsid or not, separate scope or not) is re-parented to it and killed when the chat session ends. A transient
+    user service is started by the systemd user manager itself, so it is outside that process tree and survives.
+    Opt out with BULLWARD_SERVICES_SYSTEMD=0.
     """
-    global _scope_runner
-    if os.name == "nt" or os.environ.get("BULLWARD_SERVICES_SCOPE") == "0":
-        return []
-    if _scope_runner is False:
-        _scope_runner = None
+    global _systemd_runner
+    if os.name == "nt" or os.environ.get("BULLWARD_SERVICES_SYSTEMD") == "0":
+        return None
+    if _systemd_runner is False:
+        _systemd_runner = None
         runner = _which("systemd-run")
-        if runner:
+        if runner and _which("systemctl"):
             try:
-                probe = subprocess.run([runner, "--user", "--scope", "--quiet", "--collect", "--", "true"],
-                                       stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+                probe = subprocess.run([runner, "--user", "--quiet", "--collect", "--wait", "--", "true"],
+                                       stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
                 if probe.returncode == 0:
-                    _scope_runner = runner
+                    _systemd_runner = runner
             except (OSError, subprocess.SubprocessError):
                 pass
-    if not _scope_runner:
-        return []
-    unit = f"bullward-{name}-{port}-{os.getpid()}-{time.time_ns() % 10**9}"
-    # --scope executes the command in place, so the recorded pid is the server itself.
-    return [_scope_runner, "--user", "--scope", "--quiet", "--collect", f"--unit={unit}", "--"]
+    return _systemd_runner or None
+
+
+def _unit_name(name: str, port: int) -> str:
+    return f"bullward-{name}-{port}.service"
+
+
+def _systemctl(*args: str, timeout: float = 15) -> subprocess.CompletedProcess:
+    return subprocess.run(["systemctl", "--user", *args], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          timeout=timeout, check=False)
+
+
+def _unit_show(unit: str, prop: str) -> str:
+    try:
+        result = _systemctl("show", "-p", prop, "--value", unit)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def _unit_pid(unit: str) -> int | None:
+    value = _unit_show(unit, "MainPID")
+    return int(value) if value.isdigit() and int(value) > 0 else None
+
+
+class _Unit:
+    """Popen-like handle for a transient service: poll() is None while the unit is (re)starting or running."""
+
+    def __init__(self, unit: str, pid: int | None):
+        self.unit, self.pid, self.returncode = unit, pid, None
+
+    def poll(self):
+        state = _unit_show(self.unit, "ActiveState")
+        if state in ("active", "activating", "reloading"):
+            return None
+        self.returncode = 1
+        return self.returncode
+
+
+def _service_env(env: dict[str, str]) -> list[str]:
+    return [f"--setenv={key}={value}" for key, value in sorted(env.items())
+            if key in PASS_ENV_NAMES or key.startswith(PASS_ENV_PREFIXES)]
+
+
+def _spawn_unit(runner: str, name: str, command: list[str], env: dict[str, str], port: int, tokens: list[str],
+                cwd: Path, log_path: Path) -> _Unit:
+    unit = _unit_name(name, port)
+    try:
+        _systemctl("reset-failed", unit)  # a failed leftover with this name would block the new unit
+    except (OSError, subprocess.SubprocessError):
+        pass
+    argv = [runner, "--user", "--quiet", "--collect", f"--unit={unit}",
+            f"--description=Bullward {name} on 127.0.0.1:{port}", f"--working-directory={cwd}",
+            f"--property=StandardOutput=append:{log_path}", f"--property=StandardError=append:{log_path}",
+            "--property=Restart=on-failure", "--property=RestartSec=2",
+            "--property=StartLimitIntervalSec=60", "--property=StartLimitBurst=4",
+            "--property=TimeoutStopSec=15", *_service_env(env), "--", *command]
+    result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip().splitlines()
+        raise ServiceError(f"systemd could not start {unit}: {detail[-1] if detail else result.returncode}")
+    pid = None
+    deadline = time.monotonic() + 5
+    while pid is None and time.monotonic() < deadline:
+        pid = _unit_pid(unit)
+        if pid is None:
+            time.sleep(0.1)
+    if pid is None:
+        raise ServiceError(f"{unit} did not report a main pid; see {log_path} or journalctl --user -u {unit}")
+    pid_path, state_path, _ = _paths(name)
+    pid_path.write_text(f"{pid}\n", encoding="ascii")
+    state_path.write_text(json.dumps({
+        "pid": pid, "port": port, "command_tokens": tokens, "started_at": time.time(), "root": str(ROOT),
+        "unit": unit,
+    }, indent=2) + "\n", encoding="utf-8")
+    return _Unit(unit, pid)
 
 
 def _spawn(name: str, command: list[str], env: dict[str, str], port: int, tokens: list[str],
-           cwd: Path = ROOT) -> subprocess.Popen:
-    command = _scope_prefix(name, port) + list(command)
+           cwd: Path = ROOT) -> "subprocess.Popen | _Unit":
     LOCAL.mkdir(parents=True, exist_ok=True)
     _, state_path, log_path = _paths(name)
+    runner = _systemd()
+    if runner:
+        return _spawn_unit(runner, name, list(command), env, port, tokens, cwd, log_path)
     log = log_path.open("ab", buffering=0)
     options: dict[str, Any] = {
         "cwd": cwd,
@@ -355,6 +446,16 @@ def _stop_owned(name: str, quiet: bool = False) -> bool:
         return False
     if not _owned(name, pid, state):
         raise ServiceError(f"Refusing to stop pid {pid}: its command line no longer matches launcher-owned {name}.")
+    unit = state.get("unit")
+    if isinstance(unit, str) and unit.startswith("bullward-") and unit.endswith(".service"):
+        try:
+            _systemctl("stop", unit, timeout=40)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ServiceError(f"Could not stop {unit}: {error}") from None
+        _remove_metadata(name)
+        if not quiet:
+            print(f"{name.capitalize()}: stopped {unit} (pid {pid}).")
+        return True
     try:
         if os.name == "posix":
             group = os.getpgid(pid)
@@ -397,7 +498,8 @@ def status(backend_port: int, frontend_port: int) -> int:
         state = _classify(name, port)
         pid = _read_pid(name)
         owned = bool(pid and _pid_alive(pid) and _owned(name, pid, _read_state(name)))
-        suffix = f", launcher pid {pid}" if owned else ", not launcher-owned"
+        unit = _read_state(name).get("unit") if owned else None
+        suffix = (f", launcher pid {pid}" + (f" ({unit})" if unit else "")) if owned else ", not launcher-owned"
         print(f"{name.capitalize()}: {state} on 127.0.0.1:{port}{suffix}")
         if state != "healthy":
             exit_code = 1
