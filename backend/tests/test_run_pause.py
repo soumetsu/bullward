@@ -66,7 +66,7 @@ class PauseBase(ClaimBase):
 
 
 class PauseTests(PauseBase):
-    def test_terminal_buy_quantity_without_average_then_incremental_reports_after_sale(self):
+    def reserve_webull_buy(self):
         run = self.auto_run(["ema"], ai_review=True)
         self.states = {"ema_cross": 1}
         job = self.claim(run, 6)
@@ -76,6 +76,43 @@ class PauseTests(PauseBase):
             c.execute("INSERT INTO tickets VALUES (?, 'live', 'AAPL', 'BUY', 7, '100', 'submitted', ?, ?)",
                       (ref, CLOCK.isoformat(), job["id"]))
             self.assertTrue(pa._reserve_routed_position(c, run, job["id"]))
+        return run, ref
+
+    def reopen_after_trailing_exit(self, average):
+        _, ref = self.reserve_webull_buy()
+        buy = {"ref": ref, "code": "AAPL", "side": "BUY", "status": "partially_filled",
+               "filled_qty": "1", "price": "100"}
+        snapshot = {"cash": "900", "broker_orders": [buy]}
+        with transaction(self.db) as c:
+            venues.save(c, "live", snapshot)
+            c.execute("INSERT INTO tickets VALUES ('trailing-sale','live','AAPL','SELL',1,'103','filled',?,NULL)",
+                      (CLOCK.isoformat(),))
+            c.execute("""UPDATE automation_positions SET status='exiting', exit_ref='trailing-sale',
+                         exit_state=json_set(exit_state, '$.state.initial_risk_per_unit', 2,
+                             '$.state.stop', 103, '$.state.high_water', 110, '$.state.stop_reason', 'trailing_stop')
+                         WHERE entry_ref=?""", (ref,))
+        [row] = self.rows("SELECT * FROM automation_positions WHERE entry_ref=?", ref)
+        self.assertEqual(pa._settle_exit(self.db, row, CLOCK), "closed")
+
+        buy.update(filled_qty="2", price=average)
+        with transaction(self.db) as c:
+            venues.save(c, "live", snapshot)
+        [row] = self.rows("SELECT * FROM automation_positions WHERE entry_ref=?", ref)
+        self.assertEqual((row["status"], row["quantity"]), ("open", 1))
+        return json.loads(row["exit_state"])["state"]
+
+    def test_late_buy_after_trailing_exit_restarts_protection(self):
+        # The second share cost 107, giving the two executions a cumulative average of 103.50.
+        state = self.reopen_after_trailing_exit("103.50")
+        self.assertEqual(state["entry_price"], 107)
+        self.assertEqual((state["stop"], state["stop_reason"], state["high_water"]), (105, "stop_loss", 107))
+
+    def test_late_buy_at_same_price_also_resets_trailing_high(self):
+        state = self.reopen_after_trailing_exit("100")
+        self.assertEqual((state["stop"], state["stop_reason"], state["high_water"]), (98, "stop_loss", 100))
+
+    def test_terminal_buy_quantity_without_average_then_incremental_reports_after_sale(self):
+        run, ref = self.reserve_webull_buy()
         [planned] = self.rows("SELECT * FROM automation_positions WHERE entry_ref=?", ref)
         buy = {"ref": ref, "code": "AAPL", "side": "BUY", "status": "cancelled", "filled_qty": "3", "price": None}
         snapshot = {"cash": "700", "broker_orders": [buy]}

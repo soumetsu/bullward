@@ -1,5 +1,12 @@
 # Verification log
 
+## Prompt 83 · Webull partial BUY after a trailing exit
+
+- Full offline `python -B -m pytest -q -p no:cacheprovider` passed 1,311 tests and 283 subtests in 238.10 seconds using disposable data and simulated broker reports. `git diff --check` passed.
+
+- The new regression failed on `d8eb171` as expected. After selling the first share, a second fill at $107 produced a $110 trailing stop. With the fix it produced a $105 initial stop. A second test at the original $100 entry reset the high-water mark to $100 and the stop to $98.
+- Four focused tests passed with `pytest backend/tests/test_run_pause.py -k "late_buy or terminal_buy or webull_partial"`. All 186 Node tests passed. Vite built via the existing local CLI with the existing chunk-size warning. The shell lacks npm. No dependencies changed.
+
 ## Prompt 83 · High review fixes · December 20, 2026
 
 - Verified the pre-review tracked patch and untracked archive by restoring and byte-comparing all 124 paths at `c95128f`. All three SHA-256 manifest entries matched. Backup is in `.bullward-local/p83/pre-neon-5hzvddir/`.

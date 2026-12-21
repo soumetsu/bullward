@@ -2441,12 +2441,15 @@ def reconcile_entry_fill(connection, order):
         data = json.loads(row["exit_state"])
         state = exits.ExitState.from_dict(data["state"])
         protected_qty = quantity if unopened else state.quantity + more
-        if unopened:
-            state = _dc_replace(state, bars_held=0, scaled_levels_done=0, breakeven_done=False)
         if basis is not None:
             rebased = exits.ExitState.from_dict(_rebase_state(dict(data, state=state.to_dict()), basis)["state"])
             state = rebased if unopened else _dc_replace(rebased, stop=max(state.stop, rebased.stop),
                                                           high_water=max(state.high_water, rebased.high_water))
+        if status == "closed":
+            # A late BUY starts fresh exposure. Only a still-open position keeps its ratcheted stop.
+            stop = max(0.01, round(state.entry_price - state.initial_risk_per_unit, 10))
+            state = _dc_replace(state, stop=stop, stop_reason="stop_loss", high_water=state.entry_price,
+                                bars_held=0, scaled_levels_done=0, breakeven_done=False)
         state = _dc_replace(state, quantity=float(protected_qty), remaining_quantity=float(quantity))
         changes["exit_state"] = json.dumps(dict(data, state=state.to_dict(),
                                                  pending=None if unopened else data.get("pending")))

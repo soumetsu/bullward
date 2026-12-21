@@ -1,10 +1,16 @@
 # Current project state
 
+## Prompt 83 · Late Webull paper BUY
+
+- Active worktree `p83-integration`, branch `soumetsu/p83-integration`, checkpoint `d8eb171`. Local main `6d29418`, observed origin/main `b26fc52`. Both checkpoints are local. All retained worker terminals released.
+- Gemini re-review confirmed #2 and #4. Owner requested the remaining #5 fix after checkpoint. `backend/paper_automation.py` resets the closed position's trailing stop when a later BUY execution reopens it. Regressions in `backend/tests/test_run_pause.py`. Checks in `docs/verification.md`.
+- Next review this separate change. #3 stale exit reference after a partial sale remains open. Owner deferred #1 and #6–8. No live services used. Back up and check both live databases before any v13 rollout.
+
 ## Prompt 83 · High review fixes
 
 - Active checkout is `p83-integration` at `c95128f`. The owner narrowed this pass to findings 2–5. Verified the pre-review backup in `.bullward-local/p83/pre-neon-5hzvddir/` by restoring and comparing 71 tracked and 53 untracked paths and checking the three SHA-256 entries.
 - Local reversal jobs now link only the sell they claim. Startup recovers exact durable tickets and fences ambiguous legacy dispatches. Paused books establish standing session equity, and cumulative Webull buy reports maintain protection while execution cost is pending.
-- Final isolated pytest passed 1,309 tests and 283 subtests. Node passed 186 tests, Vite built 141 modules, and workstation, Demo and standing smoke passed. Comparison against the backup showed changes limited to nine in-scope source, test and documentation paths. See `.bullward-local/specs/p83-neon-verification.md` for findings and residual risks. Independent re-review remains pending.
+- Final isolated pytest passed 1,309 tests and 283 subtests. Node passed 186 tests, Vite built 141 modules, and workstation, Demo and standing smoke passed. Comparison against the backup showed changes limited to nine in-scope source, test and documentation paths. See `.bullward-local/specs/p83-neon-verification.md` for findings and residual risks.
 
 ## Prompt 83 D3, E3 and Demo integration · 2026-12-20
 
