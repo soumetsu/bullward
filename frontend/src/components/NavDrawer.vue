@@ -1,6 +1,8 @@
 <script setup>
 import { computed, nextTick, ref, watch } from 'vue'
 import PortfolioSwitcher from './PortfolioSwitcher.vue'
+import AutomationBadge from './AutomationBadge.vue'
+import { automationCounts } from '../accounts.js'
 import { profileKindLabel } from '../accounts.js'
 import { routeHref } from '../routes'
 
@@ -21,7 +23,7 @@ const props = defineProps({
   dark: Boolean,
   tape: Boolean,
 })
-const emit = defineEmits(['close', 'select-portfolio', 'select-profile', 'sign-out', 'toggle-dark', 'toggle-tape'])
+const emit = defineEmits(['close', 'select-portfolio', 'select-profile', 'sign-out', 'toggle-dark', 'toggle-tape', 'open-demo'])
 const signedIn = computed(() => Boolean(props.account && props.account.id === props.profile?.id))
 const others = computed(() => props.profiles.filter(item => item.id !== props.profile?.id))
 const signInHref = routeHref('signin')
@@ -65,7 +67,7 @@ function trapFocus(event) {
         <div class="drawer-identity">
           <span class="drawer-avatar" :class="{ protected: profile?.has_credentials }" aria-hidden="true">{{ profile?.avatar || '👤' }}</span>
           <div>
-            <strong>{{ profile?.name || 'Loading profile…' }}</strong>
+            <strong>{{ profile?.name || 'Loading profile…' }}</strong> <AutomationBadge :counts="automationCounts(portfolios)" />
             <small class="drawer-account-kind" :data-signed-in="signedIn">{{ profileKindLabel(profile, account) }}<template v-if="signedIn"> · {{ account.login }}</template></small>
           </div>
         </div>
@@ -102,6 +104,7 @@ function trapFocus(event) {
       <nav class="drawer-section" aria-label="Settings and tools">
         <h2>Settings &amp; tools</h2>
         <a v-for="item in settingsItems" :key="item.view" class="drawer-link" :href="item.href" :aria-current="current(item)">{{ item.label }}</a>
+        <button type="button" class="drawer-switch" @click="emit('open-demo')">Enter Demo mode</button>
       </nav>
 
       <section class="drawer-section" aria-label="Display">

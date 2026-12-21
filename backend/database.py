@@ -8,7 +8,7 @@ import time
 
 PRIMARY = "primary"
 BARS = "bars"
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 13
 BUSY_TIMEOUT_MS = 30_000
 
 
@@ -442,6 +442,232 @@ def _migrate_bars_v9(connection):
     """Accounts live in the primary database only."""
 
 
+# Version 10: Tier-2 AI provider routing (backend/ai_router.py). One row per routed task overrides the registry's
+# default provider and fallback; task '*' holds the daily spend cap. The usage ledger keeps one small row per UTC
+# day, provider and task (provider 'none' counts calls refused by the spend cap). Costs are estimates.
+AI_ROUTER_V10_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS ai_provider_settings (
+        task TEXT PRIMARY KEY,
+        provider TEXT CHECK (provider IS NULL OR provider IN ('deepseek', 'openai')),
+        fallback TEXT CHECK (fallback IS NULL OR fallback IN ('deepseek', 'openai', 'none')),
+        daily_cap_usd REAL CHECK (daily_cap_usd IS NULL OR daily_cap_usd >= 0),
+        updated_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS ai_usage_daily (
+        day TEXT NOT NULL,
+        provider TEXT NOT NULL CHECK (provider IN ('deepseek', 'openai', 'none')),
+        task TEXT NOT NULL,
+        calls INTEGER NOT NULL DEFAULT 0 CHECK (calls >= 0),
+        input_tokens INTEGER NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+        output_tokens INTEGER NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+        est_cost_usd REAL NOT NULL DEFAULT 0 CHECK (est_cost_usd >= 0),
+        fallbacks INTEGER NOT NULL DEFAULT 0 CHECK (fallbacks >= 0),
+        errors INTEGER NOT NULL DEFAULT 0 CHECK (errors >= 0),
+        PRIMARY KEY (day, provider, task)
+    )""",
+    """CREATE TABLE IF NOT EXISTS ai_spend_reservations (
+        id TEXT PRIMARY KEY,
+        day TEXT NOT NULL,
+        est_cost_usd REAL NOT NULL CHECK (est_cost_usd >= 0)
+    )""",
+    "CREATE INDEX IF NOT EXISTS ai_spend_reservations_day ON ai_spend_reservations(day)",
+    """CREATE TABLE IF NOT EXISTS quick_scan_settings (
+        id INTEGER PRIMARY KEY CHECK (id=1),
+        enabled INTEGER NOT NULL CHECK (enabled IN (0,1)),
+        minutes INTEGER NOT NULL CHECK (minutes BETWEEN 2 AND 30)
+    )""",
+    """CREATE TABLE IF NOT EXISTS quick_scan_runs (
+        id INTEGER PRIMARY KEY,
+        profile TEXT NOT NULL REFERENCES workstation_profiles(id) ON DELETE CASCADE,
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        status TEXT NOT NULL,
+        rows_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(rows_json))
+    )""",
+    "CREATE INDEX IF NOT EXISTS quick_scan_runs_profile ON quick_scan_runs(profile, id DESC)",
+    """CREATE TABLE IF NOT EXISTS quick_scan_latest (
+        profile TEXT NOT NULL REFERENCES workstation_profiles(id) ON DELETE CASCADE,
+        symbol TEXT NOT NULL,
+        scan_id INTEGER NOT NULL,
+        row_json TEXT NOT NULL CHECK (json_valid(row_json)),
+        PRIMARY KEY(profile, symbol)
+    )""",
+    "CREATE INDEX IF NOT EXISTS quick_scan_latest_symbol ON quick_scan_latest(symbol, scan_id DESC)",
+)
+
+
+def _migrate_primary_v10(connection):
+    for statement in AI_ROUTER_V10_SCHEMA:
+        connection.execute(statement)
+
+
+def _migrate_bars_v10(connection):
+    """AI provider settings and usage live in the primary database only."""
+
+
+def _migrate_primary_v11(connection):
+    statements = (
+        """CREATE TABLE scanner_membership (
+            run TEXT PRIMARY KEY REFERENCES paper_automation_runs(id) ON DELETE CASCADE,
+            enabled_since TEXT, managed_json TEXT NOT NULL DEFAULT '[]',
+            streaks_json TEXT NOT NULL DEFAULT '{}', changes_json TEXT NOT NULL DEFAULT '[]'
+        )""",
+        """CREATE TABLE scanner_exit_targets (
+            job TEXT PRIMARY KEY REFERENCES paper_automation_jobs(id) ON DELETE CASCADE,
+            position TEXT NOT NULL REFERENCES automation_positions(id) ON DELETE CASCADE
+        )""",
+        """CREATE TABLE scanner_last_fill (
+            book TEXT NOT NULL REFERENCES paper_accounts(id) ON DELETE CASCADE,
+            code TEXT NOT NULL, instrument TEXT NOT NULL, ref TEXT NOT NULL,
+            PRIMARY KEY(book, code, instrument)
+        )""",
+        """CREATE TRIGGER scanner_stock_fill AFTER INSERT ON paper_fills BEGIN
+            INSERT INTO scanner_last_fill
+                SELECT account_id, symbol, 'stock', CAST(id AS TEXT) FROM paper_orders WHERE id=new.order_id
+                ON CONFLICT(book, code, instrument) DO UPDATE SET ref=excluded.ref;
+        END""",
+        """CREATE TRIGGER scanner_option_fill AFTER INSERT ON tickets WHEN new.status='filled'
+            AND NOT EXISTS(SELECT 1 FROM sandbox_book WHERE book=new.book) BEGIN
+            INSERT INTO scanner_last_fill VALUES(new.book, new.code, 'option', new.id)
+                ON CONFLICT(book, code, instrument) DO UPDATE SET ref=excluded.ref;
+        END""",
+        """CREATE INDEX scanner_pending_orders ON paper_orders(account_id, symbol) WHERE status='pending'""",
+        """CREATE INDEX scanner_active_jobs ON paper_automation_jobs(run_id, symbol)
+           WHERE status IN ('preparing','awaiting_capture','analyzing','pending','routing','submitted')""",
+        """CREATE INDEX scanner_active_positions ON automation_positions(book, symbol, code)
+           WHERE status IN ('pending','open','exiting','error')""",
+    )
+    for statement in statements:
+        connection.execute(statement)
+
+
+def _migrate_bars_v11(connection):
+    """Scanner membership and local fill provenance live in the primary database."""
+
+
+# Version 12 (Prompt 78 E): Tier-2 per-ticker strategy selection history for auto-selected runs, the run's
+# selection mode and AI trade review flag, and the strategy that opened each managed position (its exits follow
+# that strategy even after the selection changes). Prompt 79 E2 adds pause/resume state and events plus the entry
+# engine heartbeat. Self-contained so it can be renumbered at merge.
+SELECTION_V12_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS strategy_selections (
+        id TEXT PRIMARY KEY, run TEXT NOT NULL REFERENCES paper_automation_runs(id), symbol TEXT NOT NULL,
+        horizon TEXT, interval TEXT NOT NULL, chosen_at TEXT NOT NULL, since TEXT NOT NULL,
+        trigger TEXT NOT NULL CHECK (trigger IN ('start', 'schedule', 'owner', 'confirm', 'resume')),
+        status TEXT NOT NULL CHECK (status IN ('active', 'awaiting_confirmation')),
+        source TEXT NOT NULL CHECK (source IN ('ai', 'deterministic', 'owner')),
+        changed INTEGER NOT NULL DEFAULT 0,
+        active_json TEXT NOT NULL CHECK (json_valid(active_json)),
+        proposal_json TEXT CHECK (proposal_json IS NULL OR json_valid(proposal_json)),
+        check_provider TEXT, check_model TEXT, pick_provider TEXT, pick_model TEXT,
+        fallback INTEGER NOT NULL DEFAULT 0, est_cost_usd REAL NOT NULL DEFAULT 0,
+        regime TEXT, catalyst TEXT, rationale TEXT,
+        candidates_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(candidates_json)),
+        features_json TEXT CHECK (features_json IS NULL OR json_valid(features_json)),
+        error TEXT,
+        shortlist_json TEXT CHECK (shortlist_json IS NULL OR json_valid(shortlist_json)),
+        last_pick_at TEXT,
+        evidence_revision TEXT
+    )""",
+    """CREATE INDEX IF NOT EXISTS strategy_selections_run_symbol
+       ON strategy_selections(run, symbol, chosen_at)""",
+    """CREATE INDEX IF NOT EXISTS strategy_selections_revision ON strategy_selections(run, symbol)""",
+    # Prompt 79 E2: pause, resume and downtime-continue events of a live run (who, when, elapsed time and the
+    # deterministic feasibility result), and the entry engine's heartbeat used to detect backend downtime.
+    """CREATE TABLE IF NOT EXISTS automation_run_events (
+        id TEXT PRIMARY KEY, run TEXT NOT NULL REFERENCES paper_automation_runs(id),
+        kind TEXT NOT NULL CHECK (kind IN ('pause', 'resume', 'auto_pause', 'continue')),
+        at TEXT NOT NULL, actor TEXT NOT NULL CHECK (actor IN ('owner', 'system')),
+        elapsed_seconds INTEGER, reason TEXT,
+        context_json TEXT CHECK (context_json IS NULL OR json_valid(context_json)),
+        feasibility_json TEXT CHECK (feasibility_json IS NULL OR json_valid(feasibility_json))
+    )""",
+    """CREATE INDEX IF NOT EXISTS automation_run_events_run ON automation_run_events(run, at)""",
+    """CREATE INDEX IF NOT EXISTS paper_automation_jobs_run_status ON paper_automation_jobs(run_id, status)""",
+    """CREATE INDEX IF NOT EXISTS tickets_unresolved_automated_buys ON tickets(book, job)
+       WHERE side='BUY' AND job IS NOT NULL
+         AND status NOT IN ('filled','cancelled','canceled','rejected','expired','failed')""",
+    """CREATE INDEX IF NOT EXISTS automation_positions_book_symbol_active
+       ON automation_positions(book, symbol) WHERE status IN ('pending','open','exiting','error')""",
+    """CREATE INDEX IF NOT EXISTS automation_positions_entry_ref ON automation_positions(entry_ref)""",
+    """CREATE TABLE IF NOT EXISTS engine_heartbeat (name TEXT PRIMARY KEY, at TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS automation_recovery_context (
+        run TEXT PRIMARY KEY REFERENCES paper_automation_runs(id) ON DELETE CASCADE, at TEXT NOT NULL,
+        context_json TEXT NOT NULL CHECK (json_valid(context_json))
+    )""",
+)
+
+
+def _migrate_primary_v12(connection):
+    for statement in SELECTION_V12_SCHEMA:
+        connection.execute(statement)
+    _add_column(connection, "automation_run_settings", "selection", "TEXT CHECK (selection IS NULL OR selection = 'auto')")
+    _add_column(connection, "automation_run_settings", "ai_review", "INTEGER NOT NULL DEFAULT 0")
+    _add_column(connection, "automation_positions", "entry_strategy", "TEXT")
+    _add_column(connection, "automation_positions", "entry_params",
+                "TEXT CHECK (entry_params IS NULL OR json_valid(entry_params))")
+    # Pause (Prompt 79 E2): a paused run stays enabled (Stop ends it) but claims nothing; resumed_at bounds which
+    # candles a resumed run may claim, so candles that closed while it was paused are never replayed.
+    _add_column(connection, "paper_automation_runs", "paused_at", "TEXT")
+    _add_column(connection, "paper_automation_runs", "paused_by",
+                "TEXT CHECK (paused_by IS NULL OR paused_by IN ('owner', 'system'))")
+    _add_column(connection, "paper_automation_runs", "pause_reason", "TEXT")
+    _add_column(connection, "paper_automation_runs", "resumed_at", "TEXT")
+
+
+def _migrate_bars_v12(connection):
+    """Strategy selection lives in the primary database only."""
+
+
+def _migrate_primary_v13(connection):
+    statements = (
+        """CREATE TABLE standing_runtime (id INTEGER PRIMARY KEY CHECK(id=1))""",
+        """CREATE TABLE standing_portfolio_days (
+            book TEXT REFERENCES paper_accounts(id) ON DELETE CASCADE, session TEXT,
+            started_at TEXT NOT NULL, baseline TEXT NOT NULL, equity TEXT NOT NULL, peak TEXT NOT NULL,
+            drawdown REAL NOT NULL DEFAULT 0, blocked_at TEXT, reason TEXT,
+            PRIMARY KEY(book, session))""",
+        """CREATE TABLE standing_account_days (
+            profile TEXT REFERENCES workstation_profiles(id) ON DELETE CASCADE, session TEXT,
+            blocked_at TEXT NOT NULL, PRIMARY KEY(profile, session))""",
+        """CREATE TABLE standing_run_days (
+            run TEXT REFERENCES paper_automation_runs(id) ON DELETE CASCADE, session TEXT,
+            opened TEXT NOT NULL, closed TEXT NOT NULL, prepared_at TEXT NOT NULL,
+            version INTEGER NOT NULL, metrics TEXT CHECK(metrics IS NULL OR json_valid(metrics)),
+            PRIMARY KEY(run, session))""",
+        "CREATE INDEX standing_unfinished_days ON standing_run_days(closed) WHERE metrics IS NULL",
+        """CREATE TABLE standing_versions (
+            run TEXT REFERENCES paper_automation_runs(id) ON DELETE CASCADE, version INTEGER,
+            created_at TEXT NOT NULL, settings TEXT NOT NULL CHECK(json_valid(settings)),
+            changed TEXT NOT NULL CHECK(json_valid(changed)), PRIMARY KEY(run, version))""",
+        """CREATE TABLE standing_templates (
+            id TEXT PRIMARY KEY, profile TEXT NOT NULL REFERENCES workstation_profiles(id) ON DELETE CASCADE,
+            name TEXT NOT NULL COLLATE NOCASE, settings TEXT NOT NULL CHECK(json_valid(settings)),
+            UNIQUE(profile, name))""",
+        """CREATE TABLE standing_exit_fills (
+            ref TEXT PRIMARY KEY, run TEXT NOT NULL REFERENCES paper_automation_runs(id) ON DELETE CASCADE,
+            strategy TEXT, at TEXT NOT NULL, realized TEXT NOT NULL, risk TEXT, reason TEXT)""",
+        "CREATE INDEX standing_exits_by_day ON standing_exit_fills(run, at)",
+        "CREATE INDEX standing_exits_by_strategy ON standing_exit_fills(run, strategy, at)",
+        """CREATE TABLE standing_forced_strategies (
+            run TEXT REFERENCES paper_automation_runs(id) ON DELETE CASCADE, session TEXT, strategy TEXT,
+            at TEXT NOT NULL, PRIMARY KEY(run, session, strategy))""",
+        "CREATE INDEX standing_contributions ON portfolio_contributions(portfolio_id, added_at)",
+        "CREATE INDEX standing_closed_positions ON automation_positions(run, closed_at)",
+        "CREATE INDEX standing_jobs_cutoff ON paper_automation_jobs(run_id, cutoff)",
+        "CREATE INDEX standing_selection_day ON strategy_selections(run, chosen_at)",
+        "CREATE INDEX IF NOT EXISTS paper_pnl_account_id ON paper_pnl(account_id, id)",
+    )
+    for statement in statements:
+        connection.execute(statement)
+    _add_column(connection, "paper_automation_jobs", "settings_version", "INTEGER")
+    _add_column(connection, "strategy_selections", "cycle_trigger", "TEXT")
+
+
+def _migrate_bars_v13(connection):
+    """Standing automation uses the primary database."""
+
+
 PRIMARY_MIGRATIONS = {
     1: _migrate_primary_v1,
     2: _migrate_primary_v2,
@@ -452,6 +678,10 @@ PRIMARY_MIGRATIONS = {
     7: _migrate_primary_v7,
     8: _migrate_primary_v8,
     9: _migrate_primary_v9,
+    10: _migrate_primary_v10,
+    11: _migrate_primary_v11,
+    12: _migrate_primary_v12,
+    13: _migrate_primary_v13,
 }
 BARS_MIGRATIONS = {
     1: _migrate_bars_v1,
@@ -463,6 +693,10 @@ BARS_MIGRATIONS = {
     7: _migrate_bars_v7,
     8: _migrate_bars_v8,
     9: _migrate_bars_v9,
+    10: _migrate_bars_v10,
+    11: _migrate_bars_v11,
+    12: _migrate_bars_v12,
+    13: _migrate_bars_v13,
 }
 
 

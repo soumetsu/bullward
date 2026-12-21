@@ -580,6 +580,303 @@ class ExitEngineOptionTests(Case):
         return risk.build_exit_plan(2.0, stop_pct=0.25, take_profit_pct=0.3, trail_pct=0.15,
                                     expiry="2026-12-18", now=NOW)
 
+    def test_restart_recovers_protective_option_claim_before_and_after_ticket_commit(self):
+        self.hold_contracts()
+        _, row = self.position(code=self.CODE, instrument="option", entry=2, quantity=2, plan=self.zero_plan())
+        with transaction(self.db) as c:
+            c.execute("""UPDATE automation_positions SET status='exiting',exit_at=?,exit_attempts=1,
+                sizing=json_set(sizing,'$.exit_dispatch_ref','before-ticket') WHERE id=?""",
+                      (NOW.isoformat(), row["id"]))
+        pa.stop_previous_runs(self.db)
+        [current] = self.rows("SELECT * FROM automation_positions WHERE id=?", row["id"])
+        self.assertEqual(current["status"], "open")
+        self.assertEqual(self.rows("SELECT * FROM tickets"), [])
+        from backend import venues
+
+        with transaction(self.db) as c:
+            c.execute("""UPDATE automation_positions SET status='exiting',
+                sizing=json_set(sizing,'$.exit_dispatch_ref','after-ticket') WHERE id=?""", (row["id"],))
+        with self.assertRaisesRegex(ValueError, "protective position claim"):
+            venues.submit(self.db, "live", self.CODE, True, "SELL", 1, Decimal("1.25"), "wrong-ticket",
+                          protective=True, position_id=row["id"])
+        self.assertEqual(self.rows("SELECT qty FROM contracts"), [{"qty": 2}])
+        venues.submit(self.db, "live", self.CODE, True, "SELL", 1, Decimal("1.25"), "after-ticket",
+                      protective=True, position_id=row["id"])
+        self.assertEqual(self.rows("SELECT exit_ref FROM automation_positions WHERE id=?", row["id"]),
+                         [{"exit_ref": "after-ticket"}])
+        with transaction(self.db) as c:
+            # Simulate a missing position link despite a durable, exact ticket.
+            c.execute("UPDATE automation_positions SET exit_ref=NULL WHERE id=?", (row["id"],))
+        pa.stop_previous_runs(self.db)
+        pa.stop_previous_runs(self.db)
+        self.assertIn((row["id"], "partial"), pa.monitor_exits(self.db, now=NOW))
+        self.assertEqual(self.rows("SELECT qty FROM contracts"), [{"qty": 1}])
+        self.assertEqual(self.rows("SELECT id FROM tickets"), [{"id": "after-ticket"}])
+        [settled] = self.rows("SELECT * FROM automation_positions WHERE id=?", row["id"])
+        self.assertNotIn("exit_dispatch_ref", json.loads(settled["sizing"]))
+        self.assertNotIn("exit_fill", json.loads(settled["sizing"]))
+
+    def test_partial_exit_clears_dispatch_ref_and_prevents_restart_reattach(self):
+        self.hold_contracts(2)
+        _, row = self.position(code=self.CODE, instrument="option", entry=2, quantity=2, plan=self.zero_plan())
+        from backend import venues
+
+        with transaction(self.db) as c:
+            c.execute("""UPDATE automation_positions SET status='exiting', exit_at=?, exit_attempts=1,
+                sizing=json_set(sizing,'$.exit_dispatch_ref','first-partial') WHERE id=?""",
+                      (NOW.isoformat(), row["id"]))
+        venues.submit(self.db, "live", self.CODE, True, "SELL", 1, Decimal("1.25"), "first-partial",
+                      protective=True, position_id=row["id"])
+        self.assertIn((row["id"], "partial"), pa.monitor_exits(self.db, now=NOW))
+        [after_partial] = self.rows("SELECT * FROM automation_positions WHERE id=?", row["id"])
+        self.assertEqual((after_partial["status"], after_partial["quantity"], after_partial["exit_ref"]),
+                         ("open", 1, None))
+        self.assertNotIn("exit_dispatch_ref", json.loads(after_partial["sizing"]))
+
+        # A later claim that crashes before setting a new dispatch ref must never re-attach first-partial.
+        with transaction(self.db) as c:
+            c.execute("UPDATE automation_positions SET status='exiting', exit_at=? WHERE id=?",
+                      ((NOW + timedelta(seconds=30)).isoformat(), row["id"]))
+        pa.stop_previous_runs(self.db)
+        [recovered] = self.rows("SELECT * FROM automation_positions WHERE id=?", row["id"])
+        self.assertIsNone(recovered["exit_ref"])
+        self.assertEqual(recovered["quantity"], 1)
+        self.assertNotEqual(recovered["status"], "closed")
+        self.assertEqual(self.rows("SELECT qty FROM contracts"), [{"qty": 1}])
+
+    def test_webull_partial_sell_scale_out_and_reopen_clear_dispatch_refs(self):
+        from backend import exits as exit_mod
+
+        plan = risk.build_exit_plan(100.0, stop_pct=0.05, take_profit_pct=0.10, trail_pct=0.03)
+        profile = exit_mod.default_profile("swing")
+        state = exit_mod.open_state(profile, "long", 100.0, 10, 2.0)
+        exit_state = json.dumps({"profile": profile.to_dict(), "state": state.to_dict(), "pending": None})
+        run_id, row = self.position(code="SPY", instrument="stock", venue="webull",
+                                    entry=100, quantity=10, plan=plan)
+        with transaction(self.db) as c:
+            run = pa._run(c, run_id)
+            pa._insert_position(c, run, {"id": None, "symbol": "QQQ"}, code="QQQ", instrument="stock", venue="webull",
+                                quantity=5, entry_price=200, plan=plan, sizing={"risk_quantity": 5, "max_loss": "10"},
+                                gates={"ok": True, "reasons": []}, opened_at=CLOCK.isoformat())
+        [fixed] = self.rows("SELECT * FROM automation_positions WHERE run=? AND symbol='QQQ'", run_id)
+        snap = json.dumps({
+            "cash": "5000", "buying_power": "5000", "option_power": "5000",
+            "position_details": [{"symbol": "SPY", "shares": "6"}],
+            "broker_orders": [{"ref": "wb-partial", "code": "SPY", "side": "SELL", "status": "cancelled",
+                               "filled_qty": "4", "price": "105.00"}],
+        })
+        with transaction(self.db) as c:
+            c.execute("INSERT OR REPLACE INTO sandbox_book (book, fingerprint, snapshot) VALUES ('live', 'fp', ?)",
+                      (snap,))
+            c.execute("""UPDATE automation_positions SET status='exiting', exit_ref='wb-partial', exit_state=?,
+                sizing=json_set(sizing,'$.exit_dispatch_ref','wb-partial') WHERE id=?""",
+                      (exit_state, row["id"]))
+            c.execute("INSERT INTO tickets VALUES (?,?,?,?,?,?,?,?,?)",
+                      ("wb-partial", "live", "SPY", "SELL", 10, "105.00", "cancelled", NOW.isoformat(), None))
+        self.assertIn((row["id"], "partial"), pa.monitor_exits(self.db, now=NOW))
+        [after] = self.rows("SELECT * FROM automation_positions WHERE id=?", row["id"])
+        self.assertEqual((after["status"], after["quantity"], after["exit_ref"]), ("open", 6, None))
+        self.assertNotIn("exit_dispatch_ref", json.loads(after["sizing"]))
+        self.assertNotIn("exit_fill", json.loads(after["sizing"]))
+        self.assertEqual(json.loads(after["exit_state"])["state"]["remaining_quantity"], 6.0)
+
+        # Scale-out (_settle_reduce) partial sale also clears dispatch refs.
+        data = json.loads(after["exit_state"])
+        data["pending"] = {"quantity": 2, "levels": 1}
+        snap2 = json.dumps({
+            "cash": "5200", "buying_power": "5200", "option_power": "5200",
+            "position_details": [{"symbol": "SPY", "shares": "4"}],
+            "broker_orders": [{"ref": "wb-scale", "code": "SPY", "side": "SELL", "status": "filled",
+                               "filled_qty": "2", "price": "106.00"}],
+        })
+        with transaction(self.db) as c:
+            c.execute("UPDATE sandbox_book SET snapshot=? WHERE book='live'", (snap2,))
+            c.execute("""UPDATE automation_positions SET status='exiting', exit_ref='wb-scale', exit_state=?,
+                sizing=json_set(sizing,'$.exit_dispatch_ref','wb-scale') WHERE id=?""",
+                      (json.dumps(data), row["id"]))
+            c.execute("INSERT INTO tickets VALUES (?,?,?,?,?,?,?,?,?)",
+                      ("wb-scale", "live", "SPY", "SELL", 2, "106.00", "filled", NOW.isoformat(), None))
+        self.assertIn((row["id"], "partial"), pa.monitor_exits(self.db, now=NOW + timedelta(seconds=20)))
+        [scaled] = self.rows("SELECT * FROM automation_positions WHERE id=?", row["id"])
+        self.assertEqual((scaled["status"], scaled["quantity"]), ("open", 4))
+        self.assertNotIn("exit_dispatch_ref", json.loads(scaled["sizing"]))
+        self.assertNotIn("exit_fill", json.loads(scaled["sizing"]))
+
+        # Full close followed by late BUY reopen removes any stale dispatch ref.
+        with transaction(self.db) as c:
+            c.execute("INSERT INTO tickets VALUES (?,?,?,?,?,?,?,?,?)",
+                      ("wb-entry", "live", "SPY", "BUY", 10, "100.00", "filled", NOW.isoformat(), None))
+            c.execute("""UPDATE automation_positions SET status='closed', quantity=0, entry_ref='wb-entry',
+                sizing=json_set(sizing,'$.exit_dispatch_ref','stale-close','$.exit_fill',json('{"ref":"stale-close","quantity":4}'),
+                                '$.entry_filled_qty',8) WHERE id=?""", (row["id"],))
+            pa.reconcile_entry_fill(c, {"ref": "wb-entry", "side": "BUY", "status": "filled",
+                                        "filled_qty": "10", "price": "101.00"})
+        [reopened] = self.rows("SELECT * FROM automation_positions WHERE id=?", row["id"])
+        self.assertEqual((reopened["status"], reopened["quantity"]), ("open", 2))
+        self.assertNotIn("exit_dispatch_ref", json.loads(reopened["sizing"]))
+        self.assertNotIn("exit_fill", json.loads(reopened["sizing"]))
+
+        # Fixed-plan Webull reversal crash before and after durable ticket commit.
+        with transaction(self.db) as c:
+            for jid in ("rev-before", "rev-after"):
+                c.execute("""INSERT INTO paper_automation_jobs (id, run_id, book, symbol, strategy, interval,
+                             candle, cutoff, status) VALUES (?,?,?,?,?,?,?,?,?)""",
+                          (jid, run_id, "live", "QQQ", "sma", "1m", f"2026-12-15T15:0{1 if jid=='rev-before' else 2}:00+00:00",
+                           NOW.isoformat(), "analyzing"))
+            self.assertTrue(pa._claim_webull_exit(c, run_id, "QQQ", "rev-before", "Reviewed sell decision"))
+        pa.stop_previous_runs(self.db)
+        [before_rec] = self.rows("SELECT * FROM automation_positions WHERE id=?", fixed["id"])
+        self.assertEqual((before_rec["status"], before_rec["exit_ref"]), ("open", None))
+
+        with transaction(self.db) as c:
+            self.assertTrue(pa._claim_webull_exit(c, run_id, "QQQ", "rev-after", "Reviewed sell decision"))
+            c.execute("INSERT INTO tickets VALUES (?,?,?,?,?,?,?,?,?)",
+                      ("wb-rev-ticket", "live", "QQQ", "SELL", 5, "199.00", "unconfirmed", NOW.isoformat(), "rev-after"))
+        pa.stop_previous_runs(self.db)
+        [after_rec] = self.rows("SELECT * FROM automation_positions WHERE id=?", fixed["id"])
+        self.assertEqual((after_rec["status"], after_rec["exit_ref"]), ("exiting", "wb-rev-ticket"))
+
+    def test_old_sell_callback_cannot_overwrite_reopened_exit_or_close_new_exposure(self):
+        plan = risk.build_exit_plan(100.0, stop_pct=0.05, take_profit_pct=0.10, trail_pct=0.03)
+        _, row = self.position(code="SPY", instrument="stock", venue="webull", entry=100, quantity=5, plan=plan)
+        with transaction(self.db) as c:
+            c.execute("INSERT INTO tickets VALUES (?,?,?,?,?,?,?,?,?)",
+                      ("wb-buy-1", "live", "SPY", "BUY", 10, "100.00", "filled", NOW.isoformat(), None))
+            c.execute("UPDATE automation_positions SET entry_ref='wb-buy-1', sizing=json_set(sizing,'$.entry_filled_qty',5) WHERE id=?",
+                      (row["id"],))
+            c.execute("INSERT OR REPLACE INTO sandbox_book (book, fingerprint, snapshot) VALUES ('live','fp',?)",
+                      (json.dumps({"cash": "5000", "buying_power": "5000", "option_power": "5000",
+                                   "position_details": [{"symbol": "SPY", "shares": "5"}], "broker_orders": []}),))
+        [current] = self.rows("SELECT * FROM automation_positions WHERE id=?", row["id"])
+
+        def old_submit(db, book, code, option, side, qty, limit, ref):
+            # 1) Old SELL settles & closes while this submit call is still returning.
+            with transaction(db) as c:
+                c.execute("INSERT INTO tickets VALUES (?,?,?,?,?,?,?,?,?)",
+                          (ref, book, code, "SELL", qty, str(limit), "filled", NOW.isoformat(), None))
+                c.execute("UPDATE automation_positions SET exit_ref=? WHERE id=?", (ref, row["id"]))
+            self.assertEqual(pa._settle_exit(db, dict(current, status="exiting", exit_ref=ref), NOW), "closed")
+            # 2) Late BUY reopens the position (resetting exit_attempts to 0).
+            with transaction(db) as c:
+                pa.reconcile_entry_fill(c, {"ref": "wb-buy-1", "side": "BUY", "status": "filled",
+                                            "filled_qty": "10", "price": "101.00"})
+                # 3) A newer SELL claims attempt=1 with a new dispatch UUID and submitted ticket.
+                c.execute("""UPDATE automation_positions SET status='exiting', exit_attempts=1, exit_ref='new-sell-ref',
+                    sizing=json_set(sizing,'$.exit_dispatch_ref','new-sell-ref') WHERE id=?""", (row["id"],))
+                c.execute("INSERT INTO tickets VALUES (?,?,?,?,?,?,?,?,?)",
+                          ("new-sell-ref", book, code, "SELL", 5, "99.00", "submitted", NOW.isoformat(), None))
+            return "filled", "old callback returning late"
+
+        with transaction(self.db) as c:
+            c.execute("INSERT INTO observations (source, ticker, source_time_ms, received_at_utc, source_message_json) VALUES (?,?,?,?,?)",
+                      ("webull", "SPY", NOW_MS, NOW.isoformat(), json.dumps({"price": 100.0})))
+        decision = risk.ExitDecision("exit", "stop_loss", 95.0, 100.0, 95.0)
+        pa._route_exit(self.db, current, decision, {}, old_submit, NOW)
+        [after] = self.rows("SELECT * FROM automation_positions WHERE id=?", row["id"])
+        self.assertEqual((after["status"], after["exit_ref"], after["quantity"]), ("exiting", "new-sell-ref", 5))
+
+    def test_partial_scale_out_retries_only_unfilled_tranche_balance(self):
+        from backend import exits as exit_mod
+
+        plan = risk.build_exit_plan(100.0, stop_pct=0.05, take_profit_pct=0.20, trail_pct=0.03)
+        profile = exit_mod.ExitProfile(horizon="swing", stop_atr=1.0, target_atr=None, trail_atr=None,
+                                       breakeven_after_r=None, scale_out=((2.0, 0.4),), signal_reversal=False,
+                                       regime_exit=False, max_hold_bars=None, flatten="none", event_exit="none")
+        state = exit_mod.open_state(profile, "long", 100.0, 10, 2.0)  # 1R = 2.0, 2R = 104.0, 40% = 4 shares
+        exit_state = json.dumps({"profile": profile.to_dict(), "state": state.to_dict(), "pending": None})
+        _, row = self.position(code="SPY", instrument="stock", venue="webull", entry=100, quantity=10, plan=plan,
+                               opened=NOW - timedelta(minutes=5))
+        with transaction(self.db) as c:
+            c.execute("UPDATE automation_positions SET exit_state=? WHERE id=?", (exit_state, row["id"]))
+            c.execute("INSERT INTO observations (source, ticker, source_time_ms, received_at_utc, source_message_json) VALUES (?,?,?,?,?)",
+                      ("webull", "SPY", NOW_MS, NOW.isoformat(), json.dumps({"price": 105.0})))
+            c.execute("INSERT OR REPLACE INTO sandbox_book (book, fingerprint, snapshot) VALUES ('live','fp',?)",
+                      (json.dumps({"cash": "5000", "buying_power": "5000", "option_power": "5000",
+                                   "position_details": [{"symbol": "SPY", "shares": "8"}],
+                                   "broker_orders": [{"ref": "so-1", "code": "SPY", "side": "SELL",
+                                                      "status": "cancelled", "filled_qty": "2", "price": "105.00"}]}),))
+        [pos] = self.rows("SELECT * FROM automation_positions WHERE id=?", row["id"])
+        decision, _, _, _, reduce = pa._evaluate_profile(self.db, pos, NOW)
+        self.assertEqual((decision.reason, reduce), ("scale_out", (4, 1)))
+
+        # Settle partial 2-of-4 fill.
+        data = json.loads(pos["exit_state"])
+        data["pending"] = {"quantity": 4, "levels": 1}
+        with transaction(self.db) as c:
+            c.execute("UPDATE automation_positions SET status='exiting', exit_ref='so-1', exit_state=? WHERE id=?",
+                      (json.dumps(data), row["id"]))
+            c.execute("INSERT INTO tickets VALUES (?,?,?,?,?,?,?,?,?)",
+                      ("so-1", "live", "SPY", "SELL", 4, "105.00", "cancelled", NOW.isoformat(), None))
+        self.assertIn((row["id"], "partial"), pa.monitor_exits(self.db, now=NOW))
+        [after_partial] = self.rows("SELECT * FROM automation_positions WHERE id=?", row["id"])
+        self.assertEqual((after_partial["status"], after_partial["quantity"]), ("open", 8))
+        self.assertEqual(json.loads(after_partial["exit_state"])["scale_out_partial"], 2)
+
+        # Next qualifying tick must request only the unfilled 2 shares, not 4.
+        decision2, _, _, _, reduce2 = pa._evaluate_profile(self.db, after_partial, NOW + timedelta(seconds=5))
+        self.assertEqual((decision2.reason, reduce2), ("scale_out", (2, 1)))
+
+        # Completing those 2 shares books the level and clears scale_out_partial.
+        data2 = json.loads(after_partial["exit_state"])
+        data2["pending"] = {"quantity": 2, "levels": 1}
+        with transaction(self.db) as c:
+            c.execute("UPDATE sandbox_book SET snapshot=? WHERE book='live'",
+                      (json.dumps({"cash": "5200", "buying_power": "5200", "option_power": "5200",
+                                   "position_details": [{"symbol": "SPY", "shares": "6"}],
+                                   "broker_orders": [{"ref": "so-2", "code": "SPY", "side": "SELL",
+                                                      "status": "filled", "filled_qty": "2", "price": "105.50"}]}),))
+            c.execute("UPDATE automation_positions SET status='exiting', exit_ref='so-2', exit_state=? WHERE id=?",
+                      (json.dumps(data2), row["id"]))
+            c.execute("INSERT INTO tickets VALUES (?,?,?,?,?,?,?,?,?)",
+                      ("so-2", "live", "SPY", "SELL", 2, "105.50", "filled", NOW.isoformat(), None))
+        self.assertIn((row["id"], "partial"), pa.monitor_exits(self.db, now=NOW + timedelta(seconds=10)))
+        [done] = self.rows("SELECT * FROM automation_positions WHERE id=?", row["id"])
+        self.assertEqual((done["status"], done["quantity"]), ("open", 6))
+        done_state = json.loads(done["exit_state"])
+        self.assertEqual(done_state["state"]["scaled_levels_done"], 1)
+        self.assertEqual(done_state["scale_out_partial"], 0)
+
+    def test_restart_releases_preparing_webull_ticket_and_keeps_unconfirmed_fenced(self):
+        plan = risk.build_exit_plan(100.0, stop_pct=0.05, take_profit_pct=0.10, trail_pct=0.03)
+        run_id, prep_pos = self.position(code="SPY", instrument="stock", venue="webull", entry=100, quantity=5, plan=plan)
+        with transaction(self.db) as c:
+            run = pa._run(c, run_id)
+            pa._insert_position(c, run, {"id": None, "symbol": "QQQ"}, code="QQQ", instrument="stock", venue="webull",
+                                quantity=5, entry_price=200, plan=plan, sizing={"risk_quantity": 5, "max_loss": "10"},
+                                gates={"ok": True, "reasons": []}, opened_at=CLOCK.isoformat())
+        [unconf_pos] = self.rows("SELECT * FROM automation_positions WHERE run=? AND symbol='QQQ'", run_id)
+        with transaction(self.db) as c:
+            c.execute("INSERT INTO tickets VALUES (?,?,?,?,?,?,?,?,?)",
+                      ("wb-prep", "live", "SPY", "SELL", 5, "95.00", "preparing", NOW.isoformat(), None))
+            c.execute("""UPDATE automation_positions SET status='exiting', exit_ref='wb-prep', exit_attempts=1,
+                sizing=json_set(sizing,'$.exit_dispatch_ref','wb-prep') WHERE id=?""", (prep_pos["id"],))
+            c.execute("INSERT INTO tickets VALUES (?,?,?,?,?,?,?,?,?)",
+                      ("wb-unconf", "live", "QQQ", "SELL", 5, "190.00", "unconfirmed", NOW.isoformat(), None))
+            c.execute("""UPDATE automation_positions SET status='exiting', exit_ref='wb-unconf', exit_attempts=1,
+                sizing=json_set(sizing,'$.exit_dispatch_ref','wb-unconf') WHERE id=?""", (unconf_pos["id"],))
+        pa.stop_previous_runs(self.db)
+        [prep_after] = self.rows("SELECT * FROM automation_positions WHERE id=?", prep_pos["id"])
+        [unconf_after] = self.rows("SELECT * FROM automation_positions WHERE id=?", unconf_pos["id"])
+        [prep_ticket] = self.rows("SELECT status FROM tickets WHERE id='wb-prep'")
+        [unconf_ticket] = self.rows("SELECT status FROM tickets WHERE id='wb-unconf'")
+        self.assertEqual((prep_after["status"], prep_after["exit_ref"], prep_ticket["status"]), ("open", None, "cancelled"))
+        self.assertNotIn("exit_dispatch_ref", json.loads(prep_after["sizing"]))
+        self.assertEqual((unconf_after["status"], unconf_after["exit_ref"], unconf_ticket["status"]),
+                         ("exiting", "wb-unconf", "unconfirmed"))
+
+    def test_restart_fences_a_legacy_remote_claim_with_unknown_dispatch(self):
+        _, row = self.position(code=self.CODE, instrument="option", venue="webull",
+                               entry=2, quantity=2, plan=self.zero_plan())
+        with transaction(self.db) as c:
+            c.execute("UPDATE automation_positions SET status='exiting',exit_at=? WHERE id=?",
+                      (NOW.isoformat(), row["id"]))
+        pa.stop_previous_runs(self.db)
+        [position] = self.rows("SELECT * FROM automation_positions WHERE id=?", row["id"])
+        self.assertEqual((position["status"], position["exit_ref"]), ("exiting", None))
+        self.assertIn("ambiguous after restart", position["note"])
+        pa.monitor_exits(self.db, now=NOW, submit=self.submit)
+        self.assertEqual(self.submitted, [])
+
     def test_zero_dte_flatten_after_1530_et(self):
         self.hold_contracts()
         run_id, row = self.position(code=self.CODE, instrument="option", entry=2.0, quantity=2, plan=self.zero_plan())

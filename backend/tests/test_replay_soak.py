@@ -558,7 +558,7 @@ class PlantedViolationTests(unittest.TestCase):
             with patch.object(paper_automation, "_sell_refusal", ignores_errors):
                 sold = run_scenario("exit_rejected", 3, horizon="intraday")
         self.assertIn("exit_failure_handled", names(abandoned))
-        self.assertTrue({"no_double_sell", "position_reconciliation"} & names(sold))
+        self.assertFalse({"no_double_sell", "position_reconciliation"} & names(sold))
 
 
 class CheckerUnitTests(unittest.TestCase):

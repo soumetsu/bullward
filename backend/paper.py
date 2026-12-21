@@ -295,7 +295,7 @@ def has_automation(connection):
 def _linked_job(connection, order_id):
     if has_automation(connection):
         return connection.execute(
-            """SELECT j.*, r.enabled FROM paper_automation_jobs j
+            """SELECT j.*, r.enabled, r.paused_at FROM paper_automation_jobs j
                JOIN paper_automation_runs r ON r.id = j.run_id WHERE j.order_id = ?""", (order_id,),
         ).fetchone()
     return None
@@ -347,10 +347,26 @@ def _fill(connection, account, order, observation, price):
         reason = None
         if not job["enabled"]:
             reason = "Paper automation stopped before the fill."
+        elif job["paused_at"] and order["side"] == "buy":
+            reason = "Paper automation paused before the entry fill."
         elif clock - cutoff > MAX_DECISION_AGE:
             reason = "The decision expired before the fill."
         elif market_time < cutoff:
             reason = "The next receipt carried a market price from before the decision cutoff."
+        from . import scanner_exit
+        target = scanner_exit.target_for_job(connection, job["id"])
+        if target is not None:
+            owned = scanner_exit.owned(connection, job, "stock", order["symbol"], target=target, order_id=order["id"])
+            if owned is None or owned["quantity"] != order["quantity"] or order["side"] != "sell":
+                reason = reason or "Scanner exit ownership changed before the fill."
+        if reason is None and order["side"] == "buy" and account["cursor_id"] is None:
+            from . import paper_automation as pa
+            from . import standing
+
+            cfg = pa._settings(connection, job["run_id"])
+            reason = (standing.entry_refusal(connection, account["id"], clock, job=job)
+                      or pa._entry_time_refusal(cfg, clock)
+                      or pa._position_size_refusal(connection, account["id"], price, order["quantity"]))
         if reason:
             _reject_fill(connection, order["id"], job, reason)
             return
@@ -507,6 +523,7 @@ def _live_candles(db_path, symbol, cutoff, at_id=None, since=None):
 
 def process_live_account(db_path):
     """Catch up pending orders after a restart and mark completed one-minute candles."""
+    from .run_pause import recovery_blocks_order
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
         if not _has_accounts(reader):
             return
@@ -534,6 +551,8 @@ def process_live_account(db_path):
         cutoff = datetime.now(UTC)
         for (book,) in books:
             for receipt, row_id, _, order, observation, price in _live_fills(connection, book):
+                if order["side"] == "buy" and recovery_blocks_order(db_path, connection, order["id"]):
+                    continue
                 account = position(connection, book, order["symbol"])
                 if account["shares"]:
                     candles = _live_candles(db_path, account["symbol"], datetime.fromisoformat(receipt), row_id,

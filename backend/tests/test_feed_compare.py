@@ -523,6 +523,69 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(transport.calls[-1], "disconnect")
         self.assertEqual(closed, [True])
 
+    def test_lifespan_drains_in_flight_standing_and_scanner_threads_on_shutdown(self):
+        from datetime import timedelta
+        import threading
+        from backend import quick_scanner, standing
+
+        started_standing = threading.Event()
+        started_scanner = threading.Event()
+        release = threading.Event()
+        events = []
+
+        def slow_checkpoint(db):
+            started_standing.set()
+            release.wait(timeout=5)
+            events.append("standing_done")
+
+        def slow_profiles(db):
+            started_scanner.set()
+            release.wait(timeout=5)
+            events.append("scanner_done")
+            return []
+
+        class Client:
+            async def keep_fresh(self, stop, interval=60.0):
+                await stop.wait()
+
+            async def aclose(self):
+                events.append("client_closed")
+
+        async def idle(*args, **kwargs):
+            await asyncio.Event().wait()
+
+        async def run():
+            with TemporaryDirectory() as directory, patch.dict(os.environ, {
+                    "INVEST_OBSERVATIONS_DB": str(Path(directory) / "t.sqlite3"), "INVEST_LIVE_FEED": "1",
+                    "INVEST_WEBULL_STREAM": "0", "INVEST_SCHWAB_STREAM": "0"}), \
+                    patch.object(self.main.schwab, "get_client", lambda: Client()), \
+                    patch.object(self.main.venues, "monitor", idle), \
+                    patch.object(self.main, "poll_order_quotes", idle), \
+                    patch.object(self.main, "watch_paper_account", idle), \
+                    patch.object(self.main, "run_exit_engine", idle), \
+                    patch.object(self.main.EntryEngine, "run", idle), \
+                    patch.object(live_feed.LiveFeed, "run", idle), \
+                    patch.object(live_feed.LiveFeed, "run_bars", idle), \
+                    patch.object(standing, "checkpoint", slow_checkpoint), \
+                    patch.object(quick_scanner, "_profiles", slow_profiles), \
+                    patch.object(quick_scanner, "trading_bounds",
+                                 lambda now: (now - timedelta(minutes=10), now + timedelta(minutes=10))):
+                async with self.main.app.router.lifespan_context(self.main.app):
+                    for _ in range(200):
+                        if started_standing.is_set() and started_scanner.is_set():
+                            break
+                        await asyncio.sleep(0.01)
+                    self.assertTrue(started_standing.is_set())
+                    self.assertTrue(started_scanner.is_set())
+                    threading.Timer(0.05, release.set).start()
+
+        asyncio.run(run())
+        self.assertIn("standing_done", events)
+        self.assertIn("scanner_done", events)
+        self.assertIn("client_closed", events)
+        self.assertLess(events.index("standing_done"), events.index("client_closed"))
+        self.assertLess(events.index("scanner_done"), events.index("client_closed"))
+
 
 if __name__ == "__main__":
     unittest.main()

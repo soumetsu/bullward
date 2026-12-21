@@ -199,6 +199,21 @@ test('summarizeEngineTelemetry distinguishes server/feed status from selected-po
   assert.doesNotMatch(offline.announcement, /ago/)
 })
 
+test('the selected portfolio standing state takes precedence over legacy enabled symbols', () => {
+  const nowMs = 1_700_000_100_000
+  const options = {
+    nowMs, workspaceFresh: true, workspaceCheckedAtMs: nowMs, selectedPortfolioName: 'Swing paper',
+    selectedPortfolioAutomatedSymbols: ['SPY'],
+  }
+  for (const [state, label] of [['running', 'Running'], ['waiting_open', 'Waiting for the open'], ['paused', 'Paused']]) {
+    const summary = summarizeEngineTelemetry(initialEngineTelemetryState(), {
+      ...options, selectedPortfolioAutomation: { state },
+    })
+    assert.equal(summary.automation.state, state)
+    assert.equal(summary.automation.label, label + ' for Swing paper')
+  }
+})
+
 test('poller probes /api/health on HTTP errors, timeouts, and invalid status payloads, backs off, and cleans up', async () => {
   const clock = createFakeClock()
   let hidden = false

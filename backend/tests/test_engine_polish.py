@@ -347,7 +347,7 @@ class NewsPooledJudgeTests(unittest.TestCase):
             with patch.object(pa, "datetime", FakeClock), patch.object(decisions, "datetime", FakeClock), \
                  patch.object(paper, "datetime", FakeClock), patch.object(engine, "datetime", FakeClock):
                 base = datetime(2026, 12, 15, 15, 55, tzinfo=UTC)
-                for idx, price in enumerate([100, 100, 100, 100, 101]):
+                for idx, price in enumerate([104, 103, 102, 101, 105]):
                     trade(db, price, base + timedelta(minutes=idx, seconds=5))
                 state = pa.start_automation(db, pa.AutomationStart(symbol="AAPL", book="live", mode="openai"))
                 run_id = state["run"]["id"]

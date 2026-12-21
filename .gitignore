@@ -7,6 +7,7 @@ env.txt
 
 # Tools, packages, and caches installed in this checkout
 /.bullward-local/
+/.vite/
 /conf/
 
 # Local desktop metadata

@@ -1,4 +1,6 @@
 <script setup>
+import AutomationBadge from './AutomationBadge.vue'
+import { automationCounts } from '../accounts.js'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { postJson, requestJson } from '../api'
 import { claimLease, releaseLease } from '../pollLease'
@@ -8,7 +10,8 @@ import {
 } from '../welcomeBack'
 
 // Display only: the server computes what automation did while the profile was away.
-const props = defineProps({ profile: { type: String, required: true } })
+const props = defineProps({ profile: { type: String, required: true }, portfolios: { type: Array, default: () => [] } })
+const byBook = id => props.portfolios.find(book => book.id === id)?.automation
 
 const summary = ref(null)
 const open = ref(false)
@@ -27,7 +30,7 @@ const exitCount = computed(() => exitTotal(summary.value?.exits))
 const realized = computed(() => summary.value?.pnl?.realized_total ?? '0')
 const books = computed(() => summary.value?.pnl?.by_book ?? [])
 const runs = computed(() => summary.value?.runs ?? [])
-const activeRuns = computed(() => runs.value.filter(run => run.status === 'running').length)
+const counts = computed(() => automationCounts(props.portfolios))
 const since = computed(() => summary.value?.since ? new Date(summary.value.since).toLocaleString() : '')
 
 async function beat() {
@@ -147,7 +150,7 @@ onBeforeUnmount(() => {
           <span class="label">Automated realized P&amp;L</span>
           <strong :class="toneClass(realized)">{{ formatMoney(realized) }}</strong>
           <small v-for="book in books" :key="book.book">
-            {{ book.name }}: <span :class="toneClass(book.realized)">{{ formatMoney(book.realized) }}</span> · {{ book.orders }} orders
+            {{ book.name }} <AutomationBadge :automation="byBook(book.book)" dot-only />: <span :class="toneClass(book.realized)">{{ formatMoney(book.realized) }}</span> · {{ book.orders }} orders
           </small>
         </article>
         <article class="welcome-card" data-testid="welcome-exits">
@@ -164,8 +167,8 @@ onBeforeUnmount(() => {
         </article>
         <article class="welcome-card" data-testid="welcome-runs">
           <span class="label">Runs</span>
-          <strong>{{ activeRuns }} running</strong>
-          <small v-for="run in runs" :key="run.run" :class="'tone-' + runTone(run)">{{ run.book_name }}: {{ runLabel(run) }}</small>
+          <strong>{{ counts.total }} <AutomationBadge :counts="counts" /></strong>
+          <small v-for="run in runs" :key="run.run" :class="'tone-' + runTone(run)">{{ run.book_name }}<template v-if="byBook(run.book)?.run_id === run.run"> <AutomationBadge :automation="byBook(run.book)" /></template><template v-else>: {{ runLabel(run) }}</template></small>
           <small v-if="!runs.length">No automation runs</small>
         </article>
       </div>

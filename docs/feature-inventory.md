@@ -1,6 +1,6 @@
 # Bullward feature inventory
 
-See the verification log for live and controlled evidence. Chart chat includes Gemini Live speech with transcripts in Recent chats. Paper automation can screen the active symbol with an OpenAI scanner before analyst and reviewer calls. See the README for setup and scope.
+See the verification log for live and controlled evidence. Typed Chart chat runs on DeepSeek with OpenAI as fallback and has no voice control (Prompt 78; the Gemini Live voice code is kept, unmounted, for planned spoken alerts). Paper automation can pre-screen opening candidates with DeepSeek before analyst and reviewer calls. The Dashboard watchlist scanner ranks cached market data and adds DeepSeek labels when available. See the README for setup and scope.
 
 | Area | Current features |
 | --- | --- |
@@ -14,16 +14,24 @@ See the verification log for live and controlled evidence. Chart chat includes G
 | Indicators | Short and long SMA with editable windows and crossover arrows. Compact hideable settings and saved named SMA, rolling price range, EMA, MACD, RSI and session VWAP. Separate MACD and RSI panes, overlay visibility controls, independent SMA markers, interval guidance, warm-up counts and partial-session VWAP notices. |
 | Recorded replay | Choose a recording and two inclusive UTC dates. Play by minute, pause or step one receipt. Replay restores its position in this tab. Inspect both source time and receipt time. Change chart intervals at the current observation. Replay accounts are separate from the live paper account. |
 | Manual paper trading | Live and Replay support market, limit and stop market buys, sells and full closes. Cancel pending manual orders in the ticket. Market mode also offers hold and wait. Portfolio history shows requested prices, outcomes and P&L. |
-| Paper automation | Opt-in live and replay controls. Confirmed 1-minute SMA crossover strategy, frozen chart evidence, AI analyst and reviewer, backend validation, duplicate suppression, simulated order and fill tracking, and decision history with call times and saved captures. |
-| Manual AI chart analysis | Select a completed candle from live or recorded data. Ask about chart freezes the chart and shows analyst and reviewer answers, the independent crossover check and UTC call times. This action creates a saved analysis without placing an order. |
+| Paper automation | Paper Trade automation selects 1–3 strategies per ticker: Python ranks walk-forward scorecards, an AI check scores each candidate and an AI pick chooses from those that pass (deterministic fallback without keys). The Recommended panel shows each ticker's active set, source, time, provider, rationale and candidate checks, with a Python preview, Check with AI, Re-check now and estimated AI calls per hour. Failing or untested tickers stay watch-only until the owner confirms the proposal. Optional AI trade review (default on) over any strategy's signal. The chart panel (live and replay) keeps the SMA crossover rule with an AI trade review checkbox, frozen chart evidence, backend validation, duplicate suppression, simulated orders and fills, and decision history. |
+| Manual AI chart analysis | Use **Ask about chart** in the chart toolbar or press Alt+A. The drawer times the chart freeze, PNG render, and analyst/reviewer request. The result shows the choice, returned probability, reviewer verdict, evidence, cutoff age, and strategy when available. Ask again compares with the previous assessment for the same ticker and mode. Open recent assessments, copy a summary, or share it to chat. Assessments are saved without placing orders. |
 | Backtest | Run historical SMA crossovers on a single recording, inspect orders, fills, skips and performance. See [execution rules and evidence](backtesting.md). |
 | Decision chat | Discuss a saved decision and linked simulated outcome with bounded follow-up history. No order tools. |
-| Chart chat | Ask about rules, assess the current chart, or compare with the preceding eligible assessment of the same ticker, mode, and market source in this chat. Expand tool results and inspect the current assessment in Chart analysis. The circular launcher opens a drawer with editable suggestions and a left history list stored in this browser by profile. New chat starts a separate conversation. |
+| Chart chat | Open the drawer with the circular launcher or Alt+C. Context chips show the ticker, portfolio, route, and optional chart attachment. Send with Enter, insert a line break with Shift+Enter, and close with Esc. Pending replies show elapsed time and Cancel, and failed or cancelled messages have Retry. Replies support safe Markdown, ticker links, Copy, provider and model details, fallback reasons, estimated cost when available, and expandable tool results. Drafts and day-grouped chat history are stored in this browser by profile. History supports search, rename, delete, and New chat. Earlier voice turns show as Voice (earlier). |
+| AI providers | Profile settings › AI providers shows each routed task, its provider and fallback, today's calls and estimated spend, breaker state, DeepSeek balance and an editable daily cap (default $5). Watchlist scanner settings include its switch, interval, estimated calls and cost, and today's scanner spend. |
+| Watchlist scanner | Dashboard ranks up to 40 unique tickers from the profile's watchlists, active automations and strategy-lab universe. Shows cached price and volume statistics, fresh signals, spread, and DeepSeek context when available. Runs during regular sessions every five minutes by default, or on demand. Open a chart or prefill the paper automation desk. The selected local paper run can opt in to automatic ticker changes and show its scanner tickers and recent additions or removals. |
 | Decision voice | Open a saved decision by ID or its voice link. Review the summary, start or end a microphone session, and discuss the decision with OpenAI over WebRTC. |
 
 ## Watchlists and imports
 
-Profile watchlists accept typed symbols and CSV snapshots, with an optional portfolio tag. New portfolios can import opening positions, basis and cash. Portfolio history shows manual, SMA and OpenAI orders, prices and status. The Paper Trade automation page supports up to 30 tickers with shared simulated cash, in-app fill alerts and optional browser notifications.
+Profile watchlists accept typed symbols and CSV snapshots, with an optional portfolio tag. New portfolios can import opening positions, basis and cash. Portfolio history shows manual and automated orders, prices and status. The Paper Trade automation page supports up to 30 tickers with shared simulated cash, in-app fill alerts and optional browser notifications.
+
+## Pause paper automation
+
+Choose **Pause automation** beside **Stop automation** to halt new entries while the backend manages open positions. On reload or in another view, select the same paper portfolio to see the saved ticker strategies, when the run paused and its feasibility result. Choose **Resume automation**, **Start fresh with these settings**, or **Stop automation**. Latest decisions shows pause and resume history, including a pause imposed by the backend after downtime.
+
+For an earlier fixed run, **Start saved fixed strategy** starts with its saved strategy, parameters and exit profile. **Start automation** selects strategies per ticker. Recommended marks candidates **Shortlisted** when they were eligible for the final AI pick.
 
 ## Removed from the running app
 
@@ -33,7 +41,7 @@ Profile watchlists accept typed symbols and CSV snapshots, with an optional port
 
 ## Current boundaries
 
-Live paper portfolios share cash across separate stock positions using the exchange-calendars schedule for Nasdaq regular sessions. Brokerage execution, option chains, options paper trading and alerts are outside the current workstation features.
+Live paper portfolios share cash across positions using the exchange-calendars schedule for Nasdaq regular sessions. Automation uses the local paper ledger or an explicitly linked Webull paper sandbox. The workstation supports option chains, options paper trading and in-app fill alerts.
 
 The dashboard reads Webull stock marks from the workstation and requests Bitcoin and Ether from Webull OpenAPI. The St. Louis Fed's FRED service supplies daily S&P 500, Nasdaq Composite, Dow Jones Industrial Average and WTI spot oil observations and a daily crypto fallback. Each FRED label links to its series. The backend caches daily readings for 15 minutes and crypto snapshots for 30 seconds. These dashboard benchmarks are display-only.
 

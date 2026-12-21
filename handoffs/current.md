@@ -1,79 +1,13 @@
 # Current project state
 
-Dec 21 · Prompt 85 on main. Fill alerts show age, side color, sell realized P&L and expandable overflow. Dark-mode palette overrides corrected. Isolated workstation smoke verified both themes, Node 150 and Vite passed. The prior backend gate passed 1,153 plus 279 subtests. Owner approved commit and restart via the service launcher. Prompt 84 was committed as 6f564c1.
-- Verified backlog: p83-integration is clean at ef3a305 and unmerged. The Webull late BUY fix is committed there. Finding #3 still needs settlement cleanup and a restart regression. Review findings #1 and #6–8 are deferred. Back up both databases before v13 rollout.
-- Compare F2 remains open in p79-compare-ux, with 27 uncommitted paths and review findings in its spec. Prompt 82, spoken alerts and Proxmox remain pending. Paper broker timing and the verification gaps below remain open.
+December 21, 2026 · Bullward trading workstation.
 
-Prior work · Prompt 83 first round dispatched through Orca (medium, Fast off).
-- E3 scalp exits, exposure and order races. D3 scanner opt-in and exact exits passed focused checks. D3 now uses v11, assign E3 v12 at integration.
-- Demo integrated with D3/E3 and verified signed in and out. Portfolio complete, 11 PNGs and index copied to docs/screenshots/portfolio and verified.
-- E3 scalp safety passed 268 tests + 37 subtests and 35 follow-up tests. Caps still allow correlated trades. Broker timing unverified.
-- Gemini Neon confirmed #2 and #4. Owner approved checkpoint and selected #5 (late BUY reopening with a stale stop) next. #3 stale exit reference after partial sale remains open. #1 and #6–8 deferred. Back up both databases before rollout.
-- Integration checkpoint d8eb171 on soumetsu/p83-integration. Main includes prompts 80/82/83, portfolio captures, preferences and records. All worker terminals released.
+- **Prepared integration worktree:** `soumetsu/pre-autotrade-integration` (worktree `../workspaces/bullward/pre-autotrade-integration`), branched from local `main` (`362a593`) with `soumetsu/p83-integration` (`ef3a305`) merged (`--no-commit --no-ff`) and unresolved prior blockers fixed. Uncommitted pending independent Codex review and owner approval.
+- **Main checkout (`.`):** untouched at `362a593` (8 commits ahead of `origin/main` at `b26fc52`), running healthy live services on `127.0.0.1:8001` and `127.0.0.1:5175` against schema v9 live databases.
+- **Integrated scope:** combines `main` (Prompts 84–85 chart holdings/extended hours, fill notifications/dark mode, portfolio timeline) with `soumetsu/p83-integration` (DeepSeek/OpenAI routing v10, scanner membership v11, auto strategy selection & pause/resume v12, standing automation & portfolio indicators v13, historical Demo, scalp/Webull safety, Gemini High fixes #2/#4/#5), resolves Gemini Finding #3 plus all 6 Codex cross-model review findings (dispatch UUID/expected_ref guards on SELL callbacks, partial scale-out unfilled tranche tracking, `preparing` vs `unconfirmed` Webull pre-dispatch recovery, lifespan thread draining in `standing.supervise` & `quick_scanner.run`, read-only `/fills` with `paper_pnl(account_id, id)` index, and all-status execution delta checks in `_keep_sell_profit`), removes accidentally tracked `.vite/deps/` files, includes `prompts/83-portfolio-screenshots.md` and `prompts/86-pre-implementation-integration-cleanup.md`, and preserves `autotrade_backend.md` untouched for the next session.
+- **Deferred (preserved untouched):** `soumetsu/p79-compare-ux` (27 uncommitted paths on `b26fc52`, 1 critical + 7 important + 9 minor review findings pending F2 fixes), Prompt 82 daily review, spoken alerts, Proxmox homelab move, and owner-deferred Gemini findings #1 and #6–8.
+- **Database safety:** isolated v9 -> v13 migration validated against read-only online copies of both live databases (43 primary tables, 3 bars tables; 21 key-table SHA-256 digests preserved byte-for-byte in 0.09s; `quick_check=ok`, `foreign_key_check=0`; `paper_pnl_account_id` index verified in `EXPLAIN QUERY PLAN`). Live databases remain untouched at v9. Back up both live databases to `.bullward-local/backups/` before any approved v13 rollout.
+- **Verification:** full pytest 1,334 passed + 283 subtests, Node 189 passed, Vite 144 modules, Brave SmokeTests (`--workstation`, `--demo`, `--standing`) passed. See [verification](../docs/verification.md).
+- **Next step:** obtain owner approval for the Codex review fixes, then stage all intended files cleanly, commit, merge into `main`, push to `origin/main`, and (if separately authorized) back up live DBs and restart services.
 
-## Workers (Orca run `run_f665cb0f3b56`). Nothing is merged; all changes are uncommitted in the worktrees.
-
-| Orca worktree | Contents | State |
-| --- | --- | --- |
-| `p78-deepseek` | D (router, DeepSeek routes, schema v10), D2 (Chat/Ask-chart UX), D3 (Prompt 81 go-live: review fixes, quick scanner, live check passed on all 5 routes for about $0.0003) | **D3 done** (full gate passed: 1185 pytest + 279 subtests, 175 node, Vite, SmokeTest). Report: `.bullward-local/specs/p78-D-verification.md` |
-| `p78-auto-strategy` | E (AI-selected strategies, v10 → renumber **v12**), E2 (pause/resume), E3 (fixes for the E review's 4 critical and 7 important findings) | **E3 done, partly.** Focused gate passed (266 pytest + 31 subtests, 155 node, Vite, SmokeTest desktop and 390px); no clean full pytest run yet. Report: `.bullward-local/specs/p78-E-verification.md` |
-| `p79-compare-ux` | F (compare with indexes and small chart/dashboard features; Gemini review: 1 critical, 7 important) | F2 fixes **not started** (spec `.bullward-local/specs/p79-F2-review-fixes.md`) |
-
-- Worker reports are Orca mail (`orca orchestration inbox --run run_f665cb0f3b56`). Worker terminals have been released.
-- **E3 left over** (review finding numbers):
-  - #2: a test for concurrent different-strike Webull entries, and a test racing an option reversal against its protective stop.
-  - #3: a deterministic dispatch-versus-pause test.
-  - #7: race coverage.
-  - #5: reversal signals that arrive while paused, and an option reversal test case.
-  - #9: incremental live indicators.
-  - #10: setting the baseline at resume time, plus a dedicated regression test for older runs.
-  - Then a clean full pytest run on its own.
-  - Not verified against the broker: Webull acceptance and cancellation races; reconciling a partial SELL at final status.
-- **D3 left over:**
-  - cross-model review;
-  - integration with E's order-path changes;
-  - a browser assertion for the saved-429 case (finding 11);
-  - live tool-conversation and paper-route coverage;
-  - the scanner panel on the Live chart (it is on the Dashboard only).
-- **D3 edited `backend/paper_automation.py` despite the scope note.** It added a deterministic scanner-exit path that routes a sell with no AI decision (`decision_id=None`), to fix critical finding 1. This is an order-path change that overlaps E3. The Gemini review must check it, and the merge must reconcile it with E3's exit rules (only positions the automation opened, exact position).
-- D3 also edited `handoffs/current.md`, `handoffs/archive.md` and `prompts/81-…` in its worktree. Keep main's versions at merge.
-- **Shared stash:** `e3-rebase` and `d3-rebase` are shared by all worktrees. Exact refs only, and drop them only after the merge.
-
-## Where things stand
-
-- The SPY scalp automation on the Webull paper portfolio was previously recorded as enabled.
-- Owner decision, Dec 18: defer reboot persistence. The target is the Proxmox server.
-- **Database:** live DB at schema v9. Before the first restart on merged code, back it up to `.bullward-local/backups/market-observations.pre-p78-v9.sqlite3` and run `quick_check`.
-- **Schwab:** refresh token valid until about 2026-12-23 14:02 ET.
-- **Quotas:** Gemini about 11% weekly. DeepSeek $10 available (D3 spent about $0.0003).
-
-## Prior backlog (Prompt 83 takes precedence)
-
-1. Gemini 4 Neon high, read-only: review E (with E2 and E3 as the focus), then D3. AGENTS.md requires a cross-family review before merge.
-2. F2 on Codex 6.1-sol, or 6.2-sol at medium since it is mostly UI.
-3. Merge D, then E (renumber to v12), then F.
-   - Expected conflicts: `scanner.py` and `paper_automation.py` (D3 and E2/E3), `main.py`, `database.py`, `App.vue`, smoke scripts and docs.
-   - Back up the DB, run the full gate, then `scripts.services restart`.
-   - Live check: providers health, scanner, desk, chat, compare.
-   - Ask the owner to approve the commit.
-4. **Prompt 82, daily automation review** (planned today).
-   - Specs: `.bullward-local/specs/p82-I-daily-review-backend.md` (Codex 6.2-sol high) and `p82-J-daily-review-ui.md` (6.2-sol medium).
-   - It takes over Prompt 80's day entry and history. Recommended to build before Prompt 80.
-   - OpenAI review and lessons, DeepSeek short summary. Automatic use of lessons still unspecified.
-5. **Prompt 80, standing automation** (G and H specs ready). Defaults approved.
-
-## Found in today's Webull paper run (open; Prompt 82's flags should catch these)
-
-- **The run:** scalp automation `0a5f485a`, 10 option round trips, about −$18.7k before fees. The Dec 16 AVGO stock take-profit added about +$20.6k. Net about +$1.9k.
-- **Exit plans did not follow the scalp profile** (still true after E3: `option_strategy.py` `EXIT_DEFAULTS` 35/50/20). Option exit plans used fixed 35% stop / 50% target / 20% trail instead of the profile's ATR stop/target. Holds ran 14–78 min against the profile's `max_hold_bars=12`, and `time_cutoff` was set to the expiry day (Dec 21 15:30), not session close.
-  - Every exit was a trailing stop. The 20% trail sits inside the 35% stop that sizing used.
-- **Correlated entries:** four bullish entries in the same second at 3:24 PM.
-
-## Open items
-
-- Reminder until built: spoken alerts (voice setting that reads alerts aloud; Gemini voice code kept).
-- `pydantic` is not pinned in `requirements.txt`.
-- Owner approved scanner additions and removals.
-- Not verified: multi-tab sign-in sync, pop-outs with the switcher, Windows launcher detachment. Accounts are local-only (see `Proxmox/migration-plan.md`).
-
-Older milestones are in `handoffs/archive.md` and `git log`.
+Read [unfinished work](unfinished.md) for resolved, deferred, and remaining items.

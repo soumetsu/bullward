@@ -1,4 +1,5 @@
 <script setup>
+import AutomationBadge from './AutomationBadge.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { postJson, requestJson } from '../api'
 import { dayChange } from '../portfolioFormatting'
@@ -329,7 +330,7 @@ onBeforeUnmount(() => {
     <header class="term-header">
       <h2 id="paper-heading">
         <img v-if="remote" class="webull-logo" src="/webull.png" alt="Webull">
-        {{ headingText }}
+        {{ headingText }} <AutomationBadge v-if="live" :automation="portfolioSummary?.automation" dot-only />
       </h2>
       <div class="term-header-meta">
         <p
@@ -436,6 +437,7 @@ onBeforeUnmount(() => {
           :today-key="today"
           :symbol="symbol"
           :portfolio-name="portfolioName"
+          :automation="portfolioSummary?.automation"
           :live="live"
           :archived="archived"
           :remote="remote"

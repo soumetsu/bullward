@@ -1,3 +1,6 @@
+// Gemini Live voice client for the /api/chat/voice websocket. Not mounted in the Chat agent since Prompt 78
+// (owner decision 2026-12-18). Retained for the planned spoken alerts feature (spoken notifications for alerts
+// and events, owner request 2026-12-18).
 export function startVoice(context, status, update, capture) {
   let audio, stream, socket, input, closed = false, next = 0
   const playing = new Set()

@@ -13,15 +13,32 @@ def settings(c,book):
         return None
     run=row["id"]
     members=c.execute("SELECT ticker,mode FROM run_symbols WHERE run=? ORDER BY rowid",(run,)).fetchall()
-    def has(table):
-        return exists(c,table) and bool(c.execute(f"SELECT 1 FROM {table} WHERE run=?",(run,)).fetchone())
+    if exists(c, "scanner_membership"):
+        membership = c.execute("SELECT managed_json FROM scanner_membership WHERE run=?", (run,)).fetchone()
+        if membership:
+            managed = set(json.loads(membership[0]))
+            members = [member for member in members if member[0] not in managed]
+    def has(table, column="run"):
+        return exists(c,table) and bool(c.execute(f"SELECT 1 FROM {table} WHERE {column}=?",(run,)).fetchone())
     result=dict(symbols=[m[0] for m in members],mode=members[0][1],short=row["short_window"],
-                long=row["long_window"],options=has("option_runs"),mixed=has("mixed_runs"))
+                long=row["long_window"], interval=row["interval"], options=has("option_runs"),
+                mixed=has("mixed_runs"), scanner=has("scanner_runs", "id"))
     if exists(c,"automation_run_settings"):
         saved=c.execute("SELECT * FROM automation_run_settings WHERE run=?",(run,)).fetchone()
         if saved:
             result.update(strategy=saved["strategy"],ignore_news=bool(saved["ignore_news"]),
                           supervisor=bool(saved["supervisor"]),risk_overrides=json.loads(saved["risk_overrides"]))
+            keys=saved.keys()
+            result.update(interval=row["interval"],news_mode="off" if saved["ignore_news"] else "auto",
+                          horizon=saved["horizon"] if "horizon" in keys else None,
+                          chart_image=bool(saved["chart_image"]) if "chart_image" in keys else False,
+                          params=json.loads(saved["params_json"]) if "params_json" in keys and saved["params_json"] else None,
+                          exit_profile=json.loads(saved["exit_profile"]) if "exit_profile" in keys and saved["exit_profile"] else None,
+                          gate_acknowledged=bool(saved["gate_acknowledged"]) if "gate_acknowledged" in keys else False,
+                          selection=saved["selection"] if "selection" in keys else None,
+                          # AI trade review was the legacy "openai" mode; auto runs store it explicitly.
+                          ai_review=bool(saved["ai_review"]) if "selection" in keys and saved["selection"]
+                          else members[0][1]=="openai")
     return result
 
 

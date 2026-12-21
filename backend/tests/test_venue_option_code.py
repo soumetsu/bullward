@@ -45,3 +45,14 @@ def test_sell_profit_requires_an_unambiguous_quantity_change():
     sale = {"ref": "sale", "code": code, "status": "filled", "side": "SELL", "price": "150", "qty": "2"}
     venues._keep_sell_profit({"broker_orders": [sale], "position_details": []}, before)
     assert "realized_pnl" not in sale
+
+
+def test_sell_profit_omits_pnl_when_canceled_partial_buy_and_sell_net_to_zero():
+    code = "SPY"
+    before = {"broker_orders": [], "position_details": [{"symbol": code, "shares": 5, "basis": "500"}]}
+    sale = {"ref": "sale-1", "code": code, "status": "filled", "side": "SELL", "price": "110", "qty": "2", "filled_qty": "2"}
+    partial_buy = {"ref": "buy-c", "code": code, "status": "cancelled", "side": "BUY", "price": "120", "qty": "3", "filled_qty": "1"}
+    partial_sell = {"ref": "sell-c", "code": code, "status": "cancelled", "side": "SELL", "price": "115", "qty": "3", "filled_qty": "1"}
+    after = {"broker_orders": [sale, partial_buy, partial_sell], "position_details": [{"symbol": code, "shares": 3}]}
+    venues._keep_sell_profit(after, before)
+    assert "realized_pnl" not in sale

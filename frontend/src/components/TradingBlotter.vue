@@ -1,4 +1,5 @@
 <script setup>
+import AutomationBadge from './AutomationBadge.vue'
 import { computed, nextTick, ref, watch } from 'vue'
 import { contractLabel } from '../contractLabel'
 import {
@@ -26,6 +27,7 @@ const props = defineProps({
   todayKey: { type: String, default: '' },
   symbol: { type: String, default: '' },
   portfolioName: { type: String, default: '' },
+  automation: Object,
   live: Boolean,
   archived: Boolean,
   remote: Boolean,
@@ -212,7 +214,7 @@ defineExpose({ setTab, resetFilters })
       aria-labelledby="blotter-tab-positions"
     >
       <div v-if="canLiquidateAi && !remote" class="term-blotter-tools">
-        <span class="term-label">{{ portfolioName || 'Portfolio' }} holdings</span>
+        <span class="term-label">{{ portfolioName || 'Portfolio' }} holdings <AutomationBadge :automation="automation" dot-only /></span>
         <button
           type="button"
           class="term-row-btn term-row-btn-danger"
@@ -232,7 +234,7 @@ defineExpose({ setTab, resetFilters })
         aria-label="Confirm AI position liquidation"
         data-testid="ai-liquidate-confirm"
       >
-        <div class="term-confirm-head">Confirm AI liquidation · {{ portfolioName }}</div>
+        <div class="term-confirm-head">Confirm AI liquidation · {{ portfolioName }} <AutomationBadge :automation="automation" dot-only /></div>
         <p class="term-confirm-summary">
           {{ aiLiquidateState.preview.map(o => `${o.qty} × ${contractLabel(o.code)}`).join(' · ') }}
         </p>

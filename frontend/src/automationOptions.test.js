@@ -5,6 +5,16 @@ import {
   COMBINED_BASE_MODE,
   buildRiskOverrides,
   buildStartPayload,
+  aiCallsText,
+  candidateBadge,
+  confirmedMap,
+  formatActiveSet,
+  normalizeSelection,
+  normalizeSelectionPayload,
+  pendingConfirmations,
+  selectionProviderText,
+  selectionSourceLabel,
+  untestedSymbols,
   collectRunInsights,
   flattenCountdown,
   formatSignalParams,
@@ -314,4 +324,91 @@ test('formatSignalParams produces a readable run summary for flat and sweep-shap
   assert.equal(formatSignalParams('macd', { fast: 8, slow: 21, signal: 5 }), 'MACD fast 8, slow 21, signal 5')
   assert.equal(formatSignalParams('RSI+EMA+VWAP', {}), '')
   assert.equal(formatSignalParams('adx', null), '')
+})
+
+
+// ------------------------------------------------------------------ Prompt 78 E: AI-selected strategies
+
+const selectionRaw = {
+  symbol: 'aapl', status: 'active', source: 'ai', chosen_at: '2026-12-18T15:00:00Z', since: '2026-12-18T14:30:00Z',
+  active: [{ strategy: 'ema', label: 'EMA crossover', params: { short: 8, long: 30 }, passed: true, fit: 0.8 }],
+  proposal: null, check: { provider: 'deepseek', model: 'deepseek-chat' }, pick: { provider: 'openai', model: 'gpt-x' },
+  shortlist: [{ strategy: 'ema' }, { strategy: 'macd' }],
+  fallback: false, regime: 'trend', catalyst: 'clear', rationale: 'EMA fits the trend.',
+  candidates: [
+    { strategy: 'ema', label: 'EMA crossover', passed: true, fit: 0.8, reason: 'trend', scorecard: { passed: true, trades: 120, net_after_tax: 900.5, profit_factor: 2, max_drawdown_pct: 3, folds_positive: 3, folds_total: 4, failing_checks: [] } },
+    { strategy: 'macd', label: 'MACD', passed: true, fit: 0.3 },
+    { strategy: 'rsi', label: 'RSI', passed: false, fit: 0.9, scorecard: { passed: false, failing_checks: ['Profit factor'] } },
+    { strategy: 'vwap', label: 'VWAP', passed: null },
+    { strategy: 'orb', label: 'Opening range', passed: true, fit: 0.2 },
+  ],
+}
+
+test('normalizeSelection reads active sets, providers, candidates and scorecards', () => {
+  const s = normalizeSelection(selectionRaw)
+  assert.equal(s.symbol, 'AAPL')
+  assert.equal(s.active[0].strategy, 'ema')
+  assert.equal(s.candidates[0].scorecard.netAfterTax, 900.5)
+  assert.equal(selectionSourceLabel(s), 'AI pick')
+  assert.equal(selectionProviderText(s), 'Check: DeepSeek deepseek-chat · Pick: OpenAI gpt-x')
+  assert.equal(formatActiveSet(s.active), 'EMA short 8, long 30')
+  assert.deepEqual(s.candidates.map(c => candidateBadge(c, s)), ['Active', 'Shortlisted', '', '', ''])
+  assert.equal(normalizeSelection(null), null)
+  const det = normalizeSelection({ ...selectionRaw, source: 'deterministic', check: { provider: 'none' }, pick: null })
+  assert.equal(selectionSourceLabel(det), 'Deterministic fallback')
+  assert.equal(selectionProviderText(det), 'Check: no AI reply')
+  assert.equal(selectionProviderText(normalizeSelection({ ...selectionRaw, check: null, pick: null })), 'Python only (scorecard ranking)')
+})
+
+test('awaiting confirmation: watch-only, proposals and confirmations map', () => {
+  const awaiting = normalizeSelection({ symbol: 'TSLA', status: 'awaiting_confirmation', source: 'deterministic',
+    active: [{ strategy: 'ema' }], proposal: [{ strategy: 'rsi', label: 'RSI', passed: false, failing_checks: ['Profit factor'] }],
+    candidates: [{ strategy: 'rsi', passed: false }] })
+  assert.deepEqual(awaiting.active, [])                     // never treat an awaiting ticker as active
+  assert.equal(selectionSourceLabel(awaiting), 'Awaiting confirmation')
+  assert.equal(candidateBadge(awaiting.candidates[0], awaiting), 'Awaiting confirmation')
+  const untested = normalizeSelection({ symbol: 'XYZ', status: 'awaiting_confirmation', proposal: [{ strategy: 'ema', passed: null, untested: true }],
+    candidates: [{ strategy: 'ema', passed: null }, { strategy: 'rsi' }] })
+  const pending = pendingConfirmations([normalizeSelection(selectionRaw), awaiting, untested])
+  assert.deepEqual(pending.map(p => [p.symbol, p.strategy, p.untested]), [['TSLA', 'rsi', false], ['XYZ', 'ema', true]])
+  assert.deepEqual(confirmedMap(pending), { TSLA: 'rsi', XYZ: 'ema' })
+  assert.deepEqual(confirmedMap({ bad$: 'x', msft: 'macd', SPY: '' }), { MSFT: 'macd' })
+  assert.deepEqual(untestedSymbols([normalizeSelection(selectionRaw), awaiting, untested]), ['XYZ'])
+})
+
+test('buildStartPayload for auto selection never sends a strategy, params, mode or chart image', () => {
+  const base = { symbol: 'SPY', symbols: ['SPY', 'TSLA'], mode: 'openai', book: 'b1' }
+  const payload = buildStartPayload(base, { selection: 'auto', aiReview: false, supervisor: true, strategy: 'rsi',
+    params: { rsi: { period: 7 } }, chartImage: true, gateAcknowledged: true, horizon: 'scalp', interval: '5m',
+    confirmed: [{ symbol: 'tsla', strategy: 'rsi' }] })
+  assert.equal(payload.selection, 'auto')
+  assert.equal(payload.ai_review, false)
+  assert.equal(payload.supervisor, false)                    // the supervisor needs AI trade review
+  for (const key of ['mode', 'strategy', 'params', 'chart_image', 'gate_acknowledged']) assert.equal(key in payload, false, key)
+  assert.deepEqual(payload.confirmed, { TSLA: 'rsi' })
+  assert.equal(payload.horizon, 'scalp')
+  const reviewed = buildStartPayload({ symbols: ['SPY'] }, { selection: 'auto', supervisor: true })
+  assert.equal(reviewed.ai_review, true)
+  assert.equal(reviewed.supervisor, true)
+  assert.equal('confirmed' in reviewed, false)
+})
+
+test('selection payload and AI call estimate', () => {
+  const payload = normalizeSelectionPayload({ ai: true, items: [selectionRaw, null],
+    calls_per_hour: { per_ticker: 3, total: 6, recheck_minutes: 30, review_calls_per_signal: 2 } })
+  assert.equal(payload.items.length, 1)
+  assert.equal(payload.ai, true)
+  assert.equal(aiCallsText(payload.callsPerHour, { tickers: 2, aiReview: true }),
+    'Strategy selection: at most 6 AI calls per hour (3 per ticker: a check every 30 min plus at most one pick). AI trade review adds 2 calls per Python signal.')
+  assert.match(aiCallsText(null, { tickers: 1, aiReview: false }), /at most 3 AI calls per hour.*AI trade review is off\./)
+  assert.deepEqual(normalizeSelectionPayload(null).items, [])
+})
+
+test('Recommendations toggles pass a set name, not an auto-unwrapped ref, from the template', async () => {
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync(new URL('./components/Recommendations.vue', import.meta.url), 'utf8')
+  const template = src.slice(src.indexOf('<template>'))
+  assert.match(template, /@click="toggle\('candidates', s\.symbol\)"/)
+  assert.match(template, /@click="toggle\('cards', item\.id\)"/)
+  assert.doesNotMatch(template, /toggle\((openCandidates|expandedCards)\b/)
 })

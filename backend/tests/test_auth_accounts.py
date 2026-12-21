@@ -46,7 +46,7 @@ def test_v8_rows_migrate_to_v9_without_claiming_legacy_profile(tmp_path):
     database.migrate_database(path)
     database.migrate_database(path)
     with closing(sqlite3.connect(path)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == database.SCHEMA_VERSION
         assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert connection.execute(
             "SELECT name FROM workstation_profiles WHERE id=?", (DEFAULT_PROFILE_ID,)
@@ -251,3 +251,21 @@ def test_all_portfolios_positions_use_import_marks_and_option_contracts(http, ac
 
 def test_unknown_profile_positions_is_404(http):
     assert http.get("/api/profiles/7c2d6f0a-0000-4000-8000-000000000099/positions").status_code == 404
+
+
+def test_scanner_membership_setting_is_scoped_to_authenticated_portfolio_run(http):
+    owner = http.post("/api/auth/sign-up", json=signup_payload(profile_id=DEFAULT_PROFILE_ID)).json()["account"]["id"]
+    run = http.post("/api/paper/automation/start", json={"symbol": "SPY", "scanner": True, "book": "live"})
+    assert run.status_code == 201
+    row = run.json()["run"]
+    url = f"/api/ai/scanner/{owner}/portfolios/live"
+    assert http.get(url).json()["enabled"] is False
+    assert http.put(url, json={"run_id": row["id"], "enabled": "true"}).status_code == 422
+    assert http.put(url, json={"run_id": row["id"], "enabled": True}).json()["enabled"] is True
+
+    other = http.post("/api/auth/sign-up", json=signup_payload(
+        display_name="Other", login="other@example.test",
+    )).json()["account"]["id"]
+    assert http.put(url, json={"run_id": row["id"], "enabled": False}).status_code == 403
+    assert http.put(f"/api/ai/scanner/{other}/portfolios/live",
+                    json={"run_id": row["id"], "enabled": False}).status_code == 403

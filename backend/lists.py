@@ -1,8 +1,11 @@
 """Local watchlists and opening balances from holdings exports."""
+from contextlib import closing, contextmanager
 import csv
 import io
 import json
+from pathlib import Path
 import re
+import sqlite3
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from uuid import uuid4, UUID
@@ -125,10 +128,21 @@ class ListEdit(BaseModel):
     id: UUID | None = None
 
 
+@contextmanager
+def _reader(db_path):
+    with closing(sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)) as db:
+        db.row_factory = sqlite3.Row
+        yield db
+
+
 @router.get("/api/profiles/{profile}/fills")
 def fills(profile: UUID, request: Request, after: int = -1):
     path = request.app.state.feed.db_path
-    with transaction(path) as db:
+    try:
+        auth.require_profile_write(path, str(profile), request.cookies.get(auth.COOKIE_NAME))
+    except auth.AuthError as error:
+        raise HTTPException(error.status, str(error)) from error
+    with _reader(path) as db:
         if after < 0:
             return {"cursor": db.execute("SELECT coalesce(max(id),0) FROM paper_pnl").fetchone()[0], "fills": []}
         rows = [dict(r) for r in db.execute("""

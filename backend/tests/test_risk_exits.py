@@ -190,6 +190,17 @@ class ZeroDteTests(unittest.TestCase):
             self.assertTrue(zero_dte_entry_allowed(utc(15, 29, 59)))
             self.assertFalse(zero_dte_entry_allowed(utc(15, 30)))
 
+    def test_half_day_uses_the_same_cutoff_for_entry_and_exit_plan(self):
+        expiry = "2026-11-27"
+        cutoff = et(2026, 11, 27, 12, 55)
+        self.assertEqual(flatten_time(expiry), cutoff)
+        self.assertEqual(flatten_deadline(expiry), et(2026, 11, 27, 13, 0))
+        self.assertEqual(expiry_gate(expiry, cutoff - timedelta(seconds=1)), [])
+        self.assertEqual([reject.code for reject in expiry_gate(expiry, cutoff)], ["zero_dte_after_cutoff"])
+        self.assertEqual(zero_dte_phase(cutoff), "flatten")
+        plan = build_exit_plan(2, stop_pct=0.25, expiry=expiry, now=cutoff - timedelta(minutes=1))
+        self.assertEqual(plan.time_cutoff, cutoff)
+
     def test_same_utc_time_differs_across_dst(self):
         # 19:30 UTC is 15:30 EDT (flatten) in July but 14:30 EST (open) in December.
         self.assertEqual(zero_dte_phase(datetime(2026, 7, 15, 19, 30, tzinfo=UTC)), "flatten")
@@ -204,6 +215,32 @@ class ZeroDteTests(unittest.TestCase):
 
     def test_epoch_ms_accepted(self):
         self.assertEqual(zero_dte_phase(int(et(2026, 7, 15, 15, 31).timestamp() * 1000)), "flatten")
+
+
+class FrozenOrderTests(unittest.TestCase):
+    def test_manual_opposite_option_never_becomes_a_sell_candidate(self):
+        from backend import option_strategy
+
+        code = "SPY260717C00500000"
+        facts = {"sma": {"crossover": "down"}, "symbol": "SPY",
+                 "account": {"positions": [{"symbol": code, "shares": 3, "instrument": "OPTION"}]}}
+        with mock.patch.object(option_strategy.option_chain, "quotes",
+                               return_value={code: quote(symbol=code)}) as fetch, \
+                mock.patch.object(option_strategy.option_chain, "executable", return_value=2):
+            plan = option_strategy.candidate(None, facts, NOW)
+        self.assertNotIn("action", plan)
+        fetch.assert_not_called()
+
+    def test_put_exit_cannot_authorize_a_stock_buy_in_mixed_mode(self):
+        from backend.decisions import _validate
+
+        facts = {"mixed": True, "symbol": "SPY", "close": 500,
+                 "sma": {"crossover": "up"}, "authorizing": {"direction": "up", "exit": True},
+                 "account": {"cash": "50000", "shares": 0}, "order_size": 1,
+                 "allowed_order": {"instrument": "option", "action": "sell",
+                                   "code": "SPY260717P00500000", "position_id": "managed-put",
+                                   "max_quantity": 1}}
+        self.assertIsNotNone(_validate("buy", facts)[1])
 
 
 class ExitPlanTests(unittest.TestCase):

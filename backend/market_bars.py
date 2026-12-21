@@ -54,14 +54,15 @@ def store_bars(path, symbol, rows, origin, session=None, *, acquired=None):
         return db.total_changes
 
 
-def merge_minutes(db, symbol, observations, session, through, known_at):
+def merge_minutes(db, symbol, observations, session, through, known_at, *, since=None):
     """Prefer complete provider OHLCV. For decisions, constrain both clocks independently."""
     combined = {r["candle"]["timestamp"]: r for r in observations} if session in ("RTH", "ALL") else {}
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='webull_bars'").fetchone():
         rows = db.execute("""SELECT minute, session, open, high, low, close, volume
             FROM webull_bars WHERE symbol=? AND (?='ALL' OR session=?)
-            AND minute < ? AND acquired <= ? ORDER BY minute, acquired""",
-            (symbol, session, session, through.strftime("%Y-%m-%dT%H:%M:00Z"),
+            AND minute >= ? AND minute < ? AND acquired <= ? ORDER BY minute, acquired""",
+            (symbol, session, session, since.strftime("%Y-%m-%dT%H:%M:00Z") if since else "",
+             through.strftime("%Y-%m-%dT%H:%M:00Z"),
              known_at.isoformat(timespec="microseconds")))
         for timestamp, name, op, high, low, close, volume in rows:
             combined[timestamp] = {"session": name, "ended": True, "candle": {

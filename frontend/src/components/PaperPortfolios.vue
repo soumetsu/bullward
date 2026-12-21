@@ -1,4 +1,6 @@
 <script setup>
+import AutomationBadge from './AutomationBadge.vue'
+import { automationCounts } from '../accounts.js'
 import { computed, ref, watch } from 'vue'
 import { requestJson, patchJson, postJson } from '../api'
 import { money, dayChange } from '../portfolioFormatting'
@@ -125,7 +127,7 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
 <template>
   <div class="page-heading">
     <div>
-      <h1>Paper portfolios</h1>
+      <div class="line"><h1>Paper portfolios</h1><AutomationBadge :counts="automationCounts(portfolios)" /></div>
       <p class="intro">Simulated trading accounts for <a href="/?source=profile">{{ profile.name }}</a>.</p>
     </div>
     <div class="account-tools portfolio-tools">
@@ -148,7 +150,7 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
           <template v-else>
             <img v-if="portfolio.webull" class="webull-logo" src="/webull.png" alt="Webull">
             <span v-else aria-hidden="true">{{ portfolio.symbol }}</span>
-            {{ portfolio.name }}
+            {{ portfolio.name }} <AutomationBadge :automation="portfolio.automation" />
           </template>
         </h2>
       </header>

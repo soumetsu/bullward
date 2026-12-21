@@ -1,12 +1,16 @@
 <script setup>
+import AutomationBadge from './AutomationBadge.vue'
+import { automationCounts } from '../accounts.js'
 import { computed, ref, watch } from 'vue'
 import { patchJson, postJson } from '../api'
 import { preferenceSummary, profileKindLabel } from '../accounts.js'
 import { routeHref } from '../routes'
+import AIProviders from './AIProviders.vue'
 
 const props = defineProps({
   profiles: { type: Array, required: true },
   profile: { type: Object, required: true },
+  portfolios: { type: Array, default: () => [] },
   account: { type: Object, default: null },
   preferences: { type: Object, default: null },
   locked: Boolean,
@@ -108,7 +112,7 @@ watch(() => props.profile.id, () => resetForm(), { immediate: true })
   </section>
   <div class="panel tool-panel portfolio-shortcut">
     <div>
-      <h2>Paper portfolios</h2>
+      <h2>Paper portfolios <AutomationBadge :counts="automationCounts(portfolios)" /></h2>
       <p>Open your portfolios to manage simulated balances, positions and orders.</p>
     </div>
     <a class="primary-link" href="/?source=paper">Manage paper portfolios</a>
@@ -137,6 +141,7 @@ watch(() => props.profile.id, () => resetForm(), { immediate: true })
     </form>
     <p v-if="error" role="alert">{{ error }}</p>
   </section>
+  <AIProviders />
 </template>
 
 <style>

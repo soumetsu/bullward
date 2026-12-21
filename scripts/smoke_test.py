@@ -160,6 +160,8 @@ def main():
     mode.add_argument('--voice-auto', action='store_true', help='Automate the controlled chat and WebRTC browser checks.')
     args.add_argument('--verify-live-chart', action='store_true', help='With --workstation, use paid OpenAI calls on one constructed browser chart.')
     mode.add_argument('--workstation', action='store_true', help='Run the offline indicator, chart and automation browser checks.')
+    mode.add_argument('--demo', action='store_true', help='Run the isolated desktop and mobile Demo browser checks.')
+    mode.add_argument('--standing', action='store_true', help='Run the isolated standing automation browser checks.')
     options = args.parse_args()
     options.voice = options.voice or options.voice_auto
     chart = options.chart or options.chart_live
@@ -192,7 +194,7 @@ def main():
                 else:
                     backend_env['INVEST_LIVE_FEED'] = '0'
                     backend_args = ['uvicorn', 'backend.main:app', '--host', '127.0.0.1', '--port', str(backend_port)]
-                if options.workstation:
+                if options.workstation or options.demo or options.standing:
                     backend_env.update(INVEST_SOURCE_LABEL='Constructed workstation smoke test',
                                        INVEST_PAPER_TEST_MODE='1', INVEST_PAPER_ORDER_SIZE='4', INVEST_PAPER_SELL_SIZE='1')
                     backend_args = ['scripts.workstation_fixture', str(backend_port)]
@@ -236,6 +238,12 @@ def main():
                 frontend = subprocess.Popen(frontend_command, cwd=ROOT / 'frontend', env=env, **common)
                 processes.append(frontend)
                 wait_ready(frontend_url + '/api/health', frontend)
+                if options.demo or options.standing:
+                    from scripts.workstation_runner import run_browser
+
+                    mode = 'demo' if options.demo else 'standing'
+                    run_browser(node, frontend_url + f'/?check-{mode}=1', Path(temp), log)
+                    return 0
                 if options.workstation:
                     if not __package__:
                         sys.path.insert(0, str(ROOT))

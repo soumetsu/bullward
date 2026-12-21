@@ -519,10 +519,11 @@ def option_delayed_quotes_day(seed: int, symbol: str = "AAPL", horizon: str = "s
     code = f"{symbol}{TRADING_DAY:%y%m%d}C{strike * 1000:08d}"
     entry = 2.0
     rng = random.Random(f"optq:{seed}:{symbol}")
-    opened = start + timedelta(minutes=3, seconds=5)
+    # Keep the intended stop/expiry ahead of the scalp profile's twelve-minute hold cap.
+    opened = start + timedelta(minutes=3, seconds=5) if seed % 2 else _et(TRADING_DAY, 15, 19)
     quotes = [Quote(opened - timedelta(seconds=2), 1.98, 2.02, 2.0, 50, 50, False, "Schwab")]
     moment = opened + timedelta(seconds=20)
-    live_stop_at = opened + timedelta(minutes=20) if seed % 2 else None
+    live_stop_at = opened + timedelta(minutes=8) if seed % 2 else None
     active_until, late_from = opened + timedelta(minutes=30), _et(TRADING_DAY, 15, 20)
     while moment < _et(TRADING_DAY, 15, 50):
         roll = rng.random()

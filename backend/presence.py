@@ -222,9 +222,11 @@ def _summarize(connection, profile_id, since, until, threshold):
         wanted.update(run_jobs)
         settings = _exists(connection, "automation_run_settings")
         members = _exists(connection, "run_symbols")
+        pausable = "paused_at" in {r[1] for r in connection.execute("PRAGMA table_info(paper_automation_runs)")}
         for run_id in sorted(wanted):
             run = connection.execute(
-                "SELECT id, book, symbol, strategy, enabled, started_at, replay_start FROM paper_automation_runs WHERE id = ?",
+                "SELECT id, book, symbol, strategy, enabled, started_at, replay_start, "
+                + ("paused_at" if pausable else "NULL") + " FROM paper_automation_runs WHERE id = ?",
                 (run_id,)).fetchone()
             if not run or run[1] not in books:
                 continue
@@ -236,7 +238,7 @@ def _summarize(connection, profile_id, since, until, threshold):
             runs.append({
                 "run": run_id, "book": run[1], "book_name": books[run[1]],
                 "symbols": symbols or [run[2]], "strategy": chosen[0] if chosen else run[3],
-                "status": "running" if run[4] else "stopped", "replay": run[6] is not None,
+                "status": ("paused" if run[7] else "running") if run[4] else "stopped", "replay": run[6] is not None,
                 "started_at": run[5], "candles": jobs["candles"],
                 "resumed_after_restart": bool(jobs["restarted"] and run[4]),
                 "restarted": bool(jobs["restarted"]), "stop_reason": jobs["stop_reason"],

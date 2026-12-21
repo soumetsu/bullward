@@ -86,9 +86,10 @@ function summarizePaperAutomation({
   workspaceCheckedAtMs = null,
   workspaceError = '',
   selectedPortfolioName = '',
+  selectedPortfolioAutomation,
   selectedPortfolioAutomatedSymbols = null,
 } = {}) {
-  if (automationRunningLocally) {
+  if (automationRunningLocally && !selectedPortfolioAutomation) {
     return {
       state: 'running_local',
       label: 'Running in this view (paper only)',
@@ -110,6 +111,14 @@ function summarizePaperAutomation({
 
   const uniqueSymbols = [...new Set(selectedPortfolioAutomatedSymbols.filter(Boolean))]
   const scope = selectedPortfolioName ? ` for ${selectedPortfolioName}` : ' for selected portfolio'
+  if (selectedPortfolioAutomation && ['running', 'waiting_open', 'paused'].includes(selectedPortfolioAutomation.state)) {
+    const state = selectedPortfolioAutomation.state
+    const label = { running: 'Running', waiting_open: 'Waiting for the open', paused: 'Paused' }[state]
+    return { state, label: label + scope,
+      detail: state === 'waiting_open' ? 'Standing paper automation continues at the next regular session.'
+        : state === 'paused' ? 'New paper entries are paused. Protective exits continue.'
+          : 'Standing paper automation is running on the backend.' }
+  }
 
   if (uniqueSymbols.length > 0) {
     const countLabel = `${uniqueSymbols.length} ${uniqueSymbols.length === 1 ? 'symbol' : 'symbols'}`

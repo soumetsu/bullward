@@ -1,11 +1,47 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  ALL_PORTFOLIOS, accountKind, aggregatePositions, analyzerHorizon, authErrorField, automationHorizon,
+  ALL_PORTFOLIOS, accountAutomationRows, accountKind, aggregatePositions, analyzerHorizon, authErrorField, automationHorizon,
+  automationCountLabel, automationCounts, automationLabel, portfolioAutomation,
   dashboardSymbols, defaultPreferences, normalizePreferences, parseTickers, passwordStrength, portfolioTotals,
   preferenceSummary, preferencesPayload, readPositionsScope, resolveActiveProfile, sortPositionRows,
   switcherOptions, toggleChoice, validateSignIn, validateSignUp, writePositionsScope,
 } from './accounts.js'
+
+test('standing badges keep the backend lifecycle, counts and announcement', () => {
+  const waiting = { id: 'a', name: 'Waiting', symbol: 'A', profile_id: 'owner', automation: {
+    state: 'waiting_open', tickers: ['SPY'], next_open: '2026-12-21T14:30:00+00:00',
+  } }
+  const paused = { id: 'b', name: 'Paused', symbol: 'B', profile_id: 'owner',
+    automation: { state: 'paused', tickers: ['SPY', 'QQQ'] } }
+  const legacy = { id: 'c', name: 'Legacy', symbol: 'C', profile_id: 'other', automated_symbols: ['SPY'] }
+  const off = { id: 'd', name: 'Off', symbol: 'D', profile_id: 'owner', automation: null, automated_symbols: ['SPY'] }
+  assert.equal(portfolioAutomation(off), null)
+  assert.equal(portfolioAutomation(legacy).state, 'running')
+  const totals = automationCounts([waiting, paused, legacy, off])
+  assert.deepEqual(totals, { total: 3, running: 1, waiting_open: 1, paused: 1 })
+  assert.equal(automationCountLabel(totals), '3 automations · 1 running · 1 waiting · 1 paused')
+  const [all, first, second] = switcherOptions([waiting, paused], { includeAll: true })
+  assert.match(all.text, / · 2 auto$/)
+  assert.match(first.text, / · Auto waiting$/)
+  assert.match(second.text, / · Auto paused$/)
+  assert.match(automationLabel(first.automation), /Waiting for the open · 1 ticker · Mon.*9:30 AM ET/)
+  assert.equal(automationLabel(second.automation), 'Automation paused · 2 tickers')
+})
+
+test('the desk list uses only the selected account and reads its summary values', () => {
+  const sample = { id: 'one', profile_id: 'owner', name: 'First', day_change: '12.50',
+    day_change_percent: 1.25, automation: { state: 'running', tickers: ['SPY', 'QQQ'] } }
+  const rows = accountAutomationRows([
+    sample,
+    { ...sample, id: 'foreign', profile_id: 'other' },
+    { ...sample, id: 'off', automation: null },
+  ], 'owner')
+  assert.deepEqual(rows.map(({ id, tickers, pnl, change }) => ({ id, tickers, pnl, change })), [
+    { id: 'one', tickers: 'SPY, QQQ', pnl: '$12.50', change: '+1.25%' },
+  ])
+  assert.deepEqual(accountAutomationRows([sample], null), [])
+})
 
 function memoryStorage() {
   const map = new Map()

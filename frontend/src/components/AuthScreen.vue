@@ -16,7 +16,7 @@ const props = defineProps({
   currentProfile: { type: Object, default: null },
   dark: Boolean,
 })
-const emit = defineEmits(['authenticated', 'mode', 'use-profile', 'cancel', 'toggle-dark'])
+const emit = defineEmits(['authenticated', 'mode', 'use-profile', 'cancel', 'toggle-dark', 'open-demo'])
 const uid = useId()
 const id = name => `auth-${name}-${uid}`
 
@@ -182,6 +182,9 @@ const described = (name, extra = '') => [errors.value[name] ? id(name + '-error'
           <p v-if="mode === 'signin'" class="auth-help">Forgot your password? Reset is not available yet on local accounts.</p>
         </form>
 
+        <button v-if="mode === 'signin' || mode === 'signup'" type="button" class="auth-demo"
+                :disabled="busy" @click="emit('open-demo')">Enter Demo mode</button>
+
         <div v-if="localProfiles.length || account" class="auth-alt">
           <p class="auth-eyebrow">OR CONTINUE WITH</p>
           <ul>
@@ -265,6 +268,8 @@ body:has(.auth-shell) .app-header, body:has(.auth-shell) .chat-launch { display:
 .auth-submit { height: 40px; border: 1px solid var(--term-accent); border-radius: var(--term-radius); background: var(--term-accent); color: #fff; font-weight: 700; font-size: 14px; cursor: pointer; }
 .auth-submit:hover:not(:disabled) { background: var(--term-accent-hover); }
 .auth-submit:disabled { opacity: .7; cursor: progress; }
+.auth-card .auth-demo { width: 100%; margin-top: 16px; color: #513600; background: #ffdfa4; border-color: #e1b967; }
+.auth-card .auth-demo:hover:enabled { background: #ffe9be; }
 .auth-alt { margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--term-border); }
 .auth-alt ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .auth-alt button { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: 1px solid var(--term-border); border-radius: var(--term-radius); background: var(--term-surface-alt); color: var(--term-text); text-align: left; cursor: pointer; }

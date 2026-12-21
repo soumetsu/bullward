@@ -11,6 +11,7 @@ const props = defineProps({
   workspaceCheckedAtMs: { type: Number, default: null },
   workspaceError: { type: String, default: '' },
   selectedPortfolioName: { type: String, default: '' },
+  selectedPortfolioAutomation: Object,
   selectedPortfolioAutomatedSymbols: { type: Array, default: null },
 })
 const emit = defineEmits(['refresh'])
@@ -27,6 +28,7 @@ const summary = computed(() => summarizeEngineTelemetry(props.telemetry, {
   workspaceCheckedAtMs: props.workspaceCheckedAtMs,
   workspaceError: props.workspaceError,
   selectedPortfolioName: props.selectedPortfolioName,
+  selectedPortfolioAutomation: props.selectedPortfolioAutomation,
   selectedPortfolioAutomatedSymbols: props.selectedPortfolioAutomatedSymbols,
 }))
 

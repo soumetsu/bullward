@@ -32,10 +32,9 @@ import json
 import math
 import os
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime, time as dtime
+from datetime import datetime
 from decimal import Decimal, ROUND_FLOOR
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 from backend import risk
 
@@ -50,8 +49,6 @@ REASONS = ("stop_loss", "trailing_stop", "break_even_stop", "take_profit", "scal
            "regime_exit", "event_flatten", "event_tighten", "time_cutoff", "max_hold", "session_flatten",
            "zero_dte_flatten")
 MAX_GRID = 24
-EASTERN = ZoneInfo("America/New_York")
-ZERO_DTE_FLATTEN = dtime(15, 30)
 EVENT_CALENDAR_ENV = "INVEST_EVENT_CALENDAR"
 EVENT_KINDS = ("scheduled", "earnings")
 _EPS = 1e-9
@@ -331,9 +328,7 @@ def _ohlc(bar):
 
 
 def zero_dte_flatten_time(now):
-    """15:30 ET on the (Eastern) date of ``now``."""
-    local = risk.to_eastern(now)
-    return datetime.combine(local.date(), ZERO_DTE_FLATTEN, EASTERN)
+    return risk.flatten_time(risk.to_eastern(now).date())
 
 
 def _regime_dead(profile, ctx):

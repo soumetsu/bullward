@@ -8,10 +8,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from backend import analyzer, paper_automation as pa, recommend
+from backend import analyzer, paper_automation as pa, recommend, run_pause, strategy_selection
 from backend.database import migrate_database
 from scripts.workstation_wave78 import (
     AnalyzerFixture,
+    SelectionFixture,
     check_wave78_sqlite,
     fixture_news,
     read_strategy_gate_row,
@@ -29,9 +30,11 @@ class WorkstationWave78Tests(unittest.TestCase):
         self.db = Path(self.tmpdir.name) / "smoke.sqlite3"
         migrate_database(self.db)
         analyzer.clear_cache()
+        strategy_selection._PREVIEW.clear()
 
     def tearDown(self):
         analyzer.clear_cache()
+        strategy_selection._PREVIEW.clear()
         self.tmpdir.cleanup()
 
     def test_seed_scorecards_uses_real_save_sweep_and_leaves_swing_empty(self):
@@ -118,7 +121,7 @@ class WorkstationWave78Tests(unittest.TestCase):
         self.assertEqual(ticker["status"], "ok")
         self.assertEqual(ticker["ticker"], "AAPL")
 
-    def test_check_wave78_sqlite_verifies_persisted_state_and_rejects_missing_ack(self):
+    def test_check_wave78_sqlite_verifies_auto_selection_and_rejects_missing_confirmation(self):
         recommend.set_gate(self.db, {"pass_bar": {"min_profit_factor": 1.6}, "tax_rate": 0.25}, now=FIXED_NOW)
         custom_row = read_strategy_gate_row(self.db)
         self.assertTrue(custom_row["present"])
@@ -128,23 +131,33 @@ class WorkstationWave78Tests(unittest.TestCase):
         recommend.set_gate(self.db, {"pass_bar": {"min_profit_factor": 1.3}, "tax_rate": 0.35}, now=FIXED_NOW)
         seed_scorecards(self.db, now=FIXED_NOW)
 
-        fail_run = pa.start_automation(self.db, pa.AutomationStart(
-            symbol="SPY", symbols=["SPY"], mode="rsi", interval="15m",
-            horizon="intraday", gate_acknowledged=True, book="live",
-        ))
-        pa.stop_automation(self.db, fail_run["run"]["id"])
-        pass_run = pa.start_automation(self.db, pa.AutomationStart(
-            symbol="SPY", symbols=["SPY"], mode="ema", short=9, long=21, interval="15m",
-            horizon="intraday", gate_acknowledged=False, book="live",
-        ))
-        pa.stop_automation(self.db, pass_run["run"]["id"])
+        # Prompt 78 E: the paid AI preview (offline fixture) picks SPY; untested MSFT is confirmed at start, then
+        # left watch-only on a second start and confirmed on the live run.
+        router = SelectionFixture()
+        preview = asyncio.run(strategy_selection.preview(self.db, ["SPY", "MSFT"], horizon="intraday", interval="15m",
+                                                         use_ai=True, ask=router))
+        proposal = next(item for item in preview["items"] if item["symbol"] == "MSFT")["proposal"][0]["strategy"]
+        start = dict(symbol="SPY", symbols=["SPY", "MSFT"], interval="15m", horizon="intraday", book="live",
+                     selection="auto")
+        confirmed = pa.start_automation(self.db, pa.AutomationStart(**start, confirmed={"MSFT": proposal}))
+        run_pause.pause(self.db, confirmed["run"]["id"], now=FIXED_NOW)
+        run_pause.resume(self.db, confirmed["run"]["id"], now=FIXED_NOW)
+        pa.stop_automation(self.db, confirmed["run"]["id"])
+        later = pa.start_automation(self.db, pa.AutomationStart(**start))
+        strategy_selection.confirm(self.db, later["run"]["id"], "MSFT", proposal)
+        pa.stop_automation(self.db, later["run"]["id"])
+        for run in (confirmed, later):
+            strategy_selection.forget(run["run"]["id"])
 
         state = {
             "gate_db_custom": custom_row,
             "automation_starts": [
-                {"symbol": "SPY", "mode": "rsi", "horizon": "intraday", "interval": "15m", "gate_acknowledged": True},
-                {"symbol": "SPY", "mode": "ema", "horizon": "intraday", "interval": "15m", "gate_acknowledged": False},
+                {"symbols": ["SPY", "MSFT"], "horizon": "intraday", "selection": "auto", "strategy": None,
+                 "confirmed": {"MSFT": proposal}},
+                {"symbols": ["SPY", "MSFT"], "horizon": "intraday", "selection": "auto", "strategy": None,
+                 "confirmed": {}},
             ],
+            "selection_calls": router.calls,
             "analyzer_calls": [
                 {"mode": "normal", "horizon": "swing", "reasons": ["Breakout"], "reasoning": "ok", "targets": [{"kind": "stock"}]},
                 {"mode": "gate_fail", "horizon": "intraday", "reasons": ["Earnings"], "reasoning": "bad", "targets": [{"kind": "stock"}]},
@@ -156,6 +169,9 @@ class WorkstationWave78Tests(unittest.TestCase):
         bad_state = {**state, "gate_db_custom": {"present": False}}
         with self.assertRaises(AssertionError):
             check_wave78_sqlite(self.db, bad_state)
+        unconfirmed = {**state, "automation_starts": state["automation_starts"][1:]}
+        with self.assertRaises(AssertionError):
+            check_wave78_sqlite(self.db, unconfirmed)
 
 
 if __name__ == "__main__":

@@ -7,8 +7,9 @@ Provides:
   (passing stock, forced gate failure where the model says "do" and gates override,
   and liquid option contract).
 - Deterministic offline ``backend.news.fetch_news`` replacement (zero network).
+- An offline ``SelectionFixture`` standing in for ``ai_router.ask_json`` in strategy selection.
 - Read-only SQLite checks for strategy gate persistence, seeded scorecards,
-  failing/passing automation runs (``horizon`` and ``gate_acknowledged``), and
+  auto-selected runs (``strategy_selections``: AI pick, owner confirmations), and
   analyzer invocations.
 """
 
@@ -184,6 +185,28 @@ def _intraday_bars(now: datetime, minutes: int, price: float = 50.0) -> list[dic
             })
             tick += timedelta(minutes=minutes)
     return out
+
+
+class SelectionFixture:
+    """Offline stand-in for ai_router.ask_json in strategy selection (Prompt 78 E): scores every candidate, picks
+    the top shortlisted strategy, and records each task. No network, no keys."""
+
+    def __init__(self):
+        self.calls: list[dict] = []
+
+    async def __call__(self, task, *, instructions, payload, schema, timeout=None):
+        from types import SimpleNamespace
+        self.calls.append({"task": task, "symbol": payload.get("symbol")})
+        if task == "strategy_check":
+            output = {"regime": "trend", "catalyst": "clear", "summary": "Fixture check: steady trend.",
+                      "candidates": [{"strategy": c["strategy"], "fit": 0.8 if c.get("scorecard") else 0.4,
+                                      "reason": "Fixture fit."} for c in payload.get("candidates") or []]}
+        else:
+            shortlist = payload.get("shortlist") or []
+            output = {"strategies": [{"strategy": c["strategy"]} for c in shortlist[:1]],
+                      "rationale": "Fixture pick: best passing scorecard for the trend regime."}
+        return SimpleNamespace(output=output, provider="fixture", model=f"scripted-{task}", fallback=False,
+                               error=None, est_cost_usd=0.0)
 
 
 class AnalyzerFixture:
@@ -416,23 +439,45 @@ def check_wave78_sqlite(database: Path, state: dict | None = None) -> None:
         assert not any(row[1] == "swing" for row in cards), cards
 
         runs = connection.execute(
-            """SELECT r.symbol, r.interval, r.enabled, s.strategy, s.horizon, s.gate_acknowledged
+            """SELECT r.id, r.symbol, r.interval, r.enabled, s.strategy, s.horizon, s.selection, s.ai_review
                FROM paper_automation_runs r
                JOIN automation_run_settings s ON s.run = r.id
                WHERE r.test_mode = 0
                ORDER BY r.rowid"""
         ).fetchall()
-        assert not any(row[2] == 1 for row in runs), f"Left an active automation run: {runs}"
-        assert any(
-            row[0] == "SPY" and row[1] == "15m" and row[3] == "rsi" and row[4] == "intraday" and row[5] == 1
-            for row in runs
-        ), f"Missing gate-acknowledged failing run in SQLite: {runs}"
-        assert any(
-            row[0] == "SPY" and row[1] == "15m" and row[3] == "ema" and row[4] == "intraday" and row[5] in (0, None)
-            for row in runs
-        ), f"Missing passing intraday run in SQLite: {runs}"
+        assert not any(row[3] == 1 for row in runs), f"Left an active automation run: {runs}"
+        auto_runs = [row for row in runs if row[1] == "SPY" and row[2] == "15m" and row[4] == "auto"
+                     and row[5] == "intraday" and row[6] == "auto" and row[7] == 1]
+        assert len(auto_runs) >= 2, f"Missing AI-reviewed auto-selected SPY/MSFT runs in SQLite: {runs}"
+        events = connection.execute(
+            """SELECT e.run, e.kind, e.actor, e.elapsed_seconds, json_extract(e.feasibility_json, '$.outcome'),
+                      r.paused_at, r.resumed_at
+               FROM automation_run_events e JOIN paper_automation_runs r ON r.id=e.run
+               JOIN automation_run_settings s ON s.run=r.id
+               WHERE s.selection='auto' AND r.interval='15m' ORDER BY e.at"""
+        ).fetchall()
+        assert len(events) == 2 and events[0][0] == events[1][0], events
+        assert [row[1:3] for row in events] == [("pause", "owner"), ("resume", "owner")], events
+        assert events[1][3] >= 0 and events[1][4] in ("feasible", "feasible_with_changes"), events
+        assert events[1][5] is None and events[1][6], events
+        selections = {}
+        for run_id, *_ in auto_runs:
+            selections[run_id] = connection.execute(
+                """SELECT symbol, trigger, status, source, active_json, check_provider
+                   FROM strategy_selections WHERE run = ? ORDER BY id""", (run_id,)).fetchall()
+        confirmed_run = next((rows for rows in selections.values() if any(
+            r[0] == "MSFT" and r[1] == "start" and r[3] == "owner" for r in rows)), None)
+        assert confirmed_run, f"Missing owner-confirmed MSFT start selection: {selections}"
+        assert any(r[0] == "SPY" and r[1] == "start" and r[3] == "ai" and r[2] == "active"
+                   and r[5] == "fixture" and '"ema"' in r[4] for r in confirmed_run), confirmed_run
+        later = next((rows for rows in selections.values() if any(
+            r[0] == "MSFT" and r[1] == "start" and r[2] == "awaiting_confirmation" for r in rows)), None)
+        assert later and any(r[0] == "MSFT" and r[1] == "confirm" and r[3] == "owner" for r in later), \
+            f"Missing watch-only MSFT start followed by a live confirmation: {selections}"
+        legacy_actions = {row[4] for row in runs if row[1] == "SPY" and row[2] == "15m" and row[6] is None}
+        assert not legacy_actions & {"rsi", "ema"}, f"The desk must not start a fixed-strategy run: {runs}"
         assert not any(
-            row[0] == "AAPL" and row[4] == "swing"
+            row[1] == "AAPL" and row[5] == "swing"
             for row in runs
         ), f"Make a paper plan must not start an AAPL swing run: {runs}"
 
@@ -444,19 +489,17 @@ def check_wave78_sqlite(database: Path, state: dict | None = None) -> None:
 
         starts = state.get("automation_starts") or []
         assert any(
-            item.get("symbol") == "SPY"
-            and item.get("horizon") == "intraday"
-            and item.get("mode") == "rsi"
-            and item.get("gate_acknowledged") is True
+            item.get("symbols") == ["SPY", "MSFT"] and item.get("horizon") == "intraday"
+            and item.get("selection") == "auto" and item.get("strategy") is None
+            and item.get("confirmed", {}).keys() == {"MSFT"}
             for item in starts
-        ), f"Missing gate_acknowledged=true start request: {starts}"
+        ), f"Missing auto start request confirming MSFT: {starts}"
         assert any(
-            item.get("symbol") == "SPY"
-            and item.get("horizon") == "intraday"
-            and item.get("mode") == "ema"
-            and not item.get("gate_acknowledged")
+            item.get("symbols") == ["SPY", "MSFT"] and item.get("selection") == "auto" and item.get("confirmed") == {}
             for item in starts
-        ), f"Missing unacknowledged passing start request: {starts}"
+        ), f"Missing unconfirmed auto start request: {starts}"
+        tasks = {(call.get("symbol"), call.get("task")) for call in state.get("selection_calls") or []}
+        assert {("SPY", "strategy_check"), ("SPY", "strategy_pick")} <= tasks, tasks
 
         analyzer_calls = state.get("analyzer_calls") or []
         assert len(analyzer_calls) >= 3, f"Expected >=3 offline analyzer calls: {analyzer_calls}"
@@ -473,7 +516,7 @@ def check_wave78_sqlite(database: Path, state: dict | None = None) -> None:
 
     print(
         "SQLite PASS: strategy gate persisted and reset; seeded SPY scorecards stored; "
-        "failing run recorded horizon='intraday' and gate_acknowledged=1; passing run started cleanly; "
+        "auto-selected runs stored the AI pick for SPY and owner confirmations for untested MSFT; "
         "Make a paper plan created no run.",
         flush=True,
     )

@@ -77,7 +77,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, urlsplit
 from zoneinfo import ZoneInfo
 
-from . import automation_engine, decisions, exits, live_feed, news, option_chain, paper, paper_automation, risk
+from . import ai_router, automation_engine, decisions, exits, live_feed, news, option_chain, paper, paper_automation, risk
 from . import schwab, venues, webull
 from .observations import DEFAULT_DB_PATH, SOURCE, initialize_database
 from .replay_soak import FRESH_MS, InvariantChecker, PassContext
@@ -733,6 +733,9 @@ class Guards:
         for name in ("_get_sync_client", "_get_async_client", "_get_openai_sync_client", "_get_openai_async_client"):
             if hasattr(news, name):
                 stack.enter_context(patch.object(news, name, forbid(f"news.{name} (news/model network)")))
+        # Routed Tier-2 models (DeepSeek and OpenAI through ai_router) never run here either.
+        stack.enter_context(patch.object(ai_router, "client", forbid("ai_router.client (model network)")))
+        stack.enter_context(patch.object(ai_router, "health", forbid_async("ai_router.health (provider network)")))
         stack.enter_context(patch.object(option_chain, "quotes", forbid("option_chain.quotes (option network)")))
         stack.enter_context(patch.object(paper_automation, "analyze_candle_async",
                                          forbid_async("paper_automation.analyze_candle_async (model)")))

@@ -1,9 +1,11 @@
 """Portfolio preferences plus the Tier 1 deterministic risk layer (gates, sizing, exits)."""
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, date, datetime, time as dtime
+from datetime import UTC, date, datetime, time as dtime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 from math import isfinite
 from zoneinfo import ZoneInfo
+
+from .timeframes import session_bounds
 
 POLICIES = {
     "conservative": "Risk 0.5% of portfolio equity per entry, sized by stop distance. Buy only when this ticker "
@@ -41,6 +43,7 @@ STOCK_MULTIPLIER = 1
 ZERO_DTE_ENTRY_CUTOFF = dtime(15, 30)
 ZERO_DTE_FLATTEN_START = dtime(15, 30)
 ZERO_DTE_FLATTEN_DEADLINE = dtime(15, 45)
+SESSION_FLATTEN_LEAD = timedelta(minutes=5)
 
 # Fraction of equity risked per trade for each existing risk level.
 RISK_PCT = {"conservative": 0.005, "balanced": 0.01, "aggressive": 0.015}
@@ -411,36 +414,49 @@ def is_zero_dte(expiry, now=None):
 
 
 def zero_dte_phase(now=None):
-    """'open' before 15:30 ET, 'flatten' in [15:30, 15:45), 'deadline_passed' from 15:45 ET."""
-    t = to_eastern(now).time()
-    if t >= ZERO_DTE_FLATTEN_DEADLINE:
+    """Classify the current time against the regular session's flatten window."""
+    local = to_eastern(now)
+    if local >= flatten_deadline(local.date()):
         return "deadline_passed"
-    if t >= ZERO_DTE_FLATTEN_START:
+    if local >= flatten_time(local.date()):
         return "flatten"
     return "open"
 
 
 def zero_dte_entry_allowed(now=None, cutoff=ZERO_DTE_ENTRY_CUTOFF):
-    return to_eastern(now).time() < cutoff
+    local = to_eastern(now)
+    bounds = session_bounds(local.date())
+    return bool(bounds and bounds[0] <= local < min(flatten_time(local.date()),
+                                                   datetime.combine(local.date(), cutoff, EASTERN)))
 
 
 def flatten_time(expiry):
     """Aware ET datetime of the mandatory flatten start on the expiry date (DST-aware)."""
-    return datetime.combine(_expiry_date(expiry), ZERO_DTE_FLATTEN_START, EASTERN)
+    day = _expiry_date(expiry)
+    regular = datetime.combine(day, ZERO_DTE_FLATTEN_START, EASTERN)
+    bounds = session_bounds(day)
+    return min(regular, (bounds[1] - SESSION_FLATTEN_LEAD).astimezone(EASTERN)) if bounds else regular
 
 
 def flatten_deadline(expiry):
-    return datetime.combine(_expiry_date(expiry), ZERO_DTE_FLATTEN_DEADLINE, EASTERN)
+    day = _expiry_date(expiry)
+    regular = datetime.combine(day, ZERO_DTE_FLATTEN_DEADLINE, EASTERN)
+    bounds = session_bounds(day)
+    return min(regular, bounds[1].astimezone(EASTERN)) if bounds else regular
 
 
 def expiry_gate(expiry, now=None, cutoff=ZERO_DTE_ENTRY_CUTOFF):
     """Reject expired contracts and 0DTE entries at/after the cutoff."""
-    today = to_eastern(now).date()
+    local = to_eastern(now)
+    today = local.date()
     exp = _expiry_date(expiry)
     if exp < today:
         return [Reject("expired_contract", "Contract has expired.")]
-    if exp == today and not zero_dte_entry_allowed(now, cutoff):
-        return [Reject("zero_dte_after_cutoff", f"No new 0DTE entries at or after {cutoff.strftime('%H:%M')} ET.")]
+    if exp == today and not zero_dte_entry_allowed(local, cutoff):
+        if not (bounds := session_bounds(today)) or local < bounds[0]:
+            return [Reject("zero_dte_session_closed", "0DTE entries require a regular trading session.")]
+        effective = min(flatten_time(today).time(), cutoff)
+        return [Reject("zero_dte_after_cutoff", f"No new 0DTE entries at or after {effective:%H:%M} ET.")]
     return []
 
 
@@ -455,10 +471,29 @@ class ExitPlan:
     trail_distance: float | None = None
     time_cutoff: datetime | None = None
     zero_dte: bool = False
+    premium_atr: float | None = None
+    max_hold_seconds: int | None = None
+    breakeven_after_r: float | None = None
+    flatten_on_event: bool = False
+
+    def active_stop(self, high_water):
+        stop, reason = self.stop_loss, "stop_loss"
+        if self.trail_distance:
+            trail = high_water - self.trail_distance if self.side == "long" else high_water + self.trail_distance
+            if (self.side == "long" and trail > stop) or (self.side == "short" and trail < stop):
+                stop, reason = trail, "trailing_stop"
+        if self.breakeven_after_r is not None and self.side == "long":
+            trigger = self.entry_price + (self.entry_price - self.stop_loss) * self.breakeven_after_r
+            if high_water >= trigger and stop < self.entry_price:
+                stop, reason = self.entry_price, "breakeven_stop"
+        return stop, reason
 
     def to_dict(self):
         out = asdict(self)
         out["time_cutoff"] = self.time_cutoff.isoformat() if self.time_cutoff else None
+        if self.premium_atr is None:
+            for key in ("premium_atr", "max_hold_seconds", "breakeven_after_r", "flatten_on_event"):
+                del out[key]
         return out
 
     @classmethod
@@ -573,11 +608,7 @@ def evaluate_exit(plan, bar, *, now=None, high_water=None):
     prior = _num(high_water)
     if prior is None:
         prior = plan.entry_price
-    stop, reason = plan.stop_loss, "stop_loss"
-    if plan.trail_distance:
-        trail = prior - plan.trail_distance if long else prior + plan.trail_distance
-        if (long and trail > stop) or (not long and trail < stop):
-            stop, reason = trail, "trailing_stop"
+    stop, reason = plan.active_stop(prior)
     new_water = max(prior, h) if long else min(prior, l)
     if (long and l <= stop) or (not long and h >= stop):
         gap = o is not None and ((long and o < stop) or (not long and o > stop))

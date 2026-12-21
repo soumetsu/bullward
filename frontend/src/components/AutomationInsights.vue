@@ -34,9 +34,9 @@ const newsChip = computed(() => {
 <template>
   <div class="engine-insights" data-testid="automation-insights">
     <div class="run-chips">
-      <span v-if="insights.strategy" class="chip">Strategy {{ insights.strategy }}</span>
+      <span v-if="insights.strategy" class="chip">{{ insights.strategy === 'auto' ? 'Strategies auto-selected per ticker' : 'Strategy ' + insights.strategy }}</span>
       <span v-if="insights.interval" class="chip" data-testid="run-interval">Interval {{ insights.interval }}</span>
-      <span v-if="insights.chartImage !== null" class="chip" data-testid="run-chart-image">{{ insights.chartImage ? 'Chart image to OpenAI' : 'Facts only' }}</span>
+      <span v-if="insights.chartImage !== null" class="chip" data-testid="run-chart-image">{{ insights.chartImage ? 'Chart image to AI' : 'Facts only' }}</span>
       <span v-if="newsChip" class="chip" data-testid="run-news-mode">{{ newsChip }}</span>
       <span v-if="insights.supervisor !== null" class="chip">AI supervisor {{ insights.supervisor ? 'on' : 'off' }}</span>
       <span v-if="overrides.length" class="chip" :title="overrides.map(([k, v]) => riskLabel(k) + ' = ' + v).join('\n')">{{ overrides.length }} risk override{{ overrides.length === 1 ? '' : 's' }}</span>

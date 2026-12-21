@@ -161,14 +161,14 @@ class EntryEngineTests(unittest.TestCase):
     def test_openai_run_is_analyzed_with_structured_facts_and_no_png(self):
         run_id = self.start(mode="openai")
         events, awaiting = self.engine.claim_pass()
-        self.assertEqual({e[3] for e in events}, {"awaiting_capture"})
-        self.assertEqual(len(awaiting), 3)
+        self.assertEqual({e[3] for e in events}, {"awaiting_capture", "no_order"})
+        self.assertEqual(len(awaiting), 1)
         self.assertEqual(self.engine.claim_pass()[0], [])            # claims stay idempotent
         for job in awaiting:
             self.engine.analyze(job["run_id"], job["id"])
         jobs = self.jobs(run_id)
         self.assertEqual({j["status"] for j in jobs}, {"no_order"}, jobs)
-        self.assertTrue(all(j["decision_id"] for j in jobs))
+        self.assertEqual(sum(bool(j["decision_id"]) for j in jobs), 1)
         self.assertEqual(set(self.asked), {None})                   # no image ever reached the provider
         with closing(sqlite3.connect(self.db)) as c:
             self.assertEqual(c.execute("SELECT COUNT(*) FROM decision_captures").fetchone()[0], 0)
@@ -205,7 +205,7 @@ class EntryEngineTests(unittest.TestCase):
         jobs = self.jobs(run_id)
         self.assertEqual(len(jobs), 3)
         self.assertEqual({j["status"] for j in jobs}, {"no_order"})
-        self.assertEqual(len(self.asked), 6)                         # analyst + reviewer per candle, once each
+        self.assertEqual(len(self.asked), 2)                         # analyst + reviewer only on the eligible entry
 
 
 if __name__ == "__main__":

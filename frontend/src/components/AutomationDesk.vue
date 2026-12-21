@@ -7,35 +7,34 @@ import PaperAccount from './PaperAccount.vue'
 import StockIcon from './StockIcon.vue'
 import AutomationAdvanced from './AutomationAdvanced.vue'
 import AutomationInsights from './AutomationInsights.vue'
+import StandingAutomation from './StandingAutomation.vue'
 import SchwabStatus from './SchwabStatus.vue'
 import HorizonPicker from './HorizonPicker.vue'
 import TickerTextarea from './TickerTextarea.vue'
 import Recommendations from './Recommendations.vue'
 import {
-  AUTOMATION_INTERVALS, BUILTIN_MODES, COMBINED_PREFIX, buildRiskOverrides, buildStartPayload,
-  formatSignalParams, normalizeAutomationInterval, normalizeAutomationOptions, normalizeNewsMode,
-  resolveStrategyChoice, riskLevelHelp,
+  AUTOMATION_INTERVALS, buildRiskOverrides, buildStartPayload, confirmedMap,
+  normalizeAutomationInterval, normalizeAutomationOptions, normalizeNewsMode, normalizeSelection,
+  normalizeSelectionPayload, pendingConfirmations, riskLevelHelp,
 } from '../automationOptions'
 import {
   DEFAULT_HORIZON,
-  applyRecommendationToSelection,
+  RECOMMENDATIONS_REFRESH_URL,
   createLatestRequestController,
-  evaluateStartGate,
   fetchRecommendations,
-  formatExitProfile,
-  formatParams,
   getHorizon,
   horizonForInterval,
   normalizeHorizon,
-  normalizeStrategyAlias,
   pollRecommendationJob,
-  triggerRecommendationsRefresh,
   unavailableRecommendations,
 } from '../horizons'
 import { parseAutomationPlanParams } from '../analyzer'
 import { openPopoutWindow, routeHref } from '../routes'
 import PortfolioSwitcher from './PortfolioSwitcher.vue'
-import { ALL_PORTFOLIOS, aggregatePositions, readPositionsScope, sortPositionRows, writePositionsScope } from '../accounts.js'
+import AccountAutomations from './AccountAutomations.vue'
+import AutomationBadge from './AutomationBadge.vue'
+import { ALL_PORTFOLIOS, aggregatePositions, automationCounts, portfolioAutomation, readPositionsScope, sortPositionRows, writePositionsScope } from '../accounts.js'
+import { normalizeFeasibility, pauseSummary, pausedStrategies, runEventLines, runPhase, statusLabel } from '../automationPause'
 const props=defineProps({profile:Object,portfolio:Object,portfolios:Array,section:{type:String,default:''},
   // Onboarding defaults: preselect a horizon before the user chooses; show the preferred risk as a hint only.
   preferredHorizon:{type:String,default:null},preferredRiskPercent:{type:Number,default:null}})
@@ -54,7 +53,6 @@ function addList(event) {
   if(list) append(list.rows.map(r=>r.symbol))
   event.target.value=''
 }
-const strategies = BUILTIN_MODES
 const planned = Boolean(initialPlan.horizon || initialPlan.interval)
 const startHorizon = !planned && props.preferredHorizon ? props.preferredHorizon : null
 const initialInterval = initialPlan.interval || (startHorizon ? getHorizon(startHorizon).defaultInterval : '1m')
@@ -62,25 +60,12 @@ const horizon = ref(initialPlan.horizon || startHorizon || horizonForInterval(in
 let horizonTouched = planned
 let pendingPlanRiskPct = initialPlan.riskPct
 const recommendations = ref(unavailableRecommendations(DEFAULT_HORIZON))
-const recommendationsBySymbol = ref({})
-const recommendationsKnownAvailable = ref(false)
 const recommendationsLoading = ref(false)
 const recommendationsRefreshing = ref(false)
 const recommendationsRefreshError = ref('')
-const selectedRecommendation = ref(null)
-const selectedParams = ref({})
-const selectedExitProfile = ref({})
-const gateAcknowledged = ref(false)
 const validSymbols = computed(() => symbols.value.filter(s => !invalid.value.includes(s)))
 const validSymbolsKey = computed(() => validSymbols.value.join(','))
 const primarySymbol = computed(() => symbols.value[0] || '')
-const combinedChoices = computed(() => {
-  const base = engineOptions.value.combined
-  if (!combined.value || base.some(s => s.name === combined.value)) return base
-  return [...base, { id: COMBINED_PREFIX + combined.value, name: combined.value, label: combined.value, description: 'Recommended strategy from scorecard.', kind: 'combined' }]
-})
-const signalChoices = computed(() => combinedChoices.value.filter(s => s.kind === 'signal'))
-const multiSignalChoices = computed(() => combinedChoices.value.filter(s => s.kind !== 'signal'))
 const intervalChoices = computed(() => {
   const base = AUTOMATION_INTERVALS.filter(item => engineOptions.value.intervals.includes(item.value))
   if (horizon.value === 'swing' || interval.value === '1d' || engineOptions.value.intervals.includes('1d')) {
@@ -88,83 +73,70 @@ const intervalChoices = computed(() => {
   }
   return base
 })
-const mode=ref('sma'), interval=ref(initialInterval), short=ref(2), long=ref(3), lists=ref([]), state=ref(null)
+const interval=ref(initialInterval), lists=ref([]), state=ref(null)
 // Wave 2 engine settings. The backend evaluates signals, gates, sizing and exits; the page only sends choices.
 const engineOptions=ref(normalizeAutomationOptions(null)), optionsError=ref('')
 // News is decided automatically by the backend (auto). "off" is an override inside Advanced settings only.
-const combined=ref(''), newsMode=ref('auto'), supervisor=ref(false), chartImage=ref(false), riskValues=ref({})
+const newsMode=ref('auto'), supervisor=ref(false), riskValues=ref({})
+// Prompt 78 E: strategies are selected per ticker by the backend. AI trade review (default on) puts the AI
+// analyst/reviewer over any active strategy's Python signal; Python still sizes, gates and exits every order.
+const aiReview=ref(true)
 let newsModeTouched=false
 function setNewsMode(value){ newsMode.value=normalizeNewsMode(value); newsModeTouched=true }
-const choice=computed({
-  get:()=>combined.value?COMBINED_PREFIX+combined.value:mode.value,
-  set:value=>{
-    const next=resolveStrategyChoice(value)
-    mode.value=next.mode
-    combined.value=next.strategy||''
-    short.value=mode.value==='ema'?9:2
-    long.value=mode.value==='ema'?21:3
-    gateAcknowledged.value=false
-    if (selectedRecommendation.value && normalizeStrategyAlias(selectedRecommendation.value.strategy) !== normalizeStrategyAlias(combined.value || mode.value)) {
-      selectedRecommendation.value = null
-      selectedParams.value = {}
-      selectedExitProfile.value = {}
-    }
-  },
-})
-const appliedConfigSummary = computed(() => {
-  const parts = []
-  const exitText = formatExitProfile(selectedExitProfile.value)
-  const runParams = state.value?.run?.params
-  const params = selectedRecommendation.value ? selectedParams.value : runParams
-  const strategy = selectedRecommendation.value?.strategy || state.value?.run?.strategy_name || combined.value || mode.value
-  const paramsText = formatSignalParams(strategy, params) || formatParams(params)
-  if (exitText) parts.push(`Exit profile: ${exitText}`)
-  if (paramsText) parts.push(`Signal params: ${paramsText}`)
-  return parts.join(' · ')
-})
-const startGate = computed(() => evaluateStartGate({
-  loading: recommendationsLoading.value,
-  recommendations: recommendations.value,
-  recommendationsBySymbol: recommendationsBySymbol.value,
-  endpointAvailable: recommendationsKnownAvailable.value,
-  selectedItem: selectedRecommendation.value,
-  mode: mode.value,
-  combined: combined.value,
-  symbol: primarySymbol.value,
-  symbols: validSymbols.value,
-  interval: interval.value,
-  horizon: horizon.value,
-  acknowledged: gateAcknowledged.value,
-}))
+const restoreNote=ref('')
+// Selection preview before a run (deterministic; "Check with AI" is an explicit paid button) and live state after.
+const preview=ref(normalizeSelectionPayload(null)), previewLoading=ref(false), previewError=ref(''), previewAi=ref(false)
+const checking=ref(false), confirmProposals=ref(false)
+const liveSelections=computed(()=>(state.value?.symbols??[]).map(item=>normalizeSelection(item.selection,item.symbol)).filter(Boolean))
+const runIsAuto=computed(()=>state.value?.run?.selection==='auto')
+const selections=computed(()=>active.value&&runIsAuto.value?liveSelections.value:preview.value.items)
+const pending=computed(()=>active.value?[]:pendingConfirmations(preview.value.items))
+const pendingSymbols=computed(()=>pending.value.map(p=>p.symbol).join(', '))
+const previewReady=computed(()=>!previewLoading.value&&preview.value.items.length===validSymbols.value.length)
+let previewTimer, previewSeq=0
+async function loadPreview(useAi=false){
+  clearTimeout(previewTimer)
+  const seq=++previewSeq
+  if(!validSymbols.value.length||active.value){ if(!active.value)preview.value=normalizeSelectionPayload(null); return }
+  previewLoading.value=true
+  if(useAi)checking.value=true
+  previewError.value=''
+  try {
+    const body={book:props.portfolio.id,symbols:validSymbols.value.slice(0,30),horizon:horizon.value,interval:interval.value==='1d'?'1d':normalizeAutomationInterval(interval.value),ai:useAi===true}
+    const data=await postJson('/api/automation/selection/preview',body)
+    if(seq!==previewSeq)return
+    preview.value=normalizeSelectionPayload(data)
+    previewAi.value=useAi===true
+    confirmProposals.value=false
+  } catch(e){ if(seq===previewSeq)previewError.value='Strategy preview unavailable. '+e.message }
+  finally { if(seq===previewSeq){previewLoading.value=false;checking.value=false} }
+}
+function schedulePreview(){ clearTimeout(previewTimer); previewTimer=setTimeout(()=>loadPreview(false),350) }
+async function recheck(){
+  if(!state.value?.run?.id||checking.value)return
+  checking.value=true
+  try { await postJson(base+state.value.run.id+'/selection/recheck',{}) }
+  catch(e){ error.value=e.message }
+  finally { setTimeout(()=>{checking.value=false},4000) }
+}
+async function confirmSelection({symbol,strategy}){
+  if(!state.value?.run?.id)return
+  try {
+    await postJson(base+state.value.run.id+'/selection/confirm',{symbol,strategy})
+    await refresh(state.value.run.id)
+  } catch(e){ error.value=e.message }
+}
 const recReadTracker = createLatestRequestController(flag => { recommendationsLoading.value = flag })
 const recRefreshTracker = createLatestRequestController(flag => { recommendationsRefreshing.value = flag })
 async function loadRecommendations() {
   const controller = recReadTracker.begin()
   const targetHorizon = horizon.value
-  const targetSymbols = validSymbols.value.length ? [...validSymbols.value] : ['']
   try {
-    const fetched = await Promise.all(
-      targetSymbols.map(sym =>
-        fetchRecommendations(
-          { horizon: targetHorizon, symbol: sym },
-          globalThis.fetch,
-          { signal: controller.signal },
-        ).then(payload => [sym, payload]),
-      ),
-    )
-    if (!recReadTracker.isCurrent(controller)) return
-    const bySym = {}
-    let anyAvailable = false
-    for (const [sym, payload] of fetched) {
-      if (sym) bySym[sym] = payload
-      if (payload.available) anyAvailable = true
-    }
-    recommendationsBySymbol.value = bySym
-    recommendations.value = fetched[0]?.[1] ?? unavailableRecommendations(targetHorizon)
-    if (anyAvailable) recommendationsKnownAvailable.value = true
+    const payload = await fetchRecommendations({ horizon: targetHorizon, symbol: primarySymbol.value },
+      globalThis.fetch, { signal: controller.signal })
+    if (recReadTracker.isCurrent(controller)) recommendations.value = payload
   } catch (e) {
     if (e?.name !== 'AbortError' && recReadTracker.isCurrent(controller)) {
-      recommendationsBySymbol.value = {}
       recommendations.value = unavailableRecommendations(targetHorizon)
     }
   } finally {
@@ -172,31 +144,32 @@ async function loadRecommendations() {
   }
 }
 function onGateSaved() {
-  gateAcknowledged.value = false
   loadRecommendations()
+  schedulePreview()
 }
-async function refreshRecommendations() {
+// Re-runs the walk-forward sweep on cached history only (no Schwab download) for the primary ticker, or for the
+// listed untested tickers, then reloads scorecards and the selection preview.
+async function refreshRecommendations(targets) {
   if (recommendationsRefreshing.value) return
   const controller = recRefreshTracker.begin()
   recommendationsRefreshError.value = ''
+  const list = Array.isArray(targets) && targets.length ? targets : [primarySymbol.value].filter(Boolean)
   try {
-    const started = await triggerRecommendationsRefresh(
-      { horizon: horizon.value, symbol: primarySymbol.value },
-      globalThis.fetch,
-      { signal: controller.signal },
-    )
+    const response = await globalThis.fetch(RECOMMENDATIONS_REFRESH_URL, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, cache: 'no-store', signal: controller.signal,
+      body: JSON.stringify({ horizon: horizon.value, symbols: list.slice(0, 12), fetch: false }),
+    })
+    let data = null
+    try { data = await response.json() } catch { data = null }
     if (!recRefreshTracker.isCurrent(controller)) return
-    if (!started.ok) {
-      if (started.unavailable) {
-        recommendations.value = unavailableRecommendations(horizon.value, started.error)
-      } else {
-        recommendationsRefreshError.value = started.error
-      }
+    if (!response.ok || !data?.job_id) {
+      recommendationsRefreshError.value = typeof data?.detail === 'string' ? data.detail : `Refresh failed (HTTP ${response.status}).`
       return
     }
-    await pollRecommendationJob(started.jobId, globalThis.fetch, { signal: controller.signal })
+    await pollRecommendationJob(data.job_id, globalThis.fetch, { signal: controller.signal })
     if (recRefreshTracker.isCurrent(controller)) {
       await loadRecommendations()
+      if (!active.value) await loadPreview(false)
     }
   } catch (e) {
     if (e?.name !== 'AbortError' && recRefreshTracker.isCurrent(controller)) {
@@ -219,63 +192,17 @@ function onHorizonChange(nextHorizon) {
   if (normalized === horizon.value) return
   horizon.value = normalized
   interval.value = getHorizon(normalized).defaultInterval
-  selectedRecommendation.value = null
-  selectedParams.value = {}
-  selectedExitProfile.value = {}
-  gateAcknowledged.value = false
-}
-function selectRecommendation(item) {
-  const applied = applyRecommendationToSelection(item, engineOptions.value.riskDefaults)
-  horizon.value = applied.horizon
-  mode.value = applied.mode
-  combined.value = applied.combined
-  short.value = applied.short
-  long.value = applied.long
-  interval.value = applied.interval
-  selectedParams.value = applied.params
-  selectedExitProfile.value = applied.exitProfile
-  if (Object.keys(applied.riskUpdates).length) {
-    riskValues.value = { ...riskValues.value, ...applied.riskUpdates }
-  }
-  selectedRecommendation.value = item
-  gateAcknowledged.value = false
-}
-function clearAppliedConfig() {
-  selectedRecommendation.value = null
-  selectedParams.value = {}
-  selectedExitProfile.value = {}
-  gateAcknowledged.value = false
 }
 // A run's horizon and candle interval must agree (the backend rejects a mismatch), so the interval leads.
 watch(interval, value => {
   const matching = horizonForInterval(value)
-  if (matching && matching !== horizon.value) {
-    horizon.value = matching
-    clearAppliedConfig()
-    return
-  }
-  if (
-    (selectedRecommendation.value || Object.keys(selectedExitProfile.value).length || Object.keys(selectedParams.value).length) &&
-    selectedRecommendation.value?.interval?.toLowerCase() !== String(value || '').toLowerCase()
-  ) {
-    clearAppliedConfig()
-  }
-})
-watch(primarySymbol, (next, prev) => {
-  if (prev && next !== prev) {
-    clearAppliedConfig()
-  }
+  if (matching && matching !== horizon.value) horizon.value = matching
 })
 watch([horizon, validSymbolsKey], () => {
-  gateAcknowledged.value = false
   loadRecommendations()
 }, { immediate: true })
-watch([interval, short, long], () => {
-  gateAcknowledged.value = false
-})
-const strategyHelp=computed(()=>combined.value
-  ? (engineOptions.value.combined.find(s=>s.name===combined.value)?.description||'Server-side combined signal.')+' Evaluated deterministically by the backend engine.'
-  : strategies.find(s=>s.id===mode.value)?.help||engineOptions.value.modeHelp[mode.value]||'')
+// The selection preview follows tickers, horizon and interval (deterministic, no model call).
+watch([horizon, interval, validSymbolsKey], schedulePreview, { immediate: true })
 const riskCheck=computed(()=>buildRiskOverrides(riskValues.value,engineOptions.value.riskDefaults))
 const riskInvalid=computed(()=>Object.keys(riskCheck.value.errors).length>0)
 async function loadEngineOptions(){
@@ -290,12 +217,23 @@ async function loadEngineOptions(){
       pendingPlanRiskPct = null
     }
     riskValues.value = nextRisk
-    if(combined.value&&!next.combined.some(s=>s.name===combined.value))choice.value='sma'
   } catch(e) { optionsError.value='Engine options unavailable. Combined strategies and advanced thresholds are hidden. '+e.message }
 }
 const error=ref(''), busy=ref(false)
 const active=computed(()=>!!state.value?.run.enabled)
+const phase=computed(()=>runPhase(state.value?.run))
+const paused=computed(()=>phase.value==='paused')
+const deskStatus=computed(()=>{
+  const status = state.value?.run?.state || portfolioAutomation(props.portfolio)?.state
+  return ({ running: 'Running', paused: 'Paused', waiting_open: 'Waiting for the open', stopped: 'Stopped' })[status]
+    || statusLabel({ phase:phase.value, popout:!!props.section })
+})
+const pauseInfo=computed(()=>paused.value ? pauseSummary(state.value.run) : null)
+const pauseStrategies=computed(()=>pausedStrategies(state.value))
+const history=computed(()=>runEventLines(state.value?.events))
+const feasibility=ref(null), checkingPause=ref(false), pauseError=ref('')
 const options=ref(false), previous=ref(null)
+watch(active,value=>{ if(!value) schedulePreview() })
 const holdings=computed(()=>{
   const grouped=new Map()
   for(const p of props.portfolio.positions){
@@ -306,18 +244,9 @@ const holdings=computed(()=>{
   }
   return grouped
 })
-watch(()=>props.portfolio.id,async book=>{
-  previous.value=null
-  try {
-    const saved=await requestJson('/api/paper/automation/settings/'+encodeURIComponent(book))
-    if(book===props.portfolio.id)previous.value=saved
-  } catch(e){if(book===props.portfolio.id)error.value=e.message}
-},{immediate:true})
 function restore(){
   const saved=previous.value
-  clearAppliedConfig()
   tickers.value=saved.symbols.join(', ')
-  mode.value=saved.mode
   if(saved.horizon)horizon.value=normalizeHorizon(saved.horizon)
   if(saved.interval){
     interval.value=saved.interval==='1d'?'1d':normalizeAutomationInterval(saved.interval)
@@ -326,20 +255,21 @@ function restore(){
       if(matched)horizon.value=matched
     }
   }
-  short.value=saved.short
-  long.value=saved.long
-  options.value=saved.mixed?'both':saved.options
-  combined.value=saved.strategy&&engineOptions.value.combined.some(s=>s.name===saved.strategy)?saved.strategy:''
-  if(combined.value)mode.value='sma'
+  // Earlier runs stored a fixed strategy; it is not restored because strategies are now selected per ticker.
+  aiReview.value=typeof saved.ai_review==='boolean'?saved.ai_review:saved.mode==='openai'
+  options.value=aiReview.value?(saved.mixed?'both':saved.options):false
   if(saved.news_mode||typeof saved.ignore_news==='boolean'){newsMode.value=normalizeNewsMode(saved.news_mode,saved.ignore_news);newsModeTouched=true}
-  if(typeof saved.supervisor==='boolean')supervisor.value=saved.supervisor
-  if(typeof saved.chart_image==='boolean')chartImage.value=saved.chart_image
+  if(typeof saved.supervisor==='boolean')supervisor.value=saved.supervisor&&aiReview.value
   if(saved.risk_overrides&&typeof saved.risk_overrides==='object')riskValues.value={...engineOptions.value.riskDefaults,...saved.risk_overrides}
-  gateAcknowledged.value=false
+  const old=saved.selection==='auto'?'':(saved.strategy&&saved.strategy!=='ai'?saved.strategy:saved.mode==='openai'?'AI-reviewed SMA crossover':saved.mode)
+  restoreNote.value=old?`The earlier run used ${old}. Start saved fixed strategy uses its original settings.`:''
+  confirmProposals.value=false
 }
 watch(()=>props.portfolio.id,()=>{options.value=false},{immediate:true})
 const savingRisk=ref(false)
-const riskHelp=computed(()=>riskLevelHelp(props.portfolio.risk_level,{options:mode.value==='openai'&&options.value===true,riskPctByLevel:engineOptions.value.riskPctByLevel}))
+const riskHelp=computed(()=>riskLevelHelp(props.portfolio.risk_level,{options:aiReview.value&&options.value===true,riskPctByLevel:engineOptions.value.riskPctByLevel}))
+// Options, the scanner and the supervisor all need AI trade review.
+watch(aiReview,value=>{ if(!value){ options.value=false; supervisor.value=false } })
 async function setRisk(event) {
   const level=event.target.value
   event.target.value=props.portfolio.risk_level
@@ -353,19 +283,22 @@ async function setRisk(event) {
 }
 // The backend entry engine claims and analyzes each completed candle. This page only starts, stops and polls.
 const base='/api/paper/automation/'
-let timer, disposed=false
+let timer, disposed=false, observation=0, checkSequence=0
 function current(id) { return !disposed && state.value?.run.id===id }
 function stopPolling() { clearInterval(timer); timer=undefined }
 async function refresh(id) {
+  if (busy.value) return
+  const before=observation
   try {
     const next=await requestJson(base+id)
-    if (!current(id)) return
+    if (!current(id) || busy.value || before!==observation) return
     const wasRunning=active.value
     state.value=next
     if (!next.run.enabled) { stopPolling(); if(wasRunning) emit('changed') }
   } catch(e) { if(current(id)) error.value=e.message }
 }
 function observe(next) {
+  observation++
   stopPolling()
   state.value=next
   if (next?.run.enabled) {
@@ -375,35 +308,119 @@ function observe(next) {
 }
 async function attach(book) {
   if (state.value && state.value.run.book!==book) { stopPolling(); state.value=null }
-  try {
-    const running=await requestJson(base+'active/'+encodeURIComponent(book))
-    if (!disposed && book===props.portfolio.id && running && !active.value) observe(running)
-  } catch(e) { if(book===props.portfolio.id) error.value=e.message }
+  previous.value=null
+  const encoded=encodeURIComponent(book)
+  const [run, settings]=await Promise.allSettled([
+    requestJson(base+'active/'+encoded), requestJson(base+'settings/'+encoded),
+  ])
+  if(disposed || book!==props.portfolio.id)return
+  if(settings.status==='fulfilled')previous.value=settings.value
+  if(run.status==='fulfilled' && run.value && !active.value){
+    observe(run.value)
+    if(previous.value)restore()
+  }
+  if(run.status==='rejected' || settings.status==='rejected'){
+    error.value=(run.reason ?? settings.reason).message
+  }
 }
 watch(()=>props.portfolio.id,attach,{immediate:true})
+const pausedKey=computed(()=>paused.value ? state.value.run.id+'|'+state.value.run.paused_at : null)
+watch(pausedKey, key=>{
+  checkSequence++
+  feasibility.value=null
+  checkingPause.value=false
+  pauseError.value=''
+  if(key && (shows('setup') || props.section==='decisions')) checkPause()
+})
+async function checkPause() {
+  if(!paused.value)return
+  const id=state.value.run.id
+  const sequence=++checkSequence
+  feasibility.value=null
+  checkingPause.value=true
+  pauseError.value=''
+  try {
+    const response=await requestJson(base+id+'/feasibility')
+    if(current(id)&&sequence===checkSequence)feasibility.value=normalizeFeasibility(response)
+  } catch(e) {
+    if(current(id)&&sequence===checkSequence)pauseError.value=e.message
+  } finally {
+    if(sequence===checkSequence)checkingPause.value=false
+  }
+}
+async function runAction(action, body={}) {
+  const id=state.value?.run.id
+  if(!id || busy.value)return
+  busy.value=true
+  observation++
+  error.value=''
+  pauseError.value=''
+  try {
+    const next=await postJson(base+id+'/'+action,body)
+    if(current(id))observe(next)
+    emit('changed')
+  } catch(e) {
+    if(!current(id))return
+    if(action==='resume'){
+      await checkPause()
+      pauseError.value=e.message
+    } else {
+      error.value=e.message
+    }
+  } finally {
+    busy.value=false
+  }
+}
+function startFresh() {
+  const destination=props.portfolio.webull?'Webull paper':'local paper'
+  if(window.confirm('Replace the paused run using its settings for '+props.portfolio.name+' ('+destination+')?')){
+    runAction('start-fresh',{webull_paper:!!props.portfolio.webull})
+  }
+}
 async function start() {
   busy.value=true
   error.value=''
   try {
     const riskOverrides=riskCheck.value.overrides
     const runInterval=interval.value==='1d'?'1d':normalizeAutomationInterval(interval.value)
-    const sendChartImage=mode.value==='openai'&&chartImage.value===true
+    const instrument=aiReview.value?options.value:false
+    const confirmed=confirmProposals.value?confirmedMap(pending.value):{}
     const result=await postJson(base+'start',buildStartPayload({symbol:symbols.value[0],symbols:symbols.value,
-      webull_paper:!!props.portfolio.webull,options:mode.value==="openai"&&!!options.value,mixed:mode.value==="openai"&&options.value==="both",mode:mode.value,short:short.value,long:long.value,interval:runInterval,book:props.portfolio.id},
-      {strategy:combined.value||null,newsMode:newsMode.value,supervisor:supervisor.value,chartImage:sendChartImage,interval:runInterval,riskOverrides,
-        horizon:horizon.value,gateAcknowledged:startGate.value.gateAcknowledgedForPayload,exitProfile:selectedExitProfile.value,
-        params:selectedRecommendation.value?selectedParams.value:undefined}))
-    previous.value={symbols:[...symbols.value],mode:mode.value,horizon:horizon.value,interval:runInterval,short:short.value,long:long.value,options:!!options.value,mixed:options.value==='both',
-      strategy:combined.value||null,params:selectedRecommendation.value?{...selectedParams.value}:undefined,
-      news_mode:newsMode.value,ignore_news:newsMode.value==='off',supervisor:supervisor.value,chart_image:sendChartImage,risk_overrides:{...riskOverrides}}
+      webull_paper:!!props.portfolio.webull,options:!!instrument,mixed:instrument==="both",interval:runInterval,book:props.portfolio.id},
+      {selection:'auto',aiReview:aiReview.value,confirmed,newsMode:newsMode.value,supervisor:supervisor.value,interval:runInterval,riskOverrides,
+        horizon:horizon.value}))
+    previous.value={symbols:[...symbols.value],selection:'auto',ai_review:aiReview.value,horizon:horizon.value,interval:runInterval,options:!!instrument,mixed:instrument==='both',
+      news_mode:newsMode.value,ignore_news:newsMode.value==='off',supervisor:supervisor.value&&aiReview.value,risk_overrides:{...riskOverrides}}
+    restoreNote.value=''
     if(disposed) return
     observe(result)
     emit('changed')
   } catch(e) { error.value=e.message } finally { busy.value=false }
 }
+async function startFixed() {
+  const fixed = previous.value
+  if (!fixed || fixed.selection === 'auto' || active.value) return
+  busy.value = true
+  error.value = ''
+  try {
+    const saved = {
+      symbol: fixed.symbols[0], symbols: fixed.symbols, book: props.portfolio.id,
+      webull_paper: !!props.portfolio.webull, interval: fixed.interval, mode: fixed.mode,
+      strategy: fixed.strategy, params: fixed.params, short: fixed.short, long: fixed.long,
+      options: fixed.options, mixed: fixed.mixed, scanner: fixed.scanner, supervisor: fixed.supervisor,
+      chart_image: fixed.chart_image, risk_overrides: fixed.risk_overrides, news_mode: fixed.news_mode,
+      horizon: fixed.horizon, exit_profile: fixed.exit_profile, gate_acknowledged: fixed.gate_acknowledged,
+    }
+    const result = await postJson(base + 'start', saved)
+    restoreNote.value = ''
+    if (disposed) return
+    observe(result)
+    emit('changed')
+  } catch(e) { error.value = e.message } finally { busy.value = false }
+}
 function switchPortfolio(id) {
-  if (id === props.portfolio.id) return
-  observe(null)
+  if (id === props.portfolio.id || busy.value || savingRisk.value || !props.portfolios.some(
+    item => item.id === id && item.profile_id === props.profile.id)) return
   emit('select', id)
 }
 // Positions panel scope: the active portfolio or every portfolio of this account (saved per account).
@@ -457,7 +474,7 @@ async function liquidate(){
   try {
     const orders=await requestJson(url)
     if(book.id!==props.portfolio.id)return
-    if(!orders.length){result.value='No remaining local OpenAI purchases.';return}
+    if(!orders.length){result.value='No remaining local AI automation purchases.';return}
     const lines=orders.map(o=>o.qty+' × '+contractLabel(o.code))
     if(!window.confirm(['Stop automation for '+book.name+' and sell these AI positions?',...lines,
       'Pending automated orders will be cancelled. Stocks wait for the next eligible trade. Options use the available bid. Some sales may fail.'].join('\n')))return
@@ -468,11 +485,7 @@ async function liquidate(){
   finally{busy.value=false}
 }
 async function stop() {
-  busy.value=true
-  try {
-    observe(await postJson(base+state.value.run.id+'/stop',{}))
-    emit('changed')
-  } catch(e) { error.value='Stop unconfirmed. '+e.message } finally { busy.value=false }
+  await runAction('stop')
 }
 onMounted(async()=>{
   loadEngineOptions()
@@ -485,39 +498,60 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
 <template>
   <div v-if="!section" class="page-heading"><div><span class="eyebrow">Simulation · Regular session</span><h1>Paper Trade automation</h1>
     <p>The backend runs automation on each completed candle for the selected interval, sharing the portfolio cash. Closing this page does not stop it.</p></div>
-    <strong role="status" class="auto-label" :class="{running: active || portfolio.automated_symbols?.length}">
-      (AUTO TRADING) · {{ active ? 'Running' : portfolio.automated_symbols?.length ? 'Running in another view' : 'Stopped' }}
+    <strong role="status" class="auto-label" :class="{running: deskStatus.startsWith('Running')}">
+      (AUTO TRADING) · {{ deskStatus }}
     </strong></div>
   <SchwabStatus v-if="!section" mode="compact"/>
   <div v-if="section" class="popout-titlebar"><strong>{{ { setup: 'Automation setup', decisions: 'Latest decisions', positions: 'Account & positions', blotter: 'Portfolio blotter' }[section] }}</strong>
     <PortfolioSwitcher v-if="section !== 'positions'" class="popout-switch" compact hide-label label="Pop-out portfolio" :portfolios="portfolios"
-                       :model-value="portfolio.id" :disabled="active || busy" @change="switchPortfolio" />
-    <span role="status" class="auto-label" :class="{running: active || portfolio.automated_symbols?.length}">(AUTO TRADING) · {{ active ? 'Running' : portfolio.automated_symbols?.length ? 'Running' : 'Stopped' }}</span></div>
+                       :model-value="portfolio.id" :disabled="busy || savingRisk" @change="switchPortfolio" />
+    <span role="status" class="auto-label" :class="{running: deskStatus.startsWith('Running')}">(AUTO TRADING) · {{ deskStatus }}</span></div>
+  <section v-if="pauseInfo && (shows('setup') || section === 'decisions')" class="panel tool-panel resume-card"
+           aria-labelledby="resume-heading" data-testid="automation-resume-card">
+    <h2 id="resume-heading">Automation paused · {{ portfolio.name }}</h2>
+    <p>Paused by {{ pauseInfo.by }} on <time :datetime="pauseInfo.at">{{ pauseInfo.when }}</time> · {{ pauseInfo.elapsed }} elapsed</p>
+    <p v-if="pauseInfo.reason">{{ pauseInfo.reason }}</p>
+    <p>Exit rules continue to manage open positions.</p>
+    <ul class="resume-strategies" aria-label="Paused strategies by ticker">
+      <li v-for="item in pauseStrategies" :key="item.symbol">
+        <strong>{{ item.symbol }}</strong> · {{ item.watchOnly ? 'Watch-only' : item.strategies.join(', ') }}
+      </li>
+    </ul>
+    <p v-if="checkingPause" role="status">Checking feasibility…</p>
+    <div v-else-if="feasibility">
+      <strong :data-tone="feasibility.tone" data-testid="automation-feasibility">{{ feasibility.label }}</strong>
+      <ul v-if="feasibility.reasons.length || feasibility.changes.length">
+        <li v-for="note in [...feasibility.reasons, ...feasibility.changes]" :key="note">{{ note }}</li>
+      </ul>
+      <details v-if="feasibility.checks.length">
+        <summary>Feasibility details</summary>
+        <dl><template v-for="check in feasibility.checks" :key="check.key">
+          <dt>{{ check.label }}</dt><dd>{{ check.detail }}</dd>
+        </template></dl>
+      </details>
+    </div>
+    <p v-if="pauseError || (section === 'decisions' && error)" role="alert">{{ pauseError || error }}</p>
+    <div class="automation-actions">
+      <button v-if="feasibility?.canResume" type="button" class="primary-action" :disabled="busy"
+              data-testid="automation-resume" @click="runAction('resume',{expected:feasibility.outcome})">{{ feasibility.resumeLabel }}</button>
+      <button type="button" :disabled="busy || checkingPause" @click="checkPause">Check feasibility</button>
+      <button type="button" :disabled="busy || checkingPause" @click="startFresh">Start fresh with these settings</button>
+      <button type="button" :disabled="busy" @click="stop">Stop automation</button>
+    </div>
+  </section>
   <section v-if="shows('setup')" class="panel tool-panel automation-setup has-popout">
     <button v-if="!section" type="button" class="quiet popout-button section-popout" aria-label="Pop out automation setup" title="Pop out automation setup" @click="popOut('setup')">↗</button>
     <div class="setup-col setup-config">
     <HorizonPicker :model-value="horizon" :disabled="active || busy || savingRisk" @update:model-value="pickHorizon" />
     <fieldset :disabled="active || busy || savingRisk" class="tool-form">
-      <PortfolioSwitcher class="setup-portfolio" :portfolios="portfolios" :model-value="portfolio.id" :disabled="active || busy || savingRisk"
+      <PortfolioSwitcher class="setup-portfolio" :portfolios="portfolios" :model-value="portfolio.id" :disabled="busy || savingRisk"
                          @change="switchPortfolio" />
-      <label>Strategy<select v-model="choice" data-testid="automation-strategy">
-        <option v-for="s in strategies" :key="s.id" :value="s.id">{{ s.name }}</option>
-        <optgroup v-if="signalChoices.length" label="Specialized signals · server engine">
-          <option v-for="s in signalChoices" :key="s.id" :value="s.id">{{ s.label }}</option>
-        </optgroup>
-        <optgroup v-if="multiSignalChoices.length" label="Combined signals · server engine">
-          <option v-for="s in multiSignalChoices" :key="s.id" :value="s.id">{{ s.label }}</option>
-        </optgroup></select></label>
       <label>Candle interval<select v-model="interval" data-testid="automation-interval">
         <option v-for="item in intervalChoices" :key="item.value" :value="item.value">{{ item.label }}</option>
       </select></label>
-      <label v-if="!combined && !['rsi','macd'].includes(mode)">Short {{ mode==='ema' ? 'EMA' : 'SMA' }}<input type="number" min="1" v-model.number="short"></label>
-      <label v-if="!combined && !['rsi','macd'].includes(mode)">Long {{ mode==='ema' ? 'EMA' : 'SMA' }}<input type="number" min="2" v-model.number="long"></label>
     </fieldset>
-    <p v-if="appliedConfigSummary" class="applied-config" data-testid="applied-recommendation-config">
-      <span><strong>Applied scorecard config:</strong> {{ appliedConfigSummary }}</span>
-      <button type="button" class="quiet" :disabled="active || busy" @click="clearAppliedConfig">Clear</button>
-    </p>
+    <p class="selection-note" data-testid="automation-selection-note">Strategies are selected per ticker: Python ranks every strategy's walk-forward scorecard, an AI check scores each candidate for the current regime, and an AI pick chooses the best one to three from those that pass your bar. Without AI keys the best passing scorecards are used.</p>
+    <p v-if="restoreNote" class="options-note" data-testid="restore-note">{{ restoreNote }}</p>
     <Recommendations
       :horizon="horizon"
       :symbol="primarySymbol"
@@ -525,18 +559,27 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
       :loading="recommendationsLoading"
       :refreshing="recommendationsRefreshing"
       :refresh-error="recommendationsRefreshError"
-      :selected-id="selectedRecommendation?.id || ''"
       :disabled="active || busy || savingRisk"
-      @select="selectRecommendation"
-      @refresh="refreshRecommendations"
+      :selections="selections"
+      :selection-loading="previewLoading"
+      :selection-error="previewError"
+      :calls-per-hour="active && runIsAuto ? null : preview.callsPerHour"
+      :live="active && runIsAuto"
+      :paused="paused"
+      :ai-preview="previewAi"
+      :ai-review="active ? !!state?.run?.ai_review : aiReview"
+      :checking="checking"
+      @refresh="refreshRecommendations()"
+      @refresh-symbols="refreshRecommendations"
+      @preview-ai="loadPreview(true)"
+      @recheck="recheck"
+      @confirm="confirmSelection"
     />
     <fieldset :disabled="active || busy" class="tool-form engine-toggles">
-      <label class="toggle"><input type="checkbox" v-model="supervisor" data-testid="automation-supervisor">
-        <span>AI supervisor<small>{{ supervisor ? 'Adds asynchronous regime, strategy and catalyst review. It never sits in the order path. May make paid model calls.' : 'Off. No supervisor model calls.' }}</small></span></label>
-      <label v-if="mode==='openai'" class="toggle" data-testid="automation-chart-image">
-        <input type="checkbox" v-model="chartImage">
-        <span>Chart image to OpenAI<small>{{ chartImage ? 'On. Renders a server-side chart PNG when drawn evidence matches frozen facts. Adds image token cost.' : 'Off (default). Sends structured frozen facts only to avoid extra image token cost.' }}</small></span>
-      </label>
+      <label class="toggle"><input type="checkbox" v-model="aiReview" data-testid="automation-ai-review">
+        <span>AI trade review<small>{{ aiReview ? 'On. When an active strategy signals, an AI analyst and reviewer check it before the order (2 paid calls per signal). Python still sizes, gates and exits every order.' : 'Off. Python signals trade directly. Options and the AI scanner need AI trade review.' }}</small></span></label>
+      <label class="toggle"><input type="checkbox" v-model="supervisor" :disabled="!aiReview" data-testid="automation-supervisor">
+        <span>AI supervisor<small>{{ !aiReview ? 'Needs AI trade review.' : supervisor ? 'Adds regime, strategy and catalyst questions to the AI trade review. May make paid model calls.' : 'Off. No supervisor questions.' }}</small></span></label>
     </fieldset>
     <p v-if="optionsError" class="options-note">{{ optionsError }}</p>
     <AutomationAdvanced v-model="riskValues" :news-mode="newsMode" :news-available="engineOptions.newsAvailable" @update:news-mode="setNewsMode" @gate-saved="onGateSaved" :defaults="engineOptions.riskDefaults" :loaded="engineOptions.loaded && Object.keys(engineOptions.riskDefaults).length>0" :disabled="active || busy"/>
@@ -545,7 +588,7 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
         <option value="conservative">Conservative</option><option value="balanced">Balanced</option>
         <option value="aggressive">Aggressive</option>
       </select></label>
-      <label v-if="mode==='openai'">Trade instrument<select v-model="options" :disabled="active||busy">
+      <label v-if="aiReview">Trade instrument<select v-model="options" :disabled="active||busy">
         <option :value="false">Shares</option><option :value="true">Options</option><option value="both">Shares + options</option>
       </select></label>
       <div data-testid="automation-risk-help">{{ riskHelp }}
@@ -553,9 +596,9 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
         <small>Saved for {{ portfolio.name }}. Applies to future entries, including during a run. Existing orders stay unchanged. Exits close the managed position; an AI reduce sells a fraction of it. Crossover, review and balance checks still apply.</small>
       </div>
     </div>
-    <p v-if="mode==='openai'&&options==='both'">The AI compares shares and long options. It can submit one checked order per ticker per candle or skip. Risk sizing applies to both.</p>
-    <p v-if="mode==='openai'&&options">Long options only. An up cross can open a call and a down cross can open a put. An opposite signal exits first. The agent reviews a near-money contract beyond today. Each contract represents 100 shares. Contract counts come from the risk level, the premium stop and the position cap, not a fixed count. Sandbox quotes may be delayed. Close local positions before expiry.</p>
-    <p v-if="portfolio.webull"><b>Webull PaperTrade</b> · Stock strategies use the same server-side signal, quote, sizing and exit checks as local paper runs, then send DAY limits to the sandbox. Options still require OpenAI review. Stop leaves submitted orders at Webull. Manage them there. Last sync {{new Date(portfolio.synced).toLocaleString()}}.</p>
+    <p v-if="aiReview&&options==='both'">The AI compares shares and long options. It can submit one checked order per ticker per candle or skip. Risk sizing applies to both.</p>
+    <p v-if="aiReview&&options">Long options only. An up signal can open a call and a down signal can open a put when the active strategies agree. An opposite signal from the strategy that opened the contract exits first. The agent reviews a near-money contract beyond today. Each contract represents 100 shares. Contract counts come from the risk level, the premium stop and the position cap, not a fixed count. Sandbox quotes may be delayed. Close local positions before expiry.</p>
+    <p v-if="portfolio.webull"><b>Webull PaperTrade</b> · Stock strategies use the same server-side signal, quote, sizing and exit checks as local paper runs, then send DAY limits to the sandbox. Options require AI trade review. Stop leaves submitted orders at Webull. Manage them there. Last sync {{new Date(portfolio.synced).toLocaleString()}}.</p>
     </div>
     <div class="setup-col setup-run">
     <fieldset :disabled="active || busy || savingRisk" class="tool-form">
@@ -581,34 +624,34 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
         <p v-if="symbols.length>30" role="alert">Remove {{ symbols.length-30 }} to stay within 30 tickers.</p>
       </div>
     </fieldset>
-    <small>⭐ Recommended for getting started · ✦ Uses OpenAI</small>
-    <p>{{ strategyHelp }}</p>
-    <p v-if="mode==='openai'">Up to two paid model calls per symbol per completed minute use your backend API key. With automatic news, recent headlines add one short relevance check per symbol at most every 15 minutes. Stop to end new requests.</p>
-    <p v-else>No model calls. Entries are risk-sized from portfolio equity. A sell signal closes the position the engine manages for that ticker, or the shares held when nothing is managed.</p>
-    <p v-if="!portfolio.webull && !(mode==='openai' && options)">Orders wait for a later eligible trade. Starting replaces any active run for this portfolio. Stopping cancels its pending automated orders.</p>
-    <p v-if="mode==='openai'">On restart, the AI reviews the last outcome and available intervening candles for each ticker. Missed signals are never replayed.</p>
-    <div v-if="startGate.showFailingBanner" class="gate-warning-banner" data-testid="failing-strategy-banner">
+    <p v-if="aiReview">With AI trade review, each Python signal from an active strategy gets an analyst and a reviewer call (your backend keys). With automatic news, recent headlines add one short relevance check per symbol at most every 15 minutes. Candles without a signal make no model call.</p>
+    <p v-else>No trade-review model calls. Entries are risk-sized from portfolio equity. A position exits on the sell signal of the strategy that opened it; shares this run did not open are sold only on the primary strategy's sell signal.</p>
+    <p v-if="!portfolio.webull && !(aiReview && options)">Orders wait for a later eligible trade. Starting replaces any active run for this portfolio. Stopping cancels its pending automated orders.</p>
+    <p v-if="aiReview">On restart, the AI reviews the last outcome and available intervening candles for each ticker. Missed signals are never replayed.</p>
+    <div v-if="pending.length" class="gate-warning-banner" data-testid="failing-strategy-banner">
       <div id="start-gate-warning" role="alert">
         <div class="gate-warning-head">
-          <strong><span aria-hidden="true">⚠</span> {{ startGate.bannerTitle }}</strong>
+          <strong><span aria-hidden="true">⚠</span> {{ pending.length }} ticker{{ pending.length === 1 ? ' has' : 's have' }} no strategy that passes the validation bar</strong>
         </div>
-        <p>{{ startGate.bannerReason }}</p>
-        <ul v-if="startGate.failingChecks.length" class="gate-failing-checks" aria-label="Failing validation checks">
-          <li v-for="check in startGate.failingChecks" :key="check.symbol ? `${check.symbol}:${check.name}` : check.name">
-            <span aria-hidden="true">✗</span> <strong>Fail</strong><template v-if="check.symbol"> · {{ check.symbol }}</template> · {{ check.label }}: <span class="numeric">{{ check.valueText }}</span> (bar {{ check.thresholdText }})
+        <p>Unconfirmed tickers start watch-only: signals are shown but no entries are made. Confirm to trade the proposed strategy on paper anyway.</p>
+        <ul class="gate-failing-checks" aria-label="Proposed strategies needing confirmation">
+          <li v-for="item in pending" :key="item.symbol">
+            <span aria-hidden="true">✗</span> <strong>{{ item.untested ? 'Untested' : 'Fail' }}</strong> · {{ item.symbol }} · {{ item.label }}<template v-if="item.failingChecks.length">: {{ item.failingChecks.join(', ') }}</template>
           </li>
         </ul>
       </div>
       <label class="gate-confirm-label">
-        <input type="checkbox" v-model="gateAcknowledged" :disabled="active || busy" data-testid="gate-acknowledge-checkbox">
-        <span>I understand this strategy did not pass the validation bar and want to start paper automation anyway.</span>
+        <input type="checkbox" v-model="confirmProposals" :disabled="active || busy" data-testid="gate-acknowledge-checkbox">
+        <span>I understand {{ pendingSymbols }} did not pass (or were never tested against) the validation bar and want to trade the proposed strategies on paper anyway.</span>
       </label>
     </div>
-    <p v-else-if="!startGate.canStart && startGate.bannerReason" id="start-gate-warning" class="options-note" role="status">{{ startGate.bannerReason }}</p>
     <div class="automation-actions">
     <button v-if="previous&&!active" :disabled="busy" @click="restore">Restore last settings</button>
-    <button class="primary-action" :disabled="active || busy || savingRisk || !symbols.length || symbols.length>30 || invalid.length || short<1 || long<=short || riskInvalid || !startGate.canStart" :aria-describedby="!startGate.canStart && startGate.bannerReason ? 'start-gate-warning' : undefined" @click="start">{{portfolio.webull?'Start Webull paper automation':'Start automation'}}</button>
-    <button :disabled="!active || busy" @click="stop">Stop automation</button>
+    <button v-if="previous && previous.selection !== 'auto' && !active" :disabled="busy"
+      @click="startFixed">Start saved fixed strategy</button>
+    <button class="primary-action" :disabled="active || busy || savingRisk || !symbols.length || symbols.length>30 || invalid.length || riskInvalid || !previewReady" :aria-describedby="pending.length ? 'start-gate-warning' : undefined" data-testid="automation-start" @click="start()">{{portfolio.webull?'Start Webull paper automation':'Start automation'}}</button>
+    <button v-if="!paused" :disabled="!active || busy" @click="runAction('pause')">Pause automation</button>
+    <button v-if="!paused" :disabled="!active || busy" @click="stop">Stop automation</button>
     <button v-if="!portfolio.webull" :disabled="busy" @click="liquidate">Liquidate AI positions…</button>
     <small v-else>Close Webull positions individually. Broker history may omit manual trades.</small>
     </div>
@@ -617,14 +660,23 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
     <p v-for="s in symbols" :key="s"><a target="_blank" rel="noopener" :href="'/?source=live&session=RTH&symbol='+encodeURIComponent(s)">{{ s }} ↗</a></p>
     </div>
   </section>
+  <AccountAutomations v-if="shows('setup')" :portfolios="portfolios" :profile-id="profile.id"
+                      :selected="portfolio.id" :disabled="busy || savingRisk" @select="switchPortfolio" />
+  <StandingAutomation v-if="shows('setup')" :run="state?.run" :profile="profile?.id" :book="portfolio.id"
+                      :webull="!!portfolio.webull" @changed="emit('changed')" />
   <p v-if="section === 'decisions' && !state" class="panel tool-panel" role="status">No automation run is being observed for {{ portfolio.name }}. Decisions appear here once a run starts.</p>
   <section v-if="state && shows('decisions')" class="panel tool-panel has-popout">
-    <button v-if="!section" type="button" class="quiet popout-button section-popout" aria-label="Pop out latest decisions" title="Pop out latest decisions" @click="popOut('decisions')">↗</button><details open><summary><strong>Latest decisions · {{ String(state.run.strategy||mode).split('-')[0].toUpperCase() }}</strong></summary>
+    <button v-if="!section" type="button" class="quiet popout-button section-popout" aria-label="Pop out latest decisions" title="Pop out latest decisions" @click="popOut('decisions')">↗</button><details open><summary><strong>Latest decisions · {{ state.run.selection === 'auto' ? 'Auto-selected strategies' + (state.run.ai_review ? ' · AI trade review' : '') : String(state.run.strategy_name || state.run.strategy || '').split('-')[0].toUpperCase() }}</strong></summary>
     <AutomationInsights :state="state" :symbols="state.run.symbols ?? symbols"/>
+    <ol v-if="history.length" class="run-events" aria-label="Automation run history">
+      <li v-for="event in history" :key="event.key">
+        <strong>{{ event.text }}</strong> · {{ event.when }}<p v-if="event.detail">{{ event.detail }}</p>
+      </li>
+    </ol>
     <p>{{ portfolio.name }} · Available cash {{ Number(state.account.cash).toLocaleString('en-US',{style:'currency',currency:'USD'}) }}</p>
-    <p v-if="!state.jobs.length">Waiting for a newly completed candle.</p>
+    <p v-if="!state.jobs.length && phase === 'running'">Waiting for a newly completed candle.</p>
     <div class="table-scroll"><table><thead><tr><th>Candle UTC</th><th>Stock</th><th>Signal</th><th>Decision</th><th>Outcome</th></tr></thead>
-      <tbody><tr v-for="j in (more ? state.jobs : state.jobs.slice(0,5))" :key="j.id"><td>{{ j.candle }}</td><td>{{ j.symbol }}</td><td>{{ j.crossover || '—' }}</td>
+      <tbody><tr v-for="j in (more ? state.jobs : state.jobs.slice(0,5))" :key="j.id"><td>{{ j.candle }}</td><td>{{ j.symbol }}</td><td>{{ j.crossover || '—' }}<small v-if="j.signal_label && j.crossover" class="signal-label"> · {{ j.signal_label }}</small></td>
         <td>{{ j.proposal || j.action || '—' }} {{ j.verdict }}<span v-if="j.capture?.source === 'server'" class="capture-badge">Server chart</span><details v-if="j.handoff"><summary>Restart handoff</summary>
           Last cutoff {{j.handoff.last_cutoff}} · {{j.handoff.status}} · {{j.handoff.outcome}}
           <p>{{j.handoff.observed_minutes}} recorded minutes across {{j.handoff.elapsed_minutes}} elapsed · {{j.handoff.crossover_count}} crossovers
@@ -651,7 +703,7 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
             <div><dt>Mkt value</dt><dd>{{ usd(allPositions.totals.marketValue) }}</dd></div>
             <div><dt>Open P&amp;L</dt><dd :class="{ 'positive-change': allPositions.totals.gain > 0, 'negative-change': allPositions.totals.gain < 0 }">
               {{ allPositions.totals.gain.toLocaleString('en-US',{style:'currency',currency:'USD',signDisplay:'exceptZero'}) }}<template v-if="allPositions.totals.gainPct != null"> ({{ dayChange(allPositions.totals.gainPct) }})</template></dd></div>
-            <div><dt>Books</dt><dd>{{ allPositions.totals.portfolios }} / {{ portfolios.length }}</dd></div>
+            <div><dt>Books</dt><dd>{{ allPositions.totals.portfolios }} / {{ portfolios.length }} <AutomationBadge :counts="automationCounts(portfolios)" /></dd></div>
           </dl>
           <div class="all-sort" role="group" aria-label="Sort all positions">
             <span>Sort</span>
@@ -667,6 +719,7 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
                 <small>{{ row.shares.toLocaleString('en-US') }} {{ row.isOption ? (row.shares === 1 ? 'contract' : 'contracts') : row.shares === 1 ? 'share' : 'shares' }}</small>
                 <span class="row-book" :data-kind="row.kind.id" :title="row.kind.label + ' · ' + row.portfolioName">
                   <img v-if="row.kind.id==='webull_paper'" class="webull-logo" src="/webull.png" alt=""><i v-else aria-hidden="true">{{ row.portfolioSymbol }}</i>{{ row.portfolioName }}
+                  <AutomationBadge :automation="row.automation" dot-only />
                 </span>
               </div>
               <div class="valuation">
@@ -712,7 +765,7 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
           </select>
         </div>
         <div class="closed-meta">
-          <small>{{ portfolio.name }}</small>
+          <small>{{ portfolio.name }} <AutomationBadge :automation="portfolio.automation" dot-only /></small>
           <strong v-if="closedPositions?.items.length"
                   :class="{ 'positive-change': Number(closedPositions.total_gain) > 0, 'negative-change': Number(closedPositions.total_gain) < 0 }">
             {{ signedUSD.format(Number(closedPositions.total_gain)) }}
@@ -747,6 +800,14 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
   </div>
 </template>
 <style scoped>
+.resume-card { border-inline-start: 3px solid var(--term-accent); overflow-wrap:anywhere; }
+.resume-card h2 { margin-block:0 8px; }
+.resume-card p, .resume-card ul { margin-block:8px; }
+.resume-card ul, .run-events { padding-inline-start:1.2rem; }
+.resume-card .automation-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+.resume-card dt { font-weight:600; }
+.resume-card dd { margin:2px 0 10px; }
+.run-events p { margin:3px 0 10px; }
 .ticker-editor { flex:1 0 100%; min-width:0; }
 .engine-toggles { display:flex; flex-wrap:wrap; gap:14px 28px; margin-block:14px; }
 .engine-toggles .toggle { display:flex; align-items:flex-start; gap:9px; flex:1 1 260px; }

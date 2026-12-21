@@ -159,16 +159,43 @@ def _portfolio_balances(connection, portfolio, marks, day_start):
             "day_change_percent": float(round(change, 4)) if change is not None else None}
 
 
-def workspace(db_path):
+def _automations(reader, books, now):
+    from .standing import lifecycle_state
+    if not books or not venues.exists(reader, "paper_automation_runs"):
+        return {}
+    placeholders = ",".join("?" for _ in books)
+    runs = reader.execute(f"""SELECT id,book,symbol,enabled,started_at,replay_start{_pause_column(reader)}
+        FROM paper_automation_runs WHERE enabled=1 AND replay_start IS NULL AND book IN ({placeholders})""", books)
+    has_symbols = venues.exists(reader, "run_symbols")
+    automation = {}
+    for run in runs:
+        tickers = ([row[0] for row in reader.execute("SELECT ticker FROM run_symbols WHERE run=? ORDER BY ticker",
+                                                     (run["id"],))] if has_symbols else [])
+        automation[run["book"]] = {**lifecycle_state(run, now), "tickers": tickers or [run["symbol"]],
+                                   "run_id": run["id"], "started_at": run["started_at"]}
+    return automation
+
+
+def _pause_column(reader):
+    return ",paused_at" if any(row[1] == "paused_at" for row in reader.execute(
+        "PRAGMA table_info(paper_automation_runs)")) else ""
+
+
+def workspace(db_path, *, profile_id=None, account_id=None):
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as reader, reader:
         reader.row_factory = sqlite3.Row
         reader.execute("BEGIN")
         credential_profiles = {row[0] for row in reader.execute("SELECT profile_id FROM profile_credentials")}
         profiles = [dict(row) | {"has_credentials": row["id"] in credential_profiles}
                     for row in reader.execute("SELECT * FROM workstation_profiles ORDER BY rowid")]
+        # An explicit scope comes from the browser API. A protected profile's directory entry stays visible
+        # for sign-in, but its portfolios are returned only to the account holding the session.
+        scope = profile_id if profile_id not in credential_profiles or account_id == profile_id else ""
         portfolios = reader.execute(
             """SELECT p.*, a.symbol AS ticker, a.cash, a.shares, a.cost_basis
-               FROM paper_portfolios p JOIN paper_accounts a ON a.id = p.id ORDER BY p.rowid"""
+               FROM paper_portfolios p JOIN paper_accounts a ON a.id = p.id"""
+            + (" WHERE p.profile_id=?" if scope is not None else "") + " ORDER BY p.rowid",
+            (scope,) if scope is not None else (),
         ).fetchall()
         now = datetime.now(UTC)
         price, observed_at, session, kind = latest_mark(reader, SYMBOL, now)
@@ -193,15 +220,16 @@ def workspace(db_path):
         risks = {}
         if reader.execute("SELECT 1 FROM sqlite_master WHERE name='paper_risk'").fetchone():
             risks = dict(reader.execute("SELECT book,level FROM paper_risk"))
-        running = {}
-        if reader.execute("SELECT 1 FROM sqlite_master WHERE name='run_symbols'").fetchone():
-            for row in reader.execute("""SELECT r.book, s.ticker FROM paper_automation_runs r
-                    JOIN run_symbols s ON s.run=r.id WHERE r.enabled=1 AND r.replay_start IS NULL
-                    ORDER BY s.ticker"""):
-                running.setdefault(row["book"], []).append(row["ticker"])
+        automations = _automations(reader, [book["id"] for book in summaries], now)
+        counts = dict.fromkeys(("running", "waiting_open", "paused"), 0)
         holdings = {}
         for book in summaries:
-            book["automated_symbols"] = running.get(book["id"], [])
+            automation = book["automation"] = automations.get(book["id"])
+            paused = automation and automation["state"] == "paused"
+            book["automated_symbols"] = automation["tickers"] if automation and not paused else []
+            book["paused_symbols"] = automation["tickers"] if paused else []
+            if automation:
+                counts[automation["state"]] += 1
             book["risk_level"] = risks.get(book["id"], "balanced")
             venues.decorate(reader,book)
             for item in book["positions"]:
@@ -213,7 +241,9 @@ def workspace(db_path):
                                                  observed_at=when.isoformat() if when else None))
                 holdings[ticker]["shares"] += item["shares"]
     return {"default_profile_id": DEFAULT_PROFILE_ID, "profiles": profiles, "portfolios": summaries,
-            "market": market, "holdings": list(holdings.values())}
+            "market": market, "holdings": list(holdings.values()), "portfolio_profile_id": profile_id,
+            "automations_running": counts["running"], "automations_by_state": counts,
+            "automations_total": sum(counts.values())}
 
 
 def profile_positions(db_path, profile_id):
@@ -231,6 +261,7 @@ def profile_positions(db_path, profile_id):
             "SELECT id, name, symbol FROM paper_portfolios WHERE profile_id=? ORDER BY rowid", (profile_id,)
         ).fetchall()
         moment = datetime.now(UTC)
+        automations = _automations(reader, [portfolio["id"] for portfolio in portfolios], moment)
         cache = {}
 
         def marks(ticker):
@@ -257,6 +288,7 @@ def profile_positions(db_path, profile_id):
                     "priced": detail.get("value") is not None,
                     "portfolio_id": portfolio["id"], "portfolio_name": portfolio["name"],
                     "portfolio_symbol": portfolio["symbol"], "account_type": account_type,
+                    "automation": automations.get(portfolio["id"]),
                 })
         value_total = sum((Decimal(item["value"]) for item in items), Decimal(0))
         basis_total = sum((Decimal(item["basis"]) for item in items), Decimal(0))
@@ -319,7 +351,8 @@ def delete_portfolio(db_path, profile_id, book):
             if "scanner_log" in tables:
                 db.execute("DELETE FROM scanner_log WHERE job IN (SELECT id FROM paper_automation_jobs WHERE book=?)", (book,))
             for table, key in (("scanner_runs","id"), ("run_symbols","run"), ("automation_run_settings","run"),
-                               ("automation_signals","run"), ("automation_positions","run")):
+                               ("automation_signals","run"), ("automation_positions","run"),
+                               ("strategy_selections","run"), ("automation_run_events","run")):
                 if table in tables:
                     db.execute(f"DELETE FROM {table} WHERE {key} IN (SELECT id FROM paper_automation_runs WHERE book=?)", (book,))
             db.execute("DELETE FROM paper_automation_jobs WHERE book=?", (book,))

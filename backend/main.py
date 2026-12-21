@@ -19,13 +19,14 @@ from pydantic import BaseModel, Field
 from .candles import load_observed_minutes
 from .backtest import BacktestRequest, resolve_strategy, run_backtest_async, strategy_catalog
 from .benchmarks import benchmarks
-from . import auth, stocks, venues, option_routes, analyzer_routes, quote_view
+from . import ai_router, ai_routes, auth, stocks, venues, option_routes, analyzer_routes, quick_scanner, quote_view
 from .chart_agent import ChartAgentRequest, run_chart_agent
 from .chat import ChatError, Question, ask as ask_chat
 from .decisions import (
     DecisionRequest, SnapshotRequest, create_snapshot, get_capture, get_decision, get_snapshot, request_decision,
 )
 from .database import BARS, migrate_database
+from .demo import router as demo_router
 from .indicators import IndicatorRequest, calculate_indicators
 from .live_feed import LiveFeed, SYMBOL, make_stream_adapter, schwab_stream_ok
 from .market_bars import Session, merge_minutes
@@ -132,6 +133,7 @@ async def lifespan(app):
     paper_database = database.with_name(database.name + ".paper-bars.sqlite3")
     await asyncio.to_thread(migrate_database, database)
     await asyncio.to_thread(migrate_database, paper_database, BARS)
+    ai_router.configure(database)  # provider settings and the usage ledger live in the primary database
     tasks = []
     enabled = os.environ.get("INVEST_LIVE_FEED", "1") != "0"
     # Quote stream: Webull only when INVEST_WEBULL_STREAM=1 (opt-in, wins). Otherwise the Schwab stream is on by
@@ -157,18 +159,31 @@ async def lifespan(app):
     app.state.order_views = {}
     await asyncio.to_thread(stop_previous_runs, database)
     if enabled:
+        from . import standing
+        await asyncio.to_thread(standing.arm, database)
+        engine = EntryEngine(database, app.state.source_label)
+        # Reconcile entries left by downtime before the ledger can consume a fresh print.
         tasks = [
             asyncio.create_task(venues.monitor(database)),
+            asyncio.create_task(run_exit_engine(database)),
+        ]
+        try:
+            await asyncio.to_thread(engine.recover)
+        except Exception:
+            from .run_pause import block_recovery_entries
+            block_recovery_entries(database)
+            logging.getLogger(__name__).exception("Automation entry recovery failed; exits remain active.")
+        else:
+            tasks.append(asyncio.create_task(engine.run()))
+        tasks.extend([
+            asyncio.create_task(watch_paper_account(database)),
             asyncio.create_task(app.state.feed.run()),
             asyncio.create_task(poll_order_quotes(app)),
             asyncio.create_task(app.state.feed.run_bars()),
             asyncio.create_task(app.state.paper_feed.run_bars(paper=True)),
-            asyncio.create_task(watch_paper_account(database)),
-            # Tier 1 exits (stops, targets, trailing, time cutoffs, 0DTE flatten) run here, not in the browser.
-            asyncio.create_task(run_exit_engine(database)),
-            # Tier 1 entries: each completed candle of every enabled live run is claimed here, not in the browser.
-            asyncio.create_task(EntryEngine(database, app.state.source_label).run()),
-        ]
+            asyncio.create_task(quick_scanner.run(database)),
+            asyncio.create_task(standing.supervise(database)),
+        ])
         if stream_venue == "schwab" or os.environ.get("INVEST_SCHWAB_STREAM") == "1":
             # Keep the 30-minute Schwab access token ahead of expiry while streaming (no-op until authorized).
             tasks.append(asyncio.create_task(schwab.get_client().keep_fresh(schwab_stop)))
@@ -208,6 +223,14 @@ app.state.source_label = os.environ.get("INVEST_SOURCE_LABEL", "Webull")
 app.include_router(lists_router)
 app.include_router(option_routes.router)
 app.include_router(analyzer_routes.router)
+app.include_router(ai_routes.router)
+from . import selection_routes  # noqa: E402  Prompt 78 E strategy selection routes
+app.include_router(selection_routes.router)
+from . import pause_routes  # noqa: E402  Prompt 79 E2 pause and resume routes
+app.include_router(pause_routes.router)
+app.include_router(demo_router)
+from . import standing_routes  # noqa: E402
+app.include_router(standing_routes.router)
 
 @app.get("/api/health")
 async def health() -> dict[str, str]:
@@ -471,8 +494,13 @@ def indicators(request: IndicatorRequest):
 
 
 @app.get("/api/workspace")
-def read_workspace():
-    return workspace(app.state.feed.db_path)
+def read_workspace(request: Request, profile_id: UUID | None = None):
+    from .workspace import DEFAULT_PROFILE_ID
+    db_path = app.state.feed.db_path
+    account = auth.account_for_token(db_path, request.cookies.get(auth.COOKIE_NAME))
+    owner = account["id"] if account else None
+    scope = str(profile_id) if profile_id else owner or DEFAULT_PROFILE_ID
+    return workspace(db_path, profile_id=scope, account_id=owner)
 
 
 def _auth_error(error: auth.AuthError):
@@ -567,7 +595,8 @@ def update_account_preferences(profile_id: UUID, preferences: auth.Preferences, 
 
 
 @app.get("/api/profiles/{profile_id}/positions")
-def all_profile_positions(profile_id: UUID):
+def all_profile_positions(profile_id: UUID, request: Request):
+    _authorize_profile_write(request, str(profile_id))
     try:
         return profile_positions(app.state.feed.db_path, str(profile_id))
     except LookupError as error:
@@ -612,7 +641,8 @@ def dismiss_welcome_back(profile_id: UUID, request: Request):
 
 
 @app.get("/api/profiles/{profile_id}/welcome-back")
-def read_welcome_back(profile_id: UUID, threshold_minutes: int = presence.DEFAULT_THRESHOLD_MINUTES):
+def read_welcome_back(profile_id: UUID, request: Request, threshold_minutes: int = presence.DEFAULT_THRESHOLD_MINUTES):
+    _authorize_profile_write(request, str(profile_id))
     try:
         return presence.welcome_back(app.state.feed.db_path, str(profile_id), threshold_minutes)
     except LookupError as error:
@@ -679,7 +709,9 @@ def edit_portfolio(profile_id: UUID, book: UUID | Literal["live"], settings: Por
 
 
 @app.get("/api/paper")
-async def paper_account(book: UUID | Literal["live"] = LIVE_BOOK, symbol: str = SYMBOL, watch_quote: bool = False):
+async def paper_account(request: Request, book: UUID | Literal["live"] = LIVE_BOOK, symbol: str = SYMBOL,
+                        watch_quote: bool = False):
+    await asyncio.to_thread(_authorize_book_write, request, book)
     ticker = symbol.upper()
     if watch_quote and re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,15}", ticker):
         app.state.order_views[ticker] = asyncio.get_running_loop().time() + 12
@@ -688,9 +720,11 @@ async def paper_account(book: UUID | Literal["live"] = LIVE_BOOK, symbol: str = 
 
 @app.get("/api/paper/closed")
 def paper_closed_positions(
+    request: Request,
     book: UUID | Literal["live"] = LIVE_BOOK,
     period: Literal["daily", "weekly", "monthly", "all"] = "daily",
 ):
+    _authorize_book_write(request, book)
     return closed_positions(app.state.feed.db_path, str(book), period)
 
 
@@ -846,20 +880,23 @@ def start_paper_automation(settings: AutomationStart, request: Request):
 
 
 @app.get("/api/paper/automation/settings/{book}")
-def previous_settings(book: str):
+def previous_settings(book: str, request: Request):
     from . import paper_automation, run_handoff
+    _authorize_book_write(request, book)
     with paper_automation._reader(app.state.feed.db_path) as reader:
         return run_handoff.settings(reader,book)
 
 
 @app.get("/api/paper/automation/active/{book}")
-def read_active_automation(book: UUID | Literal["live"]):
+def read_active_automation(book: UUID | Literal["live"], request: Request):
     """The enabled live run for a portfolio (or null), so a reloaded page can observe and stop it."""
+    _authorize_book_write(request, book)
     return active_run(app.state.feed.db_path, str(book))
 
 
 @app.get("/api/paper/automation/{run_id}")
-def read_paper_automation(run_id: UUID):
+def read_paper_automation(run_id: UUID, request: Request):
+    _authorize_run_write(request, run_id)
     try:
         return automation_state(app.state.feed.db_path, str(run_id))
     except ValueError as error:
@@ -998,6 +1035,15 @@ def paper_access(request: Request, response: Response):
 @app.post("/api/chart-agent")
 async def ask_chart_agent(question: ChartAgentRequest, request: Request, response: Response):
     require_local_dashboard(request)
+    if question.profile_id is not None:
+        await asyncio.to_thread(_authorize_profile_write, request, str(question.profile_id))
+    if question.book is not None:
+        await asyncio.to_thread(_authorize_book_write, request, question.book)
+    if question.chart is not None:
+        frozen = await asyncio.to_thread(get_snapshot, app.state.feed.db_path, str(question.chart.snapshot_id))
+        book = ((frozen or {}).get("facts", {}).get("account") or {}).get("book")
+        if book:
+            await asyncio.to_thread(_authorize_book_write, request, book)
     response.headers["Cache-Control"] = "no-store"
     return await run_chart_agent(app.state.feed.db_path, question)
 

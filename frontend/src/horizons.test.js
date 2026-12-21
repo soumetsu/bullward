@@ -863,13 +863,18 @@ test('MEDIUM 12 & LOW 14: AutomationDesk clears stale config on restore/ticker/i
   assert.match(bannerBlock, /<\/div>\s*<label class="gate-confirm-label"/, 'confirm checkbox must sit outside the role="alert" block')
   assert.match(src, /<button class="primary-action"[^\n]*:aria-describedby="[^"]*start-gate-warning/, 'Start button must bind aria-describedby to the warning reason')
 
-  // Wave 9 (schema v8): start() sends params only from the selected recommendation (backend validates them)
-  assert.match(src, /buildStartPayload\([\s\S]*?params\s*:\s*selectedRecommendation\.value\s*\?\s*selectedParams\.value\s*:\s*undefined/,
-    'start() must send only the selected recommendation params')
+  // Prompt 78 E: no strategy dropdown or SMA inputs; start() always sends selection 'auto' and never a strategy,
+  // mode or params (the backend selects strategies per ticker).
+  assert.doesNotMatch(src, /data-testid="automation-strategy"/, 'the Strategy dropdown is gone')
+  assert.doesNotMatch(src, /Short \{\{|v-model\.number="short"|v-model\.number="long"/, 'no Short/Long inputs')
+  assert.doesNotMatch(src, /OpenAI \+ SMA|Uses OpenAI|⭐/, 'no OpenAI + SMA or star labels')
+  const startBlock = src.match(/async function start\(\)\s*\{[\s\S]*?\n\}/)?.[0] || ''
+  assert.match(startBlock, /selection:'auto'/, 'start() must request auto selection')
+  assert.doesNotMatch(startBlock, /\b(?:strategy|params|mode):/, 'start() must not send a strategy, params or mode')
 
-  // MEDIUM 12: restore() must clear applied config
+  // MEDIUM 12: restore() must reset the confirmation of proposed strategies
   const restoreBlock = src.match(/function restore\(\)\s*\{[\s\S]*?\n\}/)?.[0] || ''
-  assert.match(restoreBlock, /clearAppliedConfig\(\)/, 'restore() must clear applied params and exit profile')
+  assert.match(restoreBlock, /confirmProposals\.value=false/, 'restore() must clear a previous confirmation')
 
   // HIGH 3: loadRecommendations must not clear recommendationsLoading unconditionally outside the latest-request guard
   const loadRecBlock = src.match(/async function loadRecommendations\(\)\s*\{[\s\S]*?\n\}/)?.[0] || ''
