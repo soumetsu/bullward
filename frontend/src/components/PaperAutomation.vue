@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { postJson, requestJson } from '../api'
+import { routeHref } from '../routes'
 import { voiceLink } from '../voiceConnection'
 import FrozenChartCapture from './FrozenChartCapture.vue'
 
@@ -164,9 +165,16 @@ onBeforeUnmount(() => {
 
 <template>
   <FrozenChartCapture ref="exporter" />
-  <section class="panel tool-panel" aria-labelledby="automation-heading">
+  <section v-if="!replay" class="panel tool-panel" aria-labelledby="automation-heading" data-testid="live-chart-auto-redirect">
     <h2 id="automation-heading">Paper automation</h2>
-    <p data-testid="chart-rule">{{ replay ? 'Replay uses the SMA crossover rule.' : 'This chart panel uses the SMA crossover rule. The Paper Trade automation page selects strategies per ticker.' }}</p>
+    <p data-testid="chart-rule">Live paper automation runs server-side with automatic per-ticker strategy selection, horizon exit profiles and risk controls in the Paper Trade automation desk.</p>
+    <div class="automation-controls">
+      <a class="primary-action" :href="routeHref('automation', { symbol })">Open Auto trading for {{ symbol }}</a>
+    </div>
+  </section>
+  <section v-else class="panel tool-panel" aria-labelledby="automation-heading">
+    <h2 id="automation-heading">Paper automation</h2>
+    <p data-testid="chart-rule">Replay uses the SMA crossover rule.</p>
     <label><input type="checkbox" v-model="aiReview" :disabled="active || busy" data-testid="paper-ai-review"> AI trade review</label>
     <p v-if="aiReview" class="muted">Each completed candle can send chart imagery, SMA values and simulated balances to the AI analyst and reviewer for two paid model calls.</p>
     <p v-else>Buy on upward crossovers and sell held shares on downward crossovers. No API tokens used.</p>

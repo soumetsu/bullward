@@ -360,10 +360,10 @@ def test_guard_accepts_local_dashboard_and_non_browser_clients(headers):
 
 
 @pytest.fixture
-def http(monkeypatch, tmp_path):
+def http(monkeypatch, temp_db):
     from fastapi.testclient import TestClient
     from backend import main
-    monkeypatch.setattr(main.app.state, "feed", type("Feed", (), {"db_path": tmp_path / "db.sqlite3"})(),
+    monkeypatch.setattr(main.app.state, "feed", type("Feed", (), {"db_path": temp_db})(),
                         raising=False)
     return TestClient(main.app, base_url="http://127.0.0.1:8001")
 

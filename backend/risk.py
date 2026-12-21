@@ -8,12 +8,86 @@ from zoneinfo import ZoneInfo
 from .timeframes import session_bounds
 
 POLICIES = {
-    "conservative": "Risk 0.5% of portfolio equity per entry, sized by stop distance. Buy only when this ticker "
-                    "is flat. Prefer waiting when evidence is mixed.",
-    "balanced": "Risk 1% of portfolio equity per entry, sized by stop distance, with the standard signal rules.",
-    "aggressive": "Risk 1.5% of portfolio equity per entry, sized by stop distance. Adding to a position is allowed. "
-                  "Favor acting on supported signals even with mixed secondary indicators.",
+    "conservative": "Risk 0.5% of portfolio equity per entry (max 15% per position, up to 3 open positions). "
+                    "Buy only when flat with no opposing active strategy and primary/multi-group confirmation. "
+                    "Moves stops to break-even sooner and trails tighter within hard limits.",
+    "balanced": "Risk 1% of portfolio equity per entry (max 20% per position, up to 5 open positions). "
+                "Skips entries that oppose an active peer strategy; uses standard exit profile protection.",
+    "aggressive": "Risk 1.5% of portfolio equity per entry (max 20% per position, up to 5 open positions). "
+                  "Allows complementary entries unless directly conflicted while preserving baseline hard stop, "
+                  "break-even, trailing and time limits.",
 }
+
+
+@dataclass(frozen=True)
+class RiskProfile:
+    """Deterministic entry, sizing and position-management rules per risk level within hard caps.
+
+    Hard stop distances, liquidity gates and mandatory/0DTE exits are never loosened by a risk level.
+    """
+    level: str
+    risk_pct: float
+    max_position_pct_cap: float
+    max_positions_cap: int
+    require_no_opposition: bool
+    require_favorable_regime: bool
+    require_multi_confirm: bool
+    allow_pyramiding: bool
+    breakeven_r_scale: float = 1.0
+    trail_atr_scale: float = 1.0
+    target_atr_scale: float = 1.0
+
+    def to_dict(self):
+        return asdict(self)
+
+
+RISK_PROFILES = {
+    "conservative": RiskProfile(
+        level="conservative",
+        risk_pct=0.005,
+        max_position_pct_cap=0.15,
+        max_positions_cap=3,
+        require_no_opposition=True,
+        require_favorable_regime=False,
+        require_multi_confirm=True,
+        allow_pyramiding=False,
+        breakeven_r_scale=0.85,
+        trail_atr_scale=0.90,
+        target_atr_scale=0.90,
+    ),
+    "balanced": RiskProfile(
+        level="balanced",
+        risk_pct=0.01,
+        max_position_pct_cap=0.20,
+        max_positions_cap=5,
+        require_no_opposition=True,
+        require_favorable_regime=False,
+        require_multi_confirm=False,
+        allow_pyramiding=False,
+        breakeven_r_scale=1.0,
+        trail_atr_scale=1.0,
+        target_atr_scale=1.0,
+    ),
+    "aggressive": RiskProfile(
+        level="aggressive",
+        risk_pct=0.015,
+        max_position_pct_cap=0.20,
+        max_positions_cap=5,
+        require_no_opposition=False,
+        require_favorable_regime=False,
+        require_multi_confirm=False,
+        allow_pyramiding=True,
+        breakeven_r_scale=1.0,
+        trail_atr_scale=1.0,
+        target_atr_scale=1.0,
+    ),
+}
+
+
+def risk_profile(level):
+    """Return the validated RiskProfile for ``level``, defaulting safely to balanced."""
+    key = str(level or "balanced").strip().lower()
+    return RISK_PROFILES.get(key, RISK_PROFILES["balanced"])
 
 
 def risk_level(connection, book, change=None):
@@ -25,9 +99,11 @@ def risk_level(connection, book, change=None):
 
 
 def apply_policy(facts, level):
-    """Record the risk level, its policy text and risk percent. Quantities come from size_entry, never from
-    multiplying a fixed order size; order_size/sell_size stay only as legacy replay fields."""
-    facts.update(risk_level=level, risk_policy=POLICIES[level], risk_pct=RISK_PCT[level])
+    """Record the risk level, its policy text, structured profile and risk percent. Quantities come from
+    size_entry, never from multiplying a fixed order size; order_size/sell_size stay only as legacy replay fields."""
+    profile = risk_profile(level)
+    facts.update(risk_level=profile.level, risk_policy=POLICIES[profile.level], risk_pct=RISK_PCT[profile.level],
+                 risk_profile=profile.to_dict())
 
 
 # ---------------------------------------------------------------------------

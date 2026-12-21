@@ -134,7 +134,8 @@ def test_deepseek_default_uses_json_mode_and_records_usage(providers):
 def test_task_registry_defaults():
     expected = {"scanner_screen": ("deepseek", "openai"), "news_relevance": ("deepseek", "openai"),
                 "chat_agent": ("deepseek", "openai"), "strategy_check": ("deepseek", "openai"),
-                "strategy_pick": ("openai", "deepseek"), "rapid_scan": ("deepseek", "none")}
+                "strategy_pick": ("openai", "deepseek"), "rapid_scan": ("deepseek", "none"),
+                "profit_target": ("openai", "none")}
     assert {name: (spec.provider, spec.fallback) for name, spec in ai_router.TASKS.items()} == expected
 
 

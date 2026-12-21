@@ -48,6 +48,21 @@ export const UNSUPPORTED_PAPER_PLAN_REASON =
 
 export const VALID_SIDES = Object.freeze(['long', 'short'])
 export const VALID_RIGHTS = Object.freeze(['call', 'put'])
+export const VALID_MODES = Object.freeze(['portfolio', 'stock_only'])
+export const DEFAULT_ANALYSIS_MODE = 'portfolio'
+
+export const ASSESSMENT_CATEGORY_META = Object.freeze({
+  actionable: Object.freeze({ category: 'actionable', label: 'Actionable', tone: 'good', icon: '✓' }),
+  setup_wait: Object.freeze({ category: 'setup_wait', label: 'Setup wait', tone: 'warn', icon: '⏸' }),
+  setup_avoid: Object.freeze({ category: 'setup_avoid', label: 'Market / contract issue', tone: 'bad', icon: '✕' }),
+  portfolio_constraint: Object.freeze({ category: 'portfolio_constraint', label: 'Portfolio constraint', tone: 'warn', icon: '💼' }),
+  market_closed: Object.freeze({ category: 'market_closed', label: 'Market closed', tone: 'info', icon: '🕒' }),
+  insufficient_data: Object.freeze({ category: 'insufficient_data', label: 'Missing data', tone: 'warn', icon: '◌' }),
+  delayed_data: Object.freeze({ category: 'delayed_data', label: 'Delayed quotes', tone: 'warn', icon: '⚠' }),
+  provider_auth: Object.freeze({ category: 'provider_auth', label: 'Schwab login needed', tone: 'bad', icon: '🔒' }),
+  provider_error: Object.freeze({ category: 'provider_error', label: 'Provider issue', tone: 'warn', icon: '↻' }),
+  unsupported_symbol: Object.freeze({ category: 'unsupported_symbol', label: 'Unsupported symbol', tone: 'bad', icon: '?' }),
+})
 
 export const FALLBACK_REASONS = Object.freeze([
   Object.freeze({ id: 'earnings', label: 'Earnings', description: 'Trade thesis centered on an upcoming or recent earnings release.' }),
@@ -425,15 +440,26 @@ export function validateAnalyzeInput(input = {}, { now = new Date() } = {}) {
     side = rawSide
   }
 
+  const hasExplicitMode = source.mode !== undefined && source.mode !== null && source.mode !== ''
+  const rawMode = hasExplicitMode ? text(source.mode, 24).toLowerCase() : DEFAULT_ANALYSIS_MODE
+  let mode = DEFAULT_ANALYSIS_MODE
+  if (!VALID_MODES.includes(rawMode)) {
+    errors.mode = 'Choose portfolio or stock_only mode.'
+  } else {
+    mode = rawMode
+  }
+
   const rawPortfolioId = source.portfolio_id !== undefined ? source.portfolio_id : source.portfolioId
   let portfolioId = ''
-  if (rawPortfolioId !== null && rawPortfolioId !== undefined && rawPortfolioId !== '') {
+  if (mode === 'portfolio' && rawPortfolioId !== null && rawPortfolioId !== undefined && rawPortfolioId !== '') {
     if (typeof rawPortfolioId !== 'string' || !isValidPortfolioId(rawPortfolioId)) {
       errors.portfolio_id = 'Portfolio ID must be "live" or a valid UUID.'
     } else {
       portfolioId = rawPortfolioId.trim()
     }
   }
+
+  const refreshHistory = source.refresh_history === true || source.refreshHistory === true
 
   return {
     ok: Object.keys(errors).length === 0 && !hasTargetError,
@@ -446,7 +472,9 @@ export function validateAnalyzeInput(input = {}, { now = new Date() } = {}) {
       reasons: cleanedReasons,
       reasoning: rawReasoning,
       side,
-      ...(portfolioId ? { portfolio_id: portfolioId } : {}),
+      ...(hasExplicitMode ? { mode } : {}),
+      ...(mode === 'portfolio' && portfolioId ? { portfolio_id: portfolioId } : {}),
+      ...(refreshHistory ? { refresh_history: true } : {}),
     },
   }
 }
@@ -537,13 +565,21 @@ export function presentVerdict(verdict) {
   return VERDICT_META[key] ?? VERDICT_META.wait
 }
 
+export function presentCategory(category) {
+  const key = text(category, 40).toLowerCase()
+  return ASSESSMENT_CATEGORY_META[key] ?? ASSESSMENT_CATEGORY_META.setup_wait
+}
+
 /**
  * Presentation-layer verdict guard: never yields green "DO" styling unless
- * gate.passed === true (with no failures) and suggested quantity > 0.
+ * gate.passed === true (with no failures), and in portfolio mode suggested quantity > 0.
+ * In stock_only mode, account sizing is omitted so quantity is not required.
  */
 export function presentResultVerdict(result) {
   const obj = plainObject(result)
   const rawVerdict = text(obj.verdict ?? obj.verdictMeta?.verdict, 16).toLowerCase()
+  const mode = text(obj.mode ?? obj.assessment?.mode ?? DEFAULT_ANALYSIS_MODE, 24).toLowerCase()
+  const stockOnly = mode === 'stock_only'
   const gateObj = obj.gate && typeof obj.gate === 'object' && !Array.isArray(obj.gate) ? obj.gate : null
   const gatePassed = Boolean(
     gateObj &&
@@ -553,7 +589,7 @@ export function presentResultVerdict(result) {
   const qty = finiteNumber(obj.risk?.quantity)
   if (rawVerdict === 'do') {
     if (!gatePassed) return VERDICT_META.avoid
-    if (qty === null || qty <= 0) return VERDICT_META.wait
+    if (!stockOnly && (qty === null || qty <= 0)) return VERDICT_META.wait
     return VERDICT_META.do
   }
   return presentVerdict(rawVerdict)
@@ -963,11 +999,119 @@ function normalizeTargetEcho(rawTarget) {
   }
 }
 
-export function normalizeAnalyzeResult(raw, { dataStatus = null, stale = false } = {}) {
+function normalizePlan(rawPlan, rawRisk) {
+  const p = rawPlan && typeof rawPlan === 'object' && !Array.isArray(rawPlan)
+    ? rawPlan
+    : plainObject(rawRisk)
+  const exitProfile = p.exit_profile && typeof p.exit_profile === 'object' && !Array.isArray(p.exit_profile)
+    ? { ...p.exit_profile }
+    : null
+  return {
+    entry: finiteNumber(p.entry),
+    stop: finiteNumber(p.stop),
+    target: finiteNumber(p.target),
+    break_even: finiteNumber(p.break_even),
+    exit_profile: exitProfile,
+    exit_profile_text: exitProfile ? formatExitProfile(exitProfile) : '',
+    note: text(p.note, 400) || null,
+  }
+}
+
+function normalizeAssessment(rawAssessment, { mode, verdict, gate, risk, facts, cached = false }) {
+  const a = plainObject(rawAssessment)
+  const stockOnly = mode === 'stock_only'
+  const categoryKey = text(a.category, 40).toLowerCase() || (
+    verdict === 'do' ? 'actionable' : verdict === 'avoid' ? 'setup_avoid' : 'setup_wait'
+  )
+  const categoryMeta = presentCategory(categoryKey)
+  const rawNext = plainObject(a.next_action)
+  const nextAction = {
+    kind: text(rawNext.kind, 40).toLowerCase() || 'review_setup',
+    label: text(rawNext.label, 300),
+    retry_helps: rawNext.retry_helps === true,
+    retry_note: text(rawNext.retry_note, 300),
+  }
+  const rawMarket = plainObject(a.market)
+  const marketFailures = Array.isArray(rawMarket.failures)
+    ? rawMarket.failures
+        .filter(item => item && typeof item === 'object')
+        .map(item => ({
+          code: text(item.code, 80) || 'gate_failure',
+          label: text(item.label, 140) || text(item.code, 80) || 'Gate failed',
+          detail: text(item.detail ?? item.message, 400),
+        }))
+    : gate.failures
+  const market = {
+    status: text(rawMarket.status, 24).toLowerCase() || (gate.passed ? (verdict === 'do' ? 'pass' : 'caution') : 'fail'),
+    verdict: text(rawMarket.verdict, 16).toLowerCase() || verdict,
+    gate_passed: typeof rawMarket.gate_passed === 'boolean' ? rawMarket.gate_passed : gate.passed,
+    failures: marketFailures,
+    summary: text(rawMarket.summary, 300),
+  }
+  let portfolio = null
+  if (!stockOnly) {
+    const rawPort = plainObject(a.portfolio)
+    const pFailures = Array.isArray(rawPort.failures)
+      ? rawPort.failures
+          .filter(item => item && typeof item === 'object')
+          .map(item => ({
+            code: text(item.code, 80) || 'sizing_failure',
+            label: text(item.label, 140) || text(item.code, 80) || 'Sizing limit',
+            detail: text(item.detail ?? item.message, 400),
+          }))
+      : []
+    const defaultStatus = pFailures.some(f => f.code === 'no_equity')
+      ? 'unavailable'
+      : (pFailures.length || (risk && (risk.quantity === null || risk.quantity <= 0)))
+        ? 'constrained'
+        : 'fits'
+    portfolio = {
+      status: text(rawPort.status, 24).toLowerCase() || defaultStatus,
+      portfolio_id: text(rawPort.portfolio_id, 64) || null,
+      failures: pFailures,
+      exposure: text(rawPort.exposure, 24).toLowerCase() || null,
+      summary: text(rawPort.summary, 300),
+    }
+  }
+  const rawData = plainObject(a.data)
+  const data = {
+    status: text(rawData.status, 32).toLowerCase() || 'ok',
+    quote_source: text(rawData.quote_source, 32).toLowerCase() || null,
+    quote_as_of: safeIso(rawData.quote_as_of),
+    quote_age_ms: finiteNumber(rawData.quote_age_ms),
+    quote_delayed: rawData.quote_delayed === true,
+    market_session: text(rawData.market_session, 24).toLowerCase() || null,
+    history_interval: text(rawData.history_interval, 16) || null,
+    history_status: text(rawData.history_status, 32).toLowerCase() || null,
+    history_source: text(rawData.history_source, 32).toLowerCase() || null,
+    history_bars: finiteNumber(rawData.history_bars),
+    history_as_of: safeIso(rawData.history_as_of),
+    history_recovered: rawData.history_recovered === true,
+    missing_coverage: stringList(rawData.missing_coverage, 12, 240),
+    from_verdict_cache: Boolean(cached),
+  }
+  return {
+    mode,
+    verdict,
+    category: categoryMeta.category,
+    categoryMeta,
+    primary_reason: text(a.primary_reason, 300),
+    next_action: nextAction,
+    market,
+    portfolio,
+    data,
+  }
+}
+
+export function normalizeAnalyzeResult(raw, { dataStatus = null, stale = false, mode: responseMode = null, cached = false } = {}) {
   const r = plainObject(raw)
+  const rawMode = text(r.mode ?? r.assessment?.mode ?? responseMode ?? DEFAULT_ANALYSIS_MODE, 24).toLowerCase()
+  const mode = rawMode === 'stock_only' ? 'stock_only' : 'portfolio'
+  const stockOnly = mode === 'stock_only'
   const target = normalizeTargetEcho(r.target)
   const gate = normalizeGate(r.gate)
-  const risk = normalizeRisk(r.risk)
+  const risk = stockOnly ? null : normalizeRisk(r.risk)
+  const plan = normalizePlan(r.plan, r.risk)
   const facts = normalizeFacts(r.facts)
   const rawAi = plainObject(r.ai)
   const ai = {
@@ -1005,8 +1149,8 @@ export function normalizeAnalyzeResult(raw, { dataStatus = null, stale = false }
     extraNotes.push('Verdict held to WAIT because market data is stale, delayed, or unauthorized.')
   }
 
-  // An actionable "do" requires a positive suggested position size.
-  if (verdict === 'do' && (risk.quantity === null || risk.quantity <= 0)) {
+  // In portfolio mode, an actionable "do" requires a positive suggested position size.
+  if (!stockOnly && verdict === 'do' && (risk.quantity === null || risk.quantity <= 0)) {
     verdict = 'wait'
     extraNotes.push('Verdict held to WAIT because suggested position size is 0 or unavailable.')
   }
@@ -1017,9 +1161,12 @@ export function normalizeAnalyzeResult(raw, { dataStatus = null, stale = false }
 
   const rawConfidence = finiteNumber(r.confidence)
   const confidence = rawConfidence !== null ? Math.max(0, Math.min(1, rawConfidence)) : null
+  const assessment = normalizeAssessment(r.assessment, { mode, verdict, gate, risk, facts, cached })
 
   const normalized = {
     target,
+    mode,
+    cached: Boolean(cached),
     targetLabel: formatTargetLabel(target),
     verdict,
     verdictMeta: presentVerdict(verdict),
@@ -1027,11 +1174,13 @@ export function normalizeAnalyzeResult(raw, { dataStatus = null, stale = false }
     headline: text(r.headline, 300) || `${presentVerdict(verdict).label} on ${formatTargetLabel(target)}`,
     gate,
     risk,
+    plan,
     flaws: normalizeFlaws(r.flaws),
     would_change_if: stringList(r.would_change_if, 20, 300),
     reasoning_summary: reasoningSummary,
     facts,
     ai,
+    assessment,
   }
   normalized.verdictMeta = presentResultVerdict(normalized)
   return normalized
@@ -1040,14 +1189,19 @@ export function normalizeAnalyzeResult(raw, { dataStatus = null, stale = false }
 export function normalizeAnalyzeResponse(raw) {
   const obj = plainObject(raw)
   const stale = obj.stale === true
+  const cached = obj.cached === true
+  const rawMode = text(obj.mode ?? DEFAULT_ANALYSIS_MODE, 24).toLowerCase()
+  const mode = rawMode === 'stock_only' ? 'stock_only' : 'portfolio'
   const dataStatus = normalizeDataStatus(obj.data_status, stale)
   const rawResults = Array.isArray(obj.results) ? obj.results : []
-  const results = rawResults.map(item => normalizeAnalyzeResult(item, { dataStatus, stale }))
+  const results = rawResults.map(item => normalizeAnalyzeResult(item, { dataStatus, stale, mode, cached }))
   const banners = buildDataBanners(dataStatus, stale, results)
   const notes = stringList(obj.notes, 20, 400)
 
   return {
     generatedAt: safeIso(obj.generated_at),
+    mode,
+    cached,
     stale,
     dataStatus,
     banners,
@@ -1156,6 +1310,13 @@ export async function runAnalyze(payload, fetchImpl = globalThis.fetch, { signal
 export function canMakePaperPlan(result, { horizon = null } = {}) {
   if (!result || typeof result !== 'object') {
     return { visible: false, enabled: false, reason: 'No analysis result.' }
+  }
+  if (text(result.mode ?? result.assessment?.mode, 24).toLowerCase() === 'stock_only') {
+    return {
+      visible: false,
+      enabled: false,
+      reason: 'Switch to My portfolio to size this setup and create a paper plan.',
+    }
   }
   const rawVerdict = text(result.verdict, 16).toLowerCase()
   if (rawVerdict === 'avoid') {

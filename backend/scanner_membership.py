@@ -5,7 +5,7 @@ import json
 import re
 from typing import Literal
 
-from . import option_chain
+from . import option_chain, ticker_ranking
 from .paper import position, transaction
 
 SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,11}")
@@ -22,18 +22,21 @@ def _eligible_run(connection, profile, book):
            JOIN paper_automation_runs r ON r.book=p.id
            JOIN run_symbols s ON s.run=r.id AND s.ticker=r.symbol
            WHERE p.profile_id=? AND p.id=? AND r.enabled=1 AND r.replay_start IS NULL
-           AND s.mode='openai' AND NOT EXISTS(SELECT 1 FROM sandbox_book WHERE book=p.id)""",
+           AND s.mode IN ('openai', 'auto') AND NOT EXISTS(SELECT 1 FROM sandbox_book WHERE book=p.id)""",
         (profile, book),
     ).fetchone()
 
 
 def run_state(connection, run):
     row = connection.execute("SELECT * FROM scanner_membership WHERE run=?", (run,)).fetchone() if run else None
+    streaks = json.loads(row["streaks_json"]) if row and row["streaks_json"] else {}
+    exclusions = streaks.get("_exclusions") if isinstance(streaks, dict) else []
     return {
         "run_id": run,
         "enabled": bool(row and row["enabled_since"]),
         "managed_symbols": json.loads(row["managed_json"]) if row else [],
         "changes": json.loads(row["changes_json"]) if row else [],
+        "exclusions": exclusions if isinstance(exclusions, list) else [],
     }
 
 
@@ -95,11 +98,29 @@ def _next_streak(previous, row, direction, limit):
     return min(limit, max(0, direction * count) + (bar != row["bar_time"]))
 
 
-def _change(changes, symbol, action: Literal["added", "removed"], scan_id, now):
-    changes.insert(0, {"symbol": symbol, "action": action, "scan_id": scan_id, "at": now.isoformat()})
+def _change(changes, symbol, action: Literal["added", "removed"], scan_id, now, reason=None):
+    item = {"symbol": symbol, "action": action, "scan_id": scan_id, "at": now.isoformat()}
+    if reason:
+        item["reason"] = reason
+    changes.insert(0, item)
 
 
-def reconcile(connection, profile, scan_id, rows, started, now, eligible):
+def _book_held_symbols(connection, book, option_underlyings):
+    held = set(option_underlyings or ())
+    for row in connection.execute(
+        "SELECT symbol FROM paper_positions WHERE account_id=? AND shares > 0", (book,),
+    ):
+        held.add(str(row[0]).upper())
+    for row in connection.execute(
+        "SELECT symbol FROM automation_positions WHERE book=? AND status IN ('pending','open','exiting','error')",
+        (book,),
+    ):
+        held.add(str(row[0]).upper())
+    return held
+
+
+def reconcile(connection, profile, scan_id, rows, started, now, eligible, *,
+              return_series=None, option_snapshots=None):
     """Run under the same serialized transaction that publishes a current regular-session scan."""
     fresh = {}
     for row in rows:
@@ -140,17 +161,55 @@ def reconcile(connection, profile, scan_id, rows, started, now, eligible):
             connection.execute("DELETE FROM automation_signals WHERE run=? AND symbol=?", (run["id"], symbol))
             managed.remove(symbol)
             members.remove(symbol)
-            _change(changes, symbol, "removed", scan_id, now)
+            _change(changes, symbol, "removed", scan_id, now,
+                    reason="Removed after 3 consecutive low-score scans (no open exposure).")
 
         recent_removals = {item["symbol"] for item in changes if item["action"] == "removed"
                            and now - datetime.fromisoformat(item["at"]) < READMIT_DELAY}
-        ranked = sorted(fresh.values(), key=lambda row: (-row["score"], row["symbol"]))
+        is_options_run = bool(connection.execute(
+            """SELECT 1 FROM option_runs WHERE run=?
+               UNION ALL
+               SELECT 1 FROM mixed_runs WHERE run=?
+               LIMIT 1""",
+            (run["id"], run["id"]),
+        ).fetchone())
+        held_in_book = _book_held_symbols(connection, book["id"], option_underlyings)
+        ranked = ticker_ranking.rank_instruments(
+            list(fresh.values()),
+            held_symbols=held_in_book,
+            active_symbols=members,
+            options_mode=is_options_run,
+            option_snapshots=option_snapshots,
+            return_series=return_series,
+            now=now,
+        )
+        exclusions = []
         for row in ranked:
             symbol = row["symbol"]
             label = row.get("label")
-            if (symbol in members or symbol not in eligible or symbol in recent_removals
-                    or row["score"] < ADMIT_SCORE or not label or label["attention"] < 0.7
+            if symbol in members or symbol not in eligible or symbol in recent_removals:
+                continue
+            if (row["score"] < ADMIT_SCORE or not label or label["attention"] < 0.7
                     or label["catalyst"] or label["regime"] in ("event", "high_vol")):
+                continue
+            if row.get("excluded"):
+                exclusions.append({
+                    "symbol": symbol,
+                    "overlaps_with": row.get("overlaps_with"),
+                    "reason": row.get("excluded_reason") or "Excluded by suitability ranking.",
+                    "at": now.isoformat(),
+                })
+                continue
+            overlap = ticker_ranking.overlap_with_held(
+                symbol, members | held_in_book, return_series=return_series,
+            )
+            if overlap:
+                exclusions.append({
+                    "symbol": symbol,
+                    "overlaps_with": overlap["held_symbol"],
+                    "reason": overlap["reason"],
+                    "at": now.isoformat(),
+                })
                 continue
             hits = _next_streak(previous, row, -1, 2)
             if (hits < 2 or len(managed) >= MANAGED_LIMIT or len(members) >= RUN_LIMIT
@@ -160,7 +219,9 @@ def reconcile(connection, profile, scan_id, rows, started, now, eligible):
             connection.execute("INSERT INTO run_symbols VALUES (?,?,?)", (run["id"], symbol, run["mode"]))
             managed.add(symbol)
             members.add(symbol)
-            _change(changes, symbol, "added", scan_id, now)
+            _change(changes, symbol, "added", scan_id, now, reason=row.get("selection_reason"))
+        if exclusions:
+            streaks["_exclusions"] = exclusions[:12]
         connection.execute(
             "UPDATE scanner_membership SET managed_json=?, streaks_json=?, changes_json=? WHERE run=?",
             (json.dumps(sorted(managed)), json.dumps(streaks), json.dumps(changes[:24]), run["id"]),

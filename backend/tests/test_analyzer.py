@@ -195,8 +195,8 @@ def _fresh_cache():
 
 # --------------------------------------------------------------------------- contract shape
 
-RESULT_KEYS = {"target", "verdict", "confidence", "headline", "gate", "risk", "flaws", "would_change_if",
-               "reasoning_summary", "facts", "ai"}
+RESULT_KEYS = {"target", "mode", "verdict", "confidence", "headline", "gate", "risk", "plan", "flaws",
+               "would_change_if", "reasoning_summary", "facts", "ai", "assessment"}
 RISK_KEYS = {"equity", "risk_pct", "risk_dollars", "quantity", "entry", "stop", "target", "max_loss", "break_even",
              "exit_profile", "note"}
 OPTION_FACT_KEYS = {"underlying_price", "strike", "distance_pct", "dte", "bid", "ask", "spread_pct", "volume",
@@ -205,17 +205,26 @@ OPTION_FACT_KEYS = {"underlying_price", "strike", "distance_pct", "dte", "bid", 
 
 
 def _check_shape(body):
-    assert {"generated_at", "stale", "data_status", "results", "notes"} <= set(body)
+    assert {"generated_at", "mode", "cached", "stale", "data_status", "results", "notes"} <= set(body)
+    assert body["mode"] in ("portfolio", "stock_only")
+    assert isinstance(body["cached"], bool)
     assert set(body["data_status"]) == {"source", "delayed", "quote_age_ms", "schwab_state", "notes"}
     assert body["data_status"]["source"] in ("schwab", "webull")
     for result in body["results"]:
         assert set(result) == RESULT_KEYS
+        assert result["mode"] in ("portfolio", "stock_only")
         assert result["verdict"] in ("do", "wait", "avoid")
         assert 0 <= result["confidence"] <= 1
         assert set(result["gate"]) == {"passed", "failures"}
         for failure in result["gate"]["failures"]:
             assert set(failure) == {"code", "label", "detail"}
-        assert set(result["risk"]) == RISK_KEYS
+        if result["mode"] == "stock_only":
+            assert result["risk"] is None
+        else:
+            assert set(result["risk"]) == RISK_KEYS
+        assert {"entry", "stop", "target", "break_even", "exit_profile", "note"} <= set(result["plan"])
+        assert {"mode", "verdict", "category", "primary_reason", "next_action", "market", "portfolio", "data"} <= set(
+            result["assessment"])
         for flaw in result["flaws"]:
             assert set(flaw) == {"severity", "text"} and flaw["severity"] in ("high", "medium", "low")
         assert all(isinstance(line, str) for line in result["would_change_if"])
@@ -733,10 +742,10 @@ def test_cache_key_depends_on_inputs():
 # --------------------------------------------------------------------------- HTTP
 
 @pytest.fixture
-def http(monkeypatch, tmp_path):
+def http(monkeypatch, temp_db):
     from fastapi.testclient import TestClient
     from backend import main
-    monkeypatch.setattr(main.app.state, "feed", type("Feed", (), {"db_path": tmp_path / "db.sqlite3"})(),
+    monkeypatch.setattr(main.app.state, "feed", type("Feed", (), {"db_path": temp_db})(),
                         raising=False)
     return TestClient(main.app)   # no lifespan: no background feeds
 

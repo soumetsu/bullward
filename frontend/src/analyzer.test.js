@@ -914,3 +914,95 @@ test('LOW 16: client validators mirror backend/analyzer_routes.py ticker, expiry
   assert.ok(pathTraversalPortfolio.errors.portfolio_id)
 })
 
+test('Milestone 1: Stock only mode omits portfolio_id, preserves DO without quantity, and normalizes assessment/recovery', async () => {
+  const { readFileSync } = await import('node:fs')
+  const analyzerSrc = readFileSync(new URL('./components/Analyzer.vue', import.meta.url), 'utf8')
+  const resultSrc = readFileSync(new URL('./components/AnalyzerResult.vue', import.meta.url), 'utf8')
+
+  // Explicit stock_only request omits portfolio_id even if passed.
+  const stockOnlyReq = buildAnalyzeRequest({
+    targets: [{ kind: 'stock', symbol: 'nvda' }],
+    horizon: 'swing',
+    mode: 'stock_only',
+    portfolio_id: 'live',
+    refresh_history: true,
+  })
+  assert.equal(stockOnlyReq.ok, true)
+  assert.equal(stockOnlyReq.payload.mode, 'stock_only')
+  assert.equal('portfolio_id' in stockOnlyReq.payload, false)
+  assert.equal(stockOnlyReq.payload.refresh_history, true)
+
+  // Invalid mode rejected.
+  const badMode = buildAnalyzeRequest({
+    targets: [{ kind: 'stock', symbol: 'nvda' }],
+    horizon: 'swing',
+    mode: 'margin_yolo',
+  })
+  assert.equal(badMode.ok, false)
+  assert.ok(badMode.errors.mode)
+
+  // Stock only DO with risk: null stays green DO (does not downgrade for missing quantity).
+  const stockOnlyResp = normalizeAnalyzeResponse({
+    generated_at: '2026-12-21T15:00:00Z',
+    mode: 'stock_only',
+    cached: false,
+    stale: false,
+    data_status: { source: 'schwab', delayed: false, quote_age_ms: 400, schwab_state: 'ok', notes: [] },
+    results: [{
+      target: { kind: 'stock', symbol: 'NVDA', side: 'long' },
+      mode: 'stock_only',
+      verdict: 'do',
+      confidence: 0.78,
+      headline: 'Trend aligned with clean ATR structure.',
+      gate: { passed: true, failures: [] },
+      risk: null,
+      plan: { entry: 135.02, stop: 130.0, target: 145.0, break_even: 135.03, exit_profile: { horizon: 'swing' } },
+      assessment: {
+        mode: 'stock_only',
+        verdict: 'do',
+        category: 'actionable',
+        primary_reason: 'Trend aligned with clean ATR structure.',
+        next_action: { kind: 'switch_portfolio', label: 'Switch to My portfolio for sizing.', retry_helps: false, retry_note: '' },
+        market: { status: 'pass', verdict: 'do', gate_passed: true, failures: [], summary: 'Market gates passed.' },
+        portfolio: null,
+        data: { status: 'ok', quote_source: 'schwab', history_status: 'recovered', history_recovered: true, history_bars: 260, history_interval: '1d' },
+      },
+      ai: { used: true, model: 'gpt-test', overridden_by_gate: false, error: null },
+    }],
+  })
+  assert.equal(stockOnlyResp.mode, 'stock_only')
+  assert.equal(stockOnlyResp.cached, false)
+  const r0 = stockOnlyResp.results[0]
+  assert.equal(r0.verdict, 'do')
+  assert.equal(r0.verdictMeta.tone, 'good')
+  assert.equal(r0.risk, null)
+  assert.equal(r0.plan.entry, 135.02)
+  assert.equal(r0.assessment.portfolio, null)
+  assert.equal(r0.assessment.data.history_recovered, true)
+  assert.equal(canMakePaperPlan(r0).visible, false)
+
+  // Portfolio mode STILL requires quantity > 0 for DO.
+  const portZero = normalizeAnalyzeResult({
+    target: { kind: 'stock', symbol: 'NVDA', side: 'long' },
+    mode: 'portfolio',
+    verdict: 'do',
+    gate: { passed: true, failures: [] },
+    risk: { equity: 1000, risk_pct: 0.01, risk_dollars: 10, quantity: 0 },
+  })
+  assert.equal(portZero.verdict, 'wait')
+  assert.equal(portZero.verdictMeta.tone, 'warn')
+
+  // UI invariants: mode toggle, mode switch invalidates & ignores late responses without emitting global select,
+  // primary reason + retry button + separated market/data/portfolio sections.
+  assert.match(analyzerSrc, /data-testid="analyzer-mode-toggle"/)
+  assert.match(analyzerSrc, /function invalidateResults/)
+  assert.match(analyzerSrc, /seq !== requestSeq/)
+  assert.match(analyzerSrc, /Never emit 'select'/)
+  assert.match(resultSrc, /data-testid="analyzer-mode-badge"/)
+  assert.match(resultSrc, /data-testid="analyzer-primary-reason"/)
+  assert.match(resultSrc, /data-testid="analyzer-retry-btn"/)
+  assert.match(resultSrc, /data-testid="analyzer-market-assessment"/)
+  assert.match(resultSrc, /data-testid="analyzer-data-availability"/)
+  assert.match(resultSrc, /v-if="!isStockOnly && risk"/)
+})
+

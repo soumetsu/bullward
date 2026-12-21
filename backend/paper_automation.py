@@ -4,7 +4,7 @@ import asyncio
 from contextlib import closing
 from .decisions import authorizing_signal, get_snapshot, request_decision
 from .scanner import reducing_actions, screen
-from . import chart_render, exits, venues, option_chain, option_strategy, run_handoff, scanner_exit, scanner_membership, signal_params
+from . import chart_render, exits, venues, option_chain, option_strategy, run_handoff, scanner_exit, scanner_membership, signal_params, ticker_ranking
 from .risk import risk_level
 from datetime import UTC, datetime, timedelta
 import json
@@ -1375,6 +1375,7 @@ def strategy_options():
             "chart_image_default": False,
             "intervals": ["1m", "5m", "15m", "1h"], "interval_default": "1m",
             "risk_pct_by_level": dict(risk_rules.RISK_PCT),
+            "risk_profiles": {k: v.to_dict() for k, v in risk_rules.RISK_PROFILES.items()},
             "selection": {"default": AUTO, "ai_review_default": True, "max_active": 3,
                           "recheck_minutes": _selection().recheck_minutes(),
                           "calls_per_ticker_per_hour": _selection().calls_per_hour(1)["per_ticker"]}}
@@ -1478,9 +1479,12 @@ def _option_plan(db_path, facts, cfg, level, crossover, now=None, *, snapshot=No
     """option_strategy.candidate with the run's allow_0dte, risk_pct, max_contracts, position cap and exits."""
     now = now or datetime.now(UTC)
     o = effective_risk(cfg["risk_overrides"], level)
+    rp_cap = risk_rules.risk_profile(level).max_position_pct_cap
+    effective_cap = min(o["max_position_pct"], rp_cap)
+    if snapshot:
+        effective_cap = min(effective_cap, cfg.get("max_position_pct", float(MAX_POSITION_PCT)))
     view = dict(facts, allow_0dte=cfg["allow_0dte"], risk_pct=o["risk_pct"], max_contracts=o["max_contracts"] or None,
-                max_position_pct=min(o["max_position_pct"], cfg.get("max_position_pct", float(MAX_POSITION_PCT)))
-                if snapshot else o["max_position_pct"],
+                max_position_pct=effective_cap,
                 option_exits={"stop_pct": o["option_stop_pct"], "take_profit_pct": o["option_take_profit_pct"] or None,
                               "trail_pct": o["option_trail_pct"] or None})
     view["sma"] = dict(facts["sma"], crossover=crossover)
@@ -1675,23 +1679,29 @@ def _label(name):
     return strategy_label(name)
 
 
-def auto_decision(edges, active, *, managed=(), shares=0, options=False):
+def auto_decision(edges, active, *, managed=(), shares=0, options=False, states=None, regimes=None, risk_level=None):
     """Pure Tier-1 combination of per-strategy edges for one ticker and candle.
 
     ``edges`` maps every evaluated strategy to "up", "down" or None; ``active`` lists the selected strategies with
     the primary (top-ranked) first; ``managed`` lists this run's open positions on the ticker with their entry
-    strategy. Returns {direction, fired, reason, conflict, exit}. Rules:
+    strategy. Optional ``states`` ({name: -1|0|1}), ``regimes`` ({name: str}) and ``risk_level`` enforce
+    correlated-group awareness and conservative/balanced/aggressive entry criteria within hard limits.
+
+    Returns {direction, fired, reason, conflict, exit, groups_fired, opposing, skip_category}. Rules:
     * a managed position never adds (no pyramiding); it exits only on its OWN entry strategy's opposite edge, even
       when that strategy is no longer selected; exit-profile positions exit through the exit engine only;
     * up and down edges among the active strategies on one candle are a conflict: no new entry and no sale of
       shares this run did not open;
     * shares this run did not open are sold only on the primary strategy's down edge;
-    * flat: up edges enter; down edges open a put in options mode and do nothing for shares.
+    * flat: up edges enter (subject to risk-level opposition/regime gates when states/regimes are supplied);
+      down edges open a put in options mode and do nothing for shares.
     A selection change never closes anything: closing is always a strategy or exit-engine decision."""
+    rp = risk_rules.risk_profile(risk_level) if risk_level else None
     ups = [name for name in active if edges.get(name) == "up"]
     downs = [name for name in active if edges.get(name) == "down"]
     conflict = bool(ups and downs)
-    out = {"direction": None, "fired": [], "conflict": conflict, "exit": False}
+    out = {"direction": None, "fired": [], "conflict": conflict, "exit": False,
+           "groups_fired": [], "opposing": [], "skip_category": None}
     if managed:
         primary = active[0] if active else None
         for position in managed:
@@ -1701,34 +1711,83 @@ def auto_decision(edges, active, *, managed=(), shares=0, options=False):
             want = "down" if position.get("direction", "long") == "long" else "up"
             if name and position.get("entry_edge", edges.get(name)) == want:
                 return dict(out, direction=want, fired=[name], exit=True, position=position,
+                            groups_fired=[indicators.strategy_group(name)],
                             reason=f"{_label(name)} signalled {want}: the exit rule of the strategy that opened the "
                                    "position.")
         if all(position.get("profile") for position in managed):
-            return dict(out, reason="Holding a position the exit engine manages under its exit profile. No new entry "
-                                    "while holding.")
+            return dict(out, skip_category="managed_holding",
+                        reason="Holding a position the exit engine manages under its exit profile. No new entry "
+                               "while holding.")
         names = sorted({_label(p.get("strategy") or primary or "") for p in managed if not p.get("profile")})
-        return dict(out, reason=f"Holding a position opened by {', '.join(n for n in names if n) or 'this run'}; no "
-                                "exit signal from it. No new entry while holding.")
+        return dict(out, skip_category="managed_holding",
+                    reason=f"Holding a position opened by {', '.join(n for n in names if n) or 'this run'}; no "
+                           "exit signal from it. No new entry while holding.")
     if conflict:
-        return dict(out, reason="Conflicting signals: " + ", ".join(_label(n) for n in ups) + " up; "
-                                + ", ".join(_label(n) for n in downs) + " down. No new entry.")
+        return dict(out, skip_category="signal_conflict",
+                    reason="Conflicting signals: " + ", ".join(_label(n) for n in ups) + " up; "
+                           + ", ".join(_label(n) for n in downs) + " down. No new entry.")
     if shares:
         primary = active[0] if active else None
         if primary and edges.get(primary) == "down":
             return dict(out, direction="down", fired=[primary], exit=True,
+                        groups_fired=[indicators.strategy_group(primary)],
                         reason=f"{_label(primary)} (primary) signalled down on shares this run did not open.")
         if downs:
-            return dict(out, reason=", ".join(_label(n) for n in downs) + " signalled down; only the primary "
-                                    f"strategy ({_label(primary)}) sells shares this run did not open.")
+            return dict(out, skip_category="non_primary_sell",
+                        reason=", ".join(_label(n) for n in downs) + " signalled down; only the primary "
+                               f"strategy ({_label(primary)}) sells shares this run did not open.")
+
+    def check_entry(direction, fired):
+        groups = list(dict.fromkeys(indicators.strategy_group(n) for n in fired))
+        want_state = 1 if direction == "up" else -1
+        opposing = []
+        if isinstance(states, dict) and rp is not None and rp.require_no_opposition:
+            fired_groups = set(groups)
+            # Mean-reversion pullbacks intentionally enter while a slower trend strategy may still be cooling;
+            # otherwise block entries when an active strategy in a distinct style group holds the opposite state.
+            pure_reversion = all(indicators.strategy_group(n) == "mean_reversion" for n in fired)
+            opposing = [
+                n for n in active
+                if n not in fired and states.get(n) == -want_state
+                and (not pure_reversion or indicators.strategy_group(n) == "mean_reversion")
+                and (indicators.strategy_group(n) not in fired_groups or rp.level == "conservative")
+            ]
+            if opposing:
+                return dict(out, groups_fired=groups, opposing=opposing, skip_category="opposing_active_state",
+                            reason=f"Skipped ({rp.level} risk): {', '.join(_label(n) for n in fired)} signalled "
+                                   f"{direction}, but active {', '.join(_label(n) for n in opposing)} remains "
+                                   f"{'bearish' if want_state > 0 else 'bullish'}.")
+        if rp is not None and rp.require_favorable_regime and isinstance(regimes, dict):
+            fired_regimes = {regimes.get(n) for n in fired if regimes.get(n) not in (None, "unknown")}
+            trend_only = all(indicators.strategy_group(n) in ("trend_ma", "trend_directional", "structure_breakout")
+                             for n in fired)
+            if trend_only and "range" in fired_regimes and len(groups) < 2:
+                return dict(out, groups_fired=groups, skip_category="unfavorable_regime",
+                            reason=f"Skipped ({rp.level} risk): {', '.join(_label(n) for n in fired)} signalled "
+                                   f"{direction} during a range regime without independent confirmation.")
+        if rp is not None and rp.require_multi_confirm and len(active) >= 2:
+            active_groups = {indicators.strategy_group(n) for n in active}
+            primary = active[0]
+            if len(active_groups) >= 2 and primary not in fired and len(groups) < 2:
+                return dict(out, groups_fired=groups, skip_category="insufficient_confirmation",
+                            reason=f"Skipped ({rp.level} risk): secondary {', '.join(_label(n) for n in fired)} "
+                                   f"signalled {direction} without primary ({_label(primary)}) or multi-group confirmation.")
+        group_note = f" ({len(groups)} style group{'s' if len(groups) != 1 else ''}: {', '.join(groups)})" if len(fired) > 1 else ""
+        return dict(out, direction=direction, fired=fired, groups_fired=groups,
+                    reason=", ".join(_label(n) for n in fired) + f" signalled {direction}{group_note}.")
+
     if ups:
-        return dict(out, direction="up", fired=ups, reason=", ".join(_label(n) for n in ups) + " signalled up.")
+        return check_entry("up", ups)
     if downs and options:
-        return dict(out, direction="down", fired=downs, reason=", ".join(_label(n) for n in downs) + " signalled down.")
+        return check_entry("down", downs)
     if downs:
-        return dict(out, reason=", ".join(_label(n) for n in downs) + " signalled down while flat. No order.")
+        return dict(out, skip_category="short_disabled_shares",
+                    reason=", ".join(_label(n) for n in downs) + " signalled down while flat. No order.")
     if not active:
-        return dict(out, reason="Watch-only: no strategy is active for this ticker until the owner confirms one.")
-    return dict(out, reason="No entry or exit signal from " + ", ".join(_label(n) for n in active) + ".")
+        return dict(out, skip_category="watch_only",
+                    reason="Watch-only: no strategy is active for this ticker until the owner confirms one.")
+    return dict(out, skip_category="no_signal",
+                reason="No entry or exit signal from " + ", ".join(_label(n) for n in active) + ".")
 
 
 def _enrich_auto(db_path, snapshot, cfg, *, selection, held, previous, options, level, basis=None, live=False):
@@ -1783,7 +1842,7 @@ def _enrich_auto(db_path, snapshot, cfg, *, selection, held, previous, options, 
                else p for p in held or []]
     decision = auto_decision(edges, [m["strategy"] for m in active_members], managed=managed,
                              shares=shares if stock_allowed else 0,
-                             options=options)
+                             options=options, states=states, regimes=regimes, risk_level=level)
     if reseed:
         decision["reason"] = ("Re-seeded after the pause: strategy states were recorded from current completed bars. "
                               "Missed signals are not replayed; the next fresh transition can trade.")
@@ -1793,6 +1852,8 @@ def _enrich_auto(db_path, snapshot, cfg, *, selection, held, previous, options, 
     facts["signals"] = signals
     facts["authorizing"] = {
         "direction": crossover, "strategies": fired, "params": {n: signals[n]["params"] for n in fired},
+        "groups": decision.get("groups_fired") or [], "opposing": decision.get("opposing") or [],
+        "skip_category": decision.get("skip_category"),
         "label": decision["label"], "reason": decision["reason"], "conflict": decision["conflict"],
         "exit": decision["exit"], "active": [m["strategy"] for m in active_members],
         "selection_source": (selection or {}).get("source"), "selection_status": (selection or {}).get("status"),
@@ -1889,27 +1950,50 @@ def _entry_refusal(connection, book, symbol, *, job=None):
     else:
         codes.update(p["symbol"] for p in paper_holdings(connection, book) if p["shares"] > 0)
         codes.update(row[0] for row in connection.execute("SELECT code FROM contracts WHERE book=? AND qty>0", (book,)))
-    limit = standing.portfolio_setting(connection, book, "max_positions", MAX_OPEN_POSITIONS)
+    held_underlyings = set()
+    for code in codes:
+        try:
+            held_underlyings.add(option_chain.contract(code)["underlying"])
+        except Exception:
+            held_underlyings.add(str(code).upper())
+    overlap = ticker_ranking.overlap_with_held(symbol, held_underlyings)
+    if overlap:
+        return overlap["reason"]
+    rp = risk_rules.risk_profile(risk_level(connection, book) if venues.exists(connection, "paper_risk") else "balanced")
+    limit = min(standing.portfolio_setting(connection, book, "max_positions", MAX_OPEN_POSITIONS), rp.max_positions_cap)
     if len(codes) >= limit:
         return f"This portfolio has reached its {limit}-position cap (including reserved entries)."
     return None
 
 
+def _effective_max_position_pct(connection, book, level=None):
+    """Shared effective position notional cap: tightest of standing portfolio cap and risk-profile cap."""
+    from . import standing
+    standing_cap = Decimal(str(standing.portfolio_setting(connection, book, "max_position_pct", MAX_POSITION_PCT)))
+    resolved_level = level if level is not None else (
+        risk_level(connection, book) if venues.exists(connection, "paper_risk") else "balanced"
+    )
+    rp_cap = Decimal(str(risk_rules.risk_profile(resolved_level).max_position_pct_cap))
+    return min(standing_cap, rp_cap)
+
+
 def _cap_live_position(cfg, level):
     overrides = cfg["risk_overrides"]
-    cap = min(effective_risk(overrides, level)["max_position_pct"], cfg.get("max_position_pct", float(MAX_POSITION_PCT)))
+    rp = risk_rules.risk_profile(level)
+    cap = min(effective_risk(overrides, level)["max_position_pct"],
+              cfg.get("max_position_pct", float(MAX_POSITION_PCT)),
+              rp.max_position_pct_cap)
     return dict(cfg, risk_overrides=dict(overrides, max_position_pct=cap))
 
 
 def _position_size_refusal(connection, book, price, qty, *, option=False):
-    from . import standing
     link = venues.linked(connection, book)
     basis = json.loads(link["snapshot"]).get("value") if link else (portfolio_equity(connection, book) or {}).get("equity")
     equity = risk_rules._dec(basis)
     multiplier = risk_rules.OPTION_MULTIPLIER if option else risk_rules.STOCK_MULTIPLIER
     if equity is None or equity <= 0:
         return "Current portfolio equity is unavailable."
-    cap = Decimal(str(standing.portfolio_setting(connection, book, "max_position_pct", MAX_POSITION_PCT)))
+    cap = _effective_max_position_pct(connection, book)
     if Decimal(str(price)) * qty * multiplier > equity * cap:
         return f"The order would exceed {cap:.0%} of current portfolio equity."
     return None
@@ -1929,6 +2013,10 @@ def _selection_entry_refusal(connection, job, facts):
             selection.evidence_revision(connection, job["symbol"], row["horizon"])):
         selection.SUPERVISOR.request(job["run_id"], job["symbol"])
         return "Strategy evidence changed before submission. The ticker needs a fresh check."
+    state = selection._row_state(row)
+    if selection.is_expired(state, datetime.now(UTC)):
+        selection.SUPERVISOR.request(job["run_id"], job["symbol"])
+        return "AI strategy selection expired; waiting for a fresh check before opening a new entry."
     return None
 
 
@@ -1988,6 +2076,8 @@ def _stock_sizing(snapshot, cfg, level):
     atr = risk_rules.average_true_range([c["high"] for c in bars], [c["low"] for c in bars],
                                         [c["close"] for c in bars], int(o["atr_period"]))
     profile = _run_profile(cfg)
+    if profile:
+        profile = exits.risk_adjusted_profile(profile, level)
     # With an exit profile the stop and trail come from the profile's ATR multiples: the same distance sizes the
     # entry and places the stop (risk.atr_stop_distance), so dollars at risk match the stop that is managed.
     stop_mult = profile.stop_atr if profile else o["stock_stop_atr_mult"]
@@ -2070,6 +2160,8 @@ def _stock_entry(snapshot, cfg, level, order_size=None, gates=None):
     if refusal:
         return 0, refusal
     profile = _run_profile(cfg)
+    if profile:
+        profile = exits.risk_adjusted_profile(profile, level)
     sizing, distance, trail, atr = _stock_sizing(snapshot, cfg, level)
     qty = sizing["quantity"]
     if qty <= 0:
@@ -3313,6 +3405,7 @@ def _public_position(row):
     keys = row.keys() if hasattr(row, "keys") else ()
     profile = json.loads(row["exit_state"]) if "exit_state" in keys and row["exit_state"] else None
     managed = None
+    target_adjustments = list((profile or {}).get("target_adjustments") or sizing.get("target_adjustments") or [])
     if profile:
         state = profile["state"]
         active_stop = state["stop"]
@@ -3320,12 +3413,14 @@ def _public_position(row):
                    "stop_reason": state.get("stop_reason"), "target": state.get("target"),
                    "breakeven_done": state.get("breakeven_done"), "scaled_levels_done": state.get("scaled_levels_done"),
                    "initial_quantity": state.get("quantity"), "bars_held": state.get("bars_held"),
-                   "pending_reduce": profile.get("pending")}
+                   "pending_reduce": profile.get("pending"),
+                   "target_adjustments": target_adjustments}
     public_plan = {k: plan.get(k) for k in ("stop_loss", "take_profit", "trail_distance", "time_cutoff", "zero_dte")}
     if plan.get("max_hold_seconds") is not None:
         public_plan["max_hold_seconds"] = plan["max_hold_seconds"]
     return {
         "exit_profile": managed,
+        "target_adjustments": target_adjustments,
         "id": row["id"], "symbol": row["symbol"], "code": row["code"], "instrument": row["instrument"],
         "venue": row["venue"], "quantity": row["quantity"], "entry_price": None if sizing.get("entry_price_pending") else row["entry_price"], "status": row["status"],
         "high_water": water, "active_stop": active_stop, "opened_at": row["opened_at"], "last_bar": row["last_bar"],

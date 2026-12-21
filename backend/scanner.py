@@ -6,7 +6,10 @@ inputs. Python stays the only authority on direction; the model can only veto or
 The screen is the ai_router task "scanner_screen": DeepSeek by default with OpenAI (gpt-4.1-mini) as fallback.
 """
 import asyncio
+from hashlib import sha256
 import json
+import threading
+import time
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -87,6 +90,28 @@ class ScreenUnavailable(Exception):
     """Every route failed (no provider, open breakers, spend cap or invalid replies). Message is secret-free."""
 
 
+SCREEN_CACHE_TTL_SECONDS = 300.0
+SCREEN_CACHE_MAX = 256
+_SCREEN_CACHE: dict[str, tuple[float, Screen]] = {}
+_SCREEN_CACHE_LOCK = threading.Lock()
+
+
+def clear_cache():
+    with _SCREEN_CACHE_LOCK:
+        _SCREEN_CACHE.clear()
+
+
+def _screen_cache_key(facts, payload):
+    candle = facts.get("candle_timestamp")
+    if not candle:
+        return None
+    material = {
+        "candle": candle,
+        "payload": payload,
+    }
+    return sha256(json.dumps(material, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
+
+
 async def _run_model(payload):
     result = await ai_router.ask_json("scanner_screen", instructions=INSTRUCTIONS, payload=payload, schema=Screen)
     if result.output is None:
@@ -99,7 +124,7 @@ def _provider_available():
 
 
 async def screen(snapshot, *, ignore_news=None, run_model=None, news_fetcher=None, news_mode=None, news_judge=None,
-                 before_model_call=None):
+                 before_model_call=None, use_cache=None):
     """Return (selected, evidence). Signature-compatible with the old screen(snapshot).
 
     news_mode: "auto" adds news only when the cached deterministic prefilter plus AI relevance judge finds it
@@ -134,19 +159,38 @@ async def screen(snapshot, *, ignore_news=None, run_model=None, news_fetcher=Non
         state = await asyncio.to_thread(decisions.decision_news_state, snapshot, news_fetcher=news_fetcher,
                                         news_judge=judge)
         summary = (state.get("summary") or "") if state.get("used") else ""
-    if before_model_call is not None:
-        await asyncio.to_thread(before_model_call)
-    try:
-        pick = await (run_model or _run_model)(_compact(facts, signals, summary))
-        if not isinstance(pick, Screen):
-            pick = Screen.model_validate(pick)
-    except (ScreenUnavailable, ValueError) as error:
-        reason = "daily AI spend cap reached" if str(error) == "daily_cap" else "no AI provider answered"
-        if reduces:
-            # The screen can never veto an exit, so an AI outage must not block one either.
-            return True, evidence + f". Signals: {described}. Scanner unavailable ({reason}); screen skipped, " \
-                                    "exit signal passed to review."
-        return False, evidence + f". Signals: {described}. Scanner unavailable ({reason}). No chart review."
+    payload = _compact(facts, signals, summary)
+    cache_enabled = (run_model is None) if use_cache is None else bool(use_cache)
+    cache_key = _screen_cache_key(facts, payload) if cache_enabled else None
+    pick = None
+    if cache_key is not None:
+        now_mono = time.monotonic()
+        with _SCREEN_CACHE_LOCK:
+            cached = _SCREEN_CACHE.get(cache_key)
+            if cached and cached[0] > now_mono:
+                pick = cached[1]
+            elif cached:
+                _SCREEN_CACHE.pop(cache_key, None)
+    if pick is None:
+        if before_model_call is not None:
+            await asyncio.to_thread(before_model_call)
+        try:
+            pick = await (run_model or _run_model)(payload)
+            if not isinstance(pick, Screen):
+                pick = Screen.model_validate(pick)
+        except (ScreenUnavailable, ValueError) as error:
+            reason = "daily AI spend cap reached" if str(error) == "daily_cap" else "no AI provider answered"
+            if reduces:
+                # The screen can never veto an exit, so an AI outage must not block one either.
+                return True, evidence + f". Signals: {described}. Scanner unavailable ({reason}); screen skipped, " \
+                                        "exit signal passed to review."
+            return False, evidence + f". Signals: {described}. Scanner unavailable ({reason}). No chart review."
+        if cache_key is not None:
+            with _SCREEN_CACHE_LOCK:
+                if len(_SCREEN_CACHE) >= SCREEN_CACHE_MAX:
+                    oldest = min(_SCREEN_CACHE.items(), key=lambda item: item[1][0])[0]
+                    _SCREEN_CACHE.pop(oldest, None)
+                _SCREEN_CACHE[cache_key] = (time.monotonic() + SCREEN_CACHE_TTL_SECONDS, pick)
     state = f"Regime {pick.regime}, catalyst {pick.catalyst}"
     if not reduces and (pick.catalyst == "veto" or not pick.proceed):
         note = f" ({pick.note.strip()[:120]})" if pick.note.strip() else ""

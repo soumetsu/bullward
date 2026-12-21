@@ -457,7 +457,7 @@ async def _ensure_source(db_path, symbol, interval, source, start, end, now, ref
             elif covered[0] > lo:
                 notes.append("Schwab history does not reach the start (depth); only the returned span is cached")
         except schwab.SchwabError as exc:
-            record.update(status=_schwab_status(exc, client), message=str(exc))
+            record.update(status=_schwab_status(exc, client), message=str(exc), http_status=exc.status)
             break
         fetched_at = now_ms()
         await asyncio.to_thread(store_fetch, db_path, symbol, interval, source, bars, covered, fetched_at)

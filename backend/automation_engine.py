@@ -207,12 +207,13 @@ def awaiting_analysis(reader, run, symbol, now):
 class EntryEngine:
     """One instance per backend process. ``claim_pass`` is synchronous (run it in a worker thread)."""
 
-    def __init__(self, db_path, source="Webull", decide=request_decision, selector=None):
-        from . import strategy_selection
+    def __init__(self, db_path, source="Webull", decide=request_decision, selector=None, target_advisor=None):
+        from . import strategy_selection, target_advisor as ta
         self.db_path = db_path
         self.source = source
         self.decide = decide
         self.selector = selector or strategy_selection.SUPERVISOR
+        self.target_advisor = target_advisor or ta.SUPERVISOR
         self.attempts = {}
         self.analyzing = set()
         self.last_beat = None
@@ -370,6 +371,11 @@ class EntryEngine:
                     self.selector.schedule(self.db_path, due)
                 except Exception:
                     logger.exception("Strategy selection scheduling failed")
+                try:
+                    target_due = await asyncio.to_thread(self.target_advisor.due, self.db_path)
+                    self.target_advisor.schedule(self.db_path, target_due)
+                except Exception:
+                    logger.exception("Profit-target advisor scheduling failed")
                 await asyncio.sleep(interval)
         finally:
             checkpoint.cancel()
@@ -377,6 +383,7 @@ class EntryEngine:
                 task.cancel()
             await asyncio.gather(checkpoint, *tasks, return_exceptions=True)
             await self.selector.shutdown()
+            await self.target_advisor.shutdown()
 
 
 def automation_symbols(db_path):

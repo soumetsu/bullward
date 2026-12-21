@@ -304,12 +304,14 @@ async def load_bars(symbol: str, horizon: str, interval: str | None = None, *, s
         result = await history.get_history(symbol, source_interval, start, end, source, db_path=db_path,
                                            **history_kwargs)
         raw, status, message, used = result["bars"], result["status"], result["message"], result["used_source"]
+        source_status = dict((result.get("sources") or {}).get("schwab") or {})
     else:
         start_ms, end_ms = history.to_ms(start), history.to_ms(end, end=True)
         raw = await asyncio.to_thread(_read_cache, db_path, symbol, source_interval, start_ms, end_ms)
         used = "schwab" if raw else None
         status = "ok" if raw else "empty"
         message = "" if raw else "No cached bars for this window; run with fetch to download history."
+        source_status = {"status": "cached" if raw else "empty", "message": message}
     bars = await asyncio.to_thread(to_engine_bars, raw, interval)
     if len(bars) > max_bars:
         bars = bars[-max_bars:]
@@ -319,7 +321,8 @@ async def load_bars(symbol: str, horizon: str, interval: str | None = None, *, s
         message = (message + " " if message else "") + note
     return {"symbol": symbol, "horizon": spec.name, "interval": interval,
             "interval_minutes": INTERVAL_MINUTES[interval], "bars": bars, "status": status,
-            "message": message.strip(), "source": used, "depth_limited": bool(note),
+            "message": message.strip(), "source": used, "source_status": source_status,
+            "depth_limited": bool(note),
             "start": start.isoformat() if isinstance(start, datetime) else str(start),
             "end": end.isoformat() if isinstance(end, datetime) else str(end)}
 

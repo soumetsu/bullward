@@ -261,8 +261,8 @@ function restore(){
   if(saved.news_mode||typeof saved.ignore_news==='boolean'){newsMode.value=normalizeNewsMode(saved.news_mode,saved.ignore_news);newsModeTouched=true}
   if(typeof saved.supervisor==='boolean')supervisor.value=saved.supervisor&&aiReview.value
   if(saved.risk_overrides&&typeof saved.risk_overrides==='object')riskValues.value={...engineOptions.value.riskDefaults,...saved.risk_overrides}
-  const old=saved.selection==='auto'?'':(saved.strategy&&saved.strategy!=='ai'?saved.strategy:saved.mode==='openai'?'AI-reviewed SMA crossover':saved.mode)
-  restoreNote.value=old?`The earlier run used ${old}. Start saved fixed strategy uses its original settings.`:''
+  const old=saved.selection==='auto'?'':(saved.strategy&&saved.strategy!=='ai'?saved.strategy:saved.mode==='openai'?'earlier AI-reviewed SMA':saved.mode)
+  restoreNote.value=old?`Earlier settings (${old}) were restored into Auto strategy selection for these tickers, horizon and risk rules.`:''
   confirmProposals.value=false
 }
 watch(()=>props.portfolio.id,()=>{options.value=false},{immediate:true})
@@ -396,27 +396,6 @@ async function start() {
     observe(result)
     emit('changed')
   } catch(e) { error.value=e.message } finally { busy.value=false }
-}
-async function startFixed() {
-  const fixed = previous.value
-  if (!fixed || fixed.selection === 'auto' || active.value) return
-  busy.value = true
-  error.value = ''
-  try {
-    const saved = {
-      symbol: fixed.symbols[0], symbols: fixed.symbols, book: props.portfolio.id,
-      webull_paper: !!props.portfolio.webull, interval: fixed.interval, mode: fixed.mode,
-      strategy: fixed.strategy, params: fixed.params, short: fixed.short, long: fixed.long,
-      options: fixed.options, mixed: fixed.mixed, scanner: fixed.scanner, supervisor: fixed.supervisor,
-      chart_image: fixed.chart_image, risk_overrides: fixed.risk_overrides, news_mode: fixed.news_mode,
-      horizon: fixed.horizon, exit_profile: fixed.exit_profile, gate_acknowledged: fixed.gate_acknowledged,
-    }
-    const result = await postJson(base + 'start', saved)
-    restoreNote.value = ''
-    if (disposed) return
-    observe(result)
-    emit('changed')
-  } catch(e) { error.value = e.message } finally { busy.value = false }
 }
 function switchPortfolio(id) {
   if (id === props.portfolio.id || busy.value || savingRisk.value || !props.portfolios.some(
@@ -647,8 +626,6 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
     </div>
     <div class="automation-actions">
     <button v-if="previous&&!active" :disabled="busy" @click="restore">Restore last settings</button>
-    <button v-if="previous && previous.selection !== 'auto' && !active" :disabled="busy"
-      @click="startFixed">Start saved fixed strategy</button>
     <button class="primary-action" :disabled="active || busy || savingRisk || !symbols.length || symbols.length>30 || invalid.length || riskInvalid || !previewReady" :aria-describedby="pending.length ? 'start-gate-warning' : undefined" data-testid="automation-start" @click="start()">{{portfolio.webull?'Start Webull paper automation':'Start automation'}}</button>
     <button v-if="!paused" :disabled="!active || busy" @click="runAction('pause')">Pause automation</button>
     <button v-if="!paused" :disabled="!active || busy" @click="stop">Stop automation</button>

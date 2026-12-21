@@ -134,6 +134,8 @@ TASKS: dict[str, TaskSpec] = {
                               _reasoning_model),
     "rapid_scan": TaskSpec("rapid_scan", "Watchlist scanner", DEEPSEEK, NONE, 20.0, 2000, "fast",
                            "gpt-4.1-mini"),
+    "profit_target": TaskSpec("profit_target", "Profit-target advisor", OPENAI, NONE, 15.0, 250, "fast",
+                              "gpt-4.1-mini"),
 }
 
 
@@ -237,6 +239,9 @@ _DEEPSEEK_FIELDS = {
     "strategy_pick": {"symbol", "interval", "horizon", "regime", "catalyst", "max_strategies", "current_active",
                       "shortlist"},
     "rapid_scan": {"tickers"},
+    "profit_target": {"symbol", "horizon", "instrument", "side", "entry_price", "current_price", "current_target",
+                      "initial_target", "stop_loss", "atr", "r_multiple_open", "regime", "bars_held",
+                      "spread_pct", "minutes_to_cutoff", "adjustments_used", "max_adjustments"},
     "chat_agent": {"question", "symbol"},
 }
 _ROW_FIELDS = {"symbol", "change_pct", "gap_pct", "relative_volume", "atr_pct", "rsi", "trend", "signals",
@@ -566,6 +571,8 @@ def update_settings(*, task: str | None = None, provider: str | None = None, fal
             raise ValueError("Unknown AI task.")
         if task == "rapid_scan" and (provider not in (None, DEEPSEEK) or fallback not in (None, NONE)):
             raise ValueError("Watchlist scanning uses DeepSeek with a deterministic fallback.")
+        if task == "profit_target" and (provider not in (None, OPENAI) or fallback not in (None, NONE)):
+            raise ValueError("Profit-target adjustments stay on OpenAI with a deterministic fallback.")
         values = {}
         if provider is not None:
             if provider not in PROVIDERS:
@@ -1098,6 +1105,11 @@ async def health(force: bool = False) -> dict:
 
 
 def reset_state() -> None:
+    try:
+        from . import scanner
+        scanner.clear_cache()
+    except Exception:
+        pass
     """Test hook: clear breakers, health cache, memory ledger and settings."""
     with _lock:
         for name in PROVIDERS:

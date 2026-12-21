@@ -1,7 +1,8 @@
 <script setup>
 import { computed } from 'vue'
 import Scorecard from './Scorecard.vue'
-import { routeHref } from '../routes'
+import { chartHref, routeHref } from '../routes'
+import { formatTimestamp } from '../horizons'
 import {
   buildPaperPlanPayload,
   canMakePaperPlan,
@@ -17,18 +18,24 @@ import {
   formatRatioOrPercent,
   formatSpreadPct,
   normalizeGate,
+  presentCategory,
   presentResultVerdict,
+  presentVerdict,
   prettyFactKey,
 } from '../analyzer'
 
 const props = defineProps({
   result: { type: Object, required: true },
   horizon: { type: String, default: 'intraday' },
+  portfolioName: { type: String, default: '' },
+  running: { type: Boolean, default: false },
 })
+const emit = defineEmits(['retry', 'switch-mode', 'switch-horizon'])
 
+const isStockOnly = computed(() => (props.result?.mode ?? props.result?.assessment?.mode) === 'stock_only')
 const gate = computed(() => normalizeGate(props.result?.gate))
 const verdict = computed(() => presentResultVerdict({ ...props.result, gate: gate.value }))
-const risk = computed(() => props.result?.risk ?? {
+const risk = computed(() => isStockOnly.value ? null : (props.result?.risk ?? {
   equity: null,
   risk_pct: null,
   risk_dollars: null,
@@ -41,6 +48,57 @@ const risk = computed(() => props.result?.risk ?? {
   exit_profile: null,
   exit_profile_text: '',
   note: null,
+}))
+const plan = computed(() => props.result?.plan ?? {
+  entry: risk.value?.entry ?? null,
+  stop: risk.value?.stop ?? null,
+  target: risk.value?.target ?? null,
+  break_even: risk.value?.break_even ?? null,
+  exit_profile: risk.value?.exit_profile ?? null,
+  exit_profile_text: risk.value?.exit_profile_text ?? '',
+  note: null,
+})
+const assessment = computed(() => props.result?.assessment ?? null)
+const categoryMeta = computed(() => assessment.value?.categoryMeta ?? presentCategory(assessment.value?.category))
+const primaryReason = computed(() => assessment.value?.primary_reason || props.result?.headline || '')
+const nextAction = computed(() => assessment.value?.next_action ?? null)
+const marketAssessment = computed(() => assessment.value?.market ?? null)
+const marketVerdictMeta = computed(() => presentVerdict(marketAssessment.value?.verdict ?? verdict.value.verdict))
+const portfolioAssessment = computed(() => isStockOnly.value ? null : (assessment.value?.portfolio ?? null))
+const dataInfo = computed(() => assessment.value?.data ?? null)
+const technicalHref = routeHref('technical')
+const chartLinkHref = computed(() => {
+  const sym = props.result?.target?.kind === 'option' ? props.result.target.underlying : props.result?.target?.symbol
+  return sym ? chartHref({ symbol: sym }) : routeHref('live')
+})
+
+const sessionLabel = computed(() => {
+  const map = { open: 'Regular hours', pre: 'Pre-market', post: 'After-hours', closed: 'Market closed' }
+  return map[dataInfo.value?.market_session] || '—'
+})
+
+const historyStatusLabel = computed(() => {
+  const d = dataInfo.value
+  if (!d) return '—'
+  const statusMap = {
+    recovered: 'Recovered from Schwab',
+    cached: 'Cached bars',
+    partial: 'Partial coverage',
+    stale: 'Stale bars',
+    missing: 'Missing history',
+    empty_from_provider: 'No bars returned',
+    unsupported_symbol: 'Unsupported symbol',
+    unauthorized: 'Schwab login needed',
+    unconfigured: 'Schwab unconfigured',
+    rate_limited: 'Rate limited',
+    provider_error: 'Provider error',
+    timeout: 'Timed out',
+  }
+  const label = statusMap[d.history_status] || d.history_status || '—'
+  if (d.history_bars !== null && d.history_bars > 0 && d.history_interval) {
+    return `${formatInteger(d.history_bars)} ${d.history_interval} bars · ${label}`
+  }
+  return d.history_interval ? `${d.history_interval} · ${label}` : label
 })
 const option = computed(() => props.result.facts?.option ?? null)
 const backtest = computed(() => props.result.facts?.backtest ?? { scorecard: null, rawScorecard: null, note: '' })
@@ -193,6 +251,10 @@ function openPaperPlan() {
         <div class="analyzer-target-title">
           <h3>{{ result.targetLabel }}</h3>
           <span class="analyzer-kind-chip">{{ kindChipLabel }}</span>
+          <span class="analyzer-mode-chip" :class="isStockOnly ? 'mode-stock-only' : 'mode-portfolio'" data-testid="analyzer-mode-badge">
+            {{ isStockOnly ? 'Stock only' : (portfolioName ? `My portfolio · ${portfolioName}` : 'My portfolio') }}
+          </span>
+          <span v-if="result.cached" class="analyzer-cache-chip">Cached verdict</span>
         </div>
       </div>
       <div class="analyzer-confidence" data-testid="analyzer-confidence">
@@ -202,7 +264,72 @@ function openPaperPlan() {
     </header>
 
     <div class="analyzer-result-body">
-      <p class="analyzer-headline" data-testid="analyzer-headline">{{ result.headline }}</p>
+      <section
+        v-if="primaryReason"
+        class="analyzer-primary-box"
+        :class="`cat-${categoryMeta.tone}`"
+        aria-label="Primary reason and next action"
+        data-testid="analyzer-primary-reason"
+      >
+        <div class="primary-reason-head">
+          <span class="category-pill" :class="`cat-${categoryMeta.tone}`" data-testid="analyzer-category-badge">
+            <span aria-hidden="true">{{ categoryMeta.icon }}</span>
+            {{ categoryMeta.label }}
+          </span>
+          <strong class="primary-reason-text">{{ primaryReason }}</strong>
+        </div>
+        <div v-if="nextAction?.label || nextAction?.retry_note" class="primary-next-action">
+          <p v-if="nextAction?.label"><strong>Next action:</strong> {{ nextAction.label }}</p>
+          <p v-if="nextAction?.retry_note && !nextAction.retry_helps" class="retry-note" data-testid="analyzer-retry-note">
+            {{ nextAction.retry_note }}
+          </p>
+          <div class="primary-action-buttons">
+            <button
+              v-if="nextAction?.retry_helps"
+              type="button"
+              :disabled="running"
+              data-testid="analyzer-retry-btn"
+              @click="emit('retry')"
+            >
+              {{ nextAction.kind === 'refresh_history' ? 'Retry & refresh history' : 'Retry analysis' }}
+            </button>
+            <button
+              v-if="nextAction?.kind === 'switch_stock_only'"
+              type="button"
+              :disabled="running"
+              data-testid="analyzer-switch-stock-only-btn"
+              @click="emit('switch-mode', 'stock_only')"
+            >
+              Analyze in Stock only mode
+            </button>
+            <button
+              v-if="nextAction?.kind === 'switch_portfolio'"
+              type="button"
+              class="quiet"
+              :disabled="running"
+              data-testid="analyzer-switch-portfolio-btn"
+              @click="emit('switch-mode', 'portfolio')"
+            >
+              Switch to My portfolio for sizing
+            </button>
+            <button
+              v-if="nextAction?.kind === 'switch_horizon'"
+              type="button"
+              class="quiet"
+              :disabled="running"
+              @click="emit('switch-horizon', 'swing')"
+            >
+              Switch to Swing horizon
+            </button>
+            <a v-if="nextAction?.kind === 'reauth_schwab'" :href="technicalHref" class="analyzer-inline-link">
+              Open Technical / Schwab settings →
+            </a>
+          </div>
+        </div>
+      </section>
+
+      <p v-if="result.headline && result.headline !== primaryReason" class="analyzer-headline" data-testid="analyzer-headline">{{ result.headline }}</p>
+      <p v-else class="analyzer-headline sr-only-dup" data-testid="analyzer-headline">{{ result.headline }}</p>
       <p v-if="result.reasoning_summary" class="analyzer-summary">{{ result.reasoning_summary }}</p>
 
       <section
@@ -229,8 +356,66 @@ function openPaperPlan() {
         <span aria-hidden="true">✓</span> Safety gates passed
       </p>
 
-      <section class="analyzer-section" aria-label="Suggested paper risk and sizing">
-        <h4>Suggested risk &amp; sizing (paper only)</h4>
+      <div class="analyzer-pillar-grid" :class="{ 'stock-only-pillars': isStockOnly }">
+        <section class="analyzer-pillar" aria-label="Market assessment" data-testid="analyzer-market-assessment">
+          <div class="pillar-head">
+            <h4>Market assessment</h4>
+            <span class="mini-verdict" :class="`verdict-${marketVerdictMeta.tone}`">{{ marketVerdictMeta.label }}</span>
+          </div>
+          <p class="pillar-summary">{{ marketAssessment?.summary || (gate.passed ? 'Market gates passed.' : 'Market gates failed.') }}</p>
+          <dl v-if="isStockOnly" class="analyzer-risk-grid compact-grid" data-testid="analyzer-reference-levels">
+            <div><dt>Reference entry</dt><dd class="numeric">{{ formatMoney(plan.entry) }}</dd></div>
+            <div><dt>Reference stop</dt><dd class="numeric">{{ formatMoney(plan.stop) }}</dd></div>
+            <div><dt>Reference target</dt><dd class="numeric">{{ formatMoney(plan.target) }}</dd></div>
+            <div v-if="plan.break_even !== null"><dt>Break-even</dt><dd class="numeric">{{ formatMoney(plan.break_even) }}</dd></div>
+          </dl>
+          <p v-if="isStockOnly && plan.exit_profile_text" class="analyzer-subnote">
+            <strong>Exit profile:</strong> {{ plan.exit_profile_text }}
+          </p>
+          <p v-if="isStockOnly && plan.note" class="analyzer-subnote">{{ plan.note }}</p>
+        </section>
+
+        <section v-if="dataInfo" class="analyzer-pillar" aria-label="Data availability" data-testid="analyzer-data-availability">
+          <div class="pillar-head">
+            <h4>Data availability</h4>
+            <span class="data-state-chip" :class="`data-${dataInfo.status}`">{{ dataInfo.status.replace('_', ' ') }}</span>
+          </div>
+          <dl class="supporting-dl">
+            <dt>Quote</dt>
+            <dd class="numeric">
+              {{ dataInfo.quote_source ? dataInfo.quote_source.toUpperCase() : 'Unavailable' }}
+              <template v-if="dataInfo.quote_age_ms !== null"> · {{ formatQuoteAge(dataInfo.quote_age_ms) }} old</template>
+              <template v-if="dataInfo.quote_delayed"> (delayed)</template>
+            </dd>
+            <template v-if="dataInfo.quote_as_of">
+              <dt>Quote as of</dt>
+              <dd class="numeric">{{ formatTimestamp(dataInfo.quote_as_of) }}</dd>
+            </template>
+            <dt>Session</dt>
+            <dd>{{ sessionLabel }}</dd>
+            <dt>History</dt>
+            <dd class="numeric">{{ historyStatusLabel }}</dd>
+            <template v-if="dataInfo.history_as_of">
+              <dt>History as of</dt>
+              <dd class="numeric">{{ formatTimestamp(dataInfo.history_as_of) }}</dd>
+            </template>
+            <dt>Verdict cache</dt>
+            <dd>{{ result.cached ? 'Cached verdict (quotes fresh)' : 'Fresh calculation' }}</dd>
+          </dl>
+          <ul v-if="dataInfo.missing_coverage?.length" class="missing-coverage-list">
+            <li v-for="(item, idx) in dataInfo.missing_coverage" :key="idx">{{ item }}</li>
+          </ul>
+        </section>
+      </div>
+
+      <section v-if="!isStockOnly && risk" class="analyzer-section" aria-label="Suggested paper risk and sizing" data-testid="analyzer-portfolio-section">
+        <div class="section-heading-inline">
+          <h4>Portfolio suitability &amp; sizing (paper only)</h4>
+          <span v-if="portfolioAssessment" class="portfolio-fit-chip" :class="`fit-${portfolioAssessment.status}`">
+            {{ portfolioAssessment.status === 'fits' ? 'Fits portfolio' : portfolioAssessment.status === 'unavailable' ? 'Portfolio unavailable' : 'Portfolio constraint' }}
+          </span>
+        </div>
+        <p v-if="portfolioAssessment?.summary" class="analyzer-subnote portfolio-summary-line">{{ portfolioAssessment.summary }}</p>
         <dl class="analyzer-risk-grid">
           <div>
             <dt>Risk budget</dt>
@@ -428,6 +613,7 @@ function openPaperPlan() {
         </div>
 
         <div class="analyzer-plan-actions">
+          <a v-if="isStockOnly" :href="chartLinkHref" class="analyzer-inline-link">Open Live chart →</a>
           <button
             v-if="planEligibility.visible"
             type="button"
@@ -848,5 +1034,167 @@ function openPaperPlan() {
 .analyzer-disclaimer {
   font-size: 11px;
   color: #6a7b70;
+}
+
+.analyzer-mode-chip,
+.analyzer-cache-chip {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+}
+.analyzer-mode-chip.mode-stock-only {
+  background: #e0f2fe;
+  border-color: #0369a1;
+  color: #0c4a6e;
+}
+.analyzer-mode-chip.mode-portfolio {
+  background: rgba(255, 255, 255, 0.72);
+  border-color: currentColor;
+}
+.analyzer-cache-chip {
+  opacity: 0.8;
+  font-weight: 600;
+}
+
+.analyzer-primary-box {
+  padding: 12px 15px;
+  border-radius: 8px;
+  border: 1px solid #d5e2d7;
+  border-left-width: 5px;
+  background: #f8faf7;
+  display: grid;
+  gap: 8px;
+}
+.analyzer-primary-box.cat-good { background: #f0fdf4; border-color: #bbf7d0; border-left-color: #15803d; }
+.analyzer-primary-box.cat-warn { background: #fffbeb; border-color: #fde68a; border-left-color: #b45309; }
+.analyzer-primary-box.cat-bad { background: #fef2f2; border-color: #fecaca; border-left-color: #b91c1c; }
+.analyzer-primary-box.cat-info { background: #f0f9ff; border-color: #bae6fd; border-left-color: #0369a1; }
+
+.primary-reason-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+.category-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+.category-pill.cat-good { background: #15803d; color: #ffffff; }
+.category-pill.cat-warn { background: #b45309; color: #ffffff; }
+.category-pill.cat-bad { background: #b91c1c; color: #ffffff; }
+.category-pill.cat-info { background: #0369a1; color: #ffffff; }
+.primary-reason-text {
+  font-size: 14px;
+  line-height: 1.4;
+}
+.primary-next-action {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+}
+.primary-next-action p {
+  margin: 0;
+  line-height: 1.4;
+}
+.retry-note {
+  font-size: 12px;
+  opacity: 0.85;
+}
+.primary-action-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 2px;
+}
+.sr-only-dup {
+  display: none;
+}
+
+.analyzer-pillar-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+@media (max-width: 780px) {
+  .analyzer-pillar-grid { grid-template-columns: minmax(0, 1fr); }
+}
+.analyzer-pillar {
+  padding: 12px 14px;
+  border: 1px solid #e4ebe5;
+  border-radius: 8px;
+  background: #fafbf9;
+  display: grid;
+  gap: 8px;
+  align-content: start;
+}
+.pillar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pillar-head h4 {
+  margin: 0;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.9px;
+  color: #5c7065;
+}
+.pillar-summary {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  color: #2c4338;
+}
+.mini-verdict,
+.data-state-chip,
+.portfolio-fit-chip {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  text-transform: uppercase;
+}
+.mini-verdict.verdict-good,
+.data-state-chip.data-ok,
+.portfolio-fit-chip.fit-fits { background: #dcfce7; color: #166534; }
+.mini-verdict.verdict-warn,
+.data-state-chip.data-partial,
+.data-state-chip.data-stale,
+.data-state-chip.data-delayed,
+.data-state-chip.data-missing_history,
+.data-state-chip.data-rate_limited,
+.portfolio-fit-chip.fit-constrained { background: #fef3c7; color: #92400e; }
+.mini-verdict.verdict-bad,
+.data-state-chip.data-unauthorized,
+.data-state-chip.data-unsupported,
+.data-state-chip.data-error,
+.data-state-chip.data-unavailable,
+.portfolio-fit-chip.fit-unavailable { background: #fee2e2; color: #991b1b; }
+
+.compact-grid {
+  padding: 8px 10px;
+}
+.portfolio-summary-line {
+  margin: 0 0 8px;
+}
+.missing-coverage-list {
+  margin: 2px 0 0;
+  padding-left: 16px;
+  font-size: 12px;
+  color: #78350f;
+  display: grid;
+  gap: 3px;
 }
 </style>

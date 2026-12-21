@@ -2016,7 +2016,74 @@ async function checkAnalyzerFlow() {
   assert.ok(optionSnap.tableText.includes('1,500') && optionSnap.tableText.includes('3,000'), optionSnap.tableText)
   assert.ok(optionSnap.tableText.includes('Schwab'), optionSnap.tableText)
   assert.ok(optionSnap.greeksText.includes('Delta') && optionSnap.greeksText.includes('0.520'), optionSnap.greeksText)
-  console.log('Browser PASS: Analyzer stock review, Make a paper plan pre-fill without auto-start, red GATE FAILED override (never DO), and option contract table.')
+
+  // 4) Stock only mode: switching mode clears prior results without changing global portfolio, skips account reads,
+  //    renders DO + reference levels with no portfolio sizing section.
+  const globalBookBefore = await evaluate(() => localStorage.getItem('invest-workspace-book'))
+  await evaluate(() => document.querySelector('[data-testid="analyzer-mode-toggle"] button[data-mode="stock_only"]').click())
+  await wait('switching to Stock only clears prior results immediately', () =>
+    document.querySelector('[data-testid="analyzer-mode-toggle"] button[data-mode="stock_only"]')?.getAttribute('aria-pressed') === 'true' &&
+    document.querySelectorAll('[data-testid="analyzer-result-card"]').length === 0 &&
+    Boolean(document.querySelector('[data-testid="analyzer-header-stock-only"]')))
+  assert.equal(await evaluate(() => localStorage.getItem('invest-workspace-book')), globalBookBefore)
+
+  // Switch target 0 back to Stock and run Stock only analysis.
+  await wait('switch target 0 back to Stock', () => {
+    const btn = [...document.querySelectorAll('[data-testid="analyzer-target-row-0"] .target-kind-toggle button')]
+      .find(item => item.innerText.trim() === 'Stock / ETF')
+    if (!btn) return false
+    btn.click()
+    return true
+  })
+  await field('[data-testid="analyzer-target-row-0"] input[type="text"]', 'AAPL')
+  const acctBeforeStockOnly = (await fixture('analyzer-config')).account_calls
+  await evaluate(() => document.querySelector('[data-testid="analyzer-submit"]').click())
+  const stockOnlyCard = await wait('Stock only DO card without portfolio sizing', () => {
+    const card = document.querySelector('[data-testid="analyzer-result-card"]')
+    const badge = card?.querySelector('[data-testid="analyzer-verdict-badge"]')
+    const modeBadge = card?.querySelector('[data-testid="analyzer-mode-badge"]')
+    const refLevels = card?.querySelector('[data-testid="analyzer-reference-levels"]')
+    if (!card || !badge || !modeBadge || !refLevels) return false
+    return {
+      verdict: badge.innerText.trim(),
+      modeBadge: modeBadge.innerText.trim(),
+      hasPortfolioSection: Boolean(card.querySelector('[data-testid="analyzer-portfolio-section"]')),
+      hasPlanBtn: Boolean(card.querySelector('[data-testid="make-paper-plan-btn"]')),
+    }
+  })
+  assert.ok(stockOnlyCard.verdict.includes('DO'), stockOnlyCard.verdict)
+  assert.equal(stockOnlyCard.modeBadge, 'Stock only')
+  assert.equal(stockOnlyCard.hasPortfolioSection, false)
+  assert.equal(stockOnlyCard.hasPlanBtn, false)
+  assert.equal((await fixture('analyzer-config')).account_calls, acctBeforeStockOnly)
+  assert.equal(await evaluate(() => localStorage.getItem('invest-workspace-book')), globalBookBefore)
+
+  // 5) Missing history -> explicit primary reason + Retry & refresh history -> recovers to DO!
+  await fixture('analyzer-mode/missing_history', 'POST')
+  await evaluate(() => document.querySelector('[data-testid="analyzer-submit"]').click())
+  const missingCard = await wait('missing history WAIT card with Retry button', () => {
+    const card = document.querySelector('[data-testid="analyzer-result-card"]')
+    const badge = card?.querySelector('[data-testid="analyzer-verdict-badge"]')
+    const retryBtn = card?.querySelector('[data-testid="analyzer-retry-btn"]')
+    const primary = card?.querySelector('[data-testid="analyzer-primary-reason"]')
+    if (!card || !badge || !retryBtn || !primary) return false
+    return { verdict: badge.innerText.trim(), primaryText: primary.innerText }
+  })
+  assert.ok(missingCard.verdict.includes('WAIT'), missingCard.verdict)
+  assert.ok(/rate limit|history/i.test(missingCard.primaryText), missingCard.primaryText)
+
+  await evaluate(() => document.querySelector('[data-testid="analyzer-retry-btn"]').click())
+  const recoveredCard = await wait('retry recovers history and updates card to DO', () => {
+    const card = document.querySelector('[data-testid="analyzer-result-card"]')
+    const badge = card?.querySelector('[data-testid="analyzer-verdict-badge"]')
+    const dataBox = card?.querySelector('[data-testid="analyzer-data-availability"]')
+    if (!card || !badge || !dataBox) return false
+    if (!badge.innerText.includes('DO')) return false
+    return { verdict: badge.innerText.trim(), dataText: dataBox.innerText }
+  })
+  assert.ok(recoveredCard.dataText.includes('Recovered from Schwab'), recoveredCard.dataText)
+  await fixture('analyzer-mode/normal', 'POST')
+  console.log('Browser PASS: Analyzer portfolio + Stock only modes, zero account reads, history recovery retry, red GATE FAILED override, and option contract table.')
 }
 
 async function checkAllPortfoliosPositions() {

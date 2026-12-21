@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { collectRunInsights, flattenCountdown, formatScore, limitLabel, riskLabel, signalTone } from '../automationOptions'
+import { collectRunInsights, flattenCountdown, formatActiveSet, formatScore, limitLabel, riskLabel, signalTone } from '../automationOptions'
 
 const props = defineProps({
   state: Object,
@@ -48,7 +48,11 @@ const newsChip = computed(() => {
         <thead><tr><th>Stock</th><th>Signal</th><th>Votes</th><th>Gates</th><th>Sizing</th><th>News</th><th>Exit plan</th></tr></thead>
         <tbody>
           <tr v-for="row in insights.rows" :key="row.symbol" :data-symbol="row.symbol">
-            <td><strong>{{ row.symbol }}</strong></td>
+            <td>
+              <strong>{{ row.symbol }}</strong>
+              <small v-if="row.selection?.active?.length">{{ formatActiveSet(row.selection.active) }}</small>
+              <small v-else-if="row.selection">Watch-only</small>
+            </td>
             <td>
               <template v-if="row.signal">
                 <strong :class="signalTone(row.signal.signal)">{{ row.signal.signal.toUpperCase() }}</strong>
@@ -94,6 +98,9 @@ const newsChip = computed(() => {
                   <small>Trail {{ price(p.exitPlan.trailDistance) }}<template v-if="p.exitPlan.timeCutoff"> · Cutoff {{ p.exitPlan.timeCutoff }}</template><template v-if="p.exitPlan.zeroDte"> · 0DTE</template></small>
                 </template>
                 <small v-if="p.sizing">Qty {{ p.quantity ?? p.sizing.quantity ?? '—' }} · Max loss {{ price(p.sizing.maxLoss) }}<template v-if="p.sizing.stopDistance != null"> · Stop distance {{ price(p.sizing.stopDistance) }}</template></small>
+                <small v-for="(adj, idx) in (p.targetAdjustments ?? []).slice(-2)" :key="idx" data-testid="target-adjustment-note">
+                  Target {{ adj.direction }}: {{ price(adj.oldTarget) }} → {{ price(adj.newTarget) }}<template v-if="adj.rationale"> · {{ adj.rationale }}</template>
+                </small>
                 <small v-if="p.flattenAt && p.flattenAt !== insights.flattenAt" :class="{ 'negative-change': flattenCountdown(p.flattenAt, now)?.urgent }">{{ flattenCountdown(p.flattenAt, now)?.label }}</small>
               </div>
               <small v-if="row.flattenAt && !row.positions.length && row.flattenAt !== insights.flattenAt">{{ flattenCountdown(row.flattenAt, now)?.label }}</small>

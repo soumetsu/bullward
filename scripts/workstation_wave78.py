@@ -215,6 +215,7 @@ class AnalyzerFixture:
     def __init__(self, *, clock=None):
         self.mode = "normal"
         self.calls: list[dict] = []
+        self.account_calls = 0
         self._clock = clock or (lambda: datetime.now(UTC))
 
     @property
@@ -222,8 +223,8 @@ class AnalyzerFixture:
         return future_option_expiry(self._clock().astimezone(EASTERN).date())
 
     def set_mode(self, mode: str) -> dict:
-        if mode not in ("normal", "gate_fail"):
-            raise ValueError("mode must be 'normal' or 'gate_fail'")
+        if mode not in ("normal", "gate_fail", "missing_history"):
+            raise ValueError("mode must be 'normal', 'gate_fail' or 'missing_history'")
         self.mode = mode
         analyzer.clear_cache()
         return self.config()
@@ -231,6 +232,7 @@ class AnalyzerFixture:
     def config(self) -> dict:
         return {
             "mode": self.mode,
+            "account_calls": self.account_calls,
             "option_underlying": "AAPL",
             "option_expiry": self.expiry,
             "option_strike": 51.0,
@@ -272,11 +274,47 @@ class AnalyzerFixture:
                 }
         return out
 
-    async def bars(self, symbol: str, horizon: str, interval: str, *, start, end, db_path) -> dict:
+    async def bars(self, symbol: str, horizon: str, interval: str, *, start, end, db_path,
+                   refresh: bool = False) -> dict:
         now = self._clock()
         minutes = {"1m": 1, "15m": 15, "1d": 390}[interval]
+        if self.mode == "missing_history" and not refresh:
+            return {
+                "bars": [],
+                "interval_minutes": minutes,
+                "history_meta": {
+                    "status": "rate_limited",
+                    "source": None,
+                    "recovered": False,
+                    "stale": False,
+                    "stale_reason": None,
+                    "retryable": True,
+                    "http_status": 429,
+                    "detail": "Fixture rate limit prevented bar history load.",
+                },
+            }
         rows = _daily_bars(now) if interval == "1d" else _intraday_bars(now, minutes)
+        if self.mode == "missing_history" and refresh:
+            return {
+                "bars": rows,
+                "interval_minutes": minutes,
+                "source": "schwab",
+                "history_meta": {
+                    "status": "recovered",
+                    "source": "schwab",
+                    "recovered": True,
+                    "stale": False,
+                    "stale_reason": None,
+                    "retryable": False,
+                    "http_status": None,
+                    "detail": None,
+                },
+            }
         return {"bars": rows, "interval_minutes": minutes}
+
+    def account(self, db_path, portfolio_id):
+        self.account_calls += 1
+        return analyzer._default_account(db_path, portfolio_id)
 
     async def chain(self, db_path, underlying: str, expiry: str, strike: float) -> dict:
         now_ms = int(self._clock().timestamp() * 1000)
@@ -354,7 +392,7 @@ class AnalyzerFixture:
             chain=self.chain,
             news=self.news,
             evidence=analyzer._default_evidence,
-            account=analyzer._default_account,
+            account=self.account,
             ask=self.ask,
             model_configured=lambda: True,
             schwab_state=lambda: "ok",

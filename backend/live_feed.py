@@ -252,7 +252,16 @@ def to_webull_raw(message):
         return message
     quote_time = message.get("quote_time_ms") or message.get("quote_time")
     last = message.get("last") if message.get("last") is not None else message.get("price")
-    raw = {key: message[key] for key in ("bid", "ask", "bid_size", "ask_size", "volume") if message.get(key) is not None}
+    raw = {}
+    for key in ("bid", "ask", "bid_size", "ask_size", "volume"):
+        value = message.get(key)
+        if value is None:
+            continue
+        # Outside regular hours providers can send 0 for bid/ask while last is valid; drop non-positive quotes so
+        # normalize_snapshot preserves the last price instead of discarding the whole quote.
+        if key in ("bid", "ask") and isinstance(value, (int, float)) and not isinstance(value, bool) and value <= 0:
+            continue
+        raw[key] = value
     raw.update(symbol=message.get("symbol") or message.get("id"), price=last,
                last_trade_time=message.get("trade_time_ms") or message.get("time") or quote_time)
     if quote_time is not None:

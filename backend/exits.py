@@ -32,7 +32,7 @@ import json
 import math
 import os
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal, ROUND_FLOOR
 from pathlib import Path
 
@@ -530,3 +530,243 @@ def event_state(now, symbol, calendar, news_material=False):
         if entry["start"] <= moment <= entry["end"]:
             return "flatten"
     return "tighten" if news_material else "none"
+
+
+# --- Risk-level exit shaping & bounded AI profit-target adjustments --------------
+
+def risk_adjusted_profile(profile, level):
+    """Shape an ExitProfile for conservative/balanced/aggressive within hard limits.
+
+    Balanced returns the profile unchanged. Conservative locks in profit earlier (lower breakeven R,
+    tighter trail/target) and aggressive gives winners bounded room (+10-15% trail/target/breakeven)
+    without EVER widening hard stops or loosening flatten / max-hold safeguards.
+    """
+    profile = ExitProfile.from_dict(profile)
+    rp = risk.risk_profile(level)
+    if rp.level == "balanced":
+        return profile
+    changes = {}
+    if profile.breakeven_after_r is not None:
+        changes["breakeven_after_r"] = round(max(0.25, profile.breakeven_after_r * rp.breakeven_r_scale), 4)
+    if profile.trail_atr is not None:
+        changes["trail_atr"] = round(max(0.25, profile.trail_atr * rp.trail_atr_scale), 4)
+    if profile.target_atr is not None:
+        changes["target_atr"] = round(max(0.5, profile.target_atr * rp.target_atr_scale), 4)
+    return replace(profile, **changes).validated() if changes else profile
+
+
+@dataclass(frozen=True)
+class TargetAdjustmentPolicy:
+    """Hard Python bounds on AI-recommended profit-target adjustments.
+
+    Stops, loss limits and mandatory time/0DTE/session exits are completely outside this policy
+    and can never be loosened or postponed by an AI recommendation.
+    """
+    max_step_atr: float = 0.75
+    max_cumulative_away_atr: float = 1.0
+    max_cumulative_closer_atr: float = 1.5
+    max_adjustments: int = 3
+    max_outward_adjustments: int = 1
+    min_cooldown_seconds: int = 600
+    near_target_lock_fraction: float = 0.80
+    min_change_abs: float = 0.01
+
+    def to_dict(self):
+        return asdict(self)
+
+
+TARGET_ADJUSTMENT_POLICIES = {
+    "scalp": TargetAdjustmentPolicy(
+        max_step_atr=0.50,
+        max_cumulative_away_atr=0.75,
+        max_cumulative_closer_atr=1.0,
+        max_adjustments=2,
+        max_outward_adjustments=1,
+        min_cooldown_seconds=180,
+        near_target_lock_fraction=0.75,
+    ),
+    "intraday": TargetAdjustmentPolicy(
+        max_step_atr=0.75,
+        max_cumulative_away_atr=1.0,
+        max_cumulative_closer_atr=1.5,
+        max_adjustments=3,
+        max_outward_adjustments=1,
+        min_cooldown_seconds=600,
+        near_target_lock_fraction=0.80,
+    ),
+    "swing": TargetAdjustmentPolicy(
+        max_step_atr=1.0,
+        max_cumulative_away_atr=1.5,
+        max_cumulative_closer_atr=2.0,
+        max_adjustments=3,
+        max_outward_adjustments=1,
+        min_cooldown_seconds=3600,
+        near_target_lock_fraction=0.80,
+    ),
+}
+
+
+def target_adjustment_policy(horizon=None):
+    return TARGET_ADJUSTMENT_POLICIES.get(str(horizon or "intraday").lower(), TARGET_ADJUSTMENT_POLICIES["intraday"])
+
+
+def apply_target_adjustment(*, entry_price, current_target, proposed_target, current_price, atr=None,
+                            initial_risk_per_unit=None, side="long", rationale="", now=None, history=(),
+                            policy=None, horizon="intraday", cost_allowance=0.0, provider=None, model=None):
+    """Validate and bound one AI-recommended profit-target adjustment in pure Python.
+
+    Enforces:
+    * single-step magnitude cap (``max_step_atr``),
+    * cumulative outward and inward caps relative to the position's initial target,
+    * total adjustment count cap (``max_adjustments``) and cooldown (``min_cooldown_seconds``),
+    * anti-goalpost-moving rules: at most ``max_outward_adjustments`` outward move, and never move a
+      target further away once price has covered ``near_target_lock_fraction`` of the gain to target,
+    * executable profit floor: long target stays strictly above ``max(entry + cost, current_price + 0.01)``
+      (symmetric for short).
+
+    Never modifies stops, loss limits or mandatory exits. Returns an audit record dict with
+    ``applied`` (bool), ``old_target``, ``new_target``, ``initial_target``, ``direction``,
+    ``clamped`` (bool), ``reason`` and ``rationale``.
+    """
+    moment = _aware(now or datetime.now(UTC))
+    policy = policy or target_adjustment_policy(horizon)
+    rationale_clean = str(rationale or "").strip()[:300]
+    history = list(history or ())
+    entry = _finite(entry_price, "entry_price")
+    price = _finite(current_price, "current_price")
+    if side not in ("long", "short"):
+        raise ValueError("side must be 'long' or 'short'.")
+    sign = 1.0 if side == "long" else -1.0
+
+    def reject(code, message, *, old=current_target, initial=None, direction=None):
+        return {
+            "applied": False, "code": code, "reason": message, "at": moment.isoformat(),
+            "old_target": old, "new_target": old,
+            "initial_target": initial if initial is not None else old,
+            "proposed_target": proposed_target if isinstance(proposed_target, (int, float)) and not isinstance(proposed_target, bool) and math.isfinite(proposed_target) else None,
+            "direction": direction, "clamped": False, "rationale": rationale_clean,
+            "provider": provider, "model": model,
+        }
+
+    if current_target is None or isinstance(current_target, bool) or not isinstance(current_target, (int, float)) or not math.isfinite(current_target):
+        return reject("no_target", "Position has no active profit target to adjust.")
+    old = float(current_target)
+    initial = next((float(item["initial_target"]) for item in history
+                    if isinstance(item, dict) and item.get("initial_target") is not None), old)
+
+    if proposed_target is None or isinstance(proposed_target, bool) or not isinstance(proposed_target, (int, float)) or not math.isfinite(proposed_target) or proposed_target <= 0:
+        return reject("invalid_target", "Proposed profit target must be a finite positive price.", old=old, initial=initial)
+    proposed = float(proposed_target)
+
+    # Scale unit: prefer ATR, else initial risk, else half the initial target distance (always positive).
+    unit = None
+    for candidate in (atr, initial_risk_per_unit, abs(initial - entry) * 0.5):
+        if candidate is not None and not isinstance(candidate, bool) and isinstance(candidate, (int, float)) and math.isfinite(candidate) and candidate > 0:
+            unit = float(candidate)
+            break
+    if unit is None:
+        return reject("no_scale_unit", "No volatility or risk unit available to bound the target adjustment.",
+                      old=old, initial=initial)
+
+    applied_history = [item for item in history if isinstance(item, dict) and item.get("applied")]
+    if len(applied_history) >= policy.max_adjustments:
+        return reject("max_adjustments_reached",
+                      f"Position reached the maximum of {policy.max_adjustments} target adjustments.",
+                      old=old, initial=initial)
+
+    if applied_history:
+        last_at = applied_history[-1].get("at")
+        if last_at:
+            elapsed = (moment - _aware(last_at)).total_seconds()
+            if elapsed < policy.min_cooldown_seconds:
+                wait_s = int(math.ceil(policy.min_cooldown_seconds - elapsed))
+                return reject("cooldown_active",
+                              f"Target adjustment cooldown active ({wait_s}s remaining).",
+                              old=old, initial=initial)
+
+    delta_signed = sign * (proposed - old)
+    if abs(delta_signed) < policy.min_change_abs:
+        return reject("no_material_change", "Proposed target is too close to the current target.",
+                      old=old, initial=initial)
+    intended_direction = "extend" if delta_signed > 0 else "tighten"
+
+    # Clamp single-step magnitude and cumulative excursion relative to initial_target.
+    step_cap = policy.max_step_atr * unit
+    clamped_delta = max(-step_cap, min(step_cap, delta_signed))
+    candidate_target = old + sign * clamped_delta
+
+    max_outward = initial + sign * policy.max_cumulative_away_atr * unit
+    max_inward = initial - sign * policy.max_cumulative_closer_atr * unit
+    cost = max(0.0, float(cost_allowance or 0.0))
+    # Executable profit floor: keep target strictly profitable above entry+cost and strictly beyond current price.
+    profit_floor = max(entry + cost + 0.01, price + max(0.01, cost)) if side == "long" else \
+        min(entry - cost - 0.01, price - max(0.01, cost))
+
+    if side == "long":
+        lo = max(max_inward, profit_floor)
+        hi = max_outward
+        if lo > hi:
+            return reject("bounds_collapsed", "Current price or cumulative bounds leave no valid target adjustment.",
+                          old=old, initial=initial, direction=intended_direction)
+        bounded = min(max(candidate_target, lo), hi)
+    else:
+        lo = max(0.01, max_outward)
+        hi = min(max_inward, profit_floor)
+        if lo > hi:
+            return reject("bounds_collapsed", "Current price or cumulative bounds leave no valid target adjustment.",
+                          old=old, initial=initial, direction=intended_direction)
+        bounded = min(max(candidate_target, lo), hi)
+
+    bounded = round(bounded, 4)
+    final_delta = sign * (bounded - old)
+    if abs(final_delta) < policy.min_change_abs:
+        return reject("clamped_no_change", "Bounded target leaves no material change after Python caps.",
+                      old=old, initial=initial, direction=intended_direction)
+
+    direction = "extend" if final_delta > 0 else "tighten"
+    if direction != intended_direction:
+        return reject(
+            "direction_reversed",
+            "Clamping to executable bounds would reverse the proposed target direction; keeping current target.",
+            old=old, initial=initial, direction=intended_direction,
+        )
+
+    if abs(final_delta) > step_cap + 1e-6:
+        return reject(
+            "step_limit_exceeded",
+            "Final bounded target exceeds the single-step ATR limit.",
+            old=old, initial=initial, direction=direction,
+        )
+
+    cum_away = sign * (bounded - initial)
+    cum_closer = sign * (initial - bounded)
+    if cum_away > policy.max_cumulative_away_atr * unit + 1e-6 or cum_closer > policy.max_cumulative_closer_atr * unit + 1e-6:
+        return reject(
+            "cumulative_limit_exceeded",
+            "Final bounded target exceeds cumulative target adjustment limits.",
+            old=old, initial=initial, direction=direction,
+        )
+
+    if direction == "extend":
+        outward_done = sum(1 for item in applied_history if item.get("direction") == "extend")
+        if outward_done >= policy.max_outward_adjustments:
+            return reject("outward_limit_reached",
+                          "Outward target extension limit reached; refusing to move target further away.",
+                          old=old, initial=initial, direction=direction)
+        dist_to_target = sign * (old - entry)
+        progress = sign * (price - entry)
+        if dist_to_target > 0 and progress >= dist_to_target * policy.near_target_lock_fraction:
+            return reject("near_achievable_gain",
+                          "Price is already near the existing target; refusing to move target away from achievable gains.",
+                          old=old, initial=initial, direction=direction)
+
+    clamped = abs(bounded - proposed) > 1e-6
+    return {
+        "applied": True, "code": "applied",
+        "reason": f"Target {'extended' if direction == 'extend' else 'tightened'} from {old:.4f} to {bounded:.4f}"
+                  + (" (clamped to Python bounds)." if clamped else "."),
+        "at": moment.isoformat(), "old_target": old, "new_target": bounded,
+        "initial_target": initial, "proposed_target": round(proposed, 4),
+        "direction": direction, "clamped": clamped, "rationale": rationale_clean,
+        "provider": provider, "model": model,
+    }

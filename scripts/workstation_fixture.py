@@ -191,7 +191,7 @@ def serve(port, database):
         return analyzer_fixture.config()
 
     @app.post("/api/workstation-smoke/analyzer-mode/{mode}")
-    def smoke_analyzer_mode(mode: Literal["normal", "gate_fail"]):
+    def smoke_analyzer_mode(mode: Literal["normal", "gate_fail", "missing_history"]):
         return analyzer_fixture.set_mode(mode)
 
     @app.post("/api/workstation-smoke/long-chart")

@@ -120,6 +120,15 @@ onUnmounted(() => clearInterval(timer))
           <li v-for="change in membership.changes" :key="change.scan_id + ':' + change.symbol">
             {{ change.action === 'added' ? 'Added' : 'Removed' }} {{ change.symbol }} ·
             <time :datetime="change.at">{{ new Date(change.at).toLocaleString() }}</time>
+            <span v-if="change.reason"> · {{ change.reason }}</span>
+          </li>
+        </ul>
+      </details>
+      <details v-if="membership.exclusions?.length">
+        <summary>Skipped overlapping / unsuitable tickers ({{ membership.exclusions.length }})</summary>
+        <ul>
+          <li v-for="item in membership.exclusions" :key="item.symbol + ':' + item.at">
+            <strong>{{ item.symbol }}</strong> · {{ item.reason }}
           </li>
         </ul>
       </details>
@@ -134,7 +143,12 @@ onUnmounted(() => clearInterval(timer))
       <li v-for="row in scan.rows" :key="row.symbol" :data-symbol="row.symbol">
         <div class="scanner-row-head">
           <strong>{{ row.symbol }}</strong>
-          <span>Score {{ row.score }} · {{ row.trend }} trend</span>
+          <span>
+            Score {{ row.score }}
+            <template v-if="row.composite_score != null"> · Rank {{ value(row.composite_score, '', 0) }}/100</template>
+            · {{ row.trend }} trend
+            <template v-if="row.excluded"> · Overlap / skipped</template>
+          </span>
           <div class="scanner-actions">
             <a :href="routeHref('live', { symbol: row.symbol })">Open chart</a>
             <a :href="routeHref('automation', { symbol: row.symbol })">Add to automation</a>
@@ -152,6 +166,12 @@ onUnmounted(() => clearInterval(timer))
         <p v-if="row.breakout || Object.keys(row.signals).length" class="scanner-signals">
           <span v-if="row.breakout">Breakout {{ row.breakout }}</span>
           <span v-for="(direction, name) in row.signals" :key="name">{{ name }} {{ direction }}</span>
+        </p>
+        <p v-if="row.excluded && row.excluded_reason" class="scanner-label">
+          <strong>Excluded</strong> · {{ row.excluded_reason }}
+        </p>
+        <p v-else-if="row.selection_reason" class="scanner-label">
+          {{ row.selection_reason }}
         </p>
         <p v-if="row.label" class="scanner-label">
           <strong>DeepSeek</strong> · {{ row.label.regime }} · {{ row.label.strategy }} ·

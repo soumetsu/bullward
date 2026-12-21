@@ -122,9 +122,9 @@ export function riskLevelHelp(level, { options = false, riskPctByLevel: table = 
     ? `Contracts = risk budget ÷ ((premium × stop % + slippage) × 100).`
     : `Shares = risk budget ÷ (stop distance + slippage).`
   const behaviour = {
-    conservative: 'Buys only when this ticker is flat. The model favors waiting on mixed evidence.',
-    balanced: 'Standard signal rules.',
-    aggressive: 'Adding to a position is allowed. The model can act on supported signals with mixed secondary evidence.',
+    conservative: 'Max 15% per position (up to 3 open). Requires flat position, no opposing active strategy and primary/multi-group confirmation. Locks break-even and trails tighter within hard limits.',
+    balanced: 'Max 20% per position (up to 5 open). Skips entries opposing an active peer strategy. Uses standard exit profile protection.',
+    aggressive: 'Max 20% per position (up to 5 open). Allows complementary entries unless directly conflicted while preserving baseline hard stop, break-even, trailing and time limits.',
   }[level] ?? ''
   return `Risks ${percent} of portfolio equity per entry. ${formula} ${unit[0].toUpperCase() + unit.slice(1)} are capped by cash and the max position size in Advanced settings. ${behaviour}`.trim()
 }
@@ -450,10 +450,12 @@ const PARAM_ORDER = Object.freeze({
   ema_cross: ['short', 'long'], sma_cross: ['short', 'long'], macd: ['fast', 'slow', 'signal'],
   rsi: ['period', 'bullish', 'bearish'], adx: ['threshold', 'period'], vwap: ['deadband'], orb: ['opening_bars'],
   rsi_reversion: ['period', 'oversold', 'overbought', 'trend_sma'],
+  donchian_breakout: ['entry_period', 'exit_period', 'trend_ema'],
 })
 const PARAM_NAMES = Object.freeze({
   ema: 'EMA', ema_cross: 'EMA', sma: 'SMA', sma_cross: 'SMA', macd: 'MACD', rsi: 'RSI',
   adx: 'ADX', vwap: 'VWAP', orb: 'ORB', rsi_reversion: 'RSI reversion',
+  donchian_breakout: 'Donchian breakout',
 })
 
 /** Friendly run-summary text for a flat normalized mapping or one nested sweep family. */
@@ -620,11 +622,19 @@ export function collectRunInsights(state, symbols = []) {
       exitPlan: normalizeExitPlan(p.exit_plan),
       sizing: normalizeSizing(p.sizing),
       flattenAt: text(p.flatten_at, 40) || null,
+      targetAdjustments: Array.isArray(p.target_adjustments)
+        ? p.target_adjustments.filter(a => a && a.applied).map(a => ({
+          oldTarget: num(a.old_target), newTarget: num(a.new_target),
+          direction: text(a.direction, 20), rationale: text(a.rationale, 240), at: text(a.at, 40),
+        }))
+        : [],
     }))
     const exitPlan = normalizeExitPlan(entry.exit_plan)
-    if (exitPlan && !held.length) held.push({ symbol, quantity: null, exitPlan, sizing: normalizeSizing(entry.sizing), flattenAt: null })
+    if (exitPlan && !held.length) held.push({ symbol, quantity: null, exitPlan, sizing: normalizeSizing(entry.sizing), flattenAt: null, targetAdjustments: [] })
+    const selection = normalizeSelection(entry.selection, symbol)
     return {
       symbol,
+      selection,
       signal: normalizeSignal(entry.signal ?? signals.get(symbol)?.signal ?? signals.get(symbol)),
       sizing: normalizeSizing(entry.sizing),
       gates: normalizeGates(entry.gates),

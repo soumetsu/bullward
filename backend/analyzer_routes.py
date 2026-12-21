@@ -10,12 +10,14 @@ import asyncio
 import math
 import re
 from datetime import date, datetime, timedelta
+from pathlib import Path
+import sqlite3
 from typing import Annotated, Literal, Union
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from . import analyzer
+from . import analyzer, auth
 from .timeframes import EASTERN
 
 router = APIRouter(prefix="/api")
@@ -110,7 +112,9 @@ class AnalyzeRequest(BaseModel):
     reasons: list[Reason] = Field(default_factory=list, max_length=analyzer.MAX_REASONS)
     reasoning: str = Field(default="", max_length=analyzer.MAX_REASONING_CHARS)
     side: Literal["long", "short"] = "long"
+    mode: Literal["portfolio", "stock_only"] = "portfolio"
     portfolio_id: str | None = Field(default=None, pattern=UUID_OR_LIVE)
+    refresh_history: bool = False
 
     @model_validator(mode="after")
     def _consistent(self):
@@ -120,6 +124,8 @@ class AnalyzeRequest(BaseModel):
             raise ValueError(f"hold_days above {analyzer.MAX_HOLD_DAYS} needs the long_term horizon.")
         if self.side == "short" and any(t.kind == "option" for t in self.targets):
             raise ValueError("Options are long call or long put only; use side long.")
+        if self.mode == "stock_only" and self.portfolio_id is not None:
+            raise ValueError("portfolio_id cannot be used in stock_only mode.")
         keys = [tuple(sorted(t.model_dump().items())) for t in self.targets]
         if len(set(keys)) != len(keys):
             raise ValueError("targets must not repeat.")
@@ -134,7 +140,23 @@ class AnalyzeRequest(BaseModel):
             targets.append(item)
         return {"targets": targets, "horizon": self.horizon, "hold_days": self.hold_days,
                 "reasons": list(self.reasons), "reasoning": self.reasoning, "side": self.side,
-                "portfolio_id": self.portfolio_id}
+                "mode": self.mode, "portfolio_id": None if self.mode == "stock_only" else self.portfolio_id,
+                "refresh_history": self.refresh_history}
+
+
+def _authorize_portfolio(db_path, portfolio_id: str, request: Request) -> None:
+    """Enforce session ownership when analyzing against a credential-protected portfolio.
+
+    Fails closed on any SQLite error so a transient lock or unreadable database can never
+    bypass ownership checks and proceed to portfolio reads.
+    """
+    path = Path(db_path)
+    try:
+        auth.require_book_write(path, str(portfolio_id), request.cookies.get(auth.COOKIE_NAME))
+    except auth.AuthError as error:
+        raise HTTPException(error.status, str(error)) from None
+    except sqlite3.Error:
+        raise HTTPException(503, "Portfolio authorization could not be verified. Retry shortly.") from None
 
 
 @router.get("/analyze/reasons")
@@ -149,10 +171,14 @@ async def analyze(body: AnalyzeRequest, request: Request, response: Response):
     and returns verdicts. Never places, routes or previews an order."""
     from .main import require_local_dashboard
     require_local_dashboard(request)
+    db_path = request.app.state.feed.db_path
+    if body.mode == "portfolio":
+        _authorize_portfolio(db_path, body.portfolio_id or "live", request)
     response.headers["Cache-Control"] = "no-store"
     try:
         return await asyncio.wait_for(
-            analyzer.analyze(body.to_request(), db_path=request.app.state.feed.db_path, sources=_sources),
+            analyzer.analyze(body.to_request(), db_path=db_path, sources=_sources,
+                             use_cache=not body.refresh_history),
             REQUEST_BUDGET_SECONDS)
     except asyncio.TimeoutError:
         raise HTTPException(504, "The analysis took too long. Retry shortly.") from None

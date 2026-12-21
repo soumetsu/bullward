@@ -7,6 +7,7 @@ import { DEFAULT_SYMBOL } from '../routes'
 import { ANALYZER_HORIZON_LIST, DEFAULT_HORIZON, formatTimestamp } from '../horizons'
 import PortfolioSwitcher from './PortfolioSwitcher.vue'
 import {
+  DEFAULT_ANALYSIS_MODE,
   FALLBACK_REASONS,
   holdDaysMax,
   HOLD_DAYS_MIN,
@@ -31,17 +32,27 @@ const props = defineProps({
 })
 const emit = defineEmits(['select'])
 
+const analysisMode = ref(DEFAULT_ANALYSIS_MODE)
 const targets = ref([{ ...createEmptyTarget('stock'), symbol: DEFAULT_SYMBOL }])
 const horizon = ref(props.preferredHorizon || DEFAULT_HORIZON)
 let horizonTouched = false
 watch(() => props.preferredHorizon, value => {
   if (value && !horizonTouched && !running.value && !response.value) horizon.value = value
 })
-watch(horizon, value => { if (value !== (props.preferredHorizon || DEFAULT_HORIZON)) horizonTouched = true })
+watch(horizon, value => {
+  if (value !== (props.preferredHorizon || DEFAULT_HORIZON)) horizonTouched = true
+  if (response.value || running.value) invalidateResults()
+})
 const holdDays = ref('')
 const selectedReasons = ref([])
 const reasoning = ref('')
 const side = ref('long')
+watch(side, () => {
+  if (response.value || running.value) invalidateResults()
+})
+watch(() => props.portfolio?.id, () => {
+  if (analysisMode.value === 'portfolio' && (response.value || running.value)) invalidateResults()
+})
 
 const reasonsCatalog = ref(FALLBACK_REASONS.map(item => ({ ...item })))
 const reasonsFallbackNote = ref('')
@@ -56,10 +67,14 @@ const errorMessage = ref('')
 const unavailableMessage = ref('')
 const response = ref(null)
 const analyzedHorizon = ref(DEFAULT_HORIZON)
+const analyzedMode = ref(DEFAULT_ANALYSIS_MODE)
+const analyzedPortfolioName = ref('')
 
 let reasonsController = null
 let analyzeController = null
+let requestSeq = 0
 
+const isStockOnly = computed(() => analysisMode.value === 'stock_only')
 const hasStockTarget = computed(() => targets.value.some(t => t.kind === 'stock'))
 const hasOptionTarget = computed(() => targets.value.some(t => t.kind === 'option'))
 const canAddTarget = computed(() => targets.value.length < MAX_TARGETS)
@@ -67,21 +82,51 @@ const reasoningLength = computed(() => reasoning.value.length)
 const durationPreview = computed(() => formatDuration(horizon.value, holdDays.value === '' ? null : Number(holdDays.value)))
 const expiryBounds = computed(() => expiryDateBounds())
 
+function invalidateResults({ clearStatus = true } = {}) {
+  requestSeq += 1
+  if (analyzeController) {
+    analyzeController.abort()
+    analyzeController = null
+  }
+  running.value = false
+  response.value = null
+  errorMessage.value = ''
+  unavailableMessage.value = ''
+  if (clearStatus) statusMessage.value = ''
+}
+
+function setAnalysisMode(nextMode) {
+  if (nextMode !== 'portfolio' && nextMode !== 'stock_only') return
+  if (analysisMode.value === nextMode) return
+  analysisMode.value = nextMode
+  // Never emit 'select': switching mode leaves the globally selected portfolio untouched.
+  invalidateResults()
+  if (submittedOnce.value) revalidate()
+}
+
+function onTargetInput() {
+  if (response.value || running.value) invalidateResults()
+  if (submittedOnce.value) revalidate()
+}
+
 function addTarget(kind = 'stock') {
   if (targets.value.length >= MAX_TARGETS || running.value) return
   targets.value.push(createEmptyTarget(kind))
+  if (response.value) invalidateResults()
   if (submittedOnce.value) revalidate()
 }
 
 function removeTarget(index) {
   if (targets.value.length <= MIN_TARGETS || running.value) return
   targets.value.splice(index, 1)
+  if (response.value) invalidateResults()
   if (submittedOnce.value) revalidate()
 }
 
 function setTargetKind(index, nextKind) {
   const current = targets.value[index]
   if (!current || current.kind === nextKind) return
+  if (response.value || running.value) invalidateResults()
   if (nextKind === 'option') {
     targets.value[index] = {
       id: current.id,
@@ -112,7 +157,7 @@ function toggleReason(id) {
   if (submittedOnce.value) revalidate()
 }
 
-function buildCurrentInput() {
+function buildCurrentInput({ refreshHistory = false } = {}) {
   return {
     targets: targets.value,
     horizon: horizon.value,
@@ -120,7 +165,9 @@ function buildCurrentInput() {
     reasons: selectedReasons.value,
     reasoning: reasoning.value,
     side: hasOptionTarget.value ? 'long' : side.value,
-    portfolio_id: props.portfolio?.id || undefined,
+    mode: analysisMode.value,
+    ...(analysisMode.value === 'portfolio' ? { portfolio_id: props.portfolio?.id || undefined } : {}),
+    ...(refreshHistory ? { refresh_history: true } : {}),
   }
 }
 
@@ -131,28 +178,35 @@ function revalidate() {
   return checked
 }
 
-async function submitAnalysis() {
+async function submitAnalysis({ refreshHistory = false } = {}) {
   if (running.value) return
   submittedOnce.value = true
   errorMessage.value = ''
   unavailableMessage.value = ''
   statusMessage.value = ''
 
-  const checked = revalidate()
+  const checked = buildAnalyzeRequest(buildCurrentInput({ refreshHistory }))
+  validationErrors.value = checked.errors
+  targetErrors.value = checked.targetErrors
   if (!checked.ok) {
     return
   }
 
   analyzeController?.abort()
   const controller = new AbortController()
+  const seq = ++requestSeq
   analyzeController = controller
   running.value = true
-  statusMessage.value = `Analyzing ${checked.payload.targets.length} ${checked.payload.targets.length === 1 ? 'target' : 'targets'}…`
+  statusMessage.value = refreshHistory
+    ? `Refreshing history & analyzing ${checked.payload.targets.length} ${checked.payload.targets.length === 1 ? 'target' : 'targets'}…`
+    : `Analyzing ${checked.payload.targets.length} ${checked.payload.targets.length === 1 ? 'target' : 'targets'}…`
 
   const requestedHorizon = checked.payload.horizon
+  const requestedMode = analysisMode.value
+  const requestedPortfolioName = requestedMode === 'portfolio' ? (props.portfolio?.name || '') : ''
   try {
     const outcome = await runAnalyze(checked.payload, globalThis.fetch, { signal: controller.signal })
-    if (analyzeController !== controller) return
+    if (seq !== requestSeq || analyzeController !== controller) return
     if (outcome.aborted) {
       statusMessage.value = 'Analysis cancelled. No orders were placed.'
       return
@@ -168,23 +222,41 @@ async function submitAnalysis() {
       return
     }
     analyzedHorizon.value = requestedHorizon
+    analyzedMode.value = requestedMode
+    analyzedPortfolioName.value = requestedPortfolioName
     response.value = outcome.data
     statusMessage.value = ''
   } finally {
-    if (analyzeController === controller) {
+    if (seq === requestSeq && analyzeController === controller) {
       analyzeController = null
       running.value = false
     }
   }
 }
 
+function handleSwitchMode(nextMode) {
+  setAnalysisMode(nextMode)
+  submitAnalysis()
+}
+
+function handleSwitchHorizon(nextHorizon) {
+  if (!nextHorizon) return
+  horizon.value = nextHorizon
+  invalidateResults()
+}
+
 function cancelAnalysis() {
   if (!running.value || !analyzeController) return
+  requestSeq += 1
   analyzeController.abort()
+  analyzeController = null
+  running.value = false
+  statusMessage.value = 'Analysis cancelled. No orders were placed.'
 }
 
 function resetForm() {
-  if (running.value) cancelAnalysis()
+  invalidateResults()
+  analysisMode.value = DEFAULT_ANALYSIS_MODE
   targets.value = [{ ...createEmptyTarget('stock'), symbol: DEFAULT_SYMBOL }]
   horizon.value = props.preferredHorizon || DEFAULT_HORIZON
   horizonTouched = false
@@ -195,10 +267,6 @@ function resetForm() {
   validationErrors.value = {}
   targetErrors.value = []
   submittedOnce.value = false
-  errorMessage.value = ''
-  unavailableMessage.value = ''
-  statusMessage.value = ''
-  response.value = null
 }
 
 onMounted(async () => {
@@ -232,13 +300,43 @@ onBeforeUnmount(() => {
         Decision support only, paper trading only — no orders are ever placed from this page.
       </p>
     </div>
-    <PortfolioSwitcher v-if="portfolios.length && portfolio" class="book-picker portfolio-picker" label="Sizing paper portfolio"
+    <PortfolioSwitcher v-if="!isStockOnly && portfolios.length && portfolio" class="book-picker portfolio-picker" label="Sizing paper portfolio"
                        :portfolios="portfolios" :model-value="portfolio.id" :disabled="running" @change="emit('select', $event)" />
+    <div v-else-if="isStockOnly" class="analyzer-header-mode-pill" data-testid="analyzer-header-stock-only">
+      <strong>Stock only mode</strong>
+      <span>Account size &amp; holdings excluded</span>
+    </div>
   </div>
 
   <section class="panel tool-panel analyzer-form-panel" aria-labelledby="analyzer-form-heading">
     <h2 id="analyzer-form-heading">Configure trade idea</h2>
-    <form class="analyzer-form" novalidate @submit.prevent="submitAnalysis">
+    <form class="analyzer-form" novalidate @submit.prevent="submitAnalysis()">
+      <fieldset class="analyzer-fieldset analyzer-mode-fieldset">
+        <legend>Analysis scope</legend>
+        <div class="analyzer-mode-toggle" role="group" aria-label="Analysis mode" data-testid="analyzer-mode-toggle">
+          <button
+            type="button"
+            class="mode-option"
+            data-mode="portfolio"
+            :aria-pressed="analysisMode === 'portfolio'"
+            @click="setAnalysisMode('portfolio')"
+          >
+            <strong>My portfolio</strong>
+            <small>Evaluates the setup plus {{ portfolio?.name ? portfolio.name : 'your portfolio' }} sizing, cash &amp; holdings</small>
+          </button>
+          <button
+            type="button"
+            class="mode-option"
+            data-mode="stock_only"
+            :aria-pressed="analysisMode === 'stock_only'"
+            @click="setAnalysisMode('stock_only')"
+          >
+            <strong>Stock only</strong>
+            <small>Evaluates the symbol &amp; horizon independently — skips account lookup &amp; sizing</small>
+          </button>
+        </div>
+      </fieldset>
+
       <fieldset class="analyzer-fieldset" :disabled="running">
         <legend>Targets ({{ targets.length }} / {{ MAX_TARGETS }})</legend>
         <div class="analyzer-targets-list">
@@ -281,8 +379,8 @@ onBeforeUnmount(() => {
                   maxlength="16"
                   placeholder="Company or ticker, e.g. AAPL"
                   :invalid="Boolean(targetErrors[index]?.symbol)"
-                  @input="submittedOnce && revalidate()"
-                  @pick="submittedOnce && revalidate()"
+                  @input="onTargetInput"
+                  @pick="onTargetInput"
                 />
                 <small v-if="targetErrors[index]?.symbol" class="field-error">{{ targetErrors[index].symbol }}</small>
               </label>
@@ -298,7 +396,7 @@ onBeforeUnmount(() => {
                   autocomplete="off"
                   placeholder="e.g. AAPL"
                   :aria-invalid="Boolean(targetErrors[index]?.underlying)"
-                  @input="submittedOnce && revalidate()"
+                  @input="onTargetInput"
                 />
                 <small v-if="targetErrors[index]?.underlying" class="field-error">{{ targetErrors[index].underlying }}</small>
               </label>
@@ -310,7 +408,7 @@ onBeforeUnmount(() => {
                   :min="expiryBounds.min"
                   :max="expiryBounds.max"
                   :aria-invalid="Boolean(targetErrors[index]?.expiry)"
-                  @change="submittedOnce && revalidate()"
+                  @change="onTargetInput"
                 />
                 <small v-if="targetErrors[index]?.expiry" class="field-error">{{ targetErrors[index].expiry }}</small>
               </label>
@@ -323,13 +421,13 @@ onBeforeUnmount(() => {
                   min="0.01"
                   placeholder="250.00"
                   :aria-invalid="Boolean(targetErrors[index]?.strike)"
-                  @input="submittedOnce && revalidate()"
+                  @input="onTargetInput"
                 />
                 <small v-if="targetErrors[index]?.strike" class="field-error">{{ targetErrors[index].strike }}</small>
               </label>
               <label :class="{ invalid: Boolean(targetErrors[index]?.right) }">
                 <span>Contract right</span>
-                <select v-model="row.right" @change="submittedOnce && revalidate()">
+                <select v-model="row.right" @change="onTargetInput">
                   <option value="call">Long Call</option>
                   <option value="put">Long Put</option>
                 </select>
@@ -491,6 +589,10 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="analyzer-response-meta">
+        <span data-testid="analyzer-response-mode">
+          <strong>Mode:</strong>
+          {{ response.mode === 'stock_only' ? 'Stock only (no portfolio sizing)' : `My portfolio${analyzedPortfolioName ? ` · ${analyzedPortfolioName}` : ''}` }}
+        </span>
         <span><strong>Source:</strong> {{ response.dataStatus.sourceLabel }}</span>
         <span v-if="response.dataStatus.quoteAgeMs !== null">
           <strong>Quote age:</strong> {{ formatQuoteAge(response.dataStatus.quoteAgeMs) }}
@@ -498,8 +600,11 @@ onBeforeUnmount(() => {
         <span v-if="response.dataStatus.schwabState">
           <strong>Schwab:</strong> {{ response.dataStatus.schwabState }}
         </span>
+        <span v-if="response.cached" class="analyzer-cached-verdict-tag" data-testid="analyzer-cached-verdict">
+          <strong>Verdict cache:</strong> Served from short-lived cache
+        </span>
         <span v-if="response.generatedAt">
-          <strong>Generated:</strong> {{ formatTimestamp(response.generatedAt) }}
+          <strong>As of:</strong> {{ formatTimestamp(response.generatedAt) }}
         </span>
       </div>
 
@@ -509,9 +614,14 @@ onBeforeUnmount(() => {
 
       <AnalyzerResult
         v-for="(item, idx) in response.results"
-        :key="item.targetLabel + '-' + idx"
+        :key="item.mode + '-' + item.targetLabel + '-' + idx"
         :result="item"
         :horizon="analyzedHorizon"
+        :portfolio-name="analyzedMode === 'portfolio' ? analyzedPortfolioName : ''"
+        :running="running"
+        @retry="submitAnalysis({ refreshHistory: true })"
+        @switch-mode="handleSwitchMode"
+        @switch-horizon="handleSwitchHorizon"
       />
 
       <p v-if="!response.results.length" class="panel notice" role="status">
@@ -799,5 +909,60 @@ label.invalid select {
   color: #465b50;
   display: grid;
   gap: 4px;
+}
+
+.analyzer-header-mode-pill {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 14px;
+  border-radius: 8px;
+  border: 1px solid #245640;
+  background: #e7f3eb;
+  color: #1c4433;
+  font-size: 12px;
+  align-self: flex-start;
+}
+.analyzer-header-mode-pill strong {
+  font-size: 13px;
+}
+.analyzer-mode-toggle {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (max-width: 680px) {
+  .analyzer-mode-toggle { grid-template-columns: minmax(0, 1fr); }
+}
+.mode-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  gap: 3px;
+  padding: 11px 14px;
+  border-radius: 8px;
+  border: 1px solid #d3ded5;
+  background: #f8faf7;
+  color: #284c3f;
+  cursor: pointer;
+}
+.mode-option strong {
+  font-size: 14px;
+}
+.mode-option small {
+  font-size: 12px;
+  color: #5c7065;
+  font-weight: 400;
+  line-height: 1.35;
+}
+.mode-option[aria-pressed="true"] {
+  background: #e7f3eb;
+  border-color: #245640;
+  color: #1c4433;
+  box-shadow: inset 0 0 0 1px #245640;
+}
+.analyzer-cached-verdict-tag {
+  color: #4b6559;
 }
 </style>

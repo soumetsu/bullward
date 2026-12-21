@@ -13,7 +13,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from . import ai_router, indicators, news, risk
+from . import ai_router, indicators, news, risk, ticker_ranking
 from .paper import transaction
 from .scanner_membership import SYMBOL, reconcile
 from .settings import setting
@@ -25,6 +25,10 @@ BATCH_SIZE = 15
 HISTORY_LIMIT = 48
 MANUAL_SECONDS = 60
 BAR_MINUTES = 5
+OPTION_SNAPSHOT_LIMIT = 12
+OPTION_SNAPSHOT_TIMEOUT_SECONDS = 4.0
+OPTION_SNAPSHOT_TTL_SECONDS = 25.0
+_OPTION_SNAPSHOT_CACHE: dict[str, tuple[float, list[dict]]] = {}
 REGIMES = ("trend", "range", "high_vol", "event", "unknown")
 STRATEGIES = ("sma", *indicators.STRATEGY_REGISTRY.keys())
 INSTRUCTIONS = (
@@ -204,12 +208,15 @@ def _statistics(symbol, bars, quote, benchmark, now):
     spread = round(200 * (ask - bid) / (ask + bid), 3) if (
         quote_ms and 0 <= now.timestamp() * 1000 - quote_ms <= 60_000 and bid and ask and 0 < bid <= ask
         and not quote.get("delayed")) else None
+    dv_samples = [b["close"] * b["volume"] for b in recent[-20:] if b.get("close") and b.get("volume")]
+    dollar_volume = round(mean(dv_samples), 2) if dv_samples else None
     score = (min(4, len(signals) * 2) + 2 * bool(breakout) + int(abs(change or 0) >= 2)
              + int(abs(gap or 0) >= 1.5) + int((rel_volume or 0) >= 2)
              + int((atr_pct or 0) >= 1) + int(rsi is not None and (rsi <= 25 or rsi >= 75))
              + int(abs(relative_strength or 0) >= 1.5))
     return dict(symbol=symbol, bar_time=last["timestamp"], score=score, change_pct=change, gap_pct=gap,
-                relative_volume=rel_volume, atr_pct=atr_pct, rsi=None if rsi is None else round(rsi, 1),
+                relative_volume=rel_volume, dollar_volume=dollar_volume, atr_pct=atr_pct,
+                rsi=None if rsi is None else round(rsi, 1),
                 trend=trend, signals=signals, breakout=breakout,
                 relative_strength_pct=relative_strength, spread_pct=spread, label=None)
 
@@ -249,26 +256,210 @@ def _claim(db, profile, now, cooldown):
     return row[0]
 
 
-def _save(db, profile, scan_id, rows, status, started, completed, in_session):
-    ranked = sorted((row for row in rows if row["score"]), key=lambda row: (
-        -row["score"], -(row["label"] or {}).get("attention", 0), row["symbol"]))
+def _recent_returns(connection, symbols, now):
+    """Build recent multi-session daily return series per symbol for dynamic correlation overlap checks.
+
+    Prefers daily ('1d') bars across >=20 sessions so short single-day market trends do not falsely equate
+    distinct stocks with duplicate index ETFs. Falls back to multi-session '5m' bars only when >=3 distinct
+    sessions and >=40 bars are available.
+    """
+    cutoff_1d = int((now - timedelta(days=90)).timestamp() * 1000)
+    latest = int(now.timestamp() * 1000)
+    out = {}
+    for symbol in symbols:
+        rows = connection.execute(
+            """SELECT ts_ms, close FROM history_bars
+               WHERE symbol=? AND interval='1d' AND session='regular' AND ts_ms BETWEEN ? AND ?
+               AND source='schwab' ORDER BY ts_ms DESC LIMIT 45""",
+            (symbol, cutoff_1d, latest),
+        ).fetchall()
+        if len(rows) < ticker_ranking.MIN_CORRELATION_POINTS + 1:
+            cutoff_5m = int((now - timedelta(days=10)).timestamp() * 1000)
+            rows_5m = connection.execute(
+                """SELECT ts_ms, close FROM history_bars
+                   WHERE symbol=? AND interval='5m' AND session='regular' AND ts_ms BETWEEN ? AND ?
+                   AND source='schwab' ORDER BY ts_ms DESC LIMIT 120""",
+                (symbol, cutoff_5m, latest - BAR_MINUTES * 60000),
+            ).fetchall()
+            sessions = {datetime.fromtimestamp(r[0] / 1000, UTC).date() for r in rows_5m}
+            rows = rows_5m if len(sessions) >= 3 and len(rows_5m) >= 41 else []
+        if len(rows) < ticker_ranking.MIN_CORRELATION_POINTS + 1:
+            continue
+        ordered = list(reversed(rows))
+        series = []
+        for prev, curr in zip(ordered, ordered[1:]):
+            if prev[1] and curr[1] and prev[1] > 0:
+                series.append((curr[0], (curr[1] - prev[1]) / prev[1]))
+        if len(series) >= ticker_ranking.MIN_CORRELATION_POINTS:
+            out[symbol] = series
+    return out
+
+
+def _profile_held_symbols(connection, profile):
+    """Return currently held stock/option/managed symbols across this profile's live portfolios."""
+    held = set()
+    books = [row[0] for row in connection.execute(
+        "SELECT id FROM paper_portfolios WHERE profile_id=?", (profile,),
+    )]
+    if not books:
+        return held
+    placeholders = ",".join("?" for _ in books)
+    for row in connection.execute(
+        f"SELECT symbol FROM paper_positions WHERE account_id IN ({placeholders}) AND shares > 0", books,
+    ):
+        held.add(str(row[0]).upper())
+    for row in connection.execute(
+        f"SELECT symbol FROM automation_positions WHERE book IN ({placeholders}) "
+        "AND status IN ('pending','open','exiting','error')", books,
+    ):
+        held.add(str(row[0]).upper())
+    from . import option_chain
+    for row in connection.execute(
+        f"SELECT code FROM contracts WHERE book IN ({placeholders}) AND qty > 0", books,
+    ):
+        try:
+            held.add(option_chain.contract(row[0])["underlying"])
+        except ValueError:
+            continue
+    return held
+
+
+def _cached_labels_if_unchanged(db, profile, candidates, news_by_symbol):
+    """Reuse labels from the prior completed scan when candidate bars, scores, and news are unchanged."""
+    if not candidates:
+        return None
+    with closing(_connect(db)) as connection:
+        prev = connection.execute(
+            "SELECT status, rows_json FROM quick_scan_runs "
+            "WHERE profile=? AND finished_at IS NOT NULL ORDER BY id DESC LIMIT 1",
+            (profile,),
+        ).fetchone()
+    if not prev or prev[0] != "complete":
+        return None
+    prior_rows = {row["symbol"]: row for row in json.loads(prev[1] or "[]") if isinstance(row, dict) and row.get("symbol")}
+    labels = {}
+    for row in candidates:
+        old = prior_rows.get(row["symbol"])
+        if not old or not old.get("label"):
+            return None
+        if (old.get("bar_time") != row.get("bar_time")
+                or old.get("score") != row.get("score")
+                or old.get("breakout") != row.get("breakout")
+                or (old.get("signals") or {}) != (row.get("signals") or {})
+                or old.get("_news_digest") != news_by_symbol.get(row["symbol"])):
+            return None
+        labels[row["symbol"]] = old["label"]
+    return labels
+
+
+def clear_option_cache():
+    """Clear the bounded in-memory option liquidity snapshot cache."""
+    _OPTION_SNAPSHOT_CACHE.clear()
+
+
+def _profile_has_option_runs(db, profile) -> bool:
+    """True when this profile has any enabled live options-only or mixed automation run."""
+    with closing(_connect(db)) as connection:
+        return bool(connection.execute(
+            """SELECT 1 FROM paper_portfolios p
+               JOIN paper_automation_runs r ON r.book=p.id
+               WHERE p.profile_id=? AND r.enabled=1 AND r.replay_start IS NULL
+                 AND (EXISTS(SELECT 1 FROM option_runs o WHERE o.run=r.id)
+                      OR EXISTS(SELECT 1 FROM mixed_runs m WHERE m.run=r.id))
+               LIMIT 1""",
+            (profile,),
+        ).fetchone())
+
+
+def _fetch_one_option_snapshot(db, symbol: str) -> list[dict] | None:
+    """Fetch near-ATM option contract quotes for one underlying (sync worker helper)."""
+    from . import option_chain
+    try:
+        data = option_chain.chain(db, symbol, count=6)
+    except Exception:
+        return None
+    contracts = (data or {}).get("contracts") if isinstance(data, dict) else None
+    if not isinstance(contracts, list) or not contracts:
+        return None
+    return [c for c in contracts if isinstance(c, dict)]
+
+
+async def fetch_option_snapshots(db, symbols, now) -> dict[str, list[dict]]:
+    """Bounded, timestamped option-contract snapshot loader for scanner ranking (outside DB locks)."""
+    targets = list(dict.fromkeys(str(s).upper() for s in symbols if s))[:OPTION_SNAPSHOT_LIMIT]
+    if not targets:
+        return {}
+    out: dict[str, list[dict]] = {}
+    to_fetch: list[str] = []
+    now_mono = monotonic()
+    for sym in targets:
+        cached = _OPTION_SNAPSHOT_CACHE.get(sym)
+        if cached and (now_mono - cached[0]) < OPTION_SNAPSHOT_TTL_SECONDS:
+            out[sym] = cached[1]
+        else:
+            to_fetch.append(sym)
+    if not to_fetch:
+        return out
+
+    async def _load_all():
+        tasks = {sym: asyncio.create_task(asyncio.to_thread(_fetch_one_option_snapshot, db, sym)) for sym in to_fetch}
+        done, pending = await asyncio.wait(tasks.values(), timeout=OPTION_SNAPSHOT_TIMEOUT_SECONDS)
+        for p in pending:
+            p.cancel()
+        for sym, task in tasks.items():
+            if task in done and not task.cancelled():
+                with suppress(Exception):
+                    contracts = task.result()
+                    if contracts:
+                        out[sym] = contracts
+                        if len(_OPTION_SNAPSHOT_CACHE) >= 64:
+                            _OPTION_SNAPSHOT_CACHE.clear()
+                        _OPTION_SNAPSHOT_CACHE[sym] = (monotonic(), contracts)
+
+    with suppress(Exception):
+        await asyncio.wait_for(_load_all(), timeout=OPTION_SNAPSHOT_TIMEOUT_SECONDS + 0.5)
+    return out
+
+
+def _save(db, profile, scan_id, rows, status, started, completed, in_session, *,
+          options_mode=False, option_snapshots=None):
     with transaction(db) as connection:
         current = connection.execute(
             "SELECT id, status FROM quick_scan_runs WHERE profile=? ORDER BY id DESC LIMIT 1", (profile,),
         ).fetchone()
         if current is None or current[0] != scan_id or current[1] != "running":
             return
+        held = _profile_held_symbols(connection, profile)
+        returns = _recent_returns(connection, [row["symbol"] for row in rows], completed)
+        annotated = ticker_ranking.rank_instruments(
+            rows,
+            held_symbols=held,
+            options_mode=options_mode,
+            option_snapshots=option_snapshots,
+            return_series=returns,
+            now=completed,
+        ) if rows else []
+        ranked = sorted((row for row in annotated if row.get("score")), key=lambda row: (
+            bool(row.get("excluded")),
+            -row["score"],
+            -(row.get("composite_score") or 0),
+            -(row["label"] or {}).get("attention", 0),
+            row["symbol"],
+        ))
         connection.execute("UPDATE quick_scan_runs SET finished_at=?,status=?,rows_json=? WHERE id=?",
                            (datetime.now(UTC).isoformat(), status, json.dumps(ranked), scan_id))
         connection.executemany(
             """INSERT INTO quick_scan_latest VALUES (?,?,?,?) ON CONFLICT(profile,symbol) DO UPDATE SET
                scan_id=excluded.scan_id, row_json=excluded.row_json WHERE excluded.scan_id>=scan_id""",
-            [(profile, row["symbol"], scan_id, json.dumps(row)) for row in rows])
+            [(profile, row["symbol"], scan_id, json.dumps(row)) for row in annotated])
         connection.execute("DELETE FROM quick_scan_latest WHERE profile=? AND scan_id<?", (profile, scan_id))
         enabled = connection.execute("SELECT enabled FROM quick_scan_settings WHERE id=1").fetchone()
         if in_session and status == "complete" and (enabled is None or enabled[0]):
             eligible = set(_universe(connection, profile))
-            reconcile(connection, profile, scan_id, rows, started, completed, eligible)
+            reconcile(
+                connection, profile, scan_id, annotated, started, completed, eligible,
+                return_series=returns, option_snapshots=option_snapshots,
+            )
         connection.execute("DELETE FROM quick_scan_runs WHERE profile=? AND id < COALESCE((SELECT id "
                            "FROM quick_scan_runs WHERE profile=? ORDER BY id DESC LIMIT 1 OFFSET ?),0)",
                            (profile, profile, HISTORY_LIMIT - 1))
@@ -318,26 +509,44 @@ async def scan(db, profile, *, manual=False, now=None):
     scan_id = await _run_thread(_claim, db, profile, now, cooldown)
     rows = []
     status = "error"
+    has_options = False
+    option_snapshots = None
     try:
         rows = await _run_thread(_statistics_for_profile, db, profile, now)
         candidates = sorted((row for row in rows if row["score"]), key=lambda row: (-row["score"], row["symbol"]))
         status = "complete" if rows else "no_data"
-        for index in range(0, len(candidates), BATCH_SIZE):
-            batch = candidates[index:index+BATCH_SIZE]
-            payload = [dict(row, signals=", ".join(f"{k} {v}" for k, v in row["signals"].items()),
-                            news=news.cached_triage_summary(row["symbol"])) for row in batch]
-            response = await ai_router.ask_json("rapid_scan", instructions=INSTRUCTIONS,
-                                                payload={"tickers": payload}, schema=Labels)
-            if response.output is None:
-                status = "deterministic"
-                break
-            labels = {}
-            allowed = {row["symbol"] for row in batch}
-            for label in response.output.tickers:
-                if label.symbol in allowed:
-                    labels.setdefault(label.symbol, label.model_dump(exclude={"symbol"}))
-            for row in batch:
-                row["label"] = labels.get(row["symbol"])
+        has_options = await _run_thread(_profile_has_option_runs, db, profile)
+        if has_options and candidates:
+            option_snapshots = await fetch_option_snapshots(db, [row["symbol"] for row in candidates], now)
+        news_by_symbol = {row["symbol"]: news.cached_triage_summary(row["symbol"]) for row in candidates}
+        for row in candidates:
+            row["_news_digest"] = news_by_symbol[row["symbol"]]
+        reused = None if manual else await _run_thread(
+            _cached_labels_if_unchanged, db, profile, candidates, news_by_symbol,
+        )
+        if reused is not None:
+            for row in candidates:
+                row["label"] = reused.get(row["symbol"])
+        else:
+            for index in range(0, len(candidates), BATCH_SIZE):
+                batch = candidates[index:index+BATCH_SIZE]
+                payload = [dict(
+                    {k: v for k, v in row.items() if not k.startswith("_")},
+                    signals=", ".join(f"{k} {v}" for k, v in row["signals"].items()),
+                    news=news_by_symbol[row["symbol"]],
+                ) for row in batch]
+                response = await ai_router.ask_json("rapid_scan", instructions=INSTRUCTIONS,
+                                                    payload={"tickers": payload}, schema=Labels)
+                if response.output is None:
+                    status = "deterministic"
+                    break
+                labels = {}
+                allowed = {row["symbol"] for row in batch}
+                for label in response.output.tickers:
+                    if label.symbol in allowed:
+                        labels.setdefault(label.symbol, label.model_dump(exclude={"symbol"}))
+                for row in batch:
+                    row["label"] = labels.get(row["symbol"])
     except (Exception, asyncio.CancelledError):
         status = "error"
         raise
@@ -346,7 +555,10 @@ async def scan(db, profile, *, manual=False, now=None):
         completed = now + timedelta(seconds=elapsed)
         apply_membership = in_session and completed < bounds[1] and elapsed < 120
         await _run_thread(
-            _save, db, profile, scan_id, rows, status, now, completed, apply_membership,
+            lambda: _save(
+                db, profile, scan_id, rows, status, now, completed, apply_membership,
+                options_mode=has_options, option_snapshots=option_snapshots,
+            ),
         )
     return await _run_thread(latest_run, db, profile)
 

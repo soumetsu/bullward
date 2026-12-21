@@ -89,6 +89,14 @@ FAMILIES = {
     "rsi_reversion": ({"rsi_reversion": {"period": 2, "oversold": 10, "overbought": 90, "trend_sma": 200}},
                       {"rsi_reversion": {"period": 3, "oversold": 15, "overbought": 85, "trend_sma": 100}}),
 }
+# Interval-specific opening range bar counts for ORB so 15m/1h sessions evaluate 30-120m opening ranges
+# instead of impossible multi-day counts (15 bars exceeds the 7-bar regular session on 1h).
+_ORB_VARIANTS_BY_INTERVAL = {
+    "1m": ({}, {"orb": {"opening_bars": 30}}),
+    "5m": ({"orb": {"opening_bars": 3}}, {"orb": {"opening_bars": 6}}),
+    "15m": ({"orb": {"opening_bars": 2}}, {"orb": {"opening_bars": 4}}),
+    "1h": ({"orb": {"opening_bars": 1}}, {"orb": {"opening_bars": 2}}),
+}
 SURVIVORSHIP_NOTE = ("Survivorship: the universe is today's large, liquid names, so long-only results over past "
                      "years are flattered by survivorship (names that faded are not in the list).")
 # Session-anchored signals (VWAP, opening range) are meaningless on daily bars.
@@ -120,14 +128,23 @@ def exit_profiles(horizon: str, limit: int = MAX_EXIT_PROFILES) -> list[dict | N
     return [profile.to_dict() for profile in _sample(list(exits.profile_grid(horizon)), limit)]
 
 
-def candidates_for(family: str, horizon: str, *, max_exit_profiles: int = MAX_EXIT_PROFILES,
-                   max_candidates: int = MAX_CANDIDATES_PER_FAMILY, profiles=None) -> list[dict]:
-    """Bounded candidate list for one family: parameter variants x exit profiles."""
+def family_variants(family: str, interval: str | None = None) -> tuple:
+    """Bounded parameter variants for ``family``, adapting ORB bar counts to the bar interval."""
     if family not in FAMILIES:
         raise ValueError(f"Unknown strategy family {family!r}.")
+    if family == "orb" and interval in _ORB_VARIANTS_BY_INTERVAL:
+        return _ORB_VARIANTS_BY_INTERVAL[interval]
+    return FAMILIES[family]
+
+
+def candidates_for(family: str, horizon: str, *, max_exit_profiles: int = MAX_EXIT_PROFILES,
+                   max_candidates: int = MAX_CANDIDATES_PER_FAMILY, profiles=None,
+                   interval: str | None = None) -> list[dict]:
+    """Bounded candidate list for one family: parameter variants x exit profiles."""
+    variants = family_variants(family, interval)
     profiles = exit_profiles(horizon, max_exit_profiles) if profiles is None else profiles
     out = [{"family": family, "params": params, "exit_profile": profile, "variant": v, "profile_index": p}
-           for v, params in enumerate(FAMILIES[family]) for p, profile in enumerate(profiles)]
+           for v, params in enumerate(variants) for p, profile in enumerate(profiles)]
     return out[:max_candidates]
 
 
@@ -183,10 +200,10 @@ def _plan(candidate, lo, hi, cache):
     return plan
 
 
-def _series_cache(bars, families, request):
+def _series_cache(bars, families, request, interval: str | None = None):
     votes = {}
     for family in families:
-        for variant, params in enumerate(FAMILIES[family]):
+        for variant, params in enumerate(family_variants(family, interval)):
             _, _, series = signal_series(family, bars, params, short=request.short, long=request.long)
             votes[(family, variant)] = series
     return {"votes": votes, "atrs": atr_series(bars, request.atr_period), "regimes": regime_series(bars)}
@@ -265,10 +282,10 @@ def evaluate_series(symbol: str, horizon: str, interval: str, bars: list[dict], 
     folds = walk_forward_folds(bars, fold_spec, max_folds=max_folds)
     depth = data_depth(interval, bars, folds, fold_spec, max_folds)
     candidates = {family: candidates_for(family, spec.name, max_exit_profiles=max_exit_profiles,
-                                         max_candidates=max_candidates) for family in families}
+                                         max_candidates=max_candidates, interval=interval) for family in families}
     series_trials = sum(len(items) for items in candidates.values())
     shown_trials = trials if trials is not None else series_trials
-    cache = _series_cache(bars, families, base) if folds else None
+    cache = _series_cache(bars, families, base, interval=interval) if folds else None
     results = []
     for family in families:
         oos_trades, equities, fold_net, fold_pnls, total_costs, chosen = [], [starting_equity], [], [], 0.0, []

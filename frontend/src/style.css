@@ -444,6 +444,19 @@ tr.selected { background: #edf6f0; }
 [data-theme=dark] #app .ai-overruled-badge span { background: #450a0a; color: #fca5a5; }
 [data-theme=dark] #app .supporting-backtest,
 [data-theme=dark] #app .analyzer-result-footer { border-color: #262626; }
+[data-theme=dark] #app .analyzer-mode-toggle .mode-option { background: #141414; border-color: #303030; color: #e5e5e5; }
+[data-theme=dark] #app .analyzer-mode-toggle .mode-option small { color: #a3a3a3; }
+[data-theme=dark] #app .analyzer-mode-toggle .mode-option[aria-pressed="true"] { background: #0f291e; border-color: #22c55e; color: #dcfce7; box-shadow: inset 0 0 0 1px #22c55e; }
+[data-theme=dark] #app .analyzer-header-mode-pill { background: #0f291e; border-color: #22c55e; color: #dcfce7; }
+[data-theme=dark] #app .analyzer-pillar { background: #121212; border-color: #2e2e2e; color: #e5e5e5; }
+[data-theme=dark] #app .analyzer-pillar .pillar-summary { color: #d4d4d4; }
+[data-theme=dark] #app .analyzer-primary-box.cat-good { background: #052e16; border-color: #166534; border-left-color: #22c55e; color: #dcfce7; }
+[data-theme=dark] #app .analyzer-primary-box.cat-warn { background: #2a1f05; border-color: #854d0e; border-left-color: #fbbf24; color: #fef3c7; }
+[data-theme=dark] #app .analyzer-primary-box.cat-bad { background: #2a0d0d; border-color: #7f1d1d; border-left-color: #f87171; color: #fecaca; }
+[data-theme=dark] #app .analyzer-primary-box.cat-info { background: #0c2233; border-color: #0369a1; border-left-color: #38bdf8; color: #e0f2fe; }
+[data-theme=dark] #app .analyzer-mode-chip.mode-stock-only { background: #0c2233; border-color: #38bdf8; color: #bae6fd; }
+[data-theme=dark] #app .analyzer-mode-chip.mode-portfolio { background: rgba(255, 255, 255, 0.08); }
+[data-theme=dark] #app .missing-coverage-list { color: #fcd34d; }
 
 /* ==========================================================================
    Manual Trading Terminal Design System (flat, dense, 4px grid, hairline UI)

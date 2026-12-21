@@ -674,6 +674,208 @@ def rsi_reversion_signal(bars, settings=None):
     return _attach_bar(points, bars)
 
 
+def donchian_breakout_signal(bars, settings=None):
+    """Causal Donchian channel breakout with optional EMA trend filter (zero look-ahead).
+
+    Compares each completed bar's close strictly against the PRIOR ``entry_period`` highs and
+    PRIOR ``exit_period`` lows (excluding the current bar so highs/lows never look ahead):
+      +1  close > max(prior entry_period highs) and (no trend filter or close > EMA(trend_ema))
+      -1  close < min(prior exit_period lows)
+    Otherwise holds the prior directional state once active (0 before first breakout).
+    """
+    bars = _normalize_signal_bars(bars)
+    entry_period = _positive_int(settings, "entry_period", 20)
+    exit_period = _positive_int(settings, "exit_period", 10)
+    if exit_period >= entry_period:
+        raise ValueError("Donchian exit_period must be smaller than entry_period.")
+    trend_ema = _setting(settings, "trend_ema", 50)
+    if isinstance(trend_ema, bool) or not isinstance(trend_ema, int) or trend_ema < 0:
+        raise ValueError("trend_ema must be a non-negative integer (0 turns the filter off).")
+    use_trend = trend_ema >= 2
+    closes = [bar.close if bar.ended else None for bar in bars]
+    ema_values = list(ema(closes, trend_ema)) if use_trend else [None] * len(bars)
+    prior_highs, prior_lows = deque(maxlen=entry_period), deque(maxlen=exit_period)
+    required = max(entry_period + 1, exit_period + 1, trend_ema if use_trend else 0)
+    completed = 0
+    state = 0
+    points = []
+    for bar, trend_val in zip(bars, ema_values, strict=True):
+        if not bar.ended:
+            points.append(_incomplete("Donchian breakout"))
+            continue
+        completed += 1
+        if len(prior_highs) < entry_period or len(prior_lows) < exit_period or (use_trend and trend_val is None):
+            prior_highs.append(bar.high)
+            prior_lows.append(bar.low)
+            points.append(_warmup("Donchian breakout", completed, required))
+            continue
+        upper = max(prior_highs)
+        lower = min(prior_lows)
+        above_trend = (not use_trend) or bar.close > trend_val
+        if bar.close > upper and above_trend:
+            state = 1
+            why = f"Close {bar.close:.4g} broke above {entry_period}-bar high {upper:.4g}."
+        elif bar.close < lower:
+            state = -1
+            why = f"Close {bar.close:.4g} broke below {exit_period}-bar low {lower:.4g}."
+        else:
+            why = (f"Holding {'long' if state > 0 else 'short' if state < 0 else 'neutral'} inside "
+                   f"Donchian channel {lower:.4g}-{upper:.4g}.")
+        width = max(upper - lower, abs(bar.close) * 0.001, 1e-12)
+        dist = max(0.0, bar.close - upper) if state > 0 else max(0.0, lower - bar.close) if state < 0 else 0.0
+        strength = min(1.0, 0.4 + 0.6 * min(1.0, dist / width)) if state else 0.0
+        points.append(_point(
+            state, strength, why,
+            value={"upper": upper, "lower": lower, "trend_ema": trend_val if use_trend else None},
+            confidence=min(1.0, 0.5 + 0.5 * strength) if state else 0.0,
+        ))
+        prior_highs.append(bar.high)
+        prior_lows.append(bar.low)
+    return _attach_bar(points, bars)
+
+
+# --- Experimental research signals (kept out of automatic recommendations until validated) ---
+
+def keltner_breakout_signal(bars, settings=None):
+    """Experimental volatility-channel breakout using EMA +/- atr_mult * Wilder ATR."""
+    bars = _normalize_signal_bars(bars)
+    period = _positive_int(settings, "period", 20)
+    atr_mult = _number(settings, "atr_mult", 1.5)
+    if atr_mult <= 0:
+        raise ValueError("Keltner atr_mult must be positive.")
+    closes = [bar.close if bar.ended else None for bar in bars]
+    ema_values = list(ema(closes, period))
+    prev_close = None
+    tr_seed, atr_val = [], None
+    completed = 0
+    state = 0
+    points = []
+    for bar, mid in zip(bars, ema_values, strict=True):
+        if not bar.ended:
+            points.append(_incomplete("Keltner breakout"))
+            continue
+        completed += 1
+        tr = (bar.high - bar.low) if prev_close is None else max(
+            bar.high - bar.low, abs(bar.high - prev_close), abs(bar.low - prev_close))
+        prev_close = bar.close
+        if atr_val is None:
+            tr_seed.append(tr)
+            if len(tr_seed) == period:
+                atr_val = sum(tr_seed) / period
+        else:
+            atr_val = (atr_val * (period - 1) + tr) / period
+        if mid is None or atr_val is None or atr_val <= 0:
+            points.append(_warmup("Keltner breakout", completed, period))
+            continue
+        upper, lower = mid + atr_mult * atr_val, mid - atr_mult * atr_val
+        if bar.close > upper:
+            state = 1
+            why = f"Close {bar.close:.4g} broke above upper Keltner band {upper:.4g}."
+        elif bar.close < lower:
+            state = -1
+            why = f"Close {bar.close:.4g} broke below lower Keltner band {lower:.4g}."
+        elif bar.close < mid and state == 1:
+            state = 0
+            why = f"Close {bar.close:.4g} returned below Keltner midline {mid:.4g}."
+        else:
+            why = f"Close {bar.close:.4g} vs Keltner band {lower:.4g}-{upper:.4g}."
+        strength = min(1.0, abs(bar.close - mid) / max(atr_mult * atr_val, 1e-12)) if state else 0.0
+        points.append(_point(state, strength, why, value={"mid": mid, "upper": upper, "lower": lower}))
+    return _attach_bar(points, bars)
+
+
+def volume_trend_signal(bars, settings=None):
+    """Experimental volume-confirmed EMA trend continuation (strictly prior average volume)."""
+    bars = _normalize_signal_bars(bars)
+    short = _positive_int(settings, "short", 10)
+    long = _positive_int(settings, "long", 30)
+    if short >= long:
+        raise ValueError("Volume trend short window must be smaller than long window.")
+    vol_window = _positive_int(settings, "vol_window", 20)
+    rvol_min = _number(settings, "rvol_min", 1.2)
+    closes = [bar.close if bar.ended else None for bar in bars]
+    fast_vals, slow_vals = list(ema(closes, short)), list(ema(closes, long))
+    prior_vols = deque(maxlen=vol_window)
+    required = max(long, vol_window + 1)
+    completed = 0
+    state = 0
+    points = []
+    for bar, fast, slow in zip(bars, fast_vals, slow_vals, strict=True):
+        if not bar.ended:
+            points.append(_incomplete("Volume trend"))
+            continue
+        completed += 1
+        vol = float(bar.volume or 0.0)
+        if fast is None or slow is None or len(prior_vols) < vol_window:
+            prior_vols.append(vol)
+            points.append(_warmup("Volume trend", completed, required))
+            continue
+        avg_vol = sum(prior_vols) / vol_window
+        rvol = (vol / avg_vol) if avg_vol > 0 else 1.0
+        if fast > slow and bar.close > fast:
+            if state == 1 or rvol >= rvol_min:
+                state = 1
+                why = f"Uptrend EMA({short}/{long}) confirmed with {rvol:.2f}x relative volume."
+            else:
+                why = f"Uptrend EMA({short}/{long}) lacks volume confirmation ({rvol:.2f}x < {rvol_min:g}x)."
+        elif fast < slow:
+            state = -1
+            why = f"EMA({short}) crossed below EMA({long}) (relative volume {rvol:.2f}x)."
+        else:
+            state = 0
+            why = f"Trend paused between EMA({short}) and EMA({long})."
+        strength = min(1.0, abs(fast - slow) / max(abs(bar.close) * 0.01, 1e-12)) if state else 0.0
+        points.append(_point(state, strength, why, value={"fast": fast, "slow": slow, "rvol": round(rvol, 3)}))
+        prior_vols.append(vol)
+    return _attach_bar(points, bars)
+
+
+def bb_reversion_signal(bars, settings=None):
+    """Experimental Bollinger Band z-score mean reversion with optional long-SMA trend filter."""
+    bars = _normalize_signal_bars(bars)
+    period = _positive_int(settings, "period", 20)
+    entry_z = _number(settings, "entry_z", 1.75)
+    exit_z = _number(settings, "exit_z", 0.5)
+    trend_sma = _setting(settings, "trend_sma", 150)
+    if entry_z <= 0 or isinstance(trend_sma, bool) or not isinstance(trend_sma, int) or trend_sma < 0:
+        raise ValueError("Invalid Bollinger reversion parameters.")
+    use_trend = trend_sma >= 2
+    window = deque(maxlen=period)
+    trend = RollingMean(trend_sma) if use_trend else None
+    required = max(period, trend_sma if use_trend else 0)
+    completed = 0
+    state = 0
+    points = []
+    for bar in bars:
+        if not bar.ended:
+            points.append(_incomplete("Bollinger reversion"))
+            continue
+        completed += 1
+        window.append(bar.close)
+        trend_val = trend.add(Fraction(str(bar.close))) if use_trend else None
+        if len(window) < period or (use_trend and trend_val is None):
+            points.append(_warmup("Bollinger reversion", completed, required))
+            continue
+        mean = sum(window) / period
+        sd = math.sqrt(sum((x - mean) ** 2 for x in window) / period)
+        if sd <= 1e-12:
+            points.append(_point(0, 0.0, "Zero Bollinger variance; holding neutral."))
+            continue
+        z = (bar.close - mean) / sd
+        above_trend = (not use_trend) or bar.close > float(trend_val)
+        if z <= -entry_z and above_trend:
+            state = 1
+            why = f"Bollinger z-score {z:.2f} <= -{entry_z:g} above trend filter."
+        elif z >= exit_z or (use_trend and bar.close < float(trend_val)):
+            state = -1
+            why = f"Bollinger z-score {z:.2f} reached exit threshold {exit_z:g} or broke trend."
+        else:
+            why = f"Bollinger z-score {z:.2f} inside neutral band."
+        points.append(_point(state, min(1.0, abs(z) / max(entry_z, 1.0)) if state else 0.0, why,
+                             value={"z": round(z, 3), "mid": mean, "std": sd}))
+    return _attach_bar(points, bars)
+
+
 SIGNAL_REGISTRY = {
     "rsi": rsi_signal,
     "ema_cross": ema_cross_signal,
@@ -685,35 +887,89 @@ SIGNAL_REGISTRY = {
     "rsi_reversion": rsi_reversion_signal,
 }
 
+# Experimental signals stay available for explicit research/backtesting (allow_experimental=True)
+# but are excluded from automatic strategy recommendations and default sweeps until validated on
+# unseen out-of-sample periods (donchian_breakout beat trend MAs in 2014-2024 dev but trailed
+# baseline sma_cross/ema_cross on the reserved unseen 2025-2026 holdout).
+EXPERIMENTAL_SIGNAL_REGISTRY = {
+    "donchian_breakout": donchian_breakout_signal,
+    "keltner_breakout": keltner_breakout_signal,
+    "volume_trend": volume_trend_signal,
+    "bb_reversion": bb_reversion_signal,
+}
+
+# Style groups used to prevent correlated double-counting (e.g., EMA + SMA are both trend_ma)
+# and to encourage diversified complementary active strategy sets.
+STRATEGY_GROUPS = {
+    "ema": "trend_ma", "ema_cross": "trend_ma",
+    "sma": "trend_ma", "sma_cross": "trend_ma",
+    "adx": "trend_directional", "EMA+MACD+ADX": "trend_directional",
+    "donchian_breakout": "structure_breakout",
+    "macd": "momentum", "rsi": "momentum", "MACD+RSI": "momentum", "RSI+ADX": "momentum",
+    "orb": "volatility_breakout", "ORB+VWAP": "volatility_breakout", "keltner_breakout": "volatility_breakout",
+    "rsi_reversion": "mean_reversion", "bb_reversion": "mean_reversion", "RSI+EMA+VWAP": "mean_reversion",
+    "vwap": "volume_flow", "volume_trend": "volume_flow",
+}
+
+
+def strategy_group(name):
+    """Canonical style group for correlation/diversity checks (e.g. ema and sma share 'trend_ma')."""
+    if not name:
+        return "other"
+    raw = str(name).strip()
+    if raw in STRATEGY_GROUPS:
+        return STRATEGY_GROUPS[raw]
+    low = raw.lower().replace("-", "_").replace(" ", "_")
+    return STRATEGY_GROUPS.get(low, "other")
+
+
+def is_experimental(name):
+    """True when a signal/strategy is experimental and must stay out of automatic recommendations."""
+    if not name:
+        return False
+    low = str(name).strip().lower().replace("-", "_").replace(" ", "_")
+    return low in EXPERIMENTAL_SIGNAL_REGISTRY
+
+
 _SIGNAL_ALIASES = {
     "ema": "ema_cross", "ema_cross": "ema_cross", "emacross": "ema_cross",
     "sma": "sma_cross", "sma_cross": "sma_cross", "smacross": "sma_cross",
     "rsi": "rsi", "vwap": "vwap", "macd": "macd", "orb": "orb", "adx": "adx",
     "rsi_reversion": "rsi_reversion", "rsireversion": "rsi_reversion",
+    "donchian": "donchian_breakout", "donchian_breakout": "donchian_breakout",
+    "keltner": "keltner_breakout", "keltner_breakout": "keltner_breakout",
+    "volume_trend": "volume_trend", "vol_trend": "volume_trend",
+    "bb_reversion": "bb_reversion", "bollinger_reversion": "bb_reversion",
 }
 
 
-def _signal_name(name):
+def _signal_name(name, *, allow_experimental=False):
     if not isinstance(name, str):
         raise TypeError("Signal names must be strings.")
     key = name.strip().lower().replace("-", "_").replace(" ", "_")
     try:
-        return _SIGNAL_ALIASES[key]
+        canonical = _SIGNAL_ALIASES[key]
     except KeyError as error:
         raise ValueError(f"Unknown signal '{name}'.") from error
+    if canonical in EXPERIMENTAL_SIGNAL_REGISTRY and not allow_experimental:
+        raise ValueError(f"Signal '{canonical}' is experimental and not enabled for automatic recommendations.")
+    return canonical
 
 
-def list_signals():
-    """List canonical names accepted by evaluate_signal()."""
+def list_signals(*, include_experimental=False):
+    """List canonical names accepted by evaluate_signal() (validated defaults only unless opted in)."""
+    if include_experimental:
+        return [*SIGNAL_REGISTRY, *EXPERIMENTAL_SIGNAL_REGISTRY]
     return list(SIGNAL_REGISTRY)
 
 
-def evaluate_signal(name, bars, settings=None):
+def evaluate_signal(name, bars, settings=None, *, allow_experimental=False):
     """Evaluate one registered signal and return one vote per input bar."""
-    canonical = _signal_name(name)
+    canonical = _signal_name(name, allow_experimental=allow_experimental)
     if settings is not None and not isinstance(settings, Mapping):
         raise TypeError("Signal settings must be a mapping.")
-    return SIGNAL_REGISTRY[canonical](bars, settings)
+    fn = SIGNAL_REGISTRY.get(canonical) or EXPERIMENTAL_SIGNAL_REGISTRY[canonical]
+    return fn(bars, settings)
 
 
 STRATEGY_REGISTRY = {
