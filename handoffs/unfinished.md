@@ -20,8 +20,8 @@ Updated December 21, 2026 against `main` (`362a593`), `soumetsu/p83-integration`
 
 ## Remaining actions & verification gaps
 
-- **Independent review, approval, and rollout:** run read-only cross-model Codex review on `soumetsu/pre-autotrade-integration`; after approval, commit, merge to `main`, push to `origin/main`, and (when separately authorized) create verified backups of both live v9 databases in `.bullward-local/backups/` before restarting services on v13.
-- **Next development session:** `autotrade_backend.md` is preserved untouched at repo root and ready for the next session after `main` is merged and pushed.
+- **Completed in Prompt 86 rollout:** independent Codex cross-model review completed and all 6 technical findings resolved; integrated changes committed (`082bcc1`), merged to `main`, and pushed to `origin/main`; both live v9 databases backed up to `.bullward-local/backups/market-observations.pre-p86-v9*.sqlite3` and migrated cleanly to v13 with healthy services on `127.0.0.1:8001` and `127.0.0.1:5175`.
+- **Next development session:** `autotrade_backend.md` is preserved untouched at repo root and ready for the next session on clean `main`.
 - **Verification gaps:** multi-tab sign-in sync, portfolio switching in pop-outs, Windows launcher detachment, overnight Webull market data, and live Webull broker acceptance/cancellation/partial-SELL timing (fixture coverage only; ambiguous legacy exit dispatches require manual reconciliation). Fill notification sell P&L is unavailable when observed records cannot establish cost basis.
 - **Dependency pin:** direct dependency pin for `pydantic` in `backend/requirements.txt` remains open (requires owner approval before modifying manifests).
 - **Obsolete worktrees/branches eligible for later removal (do not remove without approval):** after `main` is merged and pushed, `Prompt-Planning`, `Proxmox`, `p78-deepseek`, `p78-auto-strategy`, `p83-demo`, `p83-portfolio`, `p83-integration`, `improved-backend`, and backup stashes `d3-rebase` / `e3-rebase` can be reviewed for cleanup; keep `p79-compare-ux` until F2 is completed or explicitly dropped.
