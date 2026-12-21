@@ -978,6 +978,33 @@ async function checkListsAndDesk() {
   await text('main [role=status]','Stopped')
   await link('Live chart')
   await text('.auto-label','(AUTO TRADING) · Off')
+  await text('.chart-positions .viewer-row', 'SPY')
+  await text('.viewer-price', '+1.01%')
+  for (const width of [1440, 1024, 390]) {
+    await send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false })
+    await wait('holdings fit the chart layout at ' + width, size => {
+      const panel = document.querySelector('.chart-positions')
+      const chart = document.querySelector('.chart-panel')?.getBoundingClientRect()
+      const box = panel?.getBoundingClientRect()
+      if (!chart || !box || panel.scrollWidth > panel.clientWidth + 1 || box.right > size) return false
+      return size > 950 ? box.right <= chart.left : box.bottom <= chart.top
+    }, width)
+  }
+  await send('Emulation.clearDeviceMetricsOverride')
+  await button('Total P&L')
+  await text('.viewer-price', '+$10.00')
+  await button('Watchlists')
+  await text('.chart-positions select', 'Desk list')
+  await text('.viewer-price', '$500.00')
+  await wait('watchlist selects chart with stock icon', () => {
+    const row = document.querySelector('.viewer-row')
+    if (!row?.querySelector('.stock-icon') || row.disabled) return false
+    row.click()
+    return true
+  })
+  await text('.stock-summary', 'SPY')
+  await button('Holdings')
+  console.log('Browser PASS: Live chart holdings, position P&L, watchlist quote and chart selection.')
   await field('#manual-order input[maxlength="16"]','SPY')
   await button('Show in chart')
   await text('#manual-order','You own 2 shares')

@@ -1,15 +1,19 @@
 # Current project state
 
-Updated Dec 20, main c95128f. Prompt 83 first round dispatched through Orca (medium, Fast off).
+Dec 20 · Bullward trading workstation, `.`, main 6d29418. Prompt 84 ready for owner review, uncommitted. Approved `python -m scripts.services restart` complete. Both units healthy on 8001/5175. SPY regular +1.48% and after hours +0.14% verified through Vite, plus AAPL and a separate SPY call.
+- Live chart sidebar and summary in App.vue, ChartPositions.vue, StockSummary.vue, contractLabel.js and quoteView.js. Read-only quotes in backend/main.py, stocks.py and quote_view.py. Updated prompt, preferences, pipeline, verification and handoff. Tests in test_quote_view.py, quoteView.test.js and workstation_browser.mjs.
+- Final gates passed after sandbox socket, nested PYTHONPATH and mobile width fixes. Full pytest 1,151 + 279 subtests, Node 150, Vite 124 modules, workstation SmokeTest 24 browser + 7 chart + 4 SQLite. Commands and failures in docs/verification.md. Webull OVN minute bars denied (403), live overnight trade unverified. Next review Prompt 84 with owner before commit. Preserve untracked .vite/ and prompts/BIG.md.
+
+Prior work · Prompt 83 first round dispatched through Orca (medium, Fast off).
 - E3 scalp exits, exposure and order races. D3 scanner opt-in and exact exits passed focused checks. D3 now uses v11, assign E3 v12 at integration.
 - Demo integrated with D3/E3 and verified signed in and out. Portfolio complete, 11 PNGs and index copied to docs/screenshots/portfolio and verified.
 - E3 scalp safety passed 268 tests + 37 subtests and 35 follow-up tests. Caps still allow correlated trades. Broker timing unverified.
 - Gemini Neon confirmed #2 and #4. Owner approved checkpoint and selected #5 (late BUY reopening with a stale stop) next. #3 stale exit reference after partial sale remains open. #1 and #6–8 deferred. Back up both databases before rollout.
-- Integration checkpoint d8eb171 on soumetsu/p83-integration. Main includes prompts 80/82/83, portfolio captures, preferences and records. All worker terminals released. Last workstation status healthy Dec 19.
+- Integration checkpoint d8eb171 on soumetsu/p83-integration. Main includes prompts 80/82/83, portfolio captures, preferences and records. All worker terminals released.
 
 ## Workers (Orca run `run_f665cb0f3b56`). Nothing is merged; all changes are uncommitted in the worktrees.
 
-| Worktree (`/home/henry/orca/workspaces/bullward/…`) | Contents | State |
+| Orca worktree | Contents | State |
 | --- | --- | --- |
 | `p78-deepseek` | D (router, DeepSeek routes, schema v10), D2 (Chat/Ask-chart UX), D3 (Prompt 81 go-live: review fixes, quick scanner, live check passed on all 5 routes for about $0.0003) | **D3 done** (full gate passed: 1185 pytest + 279 subtests, 175 node, Vite, SmokeTest). Report: `.bullward-local/specs/p78-D-verification.md` |
 | `p78-auto-strategy` | E (AI-selected strategies, v10 → renumber **v12**), E2 (pause/resume), E3 (fixes for the E review's 4 critical and 7 important findings) | **E3 done, partly.** Focused gate passed (266 pytest + 31 subtests, 155 node, Vite, SmokeTest desktop and 390px); no clean full pytest run yet. Report: `.bullward-local/specs/p78-E-verification.md` |
@@ -37,10 +41,8 @@ Updated Dec 20, main c95128f. Prompt 83 first round dispatched through Orca (med
 
 ## Where things stand
 
-- **Main:** not pushed. The last commit adds prompts 80–82, the preferences entries and these handoff files (owner approved). Leave the untracked `prompts/BIG.md` and `.vite/` alone.
-- **Services: started and healthy** on the workstation (backend 8001, frontend 5175). Dec 19 launcher cleared two stale PIDs. Next medium task candidate is the saved-429 browser assertion.
-  - The SPY scalp automation on the Webull paper portfolio was previously recorded as enabled.
-  - Owner decision, Dec 18: defer reboot persistence. The target is the Proxmox server.
+- The SPY scalp automation on the Webull paper portfolio was previously recorded as enabled.
+- Owner decision, Dec 18: defer reboot persistence. The target is the Proxmox server.
 - **Database:** live DB at schema v9. Before the first restart on merged code, back it up to `.bullward-local/backups/market-observations.pre-p78-v9.sqlite3` and run `quick_check`.
 - **Schwab:** refresh token valid until about 2026-12-23 14:02 ET.
 - **Quotas:** Gemini about 11% weekly. DeepSeek $10 available (D3 spent about $0.0003).

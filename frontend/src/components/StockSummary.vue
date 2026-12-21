@@ -1,18 +1,18 @@
 <script setup>
 import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
-import { requestJson } from '../api'
+import { loadDetails, sessionSummary } from '../quoteView'
 import { normalizeStockSummary } from '../orderTicket'
 import StockIcon from './StockIcon.vue'
 
-const props = defineProps({ symbol: String, paper: Boolean })
+const props = defineProps({ symbol: String, paper: Boolean, market: String })
 const details = ref(null)
 const summary = computed(() => normalizeStockSummary(details.value?.quote, { paper: props.paper }))
+const extended = computed(() => sessionSummary(details.value?.quote?.extended, props.market))
 const controller = new AbortController()
 let timer
 async function refresh() {
   try {
-    const query = new URLSearchParams({ symbol: props.symbol, paper: props.paper })
-    details.value = await requestJson('/api/stocks/details?' + query, { signal: controller.signal })
+    details.value = await loadDetails(props.symbol, props.paper, props.market, controller.signal)
   } catch {
     details.value = null
   } finally {
@@ -38,6 +38,11 @@ onBeforeUnmount(() => { clearTimeout(timer); controller.abort() })
       <small v-if="summary.hasPrevious">Day change from {{ summary.previousText }} previous close</small>
       <small v-else>Day change unavailable</small>
       <small>{{ summary.sourceLabel }}<template v-if="summary.delayed"> · Delayed</template><template v-if="summary.timeText"> · {{ summary.timeText }}</template></small>
+      <div v-if="extended" class="extended-quote">
+        <small><b aria-hidden="true">{{ extended.icon }}</b> {{ extended.label }} · {{ extended.timeText }}</small>
+        <div>{{ extended.priceText }} <strong :class="extended.changeTone">{{ extended.changeText }}</strong></div>
+        <small v-if="extended.delayed">Delayed</small>
+      </div>
     </template>
     <small v-else>Day change unavailable</small>
   </section>
@@ -52,4 +57,10 @@ onBeforeUnmount(() => { clearTimeout(timer); controller.abort() })
 small { display:block; margin-top:5px; line-height:1.4; }
 .gain { color:#087247; }
 .loss { color:#ab3434; }
+.extended-quote { margin-top:12px; padding-top:6px; border-top:1px solid var(--term-border); font-size:15px; }
+.extended-quote div { display:flex; flex-wrap:wrap; gap:4px 8px; margin-top:4px; align-items:baseline; font-weight:600; }
+.extended-quote strong { font-size:13px; }
+.extended-quote b { color:var(--term-accent); font-size:15px; }
+#app .extended-quote .positive { color:var(--term-pos); }
+#app .extended-quote .negative { color:var(--term-neg); }
 </style>

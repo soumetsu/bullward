@@ -70,6 +70,8 @@ Source: the project owner's messages typed directly in this chat. These are stat
 
 ## Interface and information priorities
 
+- December 20, 2026 chat decision. Keep the Live chart regular price and daily move visible, adding a smaller extended-hours price and percentage only outside regular hours. Put holdings and watchlists on the left with icons, regular and extended changes, selectable time ranges and total P&L when available. Use the underlying icon and a short ticker, date, strike and days-to-expiry label for options. Omit the year for same-year expiries.
+
 - December 17, 2026 browser comments. Replace unavailable FRED dashboard market cards with existing live quote APIs and let the owner edit the section to show stock prices or paper portfolio values. Label the dashboard portfolio change “Daily,” including imported portfolios. Remove the Webull-paper-only OpenAI + SMA restriction so linked paper portfolios can use the other stock strategies and improved signals where the execution safeguards remain intact.
 
 - December 17, 2026. Add a "Long-term" choice (within a year or longer) to the Analyzer's Duration & trading horizon. Spread and ATR rules built for short trades must not drive the reasoning for longer holds; the backend analysis must reason differently for longer durations.

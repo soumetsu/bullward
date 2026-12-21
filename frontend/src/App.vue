@@ -4,6 +4,8 @@ import Watchlists from './components/Watchlists.vue'
 import AutomationDesk from './components/AutomationDesk.vue'
 import FillAlerts from './components/FillAlerts.vue'
 import StockSearch from './components/StockSearch.vue'
+import ChartPositions from './components/ChartPositions.vue'
+import { sessionIcons } from './quoteView'
 import StockSummary from './components/StockSummary.vue'
 import CandleChart from './components/CandleChart.vue'
 import ChartTimeControls from './components/ChartTimeControls.vue'
@@ -332,7 +334,8 @@ const feedStatus = ref('connecting')
 const socketStatus = ref('Connecting')
 const scheduled = ref('unknown')
 const latestMinute = ref(null)
-const sessionIcons = { PRE: '☀︎', ATH: '◒', OVN: '☾' }
+const marketPhase = computed(() => scheduled.value !== 'unknown' ? scheduled.value : workspace.value?.market?.session)
+const showViewer = computed(() => !replay.value && !sandbox.value && !popout.value && profile.value && portfolio.value)
 const chartSessions = { ...sessions }
 for (const [key, icon] of Object.entries(sessionIcons)) chartSessions[key] = icon + ' ' + sessions[key]
 const chartStatus = computed(() => {
@@ -911,13 +914,15 @@ onBeforeUnmount(() => {
                     :automation-active="automationActive" :automation-busy="automationBusy"
                     @frame="setRows($event.map(({ candle, ...status }) => ({ ...candle, ...status })))"
                     @playing="playing = $event" @context="replayContext = $event" @ready="replayReady = $event" @busy="replayBusy = $event" />
-    <section v-if="loading || (!replay && !rows.length && !error && historyStatus === 'Checking Webull history')" class="notice" role="status">Loading candles…</section>
-    <section v-else-if="error" class="notice error" role="alert"><h2>Unable to load history</h2><p>{{ error }}</p><p v-if="popout"><a :href="popoutReturnHref">Return to workstation</a></p><button @click="loadHistory">Retry</button></section>
-    <section v-else-if="popout === 'quote' && (replay || sandbox)" class="notice" role="status"><h2>Live quote pop-out unavailable here</h2><p>The quote summary panel is available on the production Live chart.</p><p><a :href="popoutReturnHref">Return to {{ replay ? 'Replay' : 'PaperTrade chart' }}</a></p></section>
-    <section v-else-if="!rows.length && !replay" class="notice" role="status"><h2>No candles available for {{ symbol }}</h2><p>{{ historyStatus }}. Saved candles appear here when available.</p><p v-if="popout"><a :href="popoutReturnHref">Open full chart</a></p><button @click="loadHistory">Reload history</button></section>
-    <section v-else-if="!rows.length && replay && popout" class="notice" role="status"><h2>No replay data loaded in this pop-out</h2><p>Open a replay pop-out from an active Replay view to inspect candles here.</p><p><a :href="popoutReturnHref">Open Replay</a></p></section>
-    <template v-else-if="rows.length">
-      <div class="analysis-grid">
+    <div class="analysis-grid" :class="{ 'has-viewer': showViewer }">
+      <ChartPositions v-if="showViewer" :key="profile.id" :profile="profile" :portfolio="portfolio"
+                      :symbol="symbol" :disabled="portfolioLocked" :market="marketPhase" @select="selectSymbol" />
+      <section v-if="loading || (!replay && !rows.length && !error && historyStatus === 'Checking Webull history')" class="notice" role="status">Loading candles…</section>
+      <section v-else-if="error" class="notice error" role="alert"><h2>Unable to load history</h2><p>{{ error }}</p><p v-if="popout"><a :href="popoutReturnHref">Return to workstation</a></p><button @click="loadHistory">Retry</button></section>
+      <section v-else-if="popout === 'quote' && (replay || sandbox)" class="notice" role="status"><h2>Live quote pop-out unavailable here</h2><p>The quote summary panel is available on the production Live chart.</p><p><a :href="popoutReturnHref">Return to {{ replay ? 'Replay' : 'PaperTrade chart' }}</a></p></section>
+      <section v-else-if="!rows.length && !replay" class="notice" role="status"><h2>No candles available for {{ symbol }}</h2><p>{{ historyStatus }}. Saved candles appear here when available.</p><p v-if="popout"><a :href="popoutReturnHref">Open full chart</a></p><button @click="loadHistory">Reload history</button></section>
+      <section v-else-if="!rows.length && replay && popout" class="notice" role="status"><h2>No replay data loaded in this pop-out</h2><p>Open a replay pop-out from an active Replay view to inspect candles here.</p><p><a :href="popoutReturnHref">Open Replay</a></p></section>
+      <template v-else-if="rows.length">
         <section v-if="!popout || popout === 'chart'" class="panel chart-panel" aria-label="Price chart">
           <div class="panel-heading">
             <StockSearch v-if="!replay" :symbol="symbol" :disabled="portfolioLocked"
@@ -984,7 +989,7 @@ onBeforeUnmount(() => {
           </div>
         </section>
         <aside id="candle-inspector" v-if="selected && (!popout || popout === 'inspector')" class="panel inspector" aria-labelledby="inspector-title">
-          <StockSummary v-if="!replay" :key="symbol" :symbol="symbol" :paper="sandbox">
+          <StockSummary v-if="!replay" :market="marketPhase" :key="symbol" :symbol="symbol" :paper="sandbox">
             <button class="quiet" aria-label="Pop out inspector" title="Pop out inspector" @click="openPanel('inspector')">↗</button>
           </StockSummary>
           <button v-else class="quiet" aria-label="Pop out inspector" title="Pop out inspector" @click="openPanel('inspector')">↗</button>
@@ -1025,12 +1030,12 @@ onBeforeUnmount(() => {
           </dl>
           </details>
         </aside>
-      </div>
-      <section v-if="replay" class="panel data-panel" aria-labelledby="data-title">
-        <div class="panel-heading"><h2 id="data-title">Candle data · {{ rows.length }} candles</h2><div class="chart-actions"><button :aria-expanded="candlesExpanded" aria-controls="candle-data" @click="candlesExpanded = !candlesExpanded">{{ candlesExpanded ? 'Show fewer candles' : 'Show more candles' }}</button></div></div>
-        <div v-if="candlesExpanded" id="candle-data" class="table-scroll"><table><thead><tr><th scope="col">Start (UTC)</th><th scope="col">Open</th><th scope="col">High</th><th scope="col">Low</th><th scope="col">Close</th><th scope="col">Volume (shares)</th></tr></thead><tbody><tr v-for="row in candlePageRows" :key="row.timestamp" :class="{ selected: selectedTime === row.timestamp }"><th scope="row"><button class="time-button" :aria-pressed="selectedTime === row.timestamp" @click="selectCandle(row.timestamp)">{{ utcDate(row.timestamp) }} · {{ utcTime(row.timestamp) }}</button></th><td>{{ price(row.open) }}</td><td>{{ price(row.high) }}</td><td>{{ price(row.low) }}</td><td>{{ price(row.close) }}</td><td>{{ count(row.volume) }}</td></tr></tbody></table></div>
-      </section>
-    </template>
+      </template>
+    </div>
+    <section v-if="replay && rows.length && !loading && !error" class="panel data-panel" aria-labelledby="data-title">
+      <div class="panel-heading"><h2 id="data-title">Candle data · {{ rows.length }} candles</h2><div class="chart-actions"><button :aria-expanded="candlesExpanded" aria-controls="candle-data" @click="candlesExpanded = !candlesExpanded">{{ candlesExpanded ? 'Show fewer candles' : 'Show more candles' }}</button></div></div>
+      <div v-if="candlesExpanded" id="candle-data" class="table-scroll"><table><thead><tr><th scope="col">Start (UTC)</th><th scope="col">Open</th><th scope="col">High</th><th scope="col">Low</th><th scope="col">Close</th><th scope="col">Volume (shares)</th></tr></thead><tbody><tr v-for="row in candlePageRows" :key="row.timestamp" :class="{ selected: selectedTime === row.timestamp }"><th scope="row"><button class="time-button" :aria-pressed="selectedTime === row.timestamp" @click="selectCandle(row.timestamp)">{{ utcDate(row.timestamp) }} · {{ utcTime(row.timestamp) }}</button></th><td>{{ price(row.open) }}</td><td>{{ price(row.high) }}</td><td>{{ price(row.low) }}</td><td>{{ price(row.close) }}</td><td>{{ count(row.volume) }}</td></tr></tbody></table></div>
+    </section>
     <div v-if="replay && !popout" id="replay-ledger"></div>
     <PaperAccount v-if="!replay && !sandbox && (!popout || popout === 'order') && portfolio"
                   id="manual-order" :key="portfolio.id + orderSymbol" :locked="targetTicker !== orderSymbol" live orders-only :book="portfolio.id"
@@ -1084,6 +1089,19 @@ onBeforeUnmount(() => {
 </template>
 
 <style>
+@media (max-width:950px) {
+  .analysis-grid.has-viewer { grid-template-columns:minmax(0, 1fr); }
+  .analysis-grid.has-viewer > .chart-panel { min-width:0; }
+}
+@media (min-width:951px) and (max-width:1219px) {
+  .analysis-grid.has-viewer { grid-template-columns:280px minmax(0, 1fr); gap:14px; }
+  main:not(.popout) .analysis-grid.has-viewer > .inspector { grid-column:1/-1; contain:none; }
+}
+@media (min-width:1220px) {
+  main:has(.analysis-grid.has-viewer) { max-width:1780px; }
+  .analysis-grid.has-viewer { grid-template-columns:clamp(280px, 20vw, 330px) minmax(0, 1fr) 280px; gap:14px; }
+  .analysis-grid.has-viewer > .notice { grid-column:2/-1; }
+}
 .market-session { display:flex; align-items:center; flex-wrap:wrap; gap:12px 20px; margin-bottom:18px; font-size:14px; }
 .market-state { white-space:nowrap; }
 .market-state::before { content:""; display:inline-block; width:9px; height:9px; margin-right:6px; border-radius:50%; background:#738078; }

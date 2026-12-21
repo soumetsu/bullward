@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from .candles import load_observed_minutes
 from .backtest import BacktestRequest, resolve_strategy, run_backtest_async, strategy_catalog
 from .benchmarks import benchmarks
-from . import auth, stocks, venues, option_routes, analyzer_routes
+from . import auth, stocks, venues, option_routes, analyzer_routes, quote_view
 from .chart_agent import ChartAgentRequest, run_chart_agent
 from .chat import ChatError, Question, ask as ask_chat
 from .decisions import (
@@ -249,12 +249,23 @@ def search_stocks(q: Annotated[str, Query(min_length=1, max_length=100)]):
 
 @app.get("/api/stocks/details")
 def stock_details(symbol: Symbol, paper: bool = False):
-    return stocks.details(symbol.upper(), paper)
+    return {**stocks.details(symbol.upper(), paper), "sessions": True}
 
 
 @app.get("/api/stocks/tape")
-def stock_tape(symbols: Annotated[str, Query(min_length=1, max_length=700)]):
+def stock_tape(symbols: Annotated[str, Query(min_length=1, max_length=700)], viewer: bool = False):
     wanted = list(dict.fromkeys(item.strip().upper() for item in symbols.split(",") if item.strip()))
+    if viewer:
+        if not wanted or len(wanted) > 12:
+            raise HTTPException(422, "Choose 1 to 12 symbols.")
+        for symbol in wanted:
+            if not TAPE_SYMBOL.fullmatch(symbol) or quote_view.is_contract(symbol):
+                try:
+                    if schwab.parse_option(symbol)["symbol"] != symbol:
+                        raise ValueError("Use compact option codes.")
+                except ValueError:
+                    raise HTTPException(422, "Invalid contract or stock symbol.") from None
+        return quote_view.viewer(wanted, app.state.feed.db_path)
     if not wanted or len(wanted) > stocks.TAPE_MAX or not all(TAPE_SYMBOL.fullmatch(item) for item in wanted):
         raise HTTPException(422, f"Send 1 to {stocks.TAPE_MAX} comma-separated stock symbols.")
     return stocks.tape(wanted)

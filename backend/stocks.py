@@ -1,6 +1,7 @@
 """US listing lookup and read-only inspector quotes."""
 
 import csv
+from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from http.client import HTTPException
 from math import isfinite
@@ -10,6 +11,8 @@ from time import monotonic
 from urllib.request import urlopen
 
 from . import data_source
+from .overview import market_session
+from .timeframes import EASTERN, session_bounds
 from .webull import MAX_BATCH_SIZE, SNAPSHOTS, WebullError, _market_request, normalize_snapshot
 
 DIRECTORY = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqtraded.txt"
@@ -128,6 +131,37 @@ def _l1_fields(row):
     return fields
 
 
+def extended_trade(regular, price, stamp, now, delayed=False):
+    """A closing print can land a fraction of a second after the bell."""
+    if not regular or not _finite(price) or price <= 0 or not _finite(stamp):
+        return None
+    if not regular.get("time") or not regular.get("previous") or not regular.get("price"):
+        return None
+    if stamp <= regular["time"] or stamp > now.timestamp() * 1000 or market_session(now) == "RTH":
+        return None
+    when = datetime.fromtimestamp(stamp / 1000, UTC)
+    base = datetime.fromtimestamp(regular["time"] / 1000, UTC)
+    bounds = session_bounds(base.astimezone(EASTERN).date())
+    if not bounds or not bounds[0] <= base < bounds[1] + timedelta(minutes=1) or when <= bounds[1]:
+        return None
+    # Do not pair a stale snapshot with a later trading day's move.
+    day = now.astimezone(EASTERN).date()
+    for _ in range(10):
+        session = session_bounds(day)
+        if session and session[1] <= now:
+            if session != bounds:
+                return None
+            break
+        day -= timedelta(days=1)
+    else:
+        return None
+    phase = market_session(when)
+    if phase not in ("PRE", "ATH", "OVN"):
+        return None
+    return dict(price=price, previous=regular["price"], time=stamp, session=phase,
+                source="schwab", delayed=delayed)
+
+
 def details(symbol, paper):
     result = dict(symbol=symbol, name=listings().get(symbol), quote=None)
     try:
@@ -150,6 +184,11 @@ def details(symbol, paper):
             result["quote"] = dict(price=fields["last"], time=stamp, **fields)
     elif result["quote"] is not None:
         result["quote"]["source"] = "webull"
+    if not paper and level_one and result["quote"] and result["quote"].get("previous"):
+        extra = extended_trade(result["quote"], fields["last"], level_one.get("trade_time_ms"),
+                               datetime.now(UTC), fields["delayed"])
+        if extra:
+            result["quote"]["extended"] = extra
     return result
 
 
@@ -185,7 +224,7 @@ def _schwab_tape(symbols):
             change, percent = row["net_change"], row.get("net_percent") if _finite(row.get("net_percent")) else None
         items[symbol] = dict(symbol=symbol, last=row["last"], previous=row.get("close") if _finite(row.get("close")) else None,
                              change=change, percent=percent, time=row.get("trade_time_ms") or row.get("quote_time_ms"),
-                             delayed=bool(row.get("delayed")), source="schwab")
+                             trade_time_ms=row.get("trade_time_ms"), delayed=bool(row.get("delayed")), source="schwab")
     return items
 
 

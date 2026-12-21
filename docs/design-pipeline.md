@@ -44,6 +44,14 @@ At each new OpenAI automation candle the backend freezes the policy and sizes wi
 
 Workspace polling exposes enabled symbols by portfolio so another chart can display the relevant status. Enabled means a run exists and does not guarantee a healthy feed. Daily return compares with opening equity adjusted for contributions and retains realized results after the last sale. Overall return divides cumulative gain by contributed capital including imported basis. Unknown baselines have no percentage.
 
+## Live chart holdings and extended hours (Prompt 84)
+
+The stock inspector preserves the regular Webull snapshot and previous close. Outside regular hours, the details endpoint compares a later Schwab trade to the last regular price. The exchange calendar checks the most recent close, including half days. The trade time determines the session label. A quote update alone cannot establish a new trade. These display fields have no role in order routing.
+
+The Live chart sidebar reads the selected portfolio's position details and the active profile's watchlists. It requests up to twelve instruments per page from `GET /api/stocks/tape?viewer=true` every 30 seconds while visible. It uses regular stock snapshots, separate Schwab trade prices and contract-specific quotes. Option rows open the underlying chart and use Eastern calendar dates. Total P&L uses the workspace gain and basis, with a separate portfolio total. Webull's portfolio figure covers open positions.
+
+Sparklines use saved regular minutes for the quote date. Week and month changes use the last session on or before seven and thirty calendar days earlier. The reader looks up the closing minute or cached Schwab daily close by index. Missing history leaves an empty chart or a dash. Until a running backend reloads, the frontend can pair its older stock tape with individual regular snapshots. That fallback lacks contract changes and saved history.
+
 ## Chart interaction performance (Prompt 30)
 
 The chart keeps hover updates to one per animation frame and suppresses inspector updates during drag or zoom. Clicks and picker choices can pin the crosshair. Candle lookup uses the sorted timestamps. A shared pager limits the inspector and expanded table to 100 candles per page.
