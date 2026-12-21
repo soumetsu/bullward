@@ -1,20 +1,18 @@
 # Current project state
 
-Updated: 2026-12-18 22:20 ET. **The owner is switching this coordinator chat to Codex `gpt-6.2-sol`** because the Claude plan is nearly used up. Antigravity's Claude is out until 2026-12-25 07:03 ET.
-
-**Codex coordinator, start here:**
-1. Read `AGENTS.md`, this file and `handoffs/coordinator-notes.md` (the owner's standing rules: models, Orca commands, stash safety, test rhythm, UI style).
-2. Check `git status`.
-3. Run `orca orchestration run-use run_f665cb0f3b56`.
-
-**State: wrapped up (owner, 16:40 ET).** All workers have finished and nothing is running. Leftover work below is noted for later or to be dropped; start nothing until the owner asks.
+Updated Dec 20, main c95128f. Prompt 83 first round dispatched through Orca (medium, Fast off).
+- E3 scalp exits, exposure and order races. D3 scanner opt-in and exact exits passed focused checks. D3 now uses v11, assign E3 v12 at integration.
+- Demo integrated with D3/E3 and verified signed in and out. Portfolio complete, 11 PNGs and index copied to docs/screenshots/portfolio and verified.
+- E3 scalp safety passed 268 tests + 37 subtests and 35 follow-up tests. Caps still allow correlated trades. Broker timing unverified.
+- Gemini Neon confirmed #2 and #4. Owner approved checkpoint and selected #5 (late BUY reopening with a stale stop) next. #3 stale exit reference after partial sale remains open. #1 and #6–8 deferred. Back up both databases before rollout.
+- Integration checkpoint d8eb171 on soumetsu/p83-integration. Main includes prompts 80/82/83, portfolio captures, preferences and records. All worker terminals released. Last workstation status healthy Dec 19.
 
 ## Workers (Orca run `run_f665cb0f3b56`). Nothing is merged; all changes are uncommitted in the worktrees.
 
 | Worktree (`/home/henry/orca/workspaces/bullward/…`) | Contents | State |
 | --- | --- | --- |
 | `p78-deepseek` | D (router, DeepSeek routes, schema v10), D2 (Chat/Ask-chart UX), D3 (Prompt 81 go-live: review fixes, quick scanner, live check passed on all 5 routes for about $0.0003) | **D3 done** (full gate passed: 1185 pytest + 279 subtests, 175 node, Vite, SmokeTest). Report: `.bullward-local/specs/p78-D-verification.md` |
-| `p78-auto-strategy` | E (AI-selected strategies, v10 → renumber **v11**), E2 (pause/resume), E3 (fixes for the E review's 4 critical and 7 important findings) | **E3 done, partly.** Focused gate passed (266 pytest + 31 subtests, 155 node, Vite, SmokeTest desktop and 390px); no clean full pytest run yet. Report: `.bullward-local/specs/p78-E-verification.md` |
+| `p78-auto-strategy` | E (AI-selected strategies, v10 → renumber **v12**), E2 (pause/resume), E3 (fixes for the E review's 4 critical and 7 important findings) | **E3 done, partly.** Focused gate passed (266 pytest + 31 subtests, 155 node, Vite, SmokeTest desktop and 390px); no clean full pytest run yet. Report: `.bullward-local/specs/p78-E-verification.md` |
 | `p79-compare-ux` | F (compare with indexes and small chart/dashboard features; Gemini review: 1 critical, 7 important) | F2 fixes **not started** (spec `.bullward-local/specs/p79-F2-review-fixes.md`) |
 
 - Worker reports are Orca mail (`orca orchestration inbox --run run_f665cb0f3b56`). Worker terminals have been released.
@@ -40,19 +38,18 @@ Updated: 2026-12-18 22:20 ET. **The owner is switching this coordinator chat to 
 ## Where things stand
 
 - **Main:** not pushed. The last commit adds prompts 80–82, the preferences entries and these handoff files (owner approved). Leave the untracked `prompts/BIG.md` and `.vite/` alone.
-- **Services: down since the machine rebooted at 17:10 ET.** The launcher's transient systemd units do not survive a reboot.
-  - Start with `python3 -m scripts.services start` when the owner wants them.
-  - The SPY scalp automation on the Webull paper portfolio is still enabled and will trade at the next open once the backend runs.
-  - Follow-up: make the units persistent (installed and enabled user units, plus linger) and note it in `Proxmox/migration-plan.md`.
+- **Services: started and healthy** on the workstation (backend 8001, frontend 5175). Dec 19 launcher cleared two stale PIDs. Next medium task candidate is the saved-429 browser assertion.
+  - The SPY scalp automation on the Webull paper portfolio was previously recorded as enabled.
+  - Owner decision, Dec 18: defer reboot persistence. The target is the Proxmox server.
 - **Database:** live DB at schema v9. Before the first restart on merged code, back it up to `.bullward-local/backups/market-observations.pre-p78-v9.sqlite3` and run `quick_check`.
 - **Schwab:** refresh token valid until about 2026-12-23 14:02 ET.
 - **Quotas:** Gemini about 11% weekly. DeepSeek $10 available (D3 spent about $0.0003).
 
-## Next steps when resumed, in order
+## Prior backlog (Prompt 83 takes precedence)
 
 1. Gemini 4 Neon high, read-only: review E (with E2 and E3 as the focus), then D3. AGENTS.md requires a cross-family review before merge.
 2. F2 on Codex 6.1-sol, or 6.2-sol at medium since it is mostly UI.
-3. Merge D, then E (renumber to v11), then F.
+3. Merge D, then E (renumber to v12), then F.
    - Expected conflicts: `scanner.py` and `paper_automation.py` (D3 and E2/E3), `main.py`, `database.py`, `App.vue`, smoke scripts and docs.
    - Back up the DB, run the full gate, then `scripts.services restart`.
    - Live check: providers health, scanner, desk, chat, compare.
@@ -60,8 +57,8 @@ Updated: 2026-12-18 22:20 ET. **The owner is switching this coordinator chat to 
 4. **Prompt 82, daily automation review** (planned today).
    - Specs: `.bullward-local/specs/p82-I-daily-review-backend.md` (Codex 6.2-sol high) and `p82-J-daily-review-ui.md` (6.2-sol medium).
    - It takes over Prompt 80's day entry and history. Recommended to build before Prompt 80.
-   - Owner to confirm: AI provider for the review (OpenAI recommended), and whether lessons feed selection automatically.
-5. **Prompt 80, standing automation** (G and H specs ready). The owner still has to confirm the defaults.
+   - OpenAI review and lessons, DeepSeek short summary. Automatic use of lessons still unspecified.
+5. **Prompt 80, standing automation** (G and H specs ready). Defaults approved.
 
 ## Found in today's Webull paper run (open; Prompt 82's flags should catch these)
 
@@ -74,7 +71,7 @@ Updated: 2026-12-18 22:20 ET. **The owner is switching this coordinator chat to 
 
 - Reminder until built: spoken alerts (voice setting that reads alerts aloud; Gemini voice code kept).
 - `pydantic` is not pinned in `requirements.txt`.
-- Pending owner decision: may automations add or drop tickers from the scanner? For now it only suggests.
+- Owner approved scanner additions and removals.
 - Not verified: multi-tab sign-in sync, pop-outs with the switcher, Windows launcher detachment. Accounts are local-only (see `Proxmox/migration-plan.md`).
 
 Older milestones are in `handoffs/archive.md` and `git log`.

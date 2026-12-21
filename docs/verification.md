@@ -1551,3 +1551,46 @@ Worktree: `bullward/accounts-onboarding`, branch `soumetsu/accounts-onboarding`.
   - **Crash recovery:** after `kill -9` on the backend, health returned 200 about 5 s later (`NRestarts=1`), and status showed the new pid.
   - **Spare ports (8031/5197) with a temp DB and `--no-live`:** start, status, stop and unit cleanup all OK.
   - **Tests:** `pytest backend/tests/test_services.py`: 9 passed. The scope tests were replaced by systemd probe/fallback, spawn and stop tests, and the spawn test asserts that `OPENAI_API_KEY` is not passed.
+
+## December 18, 2026 workstation startup
+
+- Sandboxed startup could not access the systemd user bus. Host startup rejected stale metadata for PID 8. Verified both units were inactive, both ports were free, and PID 8 belonged to a kernel worker. Moved the stale metadata aside under `.bullward-local/tmp/` and reran `python -m scripts.services start`. The launcher confirmed both services healthy on ports 8001 and 5175.
+
+## December 19, 2026 workstation restart
+
+`python -m scripts.services status` found both ports closed. `python -m scripts.services start` cleared stale PIDs and started both services. Repeat status confirmed healthy launcher-owned backend (8001) and frontend (5175) on main at c95128f.
+
+## Prompt 83 · Portfolio screenshot timeline (2026-12-20)
+
+- Linux, Python 3.14.10, Node 26.15.0. Used the existing locked frontend dependency tree and local Python packages. Five pinned `git archive <revision> frontend` exports built successfully with Vite `build --configLoader native`. Two newer bundles emitted size warnings. The capture worktree was at `b26fc52` and the December 18 capture group came from `c95128f`.
+- A sandboxed listener probe returned `EPERM` and Brave's crash reporter socket failed in the sandbox. An approved headless Brave run used a disposable profile and DevTools over a pipe. No web server listened. The harness fulfilled assets and API requests in memory, blocked other origins, and supplied the chart's candle stream as fixture messages. Corrected incomplete fixture fields and used a secure intercepted origin after draft images showed render errors. Final browser logs showed zero JavaScript errors across all ten new captures.
+- Generated the sample scorecards with the pinned repository's `build_synthetic_sweep` fixture. An optional Analyzer verdict fixture attempt first failed input validation, then timed out after correcting the request. Kept the verified Analyzer setup image. The backtest capture shows comparison, and the paper order was left unsubmitted and automation was stopped. The capture pass did not exercise fills, model calls, or production connectivity.
+- Compared the reused chart-chat PNG byte-for-byte against its blob in `64ac907` and cross-checked its scripted replay provenance against the original SmokeTest notes. Reviewed all eleven images visually and checked captured browser text and OCR of the reused image for private information. No real account details, credentials, or personal data appeared. Full PNG decode, index-to-file match, and `git diff --check` passed. The capture harness, builds, and logs are in ignored `.bullward-local/portfolio/`.
+
+Coordinator verified the copied files byte-for-byte and checked index link targets.
+
+## December 20 Prompt 83 worker results
+
+Prompt 80 G worker reported 211 backend tests + 10 subtests, follow-ups 50 + 6 and 18 + 4, 183 Node tests, Vite and normal and standing browser checks passed. Overnight and Webull behavior used fake clocks and fixtures. Manual ledger changes affect equity returns, cost drag unavailable, missing bars can omit SPY. News and volatility use scheduled checks.
+
+The integrated Demo worker reported 197 backend tests plus 8 subtests, 183 Node tests and Vite (135 modules) passed. Isolated browser checks passed for signed-out and authenticated Demo and normal workstation. Full release gate follows standing automation.
+
+Final integration worker report confirms 338 targeted backend tests and 39 subtests, 183 Node tests, Vite and diff check passed. Fresh and v9-to-v12 disposable database migrations passed. Full combined suite, browser smoke and live backup pending.
+
+After the usage interruption Orca confirmed the original integration dispatch active on gpt-6.2-sol medium at 15:31 ET. Worker handoff reports 183 Node tests passed and Vite built 132 modules with a chunk-size warning. Combined Python gate still running at this checkpoint.
+
+E3 reported 268 tests and 37 subtests passed, then 35 race and exit tests passed after final changes. Diff check passed. Schema inspection confirmed D3 v11 and separate E3 v10. Combined migration and broker timing remain unverified.
+
+Scanner worker reported 133 backend tests, 25 subtests and Vite passed. Demo worker reported 55 backend and 133 frontend tests, Vite, desktop/mobile smoke and byte-identical isolated databases. Coordinator found Demo based on b26fc52 before credential signup. Follow-up dispatched for c95128f. Combined gate pending.
+
+Demo follow-up on c95128f passed per worker (1144 backend tests + 279 subtests, 147 frontend tests, build, 34 workstation checks and desktop/mobile session restoration). Coordinator verified 218 common dates across SPY and all seven stocks. Combined integration pending.
+
+## December 20 integrated Prompt 80 H and 83
+
+Second Gemini review confirmed #2 and #4 and flagged a stale reference after a partial exit (#3) and a stale ratcheted stop on a late Webull BUY (#5). Owner requested checkpoint before work on #5. Integration checkpoint d8eb171 passed staged diff checks. Three retained Orca worker terminals were released, with zero remaining in the run.
+
+After High fixes 2–5, coordinator confirmed 1,309 tests and 283 subtests passed in neon-verified-tests.log. Backup comparison showed changes to paper_automation, standing, venues, three backed-up test files and two records. Worker also changed test_wave2_automation and reported 186 Node tests, Vite, workstation, standing and Demo smoke passed. Webull reports were simulated. Independent re-review dispatched for these four fixes.
+
+Gemini Neon static review identified eight groups of concerns including authorization, protective exits and recovery, paused rollover, partial fills, selection retries, scanner cache and provenance, and scale-out accounting and fill-time exposure. No runtime reproduction by reviewer. Pre-review passes below precede corrective work.
+
+Codex 6.2-sol Medium resumed after the quota reset. The worker reported 1,302 pytest tests and 283 subtests passed with zero skips, 186 Node tests passed, Vite built 141 modules, and workstation checks passed (31 browser, 7 chart, 4 SQLite). Dedicated Demo and standing smoke passed. Fresh v13 matched isolated v9 and v12 upgrades for primary and bars. Brokers and providers were simulated. Gemini Neon independent review dispatched with owner authorization.

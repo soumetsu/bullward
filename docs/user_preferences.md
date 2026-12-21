@@ -4,6 +4,8 @@ Source: the project owner's messages typed directly in this chat. These are stat
 
 ## Product direction
 
+- December 20, 2026 chat decision. OpenAI writes daily reviews and lessons, DeepSeek writes a separate short UI summary. Approve scanner ticker additions/removals and standing automation defaults. Demo entry only in settings or authentication menus, historical SPY and Mag Seven charts and automation. Capture project progress for a portfolio. Use lower worker effort, Fast off, exclude 5.6-sol.
+
 - December 18, 2026. Add a daily performance analysis of automation (Prompt 82): the owner sees it, the backend keeps it as a record, and the AI takes note of it for later decisions. Planned now and built later; the owner asked to wrap up running work first and note anything unfinished.
 - December 18, 2026. DeepSeek now has credits; implement the full planned DeepSeek usage now (Prompt 81): the routed cheap Tier-2 calls, the Chat agent, strategy checks and the watchlist quick scanner, with OpenAI keeping order-path decisions.
 - December 18, 2026. Automation runs as one long-running automation per portfolio that carries on day after day (waits for the next open after the close, resumes by itself), rather than a new saved automation each day; each trading day is still recorded as its own entry in its history. An account can run several automations at once, one per portfolio. Wherever a portfolio appears, show a subtle indicator that an automation is on for it, or how many automations are on where several portfolios are grouped. Strategies stay behind one Auto button; the owner asked for the daily, intraday and event-driven re-selection with limits on switching described in Prompt 80.
@@ -220,3 +222,7 @@ The owner has not yet specified the final AI provider mix, alert thresholds or c
 - December 14, 2026. Remove the Indicators settings panel and adding indicators in favor of direct top-of-chart toggles; remove `Hold`/`Wait` from manual orders, style `Shares` neutrally and `Options chain` as a distinct button, color `Buy` green and `Sell`/`Close position` red, add color-coded price change to the order mini quote, and change dark mode to a black background with working red and green percentage changes.
 - December 14, 2026. Keep the latest few same-day orders visible in Order history with a non-round `Show older orders` prompt directly below them, and add a **Closed Positions** block below **Positions** showing per-ticker realized gain/loss with a daily default and weekly/monthly/all-time range selector.
 - December 15, 2026. Risk and exit thresholds (quote age, spot skew, spread limits, stop/take-profit percentages, 0DTE cutoffs) should be adjustable in future changes, for example through an "Advanced settings" option, rather than hard-coded only. Chat decision record: owner accepted the Wave 1 defaults and asked for this.
+
+- December 18, 2026 chat decision: defer workstation service persistence across reboots. The deployment target is the server.
+
+- December 20 chat decision. Limit Gemini review fixes to High findings 2–5. Defer local account authorization changes and Medium findings.

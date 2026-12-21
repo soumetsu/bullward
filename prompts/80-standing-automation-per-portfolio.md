@@ -74,7 +74,7 @@ Already in place after the merge:
    - Where several portfolios are grouped (All portfolios, the account menu, lists), show a count.
    - It comes from one backend field, styled like a brokerage terminal, in light and dark themes, without shifting the layout.
 
-## Defaults to confirm with the owner (adjustable in the app)
+## Defaults approved December 20 (adjustable in the app)
 
 - **Daily loss limit by risk level:** conservative 1%, balanced 2%, aggressive 3% of start-of-day equity.
 - **Position limits:** at most 5 open positions; one position at most 20% of equity.

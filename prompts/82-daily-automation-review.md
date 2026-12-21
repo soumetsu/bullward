@@ -66,7 +66,7 @@ Prompt 80's close-of-day entry, AI day review and daily history (its scope 2 clo
 
 ## Defaults to confirm
 
-- **AI provider for the day review:** OpenAI (recommended). It is analysis that feeds the strategy recommender, and the routing rule keeps the Analyzer and recommender on OpenAI. Fallback is a deterministic skip, not DeepSeek. Alternative: DeepSeek, which is cheaper.
+- OpenAI writes the review and lessons. Skip deterministically on failure. DeepSeek produces a separate short UI summary from sanitized review data, with deterministic fallback.
 - **Lessons feed tomorrow's strategy selection automatically** (recommended), with dismiss. Alternative: display only.
 - **Report time:** 15 minutes after the exchange-calendar close (1:15 PM on half days), plus a manual rebuild.
 - **Lesson expiry:** 10 sessions.
