@@ -224,6 +224,8 @@ tr.selected { background: #edf6f0; }
 [data-theme=dark] #app :is(.gain,.positive,.positive-change) :is(span,strong,small) { color: #4ade80; }
 [data-theme=dark] #app :is(.loss,.negative,.negative-change,[role=alert]),
 [data-theme=dark] #app :is(.loss,.negative,.negative-change) :is(span,strong,small) { color: #f87171; }
+[data-theme=dark] #app .alerts .buy { color: #51e391; }
+[data-theme=dark] #app .alerts .sell { color: #ff737b; }
 
 .theme-toggle { display: inline-grid; place-items: center; min-width: 38px; min-height: 38px; }
 /* Automation setup: one column on portrait screens and phones, two columns on wide landscape (16:9) screens. */

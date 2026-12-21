@@ -1,6 +1,6 @@
 <script setup>
 import { contractLabel } from '../contractLabel'
-import { ref,watch,onMounted,onBeforeUnmount } from 'vue'
+import { computed, ref,watch,onMounted,onBeforeUnmount } from 'vue'
 import { requestJson } from '../api'
 import { claimLease, releaseLease } from '../pollLease'
 import { money } from '../portfolioFormatting'
@@ -9,9 +9,33 @@ const messages=ref([]), enabled=ref(window.Notification?.permission==='granted')
 const key='bullward-fill-cursor:'+props.profile
 const leaseKey='bullward-fill-poller:'+props.profile
 const owner=globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36)
-let timer,closed=false
+const visibleLimit = 3
+const expanded = ref(false)
+const clock = ref(Date.now())
+const overflow = computed(() => Math.max(0, messages.value.length - visibleLimit))
+const visible = computed(() => expanded.value ? messages.value : messages.value.slice(0, visibleLimit))
+const signedMoney = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', signDisplay: 'exceptZero' })
+let timer, ageTimer, closed=false
 const seen=new Map()
+
+function addMessage(id, name, side, trade, realizedPnl, orderTime, sentAt) {
+  clock.value = sentAt
+  messages.value = [{ id, name, side: side.toUpperCase(), trade, realizedPnl, sentAt,
+    orderTime: Date.parse(orderTime) || sentAt }, ...messages.value].sort(
+    (a, b) => b.sentAt - a.sentAt || b.orderTime - a.orderTime,
+  )
+}
+
+function age(sentAt) {
+  const seconds = Math.max(0, Math.floor((clock.value - sentAt) / 1000))
+  if (seconds < 1) return 'Just now'
+  if (seconds < 60) return seconds + 's ago'
+  if (seconds < 3600) return Math.floor(seconds / 60) + 'm ago'
+  return Math.floor(seconds / 3600) + 'h ago'
+}
+
 watch(()=>props.portfolios,books=>{
+  const sentAt = Date.now()
   for(const book of books??[]){
     const fills=(book.tickets??[]).filter(o=>o.status==='filled')
     const previous=seen.get(book.id)
@@ -19,7 +43,8 @@ watch(()=>props.portfolios,books=>{
     if(previous)fills.forEach((o,i)=>{
       if(previous.has(ids[i]))return
       const body=book.name+' · '+o.side+' '+o.qty+' '+contractLabel(o.code)+' at '+money(o.price)
-      messages.value.push({id:ids[i],body})
+      addMessage(ids[i], book.name, o.side, o.qty+' '+contractLabel(o.code)+' at '+money(o.price),
+        o.realized_pnl, o.submitted, sentAt)
       if(enabled.value)try{new Notification('Paper trade filled',{body,tag:ids[i]})}catch{enabled.value=false}
     })
     seen.set(book.id,new Set(ids))
@@ -39,9 +64,11 @@ async function poll() {
     const data=await requestJson('/api/profiles/'+props.profile+'/fills?after='+cursor)
     if(closed || (localStorage.getItem(key) ?? '-1')!==cursor) return
     localStorage.setItem(key,String(data.cursor))
+    const sentAt = Date.now()
     for(const f of data.fills) {
       const body=f.name+' · '+(f.side==='buy'?'Bought':'Sold')+' '+f.quantity+' '+f.symbol+' at '+money(f.price)
-      messages.value.push({id:f.id,body})
+      addMessage(f.id, f.name, f.side, f.quantity+' '+f.symbol+' at '+money(f.price),
+        f.realized_pnl, f.executed_at, sentAt)
       if(enabled.value) {
         try { new Notification('Paper trade filled',{body,tag:key+f.id}) } catch { enabled.value=false }
       }
@@ -51,12 +78,21 @@ async function poll() {
 }
 function onVisibility(){if(!document.hidden){clearTimeout(timer);poll()}}
 function onPageHide(){releaseLease(localStorage,leaseKey,owner)}
-onMounted(()=>{poll();document.addEventListener('visibilitychange',onVisibility);window.addEventListener('pagehide',onPageHide)})
-onBeforeUnmount(()=>{closed=true;clearTimeout(timer);document.removeEventListener('visibilitychange',onVisibility);window.removeEventListener('pagehide',onPageHide);releaseLease(localStorage,leaseKey,owner)})
+onMounted(()=>{poll();ageTimer=setInterval(()=>{clock.value=Date.now()},1000);document.addEventListener('visibilitychange',onVisibility);window.addEventListener('pagehide',onPageHide)})
+onBeforeUnmount(()=>{closed=true;clearTimeout(timer);clearInterval(ageTimer);document.removeEventListener('visibilitychange',onVisibility);window.removeEventListener('pagehide',onPageHide);releaseLease(localStorage,leaseKey,owner)})
 </script>
 <template>
   <aside class="alerts" aria-live="polite">
-    <button v-for="m in messages" :key="m.id" @click="messages=messages.filter(x=>x.id!==m.id)">Paper fill · {{ m.body }} ×</button>
+    <button v-for="m in visible" :key="m.id" type="button" @click="messages=messages.filter(x=>x.id!==m.id)">
+      Paper fill · {{ m.name }} · <strong :class="m.side === 'BUY' ? 'buy' : 'sell'">{{ m.side }}</strong> {{ m.trade }}
+      <span v-if="m.side === 'SELL'" :class="{ buy: m.realizedPnl > 0, sell: m.realizedPnl < 0 }">
+        · Realized P&amp;L {{ m.realizedPnl == null ? 'unavailable' : signedMoney.format(m.realizedPnl) }}
+      </span>
+      <time :datetime="new Date(m.sentAt).toISOString()"> · {{ age(m.sentAt) }}</time> ×
+    </button>
+    <button v-if="overflow" type="button" class="overflow" :aria-expanded="expanded" @click="expanded = !expanded">
+      {{ expanded ? 'Show fewer notifications' : '(' + overflow + ' more notification' + (overflow === 1 ? '' : 's') + ')' }}
+    </button>
   </aside>
   <div v-if="desk" class="notify">In-app fill alerts are on.
     <button v-if="!enabled" @click="enable">Enable desktop notifications</button><span v-else> Desktop notifications allowed.</span>
@@ -64,6 +100,10 @@ onBeforeUnmount(()=>{closed=true;clearTimeout(timer);document.removeEventListene
 </template>
 <style scoped>
 .alerts { position:fixed; right:18px; bottom:calc(68px + max(22px, env(safe-area-inset-bottom))); z-index:97; display:grid; gap:6px; max-height:50vh; overflow:auto; max-width:90vw; }
-.alerts button { background:#174e3b; color:white; padding:14px; }
+.alerts button { background:#212121; color:#f4f4f4; padding:14px; text-align:left; }
+.alerts .overflow { padding:7px 14px; text-align:center; }
+.buy { color:#51e391; }
+.sell { color:#ff737b; }
+time { color:#c5c5c5; white-space:nowrap; }
 .notify { max-width:1380px; margin:14px auto 0; padding-inline:24px; }
 </style>

@@ -1,5 +1,14 @@
 # Verification log
 
+## Prompt 85 · Fill notifications · December 21, 2026
+
+- Dark mode follow-up. The global dark palette overrode the scoped BUY, SELL and P&L colors. Added targeted dark palette rules and verified computed colors in both themes with the isolated workstation SmokeTest. All 150 Node tests and the 124-module Vite build passed again. Backend was unchanged since the 1,153-test gate below.
+
+- Full offline pytest passed 1,153 tests and 279 subtests. Diff check passed.
+
+- Six targeted venue tests passed, including Webull option contract multiplier, persistence across refresh, and missing P&L for an ambiguous quantity change. All 150 Node tests passed. Vite built 124 modules using the checkout dependencies on Linux with Python 3.14.10 and Node 26.15.0. The build emitted the existing chunk-size warning.
+- The first workstation SmokeTest stopped on a stale assertion for the in-app "Bought" label. Updated it to BUY and reran. The isolated Brave workstation SmokeTest passed, including elapsed time, color classes, positive and negative realized P&L, ordering, overflow, and delivery of all four unchanged desktop messages. The check stopped its fixture services.
+
 ## Prompt 75 · intermittent failures, stale checks, classroom cleanup · December 17, 2026
 
 - Root cause of "sometimes doesn't work": `webull._HttpPool._start` published its event loop from inside the new thread, so two first calls at the same moment started two pool threads sharing one `httpx.AsyncClient`. After that, about half of all Webull REST calls failed with `RuntimeError: ... bound to a different event loop` for the life of the process: `/api/benchmarks` and `/api/stocks/details` 500s and 61 "Webull candle refresh failed (RuntimeError)" warnings in `.bullward-local/backend.log` (empty or stale charts). Reproduced with 8 concurrent calls: 2 pool threads, 4 of 6 later calls failed. Fix: create the loop and thread under one lock hold. Regression test `test_webull_fast.py::test_concurrent_first_calls_start_one_pool_loop` fails on the old code and passes on the new.

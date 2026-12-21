@@ -144,6 +144,9 @@ def download(key,pending=()):
 
 
 def save(c,book,data):
+    previous = linked(c, book)
+    if previous:
+        _keep_sell_profit(data, json.loads(previous["snapshot"]))
     c.execute("UPDATE sandbox_book SET snapshot=? WHERE book=?",(json.dumps(data),book))
     c.execute("UPDATE paper_accounts SET cash=? WHERE id=?",(data["cash"],book))
     for order in data["broker_orders"]:
@@ -154,6 +157,41 @@ def save(c,book,data):
             if row[0]:
                 c.execute("UPDATE paper_automation_jobs SET status=?,reason=? WHERE id=?",
                           (status,"Webull paper · "+order["code"]+" · "+str(order["price"] or status),row[0]))
+
+
+def _keep_sell_profit(data, previous):
+    """Use the last broker basis only when one sale accounts for the full position change."""
+    old_orders = {order["ref"]: order for order in previous.get("broker_orders", [])}
+    old_positions = {position["symbol"]: position for position in previous.get("position_details", [])}
+    new_positions = {position["symbol"]: position for position in data.get("position_details", [])}
+    changes = {}
+    for order in data["broker_orders"]:
+        old = old_orders.get(order["ref"], {})
+        if order["status"] == "filled" and old.get("status") == "filled":
+            if old.get("realized_pnl") is not None and old.get("price") == order["price"]:
+                order["realized_pnl"] = old["realized_pnl"]
+        elif order["status"] == "filled" or order["status"] == "partially_filled":
+            changes.setdefault(order["code"], []).append((order, old))
+    for code, orders in changes.items():
+        if len(orders) != 1 or code not in old_positions:
+            continue
+        order, old = orders[0]
+        if order["side"] != "SELL" or order["status"] != "filled" or old.get("status") == "partially_filled":
+            continue
+        before = old_positions[code]
+        try:
+            held = D(str(before["shares"]))
+            remaining = D(str(new_positions.get(code, {}).get("shares", 0)))
+            quantity = D(str(order["qty"]))
+            basis = D(str(before["basis"]))
+            price = D(str(order["price"]))
+            if all(value.is_finite() for value in (held, remaining, quantity, basis, price)) and (
+                quantity > 0 and held - remaining == quantity and remaining >= 0 and basis > 0 and price > 0
+            ):
+                multiplier = 100 if before.get("instrument") == "OPTION" else 1
+                order["realized_pnl"] = str(quantity * (price * multiplier - basis / held))
+        except ArithmeticError:
+            continue
 
 
 def link(db,profile):

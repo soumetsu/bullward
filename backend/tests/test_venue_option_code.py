@@ -23,3 +23,25 @@ def test_option_code_prefers_explicit_occ_symbol():
 def test_option_code_rejects_multi_leg():
     with pytest.raises(ValueError):
         venues.option_code({"symbol": "SLV", "legs": [{}, {}]})
+
+
+def test_sell_profit_uses_broker_basis_and_survives_refresh():
+    code = "SLV261218C00038000"
+    before = {"broker_orders": [], "position_details": [
+        {"symbol": code, "shares": 3, "basis": "375", "instrument": "OPTION"},
+    ]}
+    sale = {"ref": "sale", "code": code, "status": "filled", "side": "SELL", "price": "1.50", "qty": "2"}
+    after = {"broker_orders": [sale], "position_details": [{"symbol": code, "shares": 1}]}
+    venues._keep_sell_profit(after, before)
+    assert sale["realized_pnl"] == "50.00"
+    refreshed = {key: value for key, value in sale.items() if key != "realized_pnl"}
+    venues._keep_sell_profit({"broker_orders": [refreshed]}, after)
+    assert refreshed["realized_pnl"] == "50.00"
+
+
+def test_sell_profit_requires_an_unambiguous_quantity_change():
+    code = "SLV"
+    before = {"broker_orders": [], "position_details": [{"symbol": code, "shares": 3, "basis": "375"}]}
+    sale = {"ref": "sale", "code": code, "status": "filled", "side": "SELL", "price": "150", "qty": "2"}
+    venues._keep_sell_profit({"broker_orders": [sale], "position_details": []}, before)
+    assert "realized_pnl" not in sale

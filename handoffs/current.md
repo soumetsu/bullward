@@ -1,8 +1,8 @@
 # Current project state
 
-Dec 20 · Bullward trading workstation, `.`, main 6d29418. Prompt 84 ready for owner review, uncommitted. Approved `python -m scripts.services restart` complete. Both units healthy on 8001/5175. SPY regular +1.48% and after hours +0.14% verified through Vite, plus AAPL and a separate SPY call.
-- Live chart sidebar and summary in App.vue, ChartPositions.vue, StockSummary.vue, contractLabel.js and quoteView.js. Read-only quotes in backend/main.py, stocks.py and quote_view.py. Updated prompt, preferences, pipeline, verification and handoff. Tests in test_quote_view.py, quoteView.test.js and workstation_browser.mjs.
-- Final gates passed after sandbox socket, nested PYTHONPATH and mobile width fixes. Full pytest 1,151 + 279 subtests, Node 150, Vite 124 modules, workstation SmokeTest 24 browser + 7 chart + 4 SQLite. Commands and failures in docs/verification.md. Webull OVN minute bars denied (403), live overnight trade unverified. Next review Prompt 84 with owner before commit. Preserve untracked .vite/ and prompts/BIG.md.
+Dec 21 · Prompt 85 on main. Fill alerts show age, side color, sell realized P&L and expandable overflow. Dark-mode palette overrides corrected. Isolated workstation smoke verified both themes, Node 150 and Vite passed. The prior backend gate passed 1,153 plus 279 subtests. Owner approved commit and restart via the service launcher. Prompt 84 was committed as 6f564c1.
+- Verified backlog: p83-integration is clean at ef3a305 and unmerged. The Webull late BUY fix is committed there. Finding #3 still needs settlement cleanup and a restart regression. Review findings #1 and #6–8 are deferred. Back up both databases before v13 rollout.
+- Compare F2 remains open in p79-compare-ux, with 27 uncommitted paths and review findings in its spec. Prompt 82, spoken alerts and Proxmox remain pending. Paper broker timing and the verification gaps below remain open.
 
 Prior work · Prompt 83 first round dispatched through Orca (medium, Fast off).
 - E3 scalp exits, exposure and order races. D3 scanner opt-in and exact exits passed focused checks. D3 now uses v11, assign E3 v12 at integration.

@@ -132,11 +132,21 @@ def fills(profile: UUID, request: Request, after: int = -1):
         if after < 0:
             return {"cursor": db.execute("SELECT coalesce(max(id),0) FROM paper_pnl").fetchone()[0], "fills": []}
         rows = [dict(r) for r in db.execute("""
-            SELECT p.id, b.name, o.side, o.quantity, o.symbol, f.price, f.executed_at
+            SELECT p.id, b.name, o.side, o.quantity, o.symbol, f.price, f.executed_at,
+                   CASE WHEN o.side='sell' THEN p.realized END AS cumulative_realized,
+                   CASE WHEN o.side='sell' THEN coalesce((
+                       SELECT prev.realized FROM paper_pnl prev
+                       WHERE prev.account_id=p.account_id AND prev.id<p.id
+                       ORDER BY prev.id DESC LIMIT 1
+                   ), '0') END AS previous_realized
             FROM paper_pnl p JOIN paper_portfolios b ON b.id=p.account_id
             JOIN paper_orders o ON o.id=CAST(p.event_key AS INTEGER) AND o.account_id=b.id
             JOIN paper_fills f ON f.order_id=o.id
             WHERE b.profile_id=? AND p.event='Fill' AND p.id>? ORDER BY p.id LIMIT 100""", (str(profile), after))]
+        for row in rows:
+            current = row.pop("cumulative_realized")
+            previous = row.pop("previous_realized")
+            row["realized_pnl"] = str(Decimal(current) - Decimal(previous)) if current is not None else None
         return {"cursor": rows[-1]["id"] if rows else after, "fills": rows}
 
 

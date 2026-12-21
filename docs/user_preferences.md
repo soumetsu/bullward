@@ -4,6 +4,7 @@ Source: the project owner's messages typed directly in this chat. These are stat
 
 ## Product direction
 
+- December 21, 2026 chat decision. Show elapsed time, green BUY and red SELL labels, and realized sell P&L in fill alerts. Put newest first and show an overflow count for additional in-app alerts. Keep system messages and delivery as they are.
 - December 20, 2026 chat decision. OpenAI writes daily reviews and lessons, DeepSeek writes a separate short UI summary. Approve scanner ticker additions/removals and standing automation defaults. Demo entry only in settings or authentication menus, historical SPY and Mag Seven charts and automation. Capture project progress for a portfolio. Use lower worker effort, Fast off, exclude 5.6-sol.
 
 - December 18, 2026. Add a daily performance analysis of automation (Prompt 82): the owner sees it, the backend keeps it as a record, and the AI takes note of it for later decisions. Planned now and built later; the owner asked to wrap up running work first and note anything unfinished.

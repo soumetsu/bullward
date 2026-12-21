@@ -404,7 +404,7 @@ async function checkProfilesAndPortfolios() {
   await text('[data-testid="paper-shares"]', '2', true)
   await text('[data-testid="paper-cash"]', '$950.00', true)
   await text('#manual-order', 'You own 2 shares')
-  await text('.alerts', 'Bought 2 SPY')
+  await text('.alerts', 'BUY 2 SPY')
   await link('Dashboard')
   await text('.holdings', 'SPY')
   await text('.holdings', '2 shares')
@@ -763,6 +763,51 @@ async function checkWorkstation() {
   await checkSchwabAndNews()
   await checkAllPortfoliosPositions()
   await checkAccountsAndOnboarding()
+  await checkFillAlerts()
+}
+
+async function checkFillAlerts() {
+  const script = await send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+    const fetchApi = window.fetch.bind(window);
+    window.fillNotifications = [];
+    window.Notification = class {
+      static permission = 'granted';
+      constructor(title, options) { window.fillNotifications.push({ title, ...options }); }
+    };
+    window.fetch = (url, options) => {
+      if (!String(url).includes('/fills?after=')) return fetchApi(url, options);
+      const fills = [1, 2, 3, 4].map(id => ({
+        id, name: 'Fixture Paper', side: id % 2 ? 'buy' : 'sell', quantity: 1,
+        symbol: 'SPY', price: id + 100, executed_at: new Date(id * 1000).toISOString(),
+        realized_pnl: id === 4 ? '-12.50' : '5.25',
+      }));
+      return Promise.resolve(Response.json({ cursor: 4, fills: window.fillNotifications.length ? [] : fills }));
+    };
+  })();` })
+  await send('Page.navigate', { url: base + '/' })
+  await text('.alerts .overflow', '(1 more notification)', true)
+  assert.deepEqual(await evaluate(() => [...document.querySelectorAll('.alerts button strong')].map(node => node.className)),
+    ['sell', 'buy', 'sell'])
+  for (const theme of ['light', 'dark']) {
+    const colors = await evaluate((mode) => {
+      document.documentElement.dataset.theme = mode
+      return [...document.querySelectorAll('.alerts button strong, .alerts button span.buy, .alerts button span.sell')]
+        .map(node => getComputedStyle(node).color)
+    }, theme)
+    assert.deepEqual(colors, ['rgb(255, 115, 123)', 'rgb(255, 115, 123)', 'rgb(81, 227, 145)',
+      'rgb(255, 115, 123)', 'rgb(81, 227, 145)'], theme + ' fill alert colors')
+  }
+  await text('.alerts button:first-child', 'Realized P&L -$12.50')
+  await text('.alerts button:nth-child(3)', 'Realized P&L +$5.25')
+  await wait('fill age updates', () => document.querySelector('.alerts time')?.textContent.includes('s ago'))
+  await button('(1 more notification)')
+  await text('.alerts button:nth-child(4)', 'BUY 1 SPY at $101.00')
+  const notifications = await evaluate(() => window.fillNotifications)
+  assert.equal(notifications.length, 4)
+  assert.equal(notifications[3].body, 'Fixture Paper · Sold 1 SPY at $104.00')
+  assert.equal(notifications[3].title, 'Paper trade filled')
+  await send('Page.removeScriptToEvaluateOnNewDocument', script)
+  console.log('Browser PASS: fill alert age, side colors, sell P&L, newest-first order, overflow, and desktop messages.')
 }
 
 async function checkWelcomeBack() {
