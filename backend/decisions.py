@@ -56,7 +56,9 @@ VERDICTS = {
     "reject_unsupported_signal": "The signal, visual evidence, or position does not support the proposal.",
 }
 STRATEGY = (
-    "Buy requires an upward SMA crossover. Sell and close require a downward SMA crossover. "
+    "Buy requires an up signal and sell or close require a down signal from the run's Python strategy signal: "
+    "facts.authorizing names the strategy or strategies that fired, their parameters and the direction (snapshots "
+    "without it use the SMA crossover). The model never recomputes or overrides that direction. "
     "Hold keeps an open position, and wait requires a flat position. "
     "Python sizes every order: buys use the risk-based quantity, sells reduce the position by a fraction and "
     "close exits the whole position."
@@ -98,8 +100,9 @@ ADJUSTMENT_CHOICES = {
 }
 SIGNAL_RULES = (
     "Python computed every indicator, crossover, size and risk limit. Never recompute or restate them. "
-    "A buy needs an up signal and a sell or close needs a down signal from the selected strategy's "
-    "Python signal (SMA unless another computed strategy is selected). Hold keeps an open position and wait "
+    "A buy needs an up signal and a sell or close needs a down signal from the Python strategy signal that "
+    "authorizes the candle (facts.authorizing, else the selected computed strategy, else the SMA crossover). "
+    "Hold keeps an open position and wait "
     "requires a flat position. Exits that reduce risk are always acceptable when position rules allow them."
 )
 SUPERVISOR_GUIDANCE = (
@@ -229,10 +232,12 @@ def _replay_cutoff(connection, replay, symbol, cutoff):
     return start, replay.through_id, at_id, str(replay.book) if replay.book else None, row[1]
 
 
-def _read_evidence(db_path, request, cutoff, symbol):
+def _read_evidence(db_path, request, cutoff, symbol, *, since=None):
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as connection, connection:
         connection.execute("BEGIN")
         received_from, through_id, at_id, book, provider = _replay_cutoff(connection, request.replay, symbol, cutoff)
+        if since is not None:
+            received_from = max(received_from, since) if received_from else since
         if request.replay is None:
             book = str(request.book)
             if not is_live_book(connection, book):
@@ -246,7 +251,8 @@ def _read_evidence(db_path, request, cutoff, symbol):
         if request.replay is None:
             # Only manual inspection may use history downloaded after the candle closed.
             known_at = datetime.now(UTC) if request.chart_session else cutoff
-            minutes = merge_minutes(connection, symbol, minutes, request.chart_session or "RTH", cutoff, known_at)
+            minutes = merge_minutes(connection, symbol, minutes, request.chart_session or "RTH", cutoff, known_at,
+                                    since=since)
         account = _historical_account(connection, symbol, book, stamp(cutoff), through_id, at_id)
         test_data = connection.execute(
             """SELECT 1 FROM observations WHERE source = ? AND ticker = ?
@@ -260,7 +266,7 @@ def _read_evidence(db_path, request, cutoff, symbol):
 
 
 def create_snapshot(db_path, request, source, *, risk=None, strategy="sma", automation_account=None, options=False,
-                    mixed=False, previous=None, ignore_news=None, supervisor=None, news_mode=None):
+                    mixed=False, previous=None, ignore_news=None, supervisor=None, news_mode=None, live_claim=False):
     """Freeze evidence. news_mode ("auto"/"off"; legacy ignore_news maps true->off) and supervisor (None = use
     defaults) are stored as the snapshot's ai_policy so request_decision follows the run's choice."""
     start = request.timestamp.astimezone(UTC)
@@ -282,7 +288,13 @@ def create_snapshot(db_path, request, source, *, risk=None, strategy="sma", auto
     if request.range_start and request.range_start > start:
         raise ValueError("The chart range must include the selected candle. Reset the view and recapture.")
     symbol = request.symbol.upper()
-    minutes, account, test_data, provider = _read_evidence(db_path, request, cutoff, symbol)
+    since = None
+    if live_claim:
+        # Allow warm-up above the registry's 200-bar lookback and handle session gaps.
+        span_days = {"1m": 5, "5m": 10, "15m": 27, "1h": 85, "1d": 450}[request.interval]
+        span_days = max(span_days, (span_days * request.long + 399) // 400)
+        since = start - timedelta(days=span_days)
+    minutes, account, test_data, provider = _read_evidence(db_path, request, cutoff, symbol, since=since)
     if request.chart_session and not request.replay and automation_account is None:
         from . import venues, option_strategy
         with closing(sqlite3.connect(db_path)) as reader:
@@ -294,6 +306,8 @@ def create_snapshot(db_path, request, source, *, risk=None, strategy="sma", auto
     if provider != SOURCE:
         source = SOURCE_LABELS[provider]
     ended = [row for row in aggregate_candles(minutes, request.interval, cutoff) if row["ended"]]
+    if live_claim:
+        ended = ended[-max(400, request.long + 2):]
     candles = [row["candle"] for row in ended]
     indicator_result = calculate_indicators(IndicatorRequest(
         short=request.short, long=request.long, interval=request.interval,
@@ -553,7 +567,7 @@ def _call_role(role, ask, snapshot, image, context=None):
             raise ProviderFailure("malformed_answer", "Missing or invalid answers: " + ", ".join(errors) + ".")
         role["status"] = "valid"
     except ProviderFailure as error:
-        if error.status == "provider_unconfigured":
+        if error.status in ("provider_unconfigured", "automation_paused"):
             role["call"] = "not_sent"
             role["called_at"] = None
         role.update(status=error.status, explanation=str(error))
@@ -568,11 +582,25 @@ def authorizing_signal(facts, strategy=None):
     chosen = signals.get(strategy) if strategy and strategy != "sma" else None
     if isinstance(chosen, dict):
         return chosen.get("crossover"), f"{strategy} signal"
+    authorizing = facts.get("authorizing")
+    if isinstance(authorizing, dict):
+        # Auto-selected runs: the combined edge of the active strategies (Python, frozen at the claim).
+        return authorizing.get("direction"), f"{authorizing.get('label') or 'selected strategy'} signal"
     return facts["sma"]["crossover"], "SMA crossover"
 
 
 def _validate(action, facts, strategy=None):
     account = facts["account"]
+    if "allowed_order" in facts:
+        allowed = facts["allowed_order"]
+        if action in ("wait", "hold"):
+            return None, None
+        instrument = "option" if "option_plan" in facts else "stock"
+        code = facts["option_plan"].get("code") if instrument == "option" else facts["symbol"]
+        if not allowed or action != allowed["action"] or (instrument, code) != (
+                allowed["instrument"], allowed["code"]):
+            return None, "Only the order authorized by the frozen Python signal can be reviewed."
+        return allowed["max_quantity"], None
     if "option_plan" in facts:
         plan=facts["option_plan"]
         if action=="wait":
@@ -620,8 +648,15 @@ def _role(provider, model, questions):
 def _review_result(result, snapshot, image_url, ask):
     facts = snapshot["facts"]
     sma = facts["sma"]
-    evidence = (f"{facts['symbol']} {facts['interval']} closed at {facts['close']} with "
-                f"short/long SMA {sma['short']}/{sma['long']} and {sma['crossover'] or 'no'} crossover. "
+    authorizing = facts.get("authorizing") if isinstance(facts.get("authorizing"), dict) else None
+    if authorizing:
+        params = "; ".join(f"{name} {json.dumps(value, separators=(',', ':'))}"
+                           for name, value in (authorizing.get("params") or {}).items() if value)
+        signal_text = (f"{authorizing.get('label') or 'the selected strategies'} signalled "
+                       f"{authorizing.get('direction') or 'nothing'}" + (f" ({params})" if params else "") + ".")
+    else:
+        signal_text = (f"short/long SMA {sma['short']}/{sma['long']} and {sma['crossover'] or 'no'} crossover.")
+    evidence = (f"{facts['symbol']} {facts['interval']} closed at {facts['close']} with {signal_text} "
                 f"Paper cash was {facts['account']['cash']} with {facts['account']['shares']} shares.")
     analyst, reviewer = result["analyst"], result["reviewer"]
     _call_role(analyst, ask, snapshot, image_url)
@@ -634,7 +669,7 @@ def _review_result(result, snapshot, image_url, ask):
         facts=dict(facts)
         result["facts"]=facts
         if action=="option":
-            action=facts["option_plan"]["action"]
+            action=(facts.get("option_plan") or {}).get("action") or "unsupported"
             evidence+=" Selected option."
         else:
             facts.pop("option_plan")
@@ -766,7 +801,8 @@ def decision_news_state(snapshot, *, news_fetcher=None, news_judge=None):
 
 
 def request_decision(db_path, snapshot_id, ask=ask_openai, *, provider="OpenAI", model=MODEL, image_url=None,
-                     ignore_news=None, supervisor=None, news_fetcher=None, news_mode=None, news_judge=None):
+                     ignore_news=None, supervisor=None, news_fetcher=None, news_mode=None, news_judge=None,
+                     before_model_call=None):
     """Record an analyst proposal and reviewer verdict for a frozen snapshot.
 
     news_mode: "auto" lets a deterministic prefilter plus a cached AI relevance judge decide whether recent
@@ -777,6 +813,15 @@ def request_decision(db_path, snapshot_id, ask=ask_openai, *, provider="OpenAI",
     injection points for tests and engines.
     """
     snapshot = get_snapshot(db_path, snapshot_id)
+    if before_model_call is not None:
+        def guarded(provider_call):
+            def call(*args, **kwargs):
+                before_model_call()
+                return provider_call(*args, **kwargs)
+            return call
+
+        ask = guarded(ask)
+        news_judge = guarded(news_judge or judge_news_relevance)
     supervised = _policy(snapshot, "supervisor", supervisor)
     if supervised is None:
         supervised = setting(SUPERVISOR_ENV).lower() in ("1", "true", "yes", "on")
@@ -825,6 +870,13 @@ def request_decision(db_path, snapshot_id, ask=ask_openai, *, provider="OpenAI",
                "Never write contracts. Reject conflicting exposure or unsupported trades.")
         result["analyst"]["questions"][0]=_question("action" if image_url else QUESTION_NAME,rules,choices)
         result["reviewer"]["questions"]=[_question("verdict",rules,VERDICTS)]
+    if snapshot and snapshot["facts"].get("allowed_order"):
+        allowed = snapshot["facts"]["allowed_order"]
+        action = "option" if snapshot["facts"].get("mixed") and allowed["instrument"] == "option" else "buy"
+        result["analyst"]["questions"][0] = _question(
+            "action" if image_url else QUESTION_NAME,
+            "Review the exact entry selected and sized by Python. Assess its risk and market context.",
+            {action: "Approve the supplied entry.", "wait": "Decline the entry."})
     if snapshot and snapshot["facts"].get("handoff"):
         for role in ("analyst","reviewer"):
             question=result[role]["questions"][0]

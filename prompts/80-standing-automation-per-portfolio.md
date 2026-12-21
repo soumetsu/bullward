@@ -95,3 +95,11 @@ Already in place after the merge:
 | Review | The other model family, read-only | G gets the strongest reviewer |
 
 Detailed worker specs: `.bullward-local/specs/p80-G-standing-automation.md` and `p80-H-automation-indicators.md` (git-ignored).
+
+## December 20 execution note
+
+The owner approved the standing model and defaults. Task G runs in the combined integration child after D3, E3 and Demo. v12 already stores E3, so use v13 and test upgrades from prior versions. Keep day history independent of Prompt 82. Task H owns the portfolio indicator surfaces and reads the G lifecycle helper. Back up and verify the combined diff and untracked sources before editing. Run isolated targeted checks and browser smoke for G, and defer the full combined gate until after H.
+
+## Task H integration follow-up
+
+Use Task G's standing lifecycle in each portfolio summary and scope the workspace response and account counts to the current profile. Reuse a compact indicator across portfolio surfaces. Verify independent portfolio navigation, running, paused and next-open changes in both themes at desktop and 390px. Complete the isolated integration gate for v13, including the existing Demo and standing flows.

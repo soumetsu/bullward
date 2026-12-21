@@ -24,6 +24,36 @@ def _mark(name):
 
 
 class DatabaseMigrationTests(unittest.TestCase):
+    def test_fresh_and_v9_or_v12_upgrade_have_same_v13_schema(self):
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            root = Path(directory)
+            for kind, version in ((database.PRIMARY, 9), (database.PRIMARY, 12), (BARS, 9), (BARS, 12)):
+                with self.subTest(kind=kind, version=version):
+                    fresh = root / f"{kind}-{version}-fresh.sqlite3"
+                    upgrade = root / f"{kind}-{version}-upgrade.sqlite3"
+                    migrate_database(fresh, kind)
+                    with patch.object(database, "SCHEMA_VERSION", version):
+                        migrate_database(upgrade, kind)
+                    with closing(sqlite3.connect(upgrade)) as connection, connection:
+                        self.assertEqual(connection.execute("PRAGMA user_version").fetchone(), (version,))
+                        if kind == database.PRIMARY:
+                            connection.execute("UPDATE paper_accounts SET cash='3210' WHERE id='live'")
+                    migrate_database(upgrade, kind)
+                    with closing(sqlite3.connect(fresh)) as expected, closing(sqlite3.connect(upgrade)) as actual:
+                        self.assertEqual(actual.execute("PRAGMA user_version").fetchone(), (13,))
+                        self.assertEqual(actual.execute("SELECT version FROM schema_metadata").fetchone(), (13,))
+                        self.assertEqual(actual.execute("PRAGMA quick_check").fetchone(), ("ok",))
+                        self.assertFalse(actual.execute("PRAGMA foreign_key_check").fetchall())
+                        schema = "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+                        self.assertEqual(actual.execute(schema).fetchall(), expected.execute(schema).fetchall())
+                        if kind == database.PRIMARY:
+                            self.assertEqual(actual.execute("SELECT cash FROM paper_accounts WHERE id='live'")
+                                             .fetchone(), ("3210",))
+                            tables = {row[0] for row in actual.execute("SELECT name FROM sqlite_master")}
+                            self.assertTrue({"ai_provider_settings", "scanner_exit_targets", "strategy_selections",
+                                             "automation_run_events", "automation_recovery_context", "standing_run_days",
+                                             "standing_versions", "standing_exit_fills"} <= tables)
+
     def test_primary_migration_uses_wal_seeds_and_foreign_keys(self):
         with TemporaryDirectory(dir=Path.cwd()) as directory:
             path = Path(directory) / "primary.sqlite3"
@@ -50,7 +80,9 @@ class DatabaseMigrationTests(unittest.TestCase):
                 triggers = {row[0] for row in connection.execute(
                     "SELECT name FROM sqlite_master WHERE type='trigger'"
                 )}
-                self.assertEqual(triggers, {"save_mark_INSERT", "save_mark_UPDATE"})
+                self.assertEqual(triggers, {
+                    "save_mark_INSERT", "save_mark_UPDATE", "scanner_stock_fill", "scanner_option_fill",
+                })
                 indexes = {row[0] for row in connection.execute(
                     "SELECT name FROM sqlite_master WHERE type='index'"
                 )}

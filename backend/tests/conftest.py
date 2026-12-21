@@ -32,7 +32,7 @@ from typing import Any
 import httpx2 as httpx
 import pytest
 
-from backend import data_source, database, schwab, settings
+from backend import ai_router, data_source, database, schwab, settings
 
 # Ensure `from backend.tests.conftest import ...` resolves to the exact module pytest loaded,
 # even when `backend` is a namespace package and pytest loads conftest as `tests.conftest`.
@@ -451,6 +451,10 @@ def _reset_singletons() -> None:
     """Fresh data-source resolver and an unbuilt Schwab client, so no test inherits another's state."""
     data_source.set_resolver(None)
     schwab.set_client(None)
+    # AI router: no breaker, health cache, memory ledger, transport or database path carries between tests.
+    ai_router.reset_state()
+    ai_router.install_transport(None)
+    ai_router.configure(None, memory=True)
 
 
 # ---------------------------------------------------------------------------

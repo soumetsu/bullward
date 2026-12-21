@@ -223,6 +223,7 @@ class Confirmation(BaseModel):
 @router.get("/paper/{book}/ai-close")
 def preview_close(book:str,request:Request):
     from . import liquidation
+    _book_write(request, book)
     return checked(liquidation.preview,request.app.state.feed.db_path,book)
 
 

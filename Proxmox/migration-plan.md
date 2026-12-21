@@ -35,6 +35,10 @@ Status: plan only. Nothing here is built yet unless it is marked done. Assessed 
 | 7 | Dockerfile + compose file (or systemd unit) and a `.env.example` listing the required names without values | The current Python 3.14 environment lives in `.bullward-local/` and is not reproducible elsewhere | medium |
 | 8 | Health and backup scripts: a nightly `sqlite3 .backup` copy plus Proxmox VM backups | The database holds all paper history and the engine state | small |
 
+The workstation workspace response now scopes portfolio summaries and automation counts to the selected account. Credential-protected portfolio, order history and automation reads use the existing account guards. Local passwordless profiles and the account directory still support the workstation's local selection flow. The stricter session policy for remote deployment remains part of the cutover work.
+
+The historical Demo API can serve signed-out visitors through the same origin. It uses a separate, temporary replay session and bundled public data. Keep private reads and writes behind the workstation account guards when tightening route access. Demo requires no changes to auth cookies, allowed origins, service startup or broker callbacks.
+
 Already portable:
 - the server draws charts with Pillow (no browser needed);
 - secrets come from the environment or `.env`;

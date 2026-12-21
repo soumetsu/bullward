@@ -580,6 +580,52 @@ class ExitEngineOptionTests(Case):
         return risk.build_exit_plan(2.0, stop_pct=0.25, take_profit_pct=0.3, trail_pct=0.15,
                                     expiry="2026-12-18", now=NOW)
 
+    def test_restart_recovers_protective_option_claim_before_and_after_ticket_commit(self):
+        self.hold_contracts()
+        _, row = self.position(code=self.CODE, instrument="option", entry=2, quantity=2, plan=self.zero_plan())
+        with transaction(self.db) as c:
+            c.execute("""UPDATE automation_positions SET status='exiting',exit_at=?,exit_attempts=1,
+                sizing=json_set(sizing,'$.exit_dispatch_ref','before-ticket') WHERE id=?""",
+                      (NOW.isoformat(), row["id"]))
+        pa.stop_previous_runs(self.db)
+        [current] = self.rows("SELECT * FROM automation_positions WHERE id=?", row["id"])
+        self.assertEqual(current["status"], "open")
+        self.assertEqual(self.rows("SELECT * FROM tickets"), [])
+        from backend import venues
+
+        with transaction(self.db) as c:
+            c.execute("""UPDATE automation_positions SET status='exiting',
+                sizing=json_set(sizing,'$.exit_dispatch_ref','after-ticket') WHERE id=?""", (row["id"],))
+        with self.assertRaisesRegex(ValueError, "protective position claim"):
+            venues.submit(self.db, "live", self.CODE, True, "SELL", 1, Decimal("1.25"), "wrong-ticket",
+                          protective=True, position_id=row["id"])
+        self.assertEqual(self.rows("SELECT qty FROM contracts"), [{"qty": 2}])
+        venues.submit(self.db, "live", self.CODE, True, "SELL", 1, Decimal("1.25"), "after-ticket",
+                      protective=True, position_id=row["id"])
+        self.assertEqual(self.rows("SELECT exit_ref FROM automation_positions WHERE id=?", row["id"]),
+                         [{"exit_ref": "after-ticket"}])
+        with transaction(self.db) as c:
+            # Simulate a missing position link despite a durable, exact ticket.
+            c.execute("UPDATE automation_positions SET exit_ref=NULL WHERE id=?", (row["id"],))
+        pa.stop_previous_runs(self.db)
+        pa.stop_previous_runs(self.db)
+        self.assertIn((row["id"], "partial"), pa.monitor_exits(self.db, now=NOW))
+        self.assertEqual(self.rows("SELECT qty FROM contracts"), [{"qty": 1}])
+        self.assertEqual(self.rows("SELECT id FROM tickets"), [{"id": "after-ticket"}])
+
+    def test_restart_fences_a_legacy_remote_claim_with_unknown_dispatch(self):
+        _, row = self.position(code=self.CODE, instrument="option", venue="webull",
+                               entry=2, quantity=2, plan=self.zero_plan())
+        with transaction(self.db) as c:
+            c.execute("UPDATE automation_positions SET status='exiting',exit_at=? WHERE id=?",
+                      (NOW.isoformat(), row["id"]))
+        pa.stop_previous_runs(self.db)
+        [position] = self.rows("SELECT * FROM automation_positions WHERE id=?", row["id"])
+        self.assertEqual((position["status"], position["exit_ref"]), ("exiting", None))
+        self.assertIn("ambiguous after restart", position["note"])
+        pa.monitor_exits(self.db, now=NOW, submit=self.submit)
+        self.assertEqual(self.submitted, [])
+
     def test_zero_dte_flatten_after_1530_et(self):
         self.hold_contracts()
         run_id, row = self.position(code=self.CODE, instrument="option", entry=2.0, quantity=2, plan=self.zero_plan())

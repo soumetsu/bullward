@@ -2,7 +2,8 @@
 // One portfolio switcher for every page. The visible face shows account type, symbol, name, value and daily %;
 // a native <select> layered over it does the choosing, so keyboard, screen readers and touch pickers behave natively.
 import { computed, useId } from 'vue'
-import { ALL_PORTFOLIOS, switcherOptions } from '../accounts.js'
+import AutomationBadge from './AutomationBadge.vue'
+import { ALL_PORTFOLIOS, automationCountLabel, automationLabel, switcherOptions } from '../accounts.js'
 
 const props = defineProps({
   portfolios: { type: Array, default: () => [] },
@@ -38,14 +39,14 @@ function choose(event) {
       </span>
       <span class="pf-glyph" aria-hidden="true">{{ current?.symbol }}</span>
       <span class="pf-name" aria-hidden="true">{{ current?.name ?? 'No portfolio' }}</span>
-      <span v-if="current?.automated" class="pf-auto" aria-hidden="true" title="Automation running">AUTO</span>
+      <AutomationBadge :automation="current?.automation" :counts="current?.counts" />
       <span class="pf-figures" aria-hidden="true">
         <span class="pf-value">{{ current?.value_text }}</span>
         <span class="pf-day" :data-trend="trend(current)">{{ current?.day_text }}</span>
       </span>
       <svg class="pf-caret" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
       <select class="pf-native" :value="current?.value" :disabled="disabled || !options.length"
-              :aria-label="ariaLabel || label" :title="current?.text" data-testid="portfolio-switcher" @change="choose">
+              :aria-label="ariaLabel || label" :title="[current?.text, automationLabel(current?.automation) || automationCountLabel(current?.counts)].filter(Boolean).join(' · ')" data-testid="portfolio-switcher" @change="choose">
         <option v-for="item in options" :key="item.value" :value="item.value">{{ item.text }}</option>
       </select>
     </div>
@@ -76,7 +77,6 @@ function choose(event) {
 .pf-logo { width: 12px; height: 12px; border-radius: 2px; }
 .pf-glyph { flex: none; width: 18px; text-align: center; font-size: 15px; }
 .pf-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 650; font-size: 14px; }
-.pf-auto { flex: none; padding: 1px 4px; border-radius: 2px; background: var(--term-buy-soft, #f0fdf4); color: var(--term-buy, #15803d); font: 700 9px/1.4 var(--term-mono, monospace); }
 .pf-figures { display: inline-flex; align-items: baseline; gap: 8px; flex: none; font-family: var(--term-mono, monospace); font-size: 12.5px; }
 .pf-value { color: var(--term-text, #111827); }
 .pf-day[data-trend="up"] { color: var(--term-pos, #15803d); }
@@ -101,6 +101,5 @@ function choose(event) {
 [data-theme=dark] #app .pf-day[data-trend="up"] { color: var(--term-pos); }
 [data-theme=dark] #app .pf-day[data-trend="down"] { color: var(--term-neg); }
 [data-theme=dark] #app .pf-day[data-trend="flat"] { color: var(--term-text-muted); }
-[data-theme=dark] #app .pf-auto { background: var(--term-buy-soft); color: var(--term-pos); }
 [data-theme=dark] #app .pf-native option { background: #0a0a0a; color: #e5e5e5; }
 </style>

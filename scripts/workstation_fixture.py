@@ -16,6 +16,7 @@ import sys
 from typing import Literal
 from unittest.mock import patch
 from urllib.error import HTTPError
+from uuid import UUID
 
 import uvicorn
 
@@ -34,6 +35,7 @@ from scripts.check_options import delayed_browser_chain as browser_chain
 from scripts.workstation_wave78 import (
     AnalyzerFixture,
     check_wave78_sqlite,
+    SelectionFixture,
     fixture_news,
     read_strategy_gate_row,
     seed_scorecards,
@@ -72,7 +74,13 @@ def serve(port, database):
     agent_snapshots = set()
     automation_starts = []
     smoke_extra = {}
+    from backend import standing
+    lifecycle_state = standing.lifecycle_state
+
+    def fixture_lifecycle(run, now=None):
+        return lifecycle_state(run, smoke_extra.get("automation_clock") or now)
     analyzer_fixture = AnalyzerFixture()
+    selection_fixture = SelectionFixture()
 
     def tracked_start_automation(db_path, settings):
         automation_starts.append({
@@ -83,12 +91,19 @@ def serve(port, database):
             "interval": settings.interval,
             "horizon": settings.horizon,
             "gate_acknowledged": settings.gate_acknowledged,
+            "selection": settings.selection,
+            "ai_review": settings.ai_review,
+            "confirmed": dict(settings.confirmed or {}),
         })
         return real_start_automation(db_path, settings)
 
     async def chart_agent_fixture(database, question):
         if question.question == "Should I wait?":
             replies = [("text", "Do you want the WAIT rule or an assessment of the current chart?")]
+        elif question.question == "Format check":
+            # Prompt 79: the chat renders a safe Markdown subset; raw HTML in a reply must stay inert text.
+            replies = [("text", "**Rules** apply:\n- $SPY chart\n- `WAIT` stays flat\n\n"
+                                "<script>window.__bullwardXss = 1</script>")]
         elif question.question.startswith(("Assess", "Run the decision", "Run a new decision")):
             if question.chart:
                 agent_snapshots.add(str(question.chart.snapshot_id))
@@ -97,6 +112,8 @@ def serve(port, database):
             tool_action = "compare" if "compare" in question.question else "tool"
             replies = [(tool_action, "assess_current_chart"), ("text", "Assessment complete.")]
         else:
+            if "pause first" in question.question:
+                await asyncio.sleep(3)   # Prompt 79: long enough for the browser check to press Cancel
             replies = [("tool", "read_decision_rules"), ("text", "WAIT means stay flat in the paper account.")]
         return await run_chart_agent(database, question, model=ScriptedModel(*replies))
 
@@ -122,12 +139,41 @@ def serve(port, database):
             "calls": calls,
             "automation_starts": automation_starts,
             "analyzer_calls": analyzer_fixture.calls,
+            "selection_calls": selection_fixture.calls,
             "gate_db_custom": smoke_extra.get("gate_db_custom"),
         }
 
     @app.post("/api/workstation-smoke/seed-scorecards")
     def smoke_seed_scorecards():
         return seed_scorecards(database)
+
+    @app.post("/api/workstation-smoke/standing")
+    def smoke_standing(profile: UUID):
+        from backend.paper import transaction
+        from backend.paper_automation import AutomationStart
+        from backend.workspace import PortfolioSettings, create_portfolio
+        books = [create_portfolio(database, str(profile), PortfolioSettings(name=name))["id"]
+                 for name in ("Standing A", "Standing B")]
+        runs = [real_start_automation(database, AutomationStart(symbol="SPY", mode="sma", book=book))["run"]["id"]
+                for book in books]
+        with transaction(database) as connection:
+            for day, net in (("2026-12-17", 6), ("2026-12-18", 12)):
+                metrics = {"net_pnl": net, "return_pct": net / 10, "spy_return_pct": .5, "trades": 2,
+                           "gross_loss": 2, "gross_profit": net + 2, "r_sum": 1, "r_trades": 2,
+                           "max_drawdown": .01, "win_rate": .5, "switches": []}
+                connection.execute("INSERT INTO standing_run_days VALUES (?,?,?,?,?,1,?)",
+                                   (runs[0], day, day + "T14:30:00+00:00", day + "T21:00:00+00:00",
+                                    day + "T14:15:00+00:00", json.dumps(metrics)))
+        return {"books": books, "runs": runs}
+
+    @app.post("/api/workstation-smoke/automation-clock/{phase}")
+    def automation_clock(phase: Literal["open", "weekend", "reset"]):
+        smoke_extra["automation_clock"] = {
+            "open": datetime(2026, 12, 18, 16, tzinfo=UTC),
+            "weekend": datetime(2026, 12, 19, 16, tzinfo=UTC),
+            "reset": None,
+        }[phase]
+        return {"phase": phase}
 
     @app.get("/api/workstation-smoke/strategy-gate-db")
     def smoke_strategy_gate_db():
@@ -180,6 +226,31 @@ def serve(port, database):
     @app.post("/api/workstation-smoke/duplicate")
     def duplicate_buy_fill():
         return {"row_id": record(database, BUY_FILL)}
+
+    @app.post("/api/workstation-smoke/scanner")
+    async def seed_scanner(profile: UUID | None = None):
+        from backend import ai_router, quick_scanner
+        from backend.history import upsert_bars
+        from backend.workspace import DEFAULT_PROFILE_ID
+
+        start = datetime(2026, 12, 17, 14, 30, tzinfo=UTC)
+        rows = []
+        for day in range(2):
+            for minute in range(0, 50, 5):
+                moment = start + timedelta(days=day, minutes=minute)
+                price = 100 if day == 0 else 102 + minute / 10
+                rows.append(dict(symbol="SPY", interval="5m", ts_ms=int(moment.timestamp()*1000),
+                                 source="schwab", open=price, high=price+1, low=price-1, close=price+0.5,
+                                 volume=1000 if day == 0 else 3500, session="regular", adjusted=True))
+        upsert_bars(database, rows)
+        output = quick_scanner.Labels(tickers=[quick_scanner.Label(
+            symbol="SPY", attention=0.9, regime="trend", catalyst=False, reason="Volume supports momentum.",
+            strategy="sma")])
+        owner = str(profile) if profile is not None else DEFAULT_PROFILE_ID
+        with patch.object(ai_router, "ask_json", return_value=ai_router.AIResult(output, "deepseek", "fixture", False, None, 0)):
+            await quick_scanner.scan(database, owner, manual=True,
+                                     now=start + timedelta(days=1, minutes=50))
+        return quick_scanner.latest_scan("SPY", db=database, profile=owner)
 
     @app.post("/api/workstation-smoke/portfolio-price/{stage}")
     def portfolio_price(stage: Literal["fill", "mark"]):
@@ -300,6 +371,7 @@ def serve(port, database):
     try:
         with (patch.dict(os.environ, {
                   "OPENAI_API_KEY": "fixture-only",
+                  "DEEPSEEK_API_KEY": "",  # the AI providers panel and router never reach DeepSeek here
                   "SCHWAB_CLIENT_ID": "",
                   "SCHWAB_CLIENT_SECRET": "",
                   "SCHWAB_LIVE_ORDERS": "0",
@@ -310,6 +382,8 @@ def serve(port, database):
               patch("backend.main.run_chart_agent", chart_agent_fixture),
               patch("backend.main.start_automation", tracked_start_automation),
               patch("backend.news.fetch_news", fixture_news),
+              patch("backend.strategy_selection._router_ask", selection_fixture),
+              patch("backend.standing.lifecycle_state", fixture_lifecycle),
               patch("backend.decisions.urlopen", transport),
               patch("backend.stocks.read_listings", return_value={
                   "AAPL": "Apple Inc.", "MSFT": "Microsoft Corporation",
@@ -406,7 +480,7 @@ def check(database, calls, state=None):
                 [("buy", 2, 125)] if expected_shares else []
             )
     roles = Counter((call["snapshot_id"], call["role"], call["sha256"]) for call in calls)
-    assert len(captures) == 15
+    assert len(captures) == 16   # includes the Prompt 79 Ask again attempt (rate-limited)
     for snapshot, png, raw in captures:
         decision = json.loads(raw)
         digest = sha256(png).hexdigest()
@@ -425,7 +499,7 @@ def check(database, calls, state=None):
         else:
             assert roles.pop((snapshot, "reviewer", digest)) == 1
     assert not roles, roles
-    print("SQLite PASS: 3 fills, $1,025 cash, $25 realized; 7 automation captures and 2 manual attempts.", flush=True)
+    print("SQLite PASS: 3 fills, $1,025 cash, $25 realized; 7 automation captures and 3 manual attempts.", flush=True)
     print("SQLite PASS: profile edits and portfolio ownership persisted; one live portfolio owns its 2-share fill.", flush=True)
     check_wave78_sqlite(database, state=state)
     check_accounts_sqlite(database)

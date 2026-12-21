@@ -1,4 +1,6 @@
 <script setup>
+import AutomationBadge from './AutomationBadge.vue'
+import { automationCounts } from '../accounts.js'
 import NewsPanel from './NewsPanel.vue'
 import SchwabStatus from './SchwabStatus.vue'
 import StockIcon from './StockIcon.vue'
@@ -99,7 +101,7 @@ const marketCards = computed(() => marketKeys.value.map(parseMarketKey).filter(B
   }
   const book = bookMap.value[item.id]
   if (!book) return null
-  return { ...item, key: portfolioMarketKey(item.id), name: book.name, symbol: book.symbol, webull: Boolean(book.webull),
+  return { ...item, key: portfolioMarketKey(item.id), name: book.name, symbol: book.symbol, automation: book.automation, webull: Boolean(book.webull),
     value: book.value, amount: book.day_change, percent: book.day_change_percent,
     source: book.webull ? 'Webull paper portfolio' : 'Local paper portfolio', observed_at: book.synced, href: paperHref }
 }).filter(Boolean))
@@ -258,7 +260,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
         <div v-if="editingMarkets" class="market-editor">
           <div class="line"><div><h3>Customize dashboard cards</h3><small>Show up to {{ DASHBOARD_MARKET_LIMIT }} stock quotes or paper portfolio values on this device.</small></div><button type="button" aria-label="Close market editor" @click="editingMarkets=false">×</button></div>
           <div class="market-add"><label>Add stocks<TickerTextarea v-model="stockDraft" :rows="1" placeholder="Apple, SPY or MSFT" :disabled="draftFull" /></label><button type="button" :disabled="!stockDraft.trim() || draftFull" @click="addDraftStocks">Add</button></div>
-          <div v-if="portfolios?.length" class="portfolio-choices"><span>Portfolio values</span><label v-for="book in portfolios" :key="book.id"><input type="checkbox" :checked="marketDraft.includes(portfolioMarketKey(book.id))" :disabled="draftFull && !marketDraft.includes(portfolioMarketKey(book.id))" @change="toggleDraftPortfolio(book.id)">{{ book.symbol }} {{ book.name }}</label></div>
+          <div v-if="portfolios?.length" class="portfolio-choices"><span>Portfolio values <AutomationBadge :counts="automationCounts(portfolios)" /></span><label v-for="book in portfolios" :key="book.id"><input type="checkbox" :checked="marketDraft.includes(portfolioMarketKey(book.id))" :disabled="draftFull && !marketDraft.includes(portfolioMarketKey(book.id))" @change="toggleDraftPortfolio(book.id)">{{ book.symbol }} {{ book.name }} <AutomationBadge :automation="book.automation" dot-only /></label></div>
           <div class="selected-market-cards"><span v-for="key in marketDraft" :key="key">{{ parseMarketKey(key)?.type === 'stock' ? parseMarketKey(key).id : bookMap[parseMarketKey(key)?.id]?.name || 'Portfolio' }}<button type="button" :aria-label="'Remove ' + key" @click="marketDraft=marketDraft.filter(item=>item!==key)">×</button></span></div>
           <div class="editor-actions"><button type="button" @click="resetMarketEdit">Reset defaults</button><button type="button" @click="editingMarkets=false">Cancel</button><button type="button" class="primary-action" @click="saveMarketEdit">Save cards</button></div>
         </div>
@@ -266,7 +268,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
         <p v-if="!marketCards.length">No market cards selected. Choose Edit to add stocks or portfolio values.</p>
         <div class="market-grid">
           <article v-for="item in marketCards" :key="item.key">
-            <h3><StockIcon v-if="item.type==='stock'" :symbol="item.symbol"/><img v-else-if="item.webull" class="webull-logo" src="/webull.png" alt="Webull"><span v-else class="portfolio-glyph">{{ item.symbol }}</span><a :href="item.href" @click="item.type==='portfolio' && $emit('select', item.id)">{{ item.name }}</a><small v-if="item.type==='stock'">{{ item.symbol }}</small></h3>
+            <h3><StockIcon v-if="item.type==='stock'" :symbol="item.symbol"/><img v-else-if="item.webull" class="webull-logo" src="/webull.png" alt="Webull"><span v-else class="portfolio-glyph">{{ item.symbol }}</span><a :href="item.href" @click="item.type==='portfolio' && $emit('select', item.id)">{{ item.name }}</a><AutomationBadge :automation="item.automation" /><small v-if="item.type==='stock'">{{ item.symbol }}</small></h3>
             <div class="reading">
               <strong>{{ item.value == null ? (item.missing ? 'Quote unavailable' : 'Waiting for quote…') : money(item.value) }}</strong>
               <span v-if="item.percent != null" :class="tone(item.percent)">Daily {{ dayChange(item.percent) }}</span>
@@ -279,7 +281,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
       </section>
       <NewsPanel :symbol="symbol || ranked[0]?.symbol || ''" :choices="[symbol, ...ranked.map(h => h.symbol)].filter(Boolean)" />
       <section class="panel holdings" aria-labelledby="holdings-heading">
-        <div class="line"><h2 id="holdings-heading">Holdings across all paper portfolios</h2>
+        <div class="line"><h2 id="holdings-heading">Holdings across all paper portfolios <AutomationBadge :counts="automationCounts(portfolios)" /></h2>
           <a :href="liveHref">Open live chart →</a></div>
         <p v-if="!holdings">Loading holdings…</p>
         <p v-else-if="!holdings.length">No open positions.</p>
@@ -296,14 +298,14 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
         <div class="actions"><a :href="paperChartHref">Open PaperTrade chart</a>
           <a :href="replayHref">{{ resume ? 'Return to replay' : 'Open replay' }}</a></div>
       </section>
-      <div class="line"><h2>Paper portfolios</h2><a class="primary-link" :href="paperHref">Manage paper portfolios</a></div>
+      <div class="line"><h2>Paper portfolios <AutomationBadge :counts="automationCounts(portfolios)" /></h2><a class="primary-link" :href="paperHref">Manage paper portfolios</a></div>
       <p v-if="!profile">Waiting for workspace…</p>
       <template v-else>
         <div class="books">
           <a v-for="book in portfolios" :key="book.id" class="panel book" :class="{ current: book.id === currentPortfolioId }" :href="paperHref"
              :aria-current="book.id === currentPortfolioId ? 'true' : undefined" @click="$emit('select', book.id)">
             <span class="book-kind" :data-kind="accountKind(book).id">{{ accountKind(book).short }}<template v-if="book.id === currentPortfolioId"> · CURRENT</template></span>
-            <h2><img v-if="book.webull" class="webull-logo" src="/webull.png" alt="Webull"><template v-else>{{ book.symbol }}</template> {{ book.name }} <span>↗</span></h2>
+            <h2><img v-if="book.webull" class="webull-logo" src="/webull.png" alt="Webull"><template v-else>{{ book.symbol }}</template> {{ book.name }} <AutomationBadge :automation="book.automation" /> <span>↗</span></h2>
             <div class="price">{{ money(book.value) }}</div>
             <strong v-if="book.day_change != null" :class="tone(book.day_change)">Daily {{ signed(book.day_change) }}
               <template v-if="book.day_change_percent != null"> ({{ dayChange(book.day_change_percent) }})</template>

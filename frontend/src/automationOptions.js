@@ -7,12 +7,16 @@
  * computed by the backend; the page never sends a share count.
  */
 
+/**
+ * Internal keys of the fixed live modes. The desk no longer offers a strategy choice (Prompt 78 E: strategies are
+ * selected per ticker by the backend), but scorecard aliases and restored earlier runs still map onto these keys.
+ */
 export const BUILTIN_MODES = Object.freeze([
-  { id: 'sma', name: '⭐ SMA crossover', help: 'Recommended starting point. Buy when the short average crosses above the long average. Sell on the reverse crossing.' },
-  { id: 'ema', name: 'EMA crossover', help: 'Exponential averages weight recent closes more heavily. Buy when the short EMA crosses above the long EMA. Sell on the reverse crossing.' },
-  { id: 'rsi', name: 'RSI recovery', help: 'Buy when 14-period RSI rises back above 30. Sell when it falls back below 70. Needs 16 completed candles.' },
-  { id: 'macd', name: 'MACD crossover', help: 'Buy when MACD crosses above its signal line. Sell when it crosses below. Uses 12, 26 and 9 periods and needs 35 completed candles.' },
-  { id: 'openai', name: '✦ OpenAI + SMA', help: 'OpenAI reviews the chart and account against the SMA crossover rules.' },
+  { id: 'sma', name: 'SMA crossover', help: 'Buy when the short average crosses above the long average. Sell on the reverse crossing.' },
+  { id: 'ema', name: 'EMA crossover', help: 'Buy when the short EMA crosses above the long EMA. Sell on the reverse crossing.' },
+  { id: 'rsi', name: 'RSI', help: 'Relative strength momentum signal.' },
+  { id: 'macd', name: 'MACD', help: 'MACD crossover signal.' },
+  { id: 'openai', name: 'AI-reviewed SMA crossover (earlier runs)', help: 'Earlier runs: an AI analyst and reviewer checked the SMA crossover and the account.' },
 ])
 
 const MODE_ALIASES = { ai: 'openai', openai: 'openai', sma: 'sma', ema: 'ema', rsi: 'rsi', macd: 'macd' }
@@ -235,24 +239,38 @@ export function buildRiskOverrides(values, defaults) {
   return { overrides, errors }
 }
 
-/** Adds the engine fields to the start payload. News defaults to automatic; chart_image is opt-in OpenAI-only. */
+/**
+ * Adds the engine fields to the start payload. News defaults to automatic. Auto-selected runs (selection 'auto')
+ * send ai_review and the owner's confirmations; they never send a strategy, params or the chart image.
+ */
 export function buildStartPayload(base, {
   strategy = null, newsMode, ignoreNews, supervisor = false, chartImage, interval, riskOverrides = {},
-  horizon, gateAcknowledged, exitProfile, params,
+  horizon, gateAcknowledged, exitProfile, params, selection, aiReview, confirmed,
 } = {}) {
   const payload = { ...base, news_mode: normalizeNewsMode(newsMode, ignoreNews), supervisor: supervisor === true }
+  const auto = selection === 'auto'
+  if (auto) {
+    payload.selection = 'auto'
+    payload.ai_review = aiReview !== false
+    payload.supervisor = payload.ai_review && supervisor === true
+    delete payload.mode
+    delete payload.strategy
+    delete payload.params
+    const map = confirmedMap(confirmed)
+    if (Object.keys(map).length) payload.confirmed = map
+  }
   if (interval !== undefined) {
     const rawInterval = typeof interval === 'string' ? interval.trim().toLowerCase() : ''
     payload.interval = rawInterval === '1d' ? '1d' : normalizeAutomationInterval(interval)
   }
-  if (chartImage !== undefined) payload.chart_image = payload.mode === 'openai' && chartImage === true
-  if (strategy) payload.strategy = strategy
+  if (chartImage !== undefined && !auto) payload.chart_image = payload.mode === 'openai' && chartImage === true
+  if (strategy && !auto) payload.strategy = strategy
   if (riskOverrides && Object.keys(riskOverrides).length) payload.risk_overrides = { ...riskOverrides }
   if (typeof horizon === 'string' && ['scalp', 'intraday', 'swing'].includes(horizon.trim().toLowerCase())) {
     payload.horizon = horizon.trim().toLowerCase()
   }
-  if (typeof gateAcknowledged === 'boolean') payload.gate_acknowledged = gateAcknowledged
-  if (params && typeof params === 'object' && !Array.isArray(params)) payload.params = { ...params }
+  if (typeof gateAcknowledged === 'boolean' && !auto) payload.gate_acknowledged = gateAcknowledged
+  if (params && typeof params === 'object' && !Array.isArray(params) && !auto) payload.params = { ...params }
   if (exitProfile && typeof exitProfile === 'object' && !Array.isArray(exitProfile) && Object.keys(exitProfile).length) {
     const profileHorizon = typeof exitProfile.horizon === 'string' ? exitProfile.horizon.trim().toLowerCase() : ''
     if (!profileHorizon || !payload.horizon || profileHorizon === payload.horizon) {
@@ -260,6 +278,172 @@ export function buildStartPayload(base, {
     }
   }
   return payload
+}
+
+// --------------------------------------------------------------------- strategy selection (Prompt 78 E)
+
+const TICKER = /^[A-Z][A-Z0-9.-]{0,15}$/
+
+/** {SYMBOL: strategy} from a map or a list of {symbol, strategy}; invalid entries are dropped. */
+export function confirmedMap(raw) {
+  const out = {}
+  const entries = Array.isArray(raw) ? raw.map(item => [item?.symbol, item?.strategy])
+    : raw && typeof raw === 'object' ? Object.entries(raw) : []
+  for (const [symbol, strategy] of entries) {
+    const key = text(symbol, 16).toUpperCase()
+    const name = text(strategy, 40)
+    if (TICKER.test(key) && name) out[key] = name
+  }
+  return out
+}
+
+const SELECTION_STATUSES = new Set(['active', 'awaiting_confirmation'])
+const SELECTION_SOURCES = new Set(['ai', 'deterministic', 'owner'])
+
+function normalizeCard(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  return {
+    passed: raw.passed === true,
+    interval: text(raw.interval, 8),
+    trades: num(raw.trades),
+    netAfterTax: num(raw.net_after_tax),
+    profitFactor: num(raw.profit_factor),
+    maxDrawdownPct: num(raw.max_drawdown_pct),
+    expectancy: num(raw.expectancy),
+    foldsPositive: num(raw.folds_positive),
+    foldsTotal: num(raw.folds_total),
+    failingChecks: Array.isArray(raw.failing_checks) ? raw.failing_checks.map(c => text(c, 60)).filter(Boolean) : [],
+    generatedAt: text(raw.generated_at, 40),
+  }
+}
+
+function normalizeMember(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const strategy = text(raw.strategy, 40)
+  if (!strategy) return null
+  return {
+    strategy,
+    label: text(raw.label, 80) || strategy,
+    params: raw.params && typeof raw.params === 'object' && !Array.isArray(raw.params) ? raw.params : null,
+    passed: raw.passed === true ? true : raw.passed === false ? false : null,
+    untested: raw.untested === true || raw.passed == null,
+    fit: num(raw.fit),
+    failingChecks: Array.isArray(raw.failing_checks) ? raw.failing_checks.map(c => text(c, 60)).filter(Boolean) : [],
+    confirmed: raw.confirmed === true,
+  }
+}
+
+function normalizeRoute(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const provider = text(raw.provider, 20)
+  return provider ? { provider, model: text(raw.model, 60) } : null
+}
+
+/** One ticker's selection from GET /selection, the preview endpoint or run state (symbols[].selection). */
+export function normalizeSelection(raw, symbol = '') {
+  if (!raw || typeof raw !== 'object') return null
+  const status = SELECTION_STATUSES.has(raw.status) ? raw.status : 'awaiting_confirmation'
+  const members = list => (Array.isArray(list) ? list.map(normalizeMember).filter(Boolean) : [])
+  return {
+    symbol: (text(raw.symbol, 16) || symbol).toUpperCase(),
+    status,
+    source: SELECTION_SOURCES.has(raw.source) ? raw.source : 'deterministic',
+    active: status === 'active' ? members(raw.active) : [],
+    proposal: members(raw.proposal),
+    shortlist: members(raw.shortlist),
+    check: normalizeRoute(raw.check),
+    pick: normalizeRoute(raw.pick),
+    fallback: raw.fallback === true,
+    regime: text(raw.regime, 20),
+    catalyst: text(raw.catalyst, 20),
+    rationale: text(raw.rationale, 400),
+    chosenAt: text(raw.chosen_at, 40),
+    since: text(raw.since, 40) || text(raw.chosen_at, 40),
+    trigger: text(raw.trigger, 20),
+    error: text(raw.error, 200),
+    estCostUsd: num(raw.est_cost_usd),
+    candidates: (Array.isArray(raw.candidates) ? raw.candidates : []).map(c => c && typeof c === 'object' ? {
+      strategy: text(c.strategy, 40), label: text(c.label, 80) || text(c.strategy, 40), kind: text(c.kind, 20),
+      params: c.params && typeof c.params === 'object' && !Array.isArray(c.params) ? c.params : null,
+      passed: c.passed === true ? true : c.passed === false ? false : null,
+      fit: num(c.fit), reason: text(c.reason, 200), scorecard: normalizeCard(c.scorecard),
+    } : null).filter(c => c && c.strategy),
+  }
+}
+
+/** Short source label: AI pick, deterministic fallback, owner confirmed or awaiting confirmation. */
+export function selectionSourceLabel(selection) {
+  if (!selection) return 'Not selected yet'
+  if (selection.status === 'awaiting_confirmation') return 'Awaiting confirmation'
+  if (selection.source === 'owner') return 'Owner confirmed'
+  if (selection.source === 'ai') return selection.fallback ? 'AI pick (partial fallback)' : 'AI pick'
+  return 'Deterministic fallback'
+}
+
+const PROVIDER_NAMES = { deepseek: 'DeepSeek', openai: 'OpenAI', none: 'no AI' }
+
+/** "DeepSeek deepseek-chat check · OpenAI gpt-x pick" or the deterministic note. */
+export function selectionProviderText(selection) {
+  if (!selection) return ''
+  const part = (route, role) => {
+    if (!route) return ''
+    const name = PROVIDER_NAMES[route.provider] ?? route.provider
+    return route.provider === 'none' ? `${role}: no AI reply` : `${role}: ${name}${route.model ? ' ' + route.model : ''}`
+  }
+  const parts = [part(selection.check, 'Check'), part(selection.pick, 'Pick')].filter(Boolean)
+  return parts.length ? parts.join(' · ') : 'Python only (scorecard ranking)'
+}
+
+/** Badge for one candidate row: Active, Awaiting confirmation, Shortlisted (passing, not active) or ''. */
+export function candidateBadge(candidate, selection) {
+  if (!candidate || !selection) return ''
+  if (selection.active.some(m => m.strategy === candidate.strategy)) return 'Active'
+  if (selection.proposal.some(m => m.strategy === candidate.strategy)) return 'Awaiting confirmation'
+  if (selection.shortlist?.some(m => m.strategy === candidate.strategy)) return 'Shortlisted'
+  return ''
+}
+
+/** Tickers whose proposal needs the owner's confirmation before they can trade. */
+export function pendingConfirmations(selections) {
+  return (Array.isArray(selections) ? selections : []).filter(s => s && s.status === 'awaiting_confirmation' && s.proposal.length)
+    .map(s => ({ symbol: s.symbol, strategy: s.proposal[0].strategy, label: s.proposal[0].label,
+      untested: s.proposal[0].untested, failingChecks: s.proposal[0].failingChecks }))
+}
+
+/** Tickers with no stored scorecard for any strategy (refresh recommendations to evaluate them). */
+export function untestedSymbols(selections) {
+  return (Array.isArray(selections) ? selections : [])
+    .filter(s => s && s.candidates.length && s.candidates.every(c => c.passed == null)).map(s => s.symbol)
+}
+
+/** Normalize POST /api/automation/selection/preview or GET /api/paper/automation/{id}/selection. */
+export function normalizeSelectionPayload(raw) {
+  const source = raw && typeof raw === 'object' ? raw : {}
+  const items = (Array.isArray(source.items) ? source.items : []).map(item => normalizeSelection(item)).filter(Boolean)
+  const calls = source.calls_per_hour && typeof source.calls_per_hour === 'object' ? source.calls_per_hour : {}
+  return {
+    items,
+    ai: source.ai === true,
+    callsPerHour: { perTicker: num(calls.per_ticker), total: num(calls.total), recheckMinutes: num(calls.recheck_minutes),
+      reviewCallsPerSignal: num(calls.review_calls_per_signal) ?? 2 },
+  }
+}
+
+/** Honest estimate of model calls per hour for the selection layer and the optional AI trade review. */
+export function aiCallsText(callsPerHour, { tickers = 0, aiReview = true } = {}) {
+  const perTicker = callsPerHour?.perTicker ?? 3
+  const minutes = callsPerHour?.recheckMinutes ?? 30
+  const total = callsPerHour?.total ?? perTicker * tickers
+  const review = aiReview ? ` AI trade review adds ${callsPerHour?.reviewCallsPerSignal ?? 2} calls per Python signal.` : ' AI trade review is off.'
+  return `Strategy selection: at most ${total} AI call${total === 1 ? '' : 's'} per hour (${perTicker} per ticker: a check every ${minutes} min plus at most one pick).${review}`
+}
+
+/** "EMA short 8, long 30 + MACD" for the active set. */
+export function formatActiveSet(members) {
+  return (Array.isArray(members) ? members : []).map(m => {
+    const params = formatSignalParams(m.strategy, m.params)
+    return params || m.label
+  }).join(' + ')
 }
 
 const PARAM_ORDER = Object.freeze({

@@ -19,7 +19,10 @@ const props = defineProps({
 const emit = defineEmits(['active', 'busy', 'account-ready'])
 const state = shallowRef(null)
 const scanner = ref(false)
-const mode = ref('openai')
+// Chart-stepped (live chart and replay) runs use the chart's SMA crossover rule. "AI trade review" adds the AI
+// analyst and reviewer before each order (internal mode key 'openai'); off trades the Python signal directly.
+const aiReview = ref(true)
+const mode = computed(() => aiReview.value ? 'openai' : 'sma')
 defineExpose({ state })
 const exporter = ref(null)
 const busy = ref(false)
@@ -163,15 +166,16 @@ onBeforeUnmount(() => {
   <FrozenChartCapture ref="exporter" />
   <section class="panel tool-panel" aria-labelledby="automation-heading">
     <h2 id="automation-heading">Paper automation</h2>
-    <label>Strategy <select v-model="mode" :disabled="active || busy"><option value="sma">SMA only</option><option value="openai">OpenAI + SMA</option></select></label>
-    <p v-if="mode==='openai'" class="muted">Each completed candle can send chart imagery, SMA values and simulated balances to OpenAI for two paid model calls.</p>
+    <p data-testid="chart-rule">{{ replay ? 'Replay uses the SMA crossover rule.' : 'This chart panel uses the SMA crossover rule. The Paper Trade automation page selects strategies per ticker.' }}</p>
+    <label><input type="checkbox" v-model="aiReview" :disabled="active || busy" data-testid="paper-ai-review"> AI trade review</label>
+    <p v-if="aiReview" class="muted">Each completed candle can send chart imagery, SMA values and simulated balances to the AI analyst and reviewer for two paid model calls.</p>
     <p v-else>Buy on upward crossovers and sell held shares on downward crossovers. No API tokens used.</p>
     <p class="muted">{{ symbol }} · {{ interval }} · SMA {{ windows.short }}/{{ windows.long }} · Simulated orders<span v-if="!replay"> · {{ portfolioName }}</span></p>
-    <label v-if="mode==='openai'"><input type="checkbox" v-model="scanner" :disabled="active || busy"> Screen for SMA crossovers first</label>
-    <p v-if="mode==='openai'" class="muted">The scanner checks this symbol with one additional paid OpenAI call per completed candle.
-      Only confirmed crossovers go to the analyst and reviewer. Stop automation to change modes.</p>
+    <label v-if="aiReview"><input type="checkbox" v-model="scanner" :disabled="active || busy"> Screen for SMA crossovers first</label>
+    <p v-if="aiReview" class="muted">The scanner checks this symbol with one additional paid model call per completed candle.
+      Only confirmed crossovers go to the analyst and reviewer. Stop automation to change the review setting.</p>
     <div class="automation-controls">
-      <button :disabled="active || busy || stopping || (replay && !replayReady)" @click="start"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Start paper automation</button>
+      <button :disabled="active || busy || stopping || (replay && !replayReady)" @click="start">Start paper automation</button>
       <button :disabled="!active || stopping" @click="stop">Stop paper automation</button>
       <span role="status">{{ stopping ? 'Stopping…' : active ? (busy ? 'Analyzing completed candle…' : 'Paper automation on') : 'Paper automation off' }}</span>
     </div>

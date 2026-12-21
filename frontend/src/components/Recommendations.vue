@@ -6,8 +6,14 @@ import {
   getHorizon,
   normalizeHorizon,
 } from '../horizons'
-import { formatSignalParams } from '../automationOptions'
+import {
+  aiCallsText, candidateBadge, formatActiveSet, formatSignalParams, selectionProviderText, selectionSourceLabel,
+  untestedSymbols,
+} from '../automationOptions'
 
+// Prompt 78 E: strategies are chosen per ticker by the backend (scorecards, then an AI check and pick). This panel
+// shows that choice, every candidate's check result and the walk-forward scorecards. The only owner input is
+// confirming a proposed failing or untested strategy, plus "Re-check now" / "Check with AI".
 const props = defineProps({
   horizon: { type: String, default: 'intraday' },
   symbol: { type: String, default: '' },
@@ -15,26 +21,64 @@ const props = defineProps({
   loading: Boolean,
   refreshing: Boolean,
   refreshError: { type: String, default: '' },
-  selectedId: { type: String, default: '' },
   disabled: Boolean,
+  selections: { type: Array, default: () => [] },
+  selectionLoading: Boolean,
+  selectionError: { type: String, default: '' },
+  callsPerHour: { type: Object, default: null },
+  live: Boolean,
+  paused: Boolean,
+  aiPreview: Boolean,
+  aiReview: { type: Boolean, default: true },
+  checking: Boolean,
 })
 
-const emit = defineEmits(['select', 'refresh'])
+const emit = defineEmits(['refresh', 'refresh-symbols', 'preview-ai', 'recheck', 'confirm'])
 
 const horizonInfo = computed(() => getHorizon(normalizeHorizon(props.horizon)))
 const expandedCards = ref(new Set())
+const openCandidates = ref(new Set())
 
-function toggleDetails(id) {
-  const next = new Set(expandedCards.value)
+// Templates auto-unwrap refs, so the template passes a name rather than the ref itself.
+const toggleSets = { cards: expandedCards, candidates: openCandidates }
+function toggle(which, id) {
+  const target = toggleSets[which]
+  const next = new Set(target.value)
   if (next.has(id)) next.delete(id)
   else next.add(id)
-  expandedCards.value = next
+  target.value = next
 }
 
 const available = computed(() => Boolean(props.recommendations?.available))
 const passingItems = computed(() => available.value ? (props.recommendations.items ?? []) : [])
 const failingItems = computed(() => available.value ? (props.recommendations.failing ?? []) : [])
 const nonePass = computed(() => available.value && (props.recommendations.nonePass || passingItems.value.length === 0))
+const primarySelection = computed(() => props.selections.find(s => s.symbol === props.symbol.toUpperCase()) ?? null)
+const untested = computed(() => untestedSymbols(props.selections))
+const callsText = computed(() => aiCallsText(props.callsPerHour, { tickers: props.selections.length, aiReview: props.aiReview }))
+
+function itemBadge(item) {
+  const name = String(item.strategy || '').toLowerCase().replace('_cross', '')
+  const candidate = primarySelection.value?.candidates.find(c => c.strategy.toLowerCase() === name)
+  return candidate ? candidateBadge(candidate, primarySelection.value) : ''
+}
+function badgeClass(label) {
+  return { Active: 'is-active', Shortlisted: 'is-short', 'Awaiting confirmation': 'is-await' }[label] ?? ''
+}
+function statusClass(selection) {
+  if (selection.status === 'awaiting_confirmation') return 'is-await'
+  return selection.source === 'deterministic' ? 'is-det' : 'is-active'
+}
+function money(value) {
+  return value == null ? '—' : value.toLocaleString('en-US', { style: 'currency', currency: 'USD', signDisplay: 'exceptZero' })
+}
+function confirm(selection) {
+  const member = selection.proposal[0]
+  if (!member) return
+  const what = member.untested ? 'has no walk-forward scorecard (untested)' : 'did not pass the validation bar'
+  if (!window.confirm(`${member.label} on ${selection.symbol} ${what}. Activate it for this paper run anyway?`)) return
+  emit('confirm', { symbol: selection.symbol, strategy: member.strategy })
+}
 </script>
 
 <template>
@@ -42,29 +86,90 @@ const nonePass = computed(() => available.value && (props.recommendations.nonePa
     <div class="recommendations-head">
       <div>
         <h3 id="recommendations-heading">
-          Recommended strategies · {{ horizonInfo.label }}
-          <span v-if="symbol" class="rec-symbol">{{ symbol.toUpperCase() }}</span>
+          Recommended · selected strategies · {{ horizonInfo.label }}
+          <span class="sel-mode" :class="live && !paused ? 'is-live' : ''" data-testid="selection-mode">{{ paused ? 'PAUSED' : live ? 'LIVE RUN' : 'PREVIEW' }}</span>
         </h3>
-        <div v-if="available" class="rec-meta">
-          <span>Generated {{ formatTimestamp(recommendations.generatedAt) }}</span>
-          <span v-if="recommendations.stale" class="rec-stale" data-testid="recommendations-stale">
-            <span aria-hidden="true">⚠</span> Stale — refresh to re-evaluate
-          </span>
+        <div class="rec-meta">
+          <span v-if="!live">{{ aiPreview ? 'AI check preview (cached 20 min, reused at start)' : 'Python preview from stored scorecards. The AI check runs when the run starts.' }}</span>
+          <span v-else-if="!paused">Re-checked automatically every {{ callsPerHour?.recheckMinutes ?? 30 }} min.</span>
         </div>
       </div>
-      <button
-        v-if="available"
-        type="button"
-        class="quiet"
-        :disabled="disabled || loading || refreshing"
-        data-testid="recommendations-refresh"
-        @click="emit('refresh')"
-      >
-        {{ refreshing ? 'Refreshing…' : 'Refresh' }}
-      </button>
+      <div class="sel-actions">
+        <button v-if="live && !paused" type="button" class="quiet" :disabled="checking" data-testid="selection-recheck" @click="emit('recheck')">
+          {{ checking ? 'Re-check queued…' : 'Re-check now' }}</button>
+        <button v-else-if="!paused" type="button" class="quiet" :disabled="disabled || checking || !selections.length" data-testid="selection-preview-ai"
+                title="Runs the AI check and pick now for every ticker (paid model calls)" @click="emit('preview-ai')">
+          {{ checking ? 'Checking with AI…' : 'Check with AI' }}</button>
+        <button v-if="available" type="button" class="quiet" :disabled="disabled || loading || refreshing"
+                data-testid="recommendations-refresh" @click="emit('refresh')">{{ refreshing ? 'Refreshing…' : 'Refresh scorecards' }}</button>
+      </div>
+    </div>
+    <p v-if="!paused" class="sel-calls" data-testid="selection-calls">{{ callsText }}</p>
+    <p v-if="selectionError" class="rec-error" role="alert">{{ selectionError }}</p>
+    <p v-if="refreshError" class="rec-error" role="alert">{{ refreshError }}</p>
+    <p v-if="selectionLoading && !selections.length" class="rec-calm" data-testid="selection-loading">Selecting strategies…</p>
+
+    <div v-if="untested.length" class="sel-untested" data-testid="selection-untested">
+      <span>No walk-forward scorecards for <strong>{{ untested.join(', ') }}</strong>. Unconfirmed tickers without scorecards stay watch-only until you confirm a proposal or scorecards exist.</span>
+      <button v-if="!paused" type="button" class="quiet" :disabled="refreshing" data-testid="refresh-untested" @click="emit('refresh-symbols', untested)">
+        {{ refreshing ? 'Refreshing…' : 'Evaluate these tickers (cached history)' }}</button>
     </div>
 
-    <p v-if="refreshError" class="rec-error" role="alert">{{ refreshError }}</p>
+    <table v-if="selections.length" class="sel-table" aria-label="Selected strategies per ticker">
+      <colgroup><col class="sel-col-sym"><col><col class="sel-col-source"><col class="sel-col-time"></colgroup>
+      <thead><tr><th scope="col">Ticker</th><th scope="col">Active strategies</th><th scope="col">Source</th><th scope="col">Chosen</th></tr></thead>
+      <tbody v-for="s in selections" :key="s.symbol" data-testid="selection-row" :data-symbol="s.symbol">
+        <tr class="sel-main">
+          <th scope="row" class="sel-sym">{{ s.symbol }}</th>
+          <td>
+            <strong v-if="s.active.length" data-testid="selection-active">{{ formatActiveSet(s.active) }}</strong>
+            <span v-else class="sel-watch">Watch-only</span>
+            <div v-if="s.status === 'awaiting_confirmation' && s.proposal.length" class="sel-proposal" data-testid="selection-proposal">
+              <span aria-hidden="true">⚠</span> Proposed {{ s.proposal[0].label }} ·
+              {{ s.proposal[0].untested ? 'untested (no scorecard)' : 'FAILED the pass bar' }}<template v-if="s.proposal[0].failingChecks.length">: {{ s.proposal[0].failingChecks.join(', ') }}</template>
+              <button v-if="live && !paused" type="button" class="sel-confirm" :data-testid="`selection-confirm-${s.symbol}`" @click="confirm(s)">Confirm…</button>
+            </div>
+          </td>
+          <td><span class="sel-badge" :class="statusClass(s)" data-testid="selection-source">{{ selectionSourceLabel(s) }}</span></td>
+          <td class="sel-time"><time :datetime="s.since">{{ formatTimestamp(s.since) }}</time>
+            <small>{{ selectionProviderText(s) }}</small></td>
+        </tr>
+        <tr class="sel-detail">
+          <td colspan="4">
+            <p class="sel-why" data-testid="selection-rationale">{{ s.rationale || 'No rationale recorded.' }}
+              <template v-if="s.regime"> · Regime {{ s.regime }}</template><template v-if="s.catalyst"> · Catalyst {{ s.catalyst }}</template>
+              <template v-if="s.error"> · {{ s.error }}</template></p>
+            <button type="button" class="quiet sel-expand" :aria-expanded="openCandidates.has(s.symbol)" @click="toggle('candidates', s.symbol)">
+              {{ openCandidates.has(s.symbol) ? 'Hide' : 'Show' }} {{ s.candidates.length }} candidate checks</button>
+            <div v-if="openCandidates.has(s.symbol)" class="table-scroll sel-candidates-scroll">
+              <table class="sel-candidates" :aria-label="`Candidate checks for ${s.symbol}`">
+                <thead><tr><th scope="col">Strategy</th><th scope="col"></th><th scope="col" class="num">Fit</th><th scope="col">Check</th>
+                  <th scope="col" class="num">Trades</th><th scope="col" class="num">Net after tax</th><th scope="col" class="num">PF</th><th scope="col" class="num">Max DD</th><th scope="col" class="num">Folds +</th></tr></thead>
+                <tbody>
+                  <tr v-for="c in s.candidates" :key="c.strategy" :class="{ failing: c.passed === false }">
+                    <td>{{ c.label }}<small v-if="formatSignalParams(c.strategy, c.params)"> · {{ formatSignalParams(c.strategy, c.params) }}</small></td>
+                    <td><span v-if="candidateBadge(c, s)" class="sel-badge" :class="badgeClass(candidateBadge(c, s))">{{ candidateBadge(c, s) }}</span>
+                      <span v-else-if="c.passed === false" class="sel-badge is-fail">Failed bar</span>
+                      <span v-else-if="c.passed == null" class="sel-badge">Untested</span></td>
+                    <td class="num">{{ c.fit == null ? '—' : c.fit.toFixed(2) }}</td>
+                    <td>{{ c.reason || '—' }}</td>
+                    <td class="num">{{ c.scorecard?.trades ?? '—' }}</td>
+                    <td class="num" :class="{ 'positive-change': c.scorecard?.netAfterTax > 0, 'negative-change': c.scorecard?.netAfterTax < 0 }">{{ money(c.scorecard?.netAfterTax) }}</td>
+                    <td class="num">{{ c.scorecard?.profitFactor ?? '—' }}</td>
+                    <td class="num">{{ c.scorecard?.maxDrawdownPct == null ? '—' : c.scorecard.maxDrawdownPct + '%' }}</td>
+                    <td class="num">{{ c.scorecard ? `${c.scorecard.foldsPositive}/${c.scorecard.foldsTotal}` : '—' }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h4 class="sel-subhead">Walk-forward scorecards<span v-if="symbol" class="rec-symbol">{{ symbol.toUpperCase() }}</span>
+      <small v-if="available">Generated {{ formatTimestamp(recommendations.generatedAt) }}</small>
+      <span v-if="available && recommendations.stale" class="rec-stale" data-testid="recommendations-stale"><span aria-hidden="true">⚠</span> Stale — refresh to re-evaluate</span></h4>
 
     <p v-if="loading && !available" class="rec-calm" data-testid="recommendations-loading">
       Checking strategy recommendations…
@@ -77,35 +182,15 @@ const nonePass = computed(() => available.value && (props.recommendations.nonePa
     <template v-else>
       <div v-if="nonePass" class="rec-none-pass" data-testid="recommendations-none-pass">
         <strong><span aria-hidden="true">ⓘ</span> No strategy passes the bar for this horizon</strong>
-        <p>No candidate met every pass-bar check for {{ horizonInfo.label }}{{ symbol ? ` on ${symbol.toUpperCase()}` : '' }}. Adjust your horizon or pass bar, or inspect failing candidates below.</p>
+        <p>No candidate met every pass-bar check for {{ horizonInfo.label }}{{ symbol ? ` on ${symbol.toUpperCase()}` : '' }}. That ticker stays watch-only unless you confirm its proposed strategy.</p>
       </div>
 
       <ol v-else class="rec-list" aria-label="Passing strategy recommendations">
-        <li
-          v-for="(item, idx) in passingItems"
-          :key="item.id"
-          class="rec-item"
-          :class="{ selected: selectedId === item.id }"
-          data-testid="recommendation-item"
-        >
+        <li v-for="(item, idx) in passingItems" :key="item.id" class="rec-item" data-testid="recommendation-item">
           <div class="rec-item-bar">
             <span class="rec-rank">#{{ idx + 1 }}</span>
-            <button
-              type="button"
-              :class="selectedId === item.id ? 'primary-action' : ''"
-              :disabled="disabled"
-              :aria-pressed="selectedId === item.id"
-              :data-testid="`use-recommendation-${idx}`"
-              @click="emit('select', item)"
-            >
-              {{ selectedId === item.id ? '✓ Selected' : 'Use strategy' }}
-            </button>
-            <button
-              type="button"
-              class="quiet"
-              :aria-expanded="expandedCards.has(item.id)"
-              @click="toggleDetails(item.id)"
-            >
+            <span v-if="itemBadge(item)" class="sel-badge" :class="badgeClass(itemBadge(item))" :data-testid="`recommendation-badge-${idx}`">{{ itemBadge(item) }}</span>
+            <button type="button" class="quiet" :aria-expanded="expandedCards.has(item.id)" @click="toggle('cards', item.id)">
               {{ expandedCards.has(item.id) ? 'Compact scorecard' : 'Full scorecard' }}
             </button>
           </div>
@@ -123,28 +208,11 @@ const nonePass = computed(() => available.value && (props.recommendations.nonePa
           <small>{{ failingItems.length }} failed</small>
         </summary>
         <p class="rec-failing-note">
-          These candidates did not pass the validation bar and are shown for inspection only. Loading one requires confirmation before starting automation.
+          These candidates did not pass the validation bar. One can only run after you confirm it as a ticker's proposal.
         </p>
         <ul class="rec-list">
-          <li
-            v-for="(item, idx) in failingItems"
-            :key="item.id"
-            class="rec-item"
-            :class="{ selected: selectedId === item.id }"
-            data-testid="failing-recommendation-item"
-          >
-            <div class="rec-item-bar">
-              <button
-                type="button"
-                class="quiet"
-                :disabled="disabled"
-                :aria-pressed="selectedId === item.id"
-                :data-testid="`load-failing-${idx}`"
-                @click="emit('select', item)"
-              >
-                {{ selectedId === item.id ? 'Loaded (requires confirm)' : 'Load for inspection' }}
-              </button>
-            </div>
+          <li v-for="(item, idx) in failingItems" :key="item.id" class="rec-item" data-testid="failing-recommendation-item">
+            <div v-if="itemBadge(item)" class="rec-item-bar"><span class="sel-badge" :class="badgeClass(itemBadge(item))" :data-testid="`failing-badge-${idx}`">{{ itemBadge(item) }}</span></div>
             <Scorecard :scorecard="item.scorecard" compact />
           </li>
         </ul>
@@ -154,6 +222,61 @@ const nonePass = computed(() => available.value && (props.recommendations.nonePa
 </template>
 
 <style scoped>
+.sel-mode { font: 600 10px/1 var(--term-mono); letter-spacing: .06em; padding: 3px 6px; border: 1px solid var(--term-border-strong); border-radius: var(--term-radius); color: var(--term-text-muted); }
+.sel-mode.is-live { color: var(--term-buy); border-color: var(--term-buy); }
+.sel-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.sel-calls { margin: 2px 0 8px; font-size: 12px; color: var(--term-text-muted); }
+.sel-untested { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 6px 0 10px; padding: 7px 9px; font-size: 12px;
+  border: 1px solid var(--term-warn-border); border-radius: var(--term-radius); background: var(--term-warn-soft); color: var(--term-text); }
+.sel-table { width: 100%; border-collapse: collapse; font-size: 12.5px; color: var(--term-text); background: var(--term-surface);
+  border: 1px solid var(--term-border); border-radius: var(--term-radius); }
+.sel-table { table-layout: fixed; }
+.sel-col-sym { width: 64px; }
+.sel-col-source { width: 168px; }
+.sel-col-time { width: 150px; }
+.sel-table { white-space: normal; }
+.sel-table td, .sel-table th { overflow-wrap: anywhere; }
+.sel-candidates { white-space: nowrap; }
+.sel-candidates td:nth-child(4) { white-space: normal; min-width: 160px; }
+.sel-candidates-scroll { max-width: 100%; }
+.sel-candidates { min-width: 720px; }
+@media (max-width: 640px) {
+  .sel-table colgroup, .sel-table thead { display: none; }
+  .sel-table, .sel-table tbody, .sel-table tr, .sel-table td, .sel-table th { display: block; width: auto; }
+  .sel-table .sel-main { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; padding: 6px 8px 0; }
+  .sel-table .sel-main > * { border-bottom: 0; padding: 0; }
+  .sel-table .sel-main > td:nth-child(2) { flex: 1 1 60%; }
+  .sel-table .sel-main > td:nth-child(n+3) { flex: 0 1 auto; }
+  .sel-table .sel-candidates { display: table; }
+  .sel-table .sel-candidates thead { display: table-header-group; }
+  .sel-table .sel-candidates tbody { display: table-row-group; }
+  .sel-table .sel-candidates tr { display: table-row; }
+  .sel-table .sel-candidates td, .sel-table .sel-candidates th { display: table-cell; }
+}
+.sel-table th, .sel-table td { padding: 5px 8px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--term-border); }
+.sel-table thead th { font: 600 10.5px/1.2 var(--term-mono); text-transform: uppercase; letter-spacing: .04em; color: var(--term-text-dim); background: var(--term-surface-alt); }
+.sel-sym { font: 700 13px var(--term-mono); }
+.sel-detail td { padding-top: 0; background: var(--term-surface); }
+.sel-time small { display: block; color: var(--term-text-dim); font-size: 11px; }
+.sel-time time { font-family: var(--term-mono); font-variant-numeric: tabular-nums; }
+.sel-watch { color: var(--term-text-muted); font-weight: 600; }
+.sel-why { margin: 0 0 4px; color: var(--term-text-muted); font-size: 12px; }
+.sel-expand { font-size: 11.5px; padding: 2px 6px; }
+.sel-proposal { margin-top: 4px; padding: 4px 6px; font-size: 12px; font-weight: 600; color: var(--term-neg); background: var(--term-sell-soft);
+  border-left: 3px solid var(--term-sell); border-radius: var(--term-radius); }
+.sel-confirm { margin-left: 6px; padding: 2px 8px; font-size: 11.5px; border: 1px solid var(--term-sell); color: var(--term-sell); background: var(--term-surface); border-radius: var(--term-radius); }
+.sel-badge { display: inline-block; padding: 1px 6px; font: 600 10.5px/1.5 var(--term-mono); border: 1px solid var(--term-border-strong);
+  border-radius: var(--term-radius); color: var(--term-text-muted); white-space: nowrap; }
+.sel-badge.is-active { color: var(--term-buy); border-color: var(--term-buy); background: var(--term-buy-soft); }
+.sel-badge.is-short { color: var(--term-accent); border-color: var(--term-accent); background: var(--term-accent-soft); }
+.sel-badge.is-await, .sel-badge.is-fail { color: var(--term-neg); border-color: var(--term-sell); background: var(--term-sell-soft); }
+.sel-badge.is-det { color: var(--term-warn); border-color: var(--term-warn-border); background: var(--term-warn-soft); }
+.sel-candidates { width: 100%; border-collapse: collapse; font-size: 11.5px; margin-top: 4px; }
+.sel-candidates th, .sel-candidates td { padding: 3px 6px; border-bottom: 1px solid var(--term-border); text-align: left; }
+.sel-candidates .num { text-align: right; font-family: var(--term-mono); font-variant-numeric: tabular-nums; }
+.sel-candidates tr.failing td:first-child { color: var(--term-text-muted); }
+.sel-subhead { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 14px 0 4px; font-size: 13px; }
+.sel-subhead small { font-weight: 400; color: var(--term-text-dim); font-size: 12px; }
 .rec-params { margin: 4px 0 6px; font-size: 13px; opacity: 0.85; }
 .recommendations-box {
   margin: 14px 0;

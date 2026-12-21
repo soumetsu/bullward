@@ -394,8 +394,8 @@ class RunInsightTests(NewsBase, Case):
         self.assertEqual(claimed["status"], "awaiting_capture", claimed)
         sizing = claimed["snapshot"]["facts"]["sizing"]
         self.assertGreaterEqual(sizing["quantity"], 1)
-        self.assertEqual(Decimal(sizing["dollars_at_risk"]),
-                         (Decimal(str(sizing["stop_distance"])) + Decimal("0.01")) * sizing["quantity"])
+        risk = (Decimal(str(sizing["stop_distance"])) + Decimal("0.01")) * sizing["quantity"]
+        self.assertEqual(Decimal(sizing["dollars_at_risk"]), risk.quantize(Decimal("0.01")))
         judge = Judge()
         decide = lambda db, sid, image_url=None: decisions.request_decision(db, sid, ask=Provider(), news_judge=judge)
         pa.analyze_candle(self.db, run_id, claimed["id"], pa.AutomationAnalysis(), decide)

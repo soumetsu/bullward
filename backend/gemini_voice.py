@@ -1,4 +1,9 @@
-"""Relay microphone PCM and Gemini Live audio without exposing the API key."""
+"""Relay microphone PCM and Gemini Live audio without exposing the API key.
+
+Not mounted in the Chat agent since Prompt 78 (owner decision 2026-12-18: typed chat runs on DeepSeek and the chat
+has no voice). Retained, with the /api/chat/voice websocket, for the planned spoken alerts feature (spoken
+notifications for alerts and events, owner request 2026-12-18).
+"""
 import asyncio
 import base64
 import json

@@ -2,6 +2,7 @@
 import { nextTick, computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Watchlists from './components/Watchlists.vue'
 import AutomationDesk from './components/AutomationDesk.vue'
+import WatchlistScanner from './components/WatchlistScanner.vue'
 import FillAlerts from './components/FillAlerts.vue'
 import StockSearch from './components/StockSearch.vue'
 import StockSummary from './components/StockSummary.vue'
@@ -27,9 +28,10 @@ import OnboardingWizard from './components/OnboardingWizard.vue'
 import PortfolioSwitcher from './components/PortfolioSwitcher.vue'
 import {
   AUTH_CHANGED_KEY, PROFILE_KEY, analyzerHorizon, automationHorizon, broadcastAuthChange, dashboardSymbols,
-  fetchCurrentAccount, loadPreferences, onboardingSkippedKey, portfolioKey, resolveActiveProfile, signOut,
+  fetchCurrentAccount, loadPreferences, onboardingSkippedKey, portfolioAutomation, portfolioKey, resolveActiveProfile, signOut,
 } from './accounts.js'
 import { savedReplay } from './replaySession'
+import { askBlockedReason } from './assessmentView'
 import { postJson, requestJson } from './api'
 import { candleIndex, indicatorColor, mergeCandleDelta, utcDate, utcTime } from './chartData'
 import {
@@ -58,6 +60,8 @@ import {
 } from './engineTelemetry'
 import './style.css'
 
+const props = defineProps({ initialAuthMode: { type: String, default: '' } })
+const emit = defineEmits(['open-demo'])
 const route = ref(parseRoute(location.href))
 const navItems = PRIMARY_NAV_ITEMS
 const settingsItems = SETTINGS_NAV_ITEMS
@@ -207,8 +211,9 @@ const profile = computed(() => workspace.value?.profiles.find(item => item.id ==
 // Local accounts: the session is an HttpOnly cookie; the page only learns which account it belongs to.
 const account = ref(null)
 const authLoaded = ref(false)
+const accountReads = new AbortController()
 const preferences = ref(null)
-const authMode = ref(view.value === 'signup' ? 'signup' : 'signin')
+const authMode = ref(props.initialAuthMode || (view.value === 'signup' ? 'signup' : 'signin'))
 const claimRequested = new URLSearchParams(location.search).get('claim') === '1'
 const needsSignIn = computed(() => authLoaded.value && Boolean(profile.value?.has_credentials) && account.value?.id !== profile.value?.id)
 const localProfiles = computed(() => (workspace.value?.profiles ?? []).filter(item => !item.has_credentials && item.id !== profile.value?.id))
@@ -224,18 +229,18 @@ const authTarget = computed(() => accountScreen.value === 'claim' || (needsSignI
 const activePreferences = computed(() => preferences.value?.profile_id === profileId.value ? preferences.value : null)
 async function refreshAccount() {
   try {
-    const current = await fetchCurrentAccount()
-    account.value = current.account
+    const current = await fetchCurrentAccount(accountReads.signal)
+    if (!accountReads.signal.aborted) account.value = current.account
   } catch { /* Keep the last known state; protected writes still fail safely on the server. */ }
-  authLoaded.value = true
+  if (!accountReads.signal.aborted) authLoaded.value = true
 }
 let preferencesRead = 0
 async function refreshPreferences(id = profileId.value) {
   if (!id) return
   const ticket = ++preferencesRead
   try {
-    const next = await loadPreferences(id)
-    if (ticket === preferencesRead) preferences.value = { ...next, profile_id: id }
+    const next = await loadPreferences(id, accountReads.signal)
+    if (!accountReads.signal.aborted && ticket === preferencesRead) preferences.value = { ...next, profile_id: id }
   } catch { if (ticket === preferencesRead) preferences.value = null }
 }
 watch(profileId, id => { preferences.value = null; refreshPreferences(id) })
@@ -272,10 +277,10 @@ async function signOutAccount() {
   account.value = null
   broadcastAuthChange()
   authMode.value = 'signin'
-  await refreshAccount()
+  await Promise.all([refreshAccount(), refreshWorkspace()])
 }
 function onStorage(event) {
-  if (event.key === AUTH_CHANGED_KEY) { refreshAccount(); return }
+  if (event.key === AUTH_CHANGED_KEY) { refreshAccount().then(() => refreshWorkspace()); return }
   if (portfolioLocked.value || !event.newValue) return
   // Keep profile and portfolio choices consistent across tabs and pop-outs of this workstation.
   if (event.key === PROFILE_KEY && event.newValue !== profileId.value) selectProfile(event.newValue, { persist: false })
@@ -284,13 +289,17 @@ function onStorage(event) {
 const portfolios = computed(() => workspace.value?.portfolios.filter(item => item.profile_id === profileId.value) ?? [])
 const portfolio = computed(() => portfolios.value.find(item => item.id === portfolioId.value))
 const chartAutomation = computed(() => {
-  if (automationActive.value) return 'On'
+  const automation = portfolioAutomation(portfolio.value)
+  if (automation?.tickers.includes(symbol.value)) {
+    return { running: 'On', paused: 'Paused', waiting_open: 'Waiting for the open' }[automation.state]
+  }
+  if (automationActive.value && !automation) return 'On'
   const symbols = portfolio.value?.automated_symbols
   if (workspaceError.value || !symbols) return 'Unknown'
   return symbols.includes(symbol.value) ? 'On' : 'Off'
 })
 const orderBusy = ref(false)
-const portfolioLocked = computed(() => orderBusy.value || automationActive.value || automationBusy.value || decisionBusy.value)
+const portfolioLocked = computed(() => orderBusy.value || (automationActive.value && !desk.value) || automationBusy.value || decisionBusy.value)
 let workspaceRead, workspacePolling
 const intervals = { '1m': '1 minute', '5m': '5 minutes', '15m': '15 minutes', '1h': '1 hour', '1d': 'Daily' }
 const interval = ref(replay.value && restored?.selection?.interval in intervals ? restored.selection.interval : '1m')
@@ -617,6 +626,11 @@ function selectProfile(id, { persist = true } = {}) {
   if (portfolioLocked.value || !workspace.value?.profiles.some(item => item.id === id)) return
   profileId.value = id
   if (persist) localStorage.setItem(PROFILE_KEY, id)
+  if (workspace.value.portfolio_profile_id !== id) {
+    portfolioId.value = null
+    refreshWorkspace()
+    return
+  }
   const preferred = localStorage.getItem(portfolioKey(id))
   const next = portfolios.value.find(item => item.id === preferred) ?? portfolios.value[0]
   if (next) selectPortfolio(next.id, { persist })
@@ -627,12 +641,14 @@ async function refreshWorkspace({ profile: nextProfile, portfolio: nextPortfolio
   const pending = new AbortController()
   workspaceRead = pending
   try {
-    const next = await requestJson('/api/workspace', { signal: pending.signal })
+    const scope = nextProfile || profileId.value
+    const query = scope ? '?profile_id=' + encodeURIComponent(scope) : ''
+    const next = await requestJson('/api/workspace' + query, { signal: pending.signal })
     if (pending.signal.aborted) return
     workspace.value = next
     workspaceError.value = ''
     workspaceCheckedAtMs.value = Date.now()
-    if (nextProfile || !profile.value) selectProfile(nextProfile ?? resolveActiveProfile({
+    if (nextProfile || !profile.value) selectProfile(nextProfile ?? next.portfolio_profile_id ?? resolveActiveProfile({
       profiles: next.profiles, account: account.value, defaultId: next.default_profile_id }).profileId)
     else if (!portfolio.value) selectProfile(profileId.value)
     if (nextPortfolio) selectPortfolio(nextPortfolio)
@@ -671,31 +687,6 @@ function currentChatChart() {
   return { selection, revision: chartRevision, view: JSON.stringify(chart.value?.visibleRange() ?? null) }
 }
 
-function voiceChart() {
-  if (!chatHasChart.value) return null
-  const candle = chatCandle.value
-  if (!candle) return null
-  const { timestamp, open, high, low, close, volume } = candle
-  return {
-    interval: interval.value, timestamp, open, high, low, close, volume,
-    indicators: chartIndicators.value.series.slice(0, 8).map(({ name, points }) => ({
-      name, point: points.find(point => point.timestamp === timestamp) ?? null,
-    })),
-  }
-}
-
-function voiceFrame() {
-  const data = voiceChart()
-  if (!data) return {}
-  const frame = { chart: { ...data, symbol: replay.value ? replayContext.value?.symbol : symbol.value,
-    mode: replay.value ? 'Replay' : 'Live', captured: new Date().toISOString() } }
-  try {
-    const jpeg = chart.value.screenshot().toDataURL('image/jpeg', .78).split(',')[1]
-    if (jpeg.length < 1800000) frame.jpeg = jpeg
-  } catch { /* Candle and indicator readings are still available. */ }
-  return frame
-}
-
 function applyChatAssessment(request, frozen, result) {
   const current = currentChatChart()
   const { snapshot } = frozen
@@ -706,9 +697,37 @@ function applyChatAssessment(request, frozen, result) {
   return chartDecision.value?.showChatAssessment(frozen, result) ?? false
 }
 
+const chatPanel = ref(null)
+const askKeyMissing = ref(false)
+const assessmentScope = computed(() => `${profileId.value || 'default'}:${replay.value ? 'replay' : 'live'}`)
+const askBlocked = computed(() => askBlockedReason({ busy: decisionBusy.value, replay: replay.value,
+  replayContext: replayContext.value, portfolio: portfolio.value, candle: chatCandle.value, keyMissing: askKeyMissing.value }))
+async function discussInChat(decision, summary) {
+  if (!chatPanel.value) return
+  await openSide('chat')
+  chatPanel.value.discuss(decision, summary)
+}
+function openChatTicker(next, event) {
+  // Plain clicks switch the live chart in place; other views (and modified clicks) follow the link.
+  if (!liveView.value || popout.value || event?.button || event?.ctrlKey || event?.metaKey || event?.shiftKey) return
+  event?.preventDefault()
+  selectSymbol(next)
+}
+function chatAskShortcut(event) {
+  if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.repeat) return
+  // Alt+A stays out of text fields (macOS Option+A types a character there); Alt+C works anywhere.
+  const typing = event.target?.closest?.('input, textarea, select, [contenteditable="true"]')
+  if (event.code === 'KeyA' && !typing && !sandbox.value && !panelPopout.value && (liveView.value || replay.value) && !askBlocked.value) {
+    event.preventDefault()
+    askAboutChart()
+  } else if (event.code === 'KeyC' && profile.value && !panelPopout.value) {
+    event.preventDefault()
+    openSide('chat')
+  }
+}
 function askAboutChart() {
   const selection = chartSelection(chatCandle.value?.timestamp)
-  if (!selection) return
+  if (!selection || askBlocked.value || !chartDecision.value) return
   chartRevision += 1
   chartDecision.value.ask(selection)
   if (!popout.value) openSide('analysis')
@@ -716,11 +735,14 @@ function askAboutChart() {
 
 onMounted(() => {
   window.addEventListener('popstate', handlePopstate)
+  window.addEventListener('keydown', chatAskShortcut)
   window.addEventListener('storage', onStorage)
   // Workspace first: every page needs it. Account and preferences follow and only refine the choice.
   refreshWorkspace().finally(() => {
+    if (accountReads.signal.aborted) return
     refreshPreferences()
     refreshAccount().then(() => {
+      if (accountReads.signal.aborted) return
       // A tab with no stored profile choice opens the signed-in account instead of the default profile.
       if (!storedProfileAtStart && account.value && workspace.value?.profiles.some(item => item.id === account.value.id)) {
         selectProfile(account.value.id)
@@ -765,6 +787,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   window.removeEventListener('popstate', handlePopstate)
+  window.removeEventListener('keydown', chatAskShortcut)
   window.removeEventListener('storage', onStorage)
   document.removeEventListener('visibilitychange', onTelemetryVisibility)
   window.removeEventListener('online', onTelemetryOnline)
@@ -772,6 +795,7 @@ onBeforeUnmount(() => {
   clearTimeout(retry)
   clearInterval(clock)
   clearInterval(workspacePolling)
+  accountReads.abort()
   workspaceRead?.abort()
   indicatorPending?.abort()
   const connection = socket
@@ -802,6 +826,7 @@ onBeforeUnmount(() => {
           :workspace-checked-at-ms="workspaceCheckedAtMs"
           :workspace-error="workspaceError"
           :selected-portfolio-name="portfolio?.name || ''"
+          :selected-portfolio-automation="portfolio?.automation"
           :selected-portfolio-automated-symbols="portfolio ? (portfolio.automated_symbols ?? []) : null"
           @refresh="refreshEngineTelemetry"
         />
@@ -823,16 +848,16 @@ onBeforeUnmount(() => {
              :profile="profile" :profiles="workspace?.profiles ?? []" :account="account" :portfolio="portfolio" :portfolios="portfolios" :portfolio-locked="portfolioLocked"
              :profile-href="profileHref" :paper-href="paperHref" :dark="dark" :tape="tapeOn"
              @close="closeDrawer" @select-portfolio="selectPortfolio" @select-profile="selectProfile" @sign-out="signOutAccount"
-             @toggle-dark="dark = !dark" @toggle-tape="tapeOn = !tapeOn" />
+             @toggle-dark="dark = !dark" @toggle-tape="tapeOn = !tapeOn" @open-demo="emit('open-demo')" />
   <TickerTape v-if="tapeShown" :holdings="portfolio?.position_details ?? []" />
   <FillAlerts v-if="profile && !popout && !accountScreen" :key="profile.id" :profile="profile.id" :portfolios="portfolios" :desk="desk"/>
-  <WelcomeBack v-if="profile && !popout && !accountScreen" :key="'welcome-' + profile.id" :profile="profile.id"/>
+  <WelcomeBack v-if="profile && !popout && !accountScreen" :key="'welcome-' + profile.id" :profile="profile.id" :portfolios="portfolios"/>
   <OnboardingWizard v-if="accountScreen === 'onboarding'" :key="'onboarding-' + profile.id" :profile="profile"
                     :preferences="activePreferences" :editing="Boolean(activePreferences?.updated_at)" :dark="dark"
                     @saved="onboardingSaved" @skip="skipOnboarding" @toggle-dark="dark = !dark" />
   <AuthScreen v-else-if="accountScreen" :mode="accountScreen" :target="authTarget" :local-profiles="localProfiles"
               :account="account" :current-profile="profile" :dark="dark" @authenticated="authenticated" @mode="changeAuthMode"
-              @use-profile="useProfile" @cancel="leaveAccountScreen" @toggle-dark="dark = !dark" />
+              @use-profile="useProfile" @cancel="leaveAccountScreen" @toggle-dark="dark = !dark" @open-demo="emit('open-demo', accountScreen)" />
   <main v-else-if="ACCOUNT_VIEWS.includes(view)" role="status">Loading account…</main>
   <main v-else-if="!authLoaded && profile?.has_credentials" role="status">Checking session…</main>
   <main v-else-if="desk || listsPage" :class="panelPopout ? `panel-popout popout-${popout}` : ''">
@@ -850,12 +875,13 @@ onBeforeUnmount(() => {
               :current-portfolio-id="portfolioId" :preferred-symbols="dashboardSymbols(activePreferences)"
               :sessions="sessions" :labels="feedLabels" :resume="!!restored" :engine-telemetry="engineTelemetry" :symbol="symbol"
               @select="selectPortfolio" @refresh-telemetry="refreshEngineTelemetry" />
+    <WatchlistScanner v-if="dashboard && profile" :profile="profile.id" :book="portfolioId" />
   </main>
   <main v-else-if="voice"><DecisionVoice /></main>
   <main v-else-if="backtest"><Backtest /></main>
   <main v-else-if="analyzerView"><Analyzer :portfolio="portfolio" :portfolios="portfolios" :preferred-horizon="analyzerHorizon(activePreferences)" @select="selectPortfolio" /></main>
   <main v-else-if="profilePage || paper">
-    <ProfileSettings v-if="profilePage && profile" :profile="profile" :profiles="workspace.profiles" :account="account"
+    <ProfileSettings v-if="profilePage && profile" :profile="profile" :profiles="workspace.profiles" :account="account" :portfolios="portfolios"
                      :preferences="activePreferences" :locked="portfolioLocked"
                      @select="selectProfile" @changed="refreshWorkspace({ profile: $event })" @sign-out="signOutAccount" />
     <PaperPortfolios v-if="paper && profile && portfolio" :key="profile.id" :profile="profile"
@@ -911,6 +937,7 @@ onBeforeUnmount(() => {
                     :automation-active="automationActive" :automation-busy="automationBusy"
                     @frame="setRows($event.map(({ candle, ...status }) => ({ ...candle, ...status })))"
                     @playing="playing = $event" @context="replayContext = $event" @ready="replayReady = $event" @busy="replayBusy = $event" />
+    <p v-if="!sandbox && !popout && !rows.length && askBlocked" class="muted" data-testid="ask-blocked">Ask about chart · {{ askBlocked }}</p>
     <section v-if="loading || (!replay && !rows.length && !error && historyStatus === 'Checking Webull history')" class="notice" role="status">Loading candles…</section>
     <section v-else-if="error" class="notice error" role="alert"><h2>Unable to load history</h2><p>{{ error }}</p><p v-if="popout"><a :href="popoutReturnHref">Return to workstation</a></p><button @click="loadHistory">Retry</button></section>
     <section v-else-if="popout === 'quote' && (replay || sandbox)" class="notice" role="status"><h2>Live quote pop-out unavailable here</h2><p>The quote summary panel is available on the production Live chart.</p><p><a :href="popoutReturnHref">Return to {{ replay ? 'Replay' : 'PaperTrade chart' }}</a></p></section>
@@ -930,6 +957,9 @@ onBeforeUnmount(() => {
             <p v-else-if="sandbox">Webull PaperTrade · Sandbox prices may be delayed or synthetic</p>
             <div class="chart-actions">
               <button v-if="!sandbox && !popout" @click="openSide('chat')">Chart chat</button>
+              <button v-if="!sandbox" :disabled="!!askBlocked" aria-controls="chart-decision" aria-keyshortcuts="Alt+A"
+                      :title="askBlocked || 'Ask about chart (Alt+A)'" @click="askAboutChart"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Ask about chart</button>
+              <small v-if="!sandbox && askBlocked" data-testid="ask-blocked">{{ askBlocked }}</small>
               <span class="interval">{{ intervals[interval] }} · UTC</span><button class="quiet" aria-label="Pop out chart" title="Pop out chart" @click="openPanel('chart')">↗</button><button class="quiet" @click="chart?.resetView()">Reset view</button></div>
           </div>
           <ChartTimeControls position="above" :presets="ranges" :range="range" :intervals="intervals"
@@ -1015,9 +1045,10 @@ onBeforeUnmount(() => {
           <dl class="price-grid"><div v-for="field in ['open', 'high', 'low', 'close']" :key="field"><dt>{{ field }}</dt><dd :data-testid="`selected-${field}`">{{ price(selected[field]) }}</dd></div></dl>
           <div class="volume-detail"><span class="label">Candle volume</span><strong data-testid="selected-volume">{{ count(selected.volume) }} <small v-if="selected.volume !== null">shares</small></strong></div>
           <p class="inspector-note">{{ selected.ended ? 'Interval ended' : 'Forming' }} · {{ selected.observed_minutes }} of {{ selected.expected_minutes }} minutes observed</p>
-          <button v-if="!sandbox" :disabled="decisionBusy || !chatCandle || (replay ? !replayContext : !portfolio)"
-                  aria-controls="chart-decision" @click="askAboutChart"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Ask about chart</button>
-          <small v-if="!sandbox && !selected.ended">Analysis uses the latest completed candle.</small>
+          <button v-if="!sandbox && popout === 'inspector'" :disabled="!!askBlocked" aria-controls="chart-decision" aria-keyshortcuts="Alt+A"
+                  :title="askBlocked || 'Ask about chart (Alt+A)'" @click="askAboutChart"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Ask about chart</button>
+          <small v-if="!sandbox && popout === 'inspector' && askBlocked" data-testid="ask-blocked">{{ askBlocked }}</small>
+          <small v-else-if="!sandbox && !selected.ended">Analysis uses the latest completed candle.</small>
           <dl v-if="selectedIndicators.length" class="indicator-values">
             <div v-for="item in selectedIndicators" :key="item.id">
               <dt>{{ item.name }}</dt><dd>{{ item.point?.value == null ? 'Unavailable' : price(item.point.value) }}<small v-if="item.point?.partial"> · partial session</small></dd>
@@ -1063,7 +1094,9 @@ onBeforeUnmount(() => {
     </section>
     <div class="assistant-pane" :class="{ 'side-open': side === 'analysis', 'chart-decision-active': !!popout }" @keydown.esc="closeSide">
       <button v-if="side === 'analysis'" class="close-side" @click="closeSide">Close analysis</button>
-      <ChartDecision v-if="!sandbox" :key="replay ? 'replay-decision' : portfolio?.id + symbol" ref="chartDecision" @busy="decisionBusy = $event" />
+      <ChartDecision v-if="!sandbox" :key="replay ? assessmentScope : assessmentScope + ':' + portfolio?.id + ':' + symbol" ref="chartDecision"
+                     :history-scope="assessmentScope" :blocked-reason="askBlocked" @busy="decisionBusy = $event"
+                     @ask-again="askAboutChart" @discuss="discussInChat" @key-status="askKeyMissing = !$event.openai" />
     </div>
     <footer class="attribution">TradingView Lightweight Charts™<br>Copyright (с) 2025 TradingView, Inc. <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView</a> · <a href="https://tradingview.github.io/lightweight-charts/docs" target="_blank" rel="noopener noreferrer">Chart documentation</a></footer>
   </main>
@@ -1075,10 +1108,10 @@ onBeforeUnmount(() => {
     </svg>
   </button>
   <div v-show="side === 'chat'" class="side-open chat-window" @keydown.esc="closeSide">
-    <ChartAgentChat v-if="profile" :key="profileId" :profile="profileId" :book="portfolio?.id" :portfolio-name="portfolio?.name" :voice-frame="voiceFrame" :ticker="!chatHasChart ? '' : replay ? replayContext?.symbol : symbol"
-                    :visible="side === 'chat'" :paper="paperPanel?.state" :mode="!chatHasChart ? 'Workspace' : replay ? 'Replay' : 'Live'" :voice-chart="voiceChart"
+    <ChartAgentChat v-if="profile" ref="chatPanel" :key="profileId" :profile="profileId" :book="portfolio?.id" :portfolio-name="portfolio?.name" :ticker="!chatHasChart ? '' : replay ? replayContext?.symbol : symbol"
+                    :visible="side === 'chat'" :paper="paperPanel?.state" :mode="!chatHasChart ? 'Workspace' : replay ? 'Replay' : 'Live'"
                     :can-assess="chatHasChart && !!chatCandle" :current-chart="currentChatChart"
-                    :apply-assessment="applyChatAssessment" @close="closeSide"
+                    :apply-assessment="applyChatAssessment" @close="closeSide" @open-ticker="openChatTicker"
                     @new-chat="chartDecision?.clearChatAssessment(); openSide('chat')" />
   </div>
 </template>
@@ -1121,10 +1154,10 @@ body:has(.popout, .panel-popout) .app-header { display: none; }
 .popout-order > :not(#manual-order) { display: none !important; }
 .popout-button { min-width: 30px; height: 28px; padding: 0 8px; }
 .analysis-grid.expanded { grid-template-columns: minmax(0, 1fr); }
-.side-open { position: fixed; inset: 0 0 0 auto; z-index: 100; width: min(460px, 100vw); box-sizing: border-box; overflow: auto; overscroll-behavior: contain; background: #f5f8f5; padding: 12px; box-shadow: -6px 0 28px #163c3226; }
+.side-open { position: fixed; inset: 0 0 0 auto; z-index: 100; width: min(460px, 100%); box-sizing: border-box; overflow: auto; overscroll-behavior: contain; background: #f5f8f5; padding: 12px; box-shadow: -6px 0 28px #163c3226; }
 .chat-launch { position: fixed; bottom: max(22px, env(safe-area-inset-bottom)); right: max(22px, env(safe-area-inset-right)); z-index: 98; width: 56px; height: 56px; padding: 0; display: grid; place-items: center; border: 1px solid #ffffff80; border-radius: 50%; background: #12564d; color: white; box-shadow: 0 5px 18px #113e3540; }
 .chat-launch:hover { background: #093f39; color: white; }
-.side-open.chat-window { width: min(700px, 100vw); padding: 0; background: white; }
+.side-open.chat-window { width: min(700px, 100%); padding: 0; background: white; }
 .close-side { display: block; margin: 0 0 12px auto; position: sticky; top: 0; z-index: 2; background: white; }
 .side-open .decision-roles { grid-template-columns: minmax(0, 1fr); }
 .side-open img { max-width: 100%; }

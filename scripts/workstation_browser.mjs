@@ -8,9 +8,17 @@ const socket = new WebSocket(endpoint)
 const pending = new Map()
 let id = 0
 let sessionId
+const demoRequests = []
+let trackDemo = false
 
 socket.addEventListener('message', ({ data }) => {
   const reply = JSON.parse(data)
+  if (trackDemo && reply.sessionId === sessionId) {
+    const url = reply.params?.request?.url ?? reply.params?.url
+    if (url && ['Network.requestWillBeSent', 'Network.webSocketCreated'].includes(reply.method)) {
+      demoRequests.push({ url, headers: reply.params?.request?.headers ?? {} })
+    }
+  }
   const command = pending.get(reply.id)
   if (!command) return
   if (reply.error) command.reject(new Error(reply.error.message))
@@ -193,7 +201,7 @@ async function checkTimeControls() {
 }
 
 async function fixture(path, method = 'GET') {
-  const response = await fetch(base + '/api/workstation-smoke/' + path, {
+  const response = await fetch(new URL('/api/workstation-smoke/' + path, base), {
     method, signal: AbortSignal.timeout(5000),
   })
   assert.equal(response.status, 200, path)
@@ -355,9 +363,13 @@ async function labeledField(name, value = null, optionLabel = null) {
 }
 
 async function workspace() {
-  const response = await fetch(base + '/api/workspace', { signal: AbortSignal.timeout(5000) })
-  assert.equal(response.status, 200)
-  return response.json()
+  return evaluate(async () => {
+    const profile = localStorage.getItem('invest-workspace-profile')
+    const response = await fetch('/api/workspace' + (profile ? '?profile_id=' + encodeURIComponent(profile) : ''),
+      { signal: AbortSignal.timeout(5000) })
+    if (!response.ok) throw new Error('Workspace returned ' + response.status)
+    return response.json()
+  })
 }
 
 async function checkProfilesAndPortfolios() {
@@ -688,6 +700,12 @@ try {
     console.log('Browser PASS: theme controls and automation gaps.')
   } else if (new URL(base).searchParams.has('vetoed')) await checkDiscussion()
   else if (new URL(base).searchParams.has('check-bars')) await checkWebullChart()
+  else if (new URL(base).searchParams.has('check-demo')) await checkDemo()
+  else if (new URL(base).searchParams.has('check-standing')) {
+    await send('Page.navigate', { url: new URL('/', base).href })
+    await wait('default local profile', () => localStorage.getItem('invest-workspace-profile'))
+    await checkStandingAutomation()
+  }
   else await checkWorkstation()
 } catch (error) {
   console.error(error)
@@ -729,7 +747,7 @@ async function checkWorkstation() {
   const attempts = (await counts(3, 3)).calls.slice(beforeManual.calls.length)
   assert.deepEqual(attempts.map(call => call.role), ['analyst', 'analyst', 'reviewer'])
   assert.equal(new Set(attempts.map(call => call.sha256)).size, 1)
-  await button('Close analysis')
+  await checkAskAboutChartCard()
   await checkChartAgentChat()
   assert.equal((await fetch(base + '/api/chart-exercise', { method: 'POST' })).status, 404)
   assert.ok(Array.isArray((await (await fetch(base + '/api/history')).json()).candles))
@@ -761,8 +779,70 @@ async function checkWorkstation() {
   await checkBacktestComparison()
   await checkAnalyzerFlow()
   await checkSchwabAndNews()
+  await checkWatchlistScanner()
   await checkAllPortfoliosPositions()
   await checkAccountsAndOnboarding()
+  await checkStandingAutomation()
+}
+
+async function standingEnabledBadge() {
+  await wait('enabled running or waiting-open automation', () => [...document.querySelectorAll('main [role=status]')]
+    .some(node => /\(AUTO TRADING\) · (Running|Waiting for the open)/.test(node.textContent)))
+}
+
+async function checkStandingAutomation() {
+  const profile = await evaluate(() => localStorage.getItem('invest-workspace-profile'))
+  const setup = await fixture('standing?profile=' + encodeURIComponent(profile), 'POST')
+  await evaluate((profileId, book) => localStorage.setItem('invest-workspace-portfolio-' + profileId, book),
+    profile, setup.books[0])
+  await send('Page.navigate', { url: new URL('/?source=automation', base).href })
+  await wait('active standing run on the selected paper portfolio', () => {
+    const details = document.querySelector('.standing-automation > details')
+    if (!details?.querySelector('summary span')) return false
+    details.open = true
+    return true
+  })
+  await text('.standing-days summary', '$12.00')
+  await labeledField('Daily loss %', '1.5')
+  await button('Save automation settings')
+  await text('.standing-form h3', 'Settings · v2')
+  const state = await evaluate(async (first, second) => {
+    const [history, run] = await Promise.all([
+      fetch('/api/paper/automation/' + first + '/history').then(response => response.json()),
+      fetch('/api/paper/automation/' + second).then(response => response.json()),
+    ])
+    return [history.version, history.settings.daily_loss, run.run.enabled]
+  }, ...setup.runs)
+  assert.deepEqual(state, [2, .015, 1])
+  const pictures = process.env.INVEST_STANDING_SCREENSHOTS
+  if (pictures) {
+    await mkdir(pictures, { recursive: true })
+    for (const theme of ['light', 'dark']) {
+      if (await evaluate(() => document.documentElement.dataset.theme) !== theme) {
+        await button(theme === 'dark' ? 'Dark mode' : 'Light mode')
+      }
+      for (const [width, height] of [[1440, 900], [390, 844]]) {
+        await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false })
+        await wait('standing history fits the viewport', async () => {
+          const panel = document.querySelector('.standing-automation')
+          panel.scrollIntoView({ block: 'start' })
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+          return panel.scrollWidth <= panel.clientWidth + 1 && panel.getBoundingClientRect().right <= innerWidth + 1
+        })
+        const { data } = await send('Page.captureScreenshot', { format: 'png' })
+        await writeFile(join(pictures, `standing-${theme}-${width}.png`), Buffer.from(data, 'base64'))
+      }
+    }
+    await send('Emulation.clearDeviceMetricsOverride')
+    await button('Light mode')
+  }
+  await evaluate(async runs => {
+    for (const run of runs) {
+      const response = await fetch('/api/paper/automation/' + run + '/stop', { method: 'POST' })
+      if (!response.ok || (await response.json()).run.enabled) throw new Error('Fixture run failed to stop')
+    }
+  }, setup.runs)
+  console.log('Browser PASS: two portfolios retain independent standing runs; SQLite day history and an in-place settings version render.')
 }
 
 async function checkWelcomeBack() {
@@ -810,52 +890,20 @@ async function checkWelcomeBack() {
 }
 
 async function checkVoiceHistory() {
+  // Prompt 78: the Chat agent has no voice (Gemini voice is retained but unmounted). A transcript saved with
+  // earlier voice turns still renders, with a neutral label and no Gemini wording.
   await button('Toggle chart chat')
   await button('New chat')
-  await evaluate(() => {
-    const Native = window.WebSocket
-    window.WebSocket = class extends Native {
-      constructor(url,...args) {
-        if (!url.endsWith('/api/chat/voice')) return new Native(url,...args)
-        const peer = { readyState:1, bufferedAmount:0, close(){this.readyState=3},
-          send(data) {
-            if(typeof data==='string') {
-              const packet=JSON.parse(data)
-              if(packet.profile_id && packet.book) {
-                this.onmessage({data:'{"ready":true}'})
-                this.onmessage({data:'{"requestChart":true}'})
-              } else window.fixtureFrame=packet
-            }
-            else if(!this.done) {
-              this.done=true
-              this.onmessage({data:new Int16Array(2400).buffer})
-              this.onmessage({data:JSON.stringify({inputTranscription:{text:'Fixture question'},
-                outputTranscription:{text:'Fixture spoken reply'},turnComplete:true})})
-            }
-          }}
-        setTimeout(()=>peer.onopen(),10)
-        return peer
-      }
-    }
-    navigator.mediaDevices.getUserMedia=async()=>{
-      const context=new AudioContext()
-      const stream=context.createMediaStreamDestination()
-      const oscillator=context.createOscillator()
-      oscillator.connect(stream)
-      oscillator.start()
-      await context.resume()
-      window.fixtureTrack=stream.stream.getAudioTracks()[0]
-      return stream.stream
-    }
-  })
-  await button('Start Gemini voice')
-  await text('#chart-agent-chat','Fixture spoken reply')
-  assert.ok(await evaluate(()=>window.fixtureFrame?.chart?.symbol==='SPY' && window.fixtureFrame.jpeg?.startsWith('/9j/')))
-  await button('End voice')
-  assert.equal(await evaluate(()=>window.fixtureTrack.readyState),'ended')
-  await evaluate(()=>{navigator.mediaDevices.getUserMedia=async()=>{throw new DOMException('Denied','NotAllowedError')}})
-  await button('Start Gemini voice')
-  await text('.voice-bar','Allow microphone access')
+  const key = await evaluate(() => Object.keys(sessionStorage).find(name => name.startsWith('bullward-chats:')))
+  assert.ok(key, 'chat archive key')
+  await evaluate(name => {
+    const id = crypto.randomUUID()
+    const chat = { id, ticker: 'SPY', title: 'Fixture question', updated: Date.now(),
+      messages: [{ question: 'Fixture question', answer: 'Fixture spoken reply', voice: true }] }
+    const saved = JSON.parse(localStorage.getItem(name) || '[]')
+    localStorage.setItem(name, JSON.stringify([chat, ...saved]))
+    sessionStorage.setItem(name, JSON.stringify(id))
+  }, key)
   const previousDocument = await evaluate(() => performance.timeOrigin)
   await send('Page.reload')
   await wait('chat launcher in the reloaded document', (beforeReload) => {
@@ -865,8 +913,17 @@ async function checkVoiceHistory() {
     if (launcher.getAttribute('aria-expanded') !== 'true') { launcher.click(); return false }
     return true
   }, previousDocument)
-  await text('#chart-agent-chat','Fixture spoken reply')
-  console.log('Browser PASS: controlled Gemini PCM transport, track release and restored transcript.')
+  await text('#chart-agent-chat', 'Fixture spoken reply')
+  await text('#chart-agent-chat article .reply-provider', 'Voice (earlier)')
+  await text('#chart-agent-chat .chat-disclosure', 'Typed chat goes to DeepSeek, with OpenAI as fallback')
+  await text('#chart-agent-chat .chat-data-note', 'DeepSeek is hosted in China')
+  const panel = await evaluate(() => {
+    const chat = document.querySelector('#chart-agent-chat')
+    return { gemini: /Gemini/.test(chat.textContent), voiceButtons: [...chat.querySelectorAll('button')]
+      .filter(item => /voice/i.test(item.textContent)).length, voiceBar: !!chat.querySelector('.voice-bar') }
+  })
+  assert.deepEqual(panel, { gemini: false, voiceButtons: 0, voiceBar: false })
+  console.log('Browser PASS: chat has no voice control, discloses DeepSeek with OpenAI fallback and keeps earlier voice transcripts.')
 }
 
 async function checkListsAndDesk() {
@@ -932,14 +989,11 @@ async function checkListsAndDesk() {
   await wait('weekly excludes 10-day-old AMD', () => !document.querySelector('.closed-positions').innerText.includes('AMD'))
   await labeledField('Closed positions range','daily')
   await text('.paper-balances','Since import')
-  await labeledField('Strategy','ema')
-  await text('main','Exponential averages')
-  await labeledField('Strategy','rsi')
-  await text('main','14-period RSI')
-  await labeledField('Strategy','macd')
-  await text('main','MACD crosses')
-  await labeledField('Strategy','openai')
-  await text('main','paid model calls')
+  // Prompt 78 E: no Strategy dropdown or Short/Long inputs; strategies are selected per ticker.
+  await text('[data-testid="automation-selection-note"]','Strategies are selected per ticker')
+  assert.equal(await evaluate(()=>Boolean(document.querySelector('[data-testid="automation-strategy"]'))),false)
+  assert.equal(await evaluate(()=>/OpenAI \+ SMA|Uses OpenAI|⭐/.test(document.querySelector('main').innerText)),false)
+  await wait('AI trade review defaults on', ()=>document.querySelector('[data-testid="automation-ai-review"]')?.checked===true)
   await labeledField('Trade instrument','true')
   await text('main','Long options only')
   await wait('automation action spacing', () => {
@@ -953,29 +1007,49 @@ async function checkListsAndDesk() {
   await text('.risk-settings','Risks 1.5% of portfolio equity')
   await labeledField('Risk per entry','balanced')
   await text('.risk-settings','Risks 1% of portfolio equity')
-  await labeledField('Strategy','sma')
   await text('.paper-balances .positive-change','%')
   await field('textarea[aria-describedby="ticker-help"]','SPY, msft\nSPY')
   await text('.ticker-editor','2 / 30')
   assert.equal(await evaluate(()=>document.querySelectorAll('.ticker-actions .stock-icon').length),2)
   assert.match(await evaluate(()=>document.querySelector('.return-rate').innerText),/\.\d{2}%$/)
   assert.equal(await evaluate(()=>document.querySelectorAll('.return-rate').length),2)
-  await wait('unvalidated gate banner blocks Start automation until acknowledged', () => {
+  await wait('untested tickers preview watch-only with proposals; confirm box outside the alert', () => {
+    const rows = [...document.querySelectorAll('[data-testid="selection-row"]')]
     const banner = document.querySelector('[data-testid="failing-strategy-banner"]')
     const warning = document.querySelector('#start-gate-warning')
     const box = document.querySelector('[data-testid="gate-acknowledge-checkbox"]')
-    const startBtn = [...document.querySelectorAll('button')].find(item => item.innerText.trim() === 'Start automation')
-    if (!banner || !warning || !box || !startBtn) return false
+    const startBtn = document.querySelector('[data-testid="automation-start"]')
+    const untested = document.querySelector('[data-testid="selection-untested"]')?.innerText ?? ''
+    if (rows.length !== 2 || !banner || !warning || !box || !startBtn) return false
+    if (!rows.every(row => row.innerText.includes('Watch-only') && row.querySelector('[data-testid="selection-proposal"]'))) return false
+    if (document.querySelector('[data-testid="selection-mode"]')?.innerText.trim() !== 'PREVIEW') return false
     if (warning.getAttribute('role') !== 'alert' || warning.contains(box)) return false
-    if (!startBtn.disabled || startBtn.getAttribute('aria-describedby') !== 'start-gate-warning') return false
+    if (startBtn.disabled || startBtn.getAttribute('aria-describedby') !== 'start-gate-warning') return false
     if (!warning.innerText.includes('SPY') || !warning.innerText.includes('MSFT')) return false
+    if (!untested.includes('SPY') || !untested.includes('MSFT')) return false
     box.click()
     return true
   })
+  await evaluate(() => document.querySelector('[data-testid="automation-ai-review"]').click())
+  await wait('AI review off hides options and disables the supervisor', () =>
+    !document.querySelector('[data-testid="automation-ai-review"]').checked &&
+    document.querySelector('[data-testid="automation-supervisor"]').disabled &&
+    ![...document.querySelectorAll('label')].some(label => label.innerText.startsWith('Trade instrument')))
   await button('Start automation')
-  await text('main [role=status]','(AUTO TRADING) · Running')
+  await standingEnabledBadge()
+  const deskStart = (await fixture('state')).automation_starts.at(-1)
+  assert.equal(deskStart.selection, 'auto')
+  assert.equal(deskStart.ai_review, false)
+  assert.equal(deskStart.strategy, null)
+  assert.deepEqual(Object.keys(deskStart.confirmed).sort(), ['MSFT', 'SPY'])
+  await wait('live run shows owner-confirmed selections', () => {
+    const sources = [...document.querySelectorAll('[data-testid="selection-source"]')].map(el => el.innerText.trim())
+    return document.querySelector('[data-testid="selection-mode"]')?.innerText.trim() === 'LIVE RUN' &&
+      sources.length === 2 && sources.every(text => text === 'Owner confirmed')
+  })
   await button('Stop automation')
   await text('main [role=status]','Stopped')
+  await evaluate(() => document.querySelector('[data-testid="automation-ai-review"]').click())
   await link('Live chart')
   await text('.auto-label','(AUTO TRADING) · Off')
   await field('#manual-order input[maxlength="16"]','SPY')
@@ -1004,9 +1078,81 @@ async function checkListsAndDesk() {
   console.log('Browser PASS: fill alert, ownership, watchlist CSV persistence, imported basis and multi-symbol SMA controls.')
 }
 
+async function checkAskAboutChartCard() {
+  // Prompt 79: progress steps, compact card, Ask again with comparison, local history, earlier view and Discuss in chat.
+  await text('#chart-decision .ask-steps', 'Analyst → reviewer')
+  await text('[data-testid="assessment-card"]', 'accept')
+  await text('[data-testid="assessment-card"]', 'constructed data')
+  await button('Ask again')
+  await text('#chart-decision [role="alert"]', 'temporarily rate-limiting')
+  await text('[data-testid="assessment-compare"]', 'Both assessments need a returned choice to compare them.')
+  await text('#chart-decision .recent-assessments', 'Recent SMOKE assessments')
+  await wait('open the earlier valid assessment', () => {
+    const row = [...document.querySelectorAll('#chart-decision .recent-assessments tbody tr')]
+      .find(item => item.innerText.includes('valid'))
+    row?.querySelector('button').click()
+    return Boolean(row)
+  })
+  await text('#chart-decision .earlier-note', 'Viewing an earlier assessment')
+  await text('#chart-decision', 'Final check · valid')
+  await checkAssistantLayouts('[data-testid="assessment-card"]', 'chart-analysis')
+  await button('Discuss in chat')
+  await text('#chart-agent-chat article:last-child .shared-note', 'Shared from Ask about chart')
+  await text('#chart-agent-chat article:last-child .assessment-summary', 'Choice: wait')
+  await text('#chart-agent-chat .chat-context', 'Replay · SMOKE')
+  await checkAssistantLayouts('#chart-agent-chat', 'chart-chat')
+  await button('New chat')
+  await button('Close chat')
+  console.log('Browser PASS: Ask about chart steps, card, Ask again comparison, recent history and Discuss in chat.')
+}
+
+async function checkAssistantLayouts(selector, name) {
+  const dir = process.env.INVEST_D2_SCREENSHOTS
+  try {
+    for (const theme of ['light', 'dark']) {
+      if (await evaluate(() => document.documentElement.dataset.theme) !== theme) {
+        await button(theme === 'dark' ? 'Dark mode' : 'Light mode')
+      }
+      for (const [width, height] of [[1280, 900], [390, 844]]) {
+        await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false })
+        const layout = await evaluate(async (query) => {
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+          const item = document.querySelector(query)
+          const panel = item?.closest('.side-open')
+          const action = item?.querySelector(query === '#chart-agent-chat' ? 'textarea' : '.card-actions button')
+          if (!item || !panel || !action) return null
+          const box = item.getBoundingClientRect()
+          const { left: panelLeft, right: panelRight } = panel.getBoundingClientRect()
+          const overflowing = panel.scrollWidth > panel.clientWidth + 1 ? [...panel.querySelectorAll('*')]
+            .filter(el => el.getBoundingClientRect().right > panelRight && !el.closest('.table-scroll'))
+            .slice(0, 8).map(el => `${el.tagName}.${el.className}`) : []
+          return { width: innerWidth, theme: document.documentElement.dataset.theme, left: box.left, right: box.right,
+            size: box.width, panelLeft, scroll: panel.scrollWidth, client: panel.clientWidth,
+            actionRight: action.getBoundingClientRect().right, overflowing }
+        }, selector)
+        assert.ok(layout && layout.width === width && layout.theme === theme && layout.size > 0 &&
+          layout.panelLeft >= 0 && layout.left >= 0 && layout.right <= width + 1 &&
+          layout.scroll <= layout.client + 1 && layout.actionRight <= width + 1,
+        `${name} ${theme} ${width}px layout: ${JSON.stringify(layout)}`)
+        if (dir && ((theme === 'light' && width === 1280) || (theme === 'dark' && width === 390))) {
+          const { data } = await send('Page.captureScreenshot', { format: 'png' })
+          await mkdir(dir, { recursive: true })
+          await writeFile(join(dir, `${name}-${width}.png`), Buffer.from(data, 'base64'))
+        }
+      }
+    }
+  } finally {
+    await send('Emulation.clearDeviceMetricsOverride')
+    if (await evaluate(() => document.documentElement.dataset.theme) === 'dark') await button('Light mode')
+  }
+  console.log(`Browser PASS: ${name} fits 1280px desktop and 390px portrait in light and dark mode.`)
+}
+
 async function checkChartAgentChat() {
   await button('Toggle chart chat')
   await wait('chat suggestions', () => document.querySelectorAll('.starters button').length >= 2)
+  await text('#chart-agent-chat .chat-context', 'Chart · attached')
+  await text('[data-testid="chat-provider-chip"]', 'no DeepSeek key')
   await evaluate(() => document.querySelector('.starters button').click())
   assert.match(await evaluate(() => document.querySelector('#chart-agent-question').value), /moving averages/)
   const panel = '#chart-agent-chat'
@@ -1144,6 +1290,7 @@ async function checkChartHistory(ask, callCount) {
   assert.equal(await callCount(), before + 2)
   await chartChatScreenshot('02-first-assessment', true)
 
+  await field('#chart-agent-question', 'Draft kept across reload')
   const previousDocument = await evaluate(() => performance.timeOrigin)
   await send('Page.reload')
   await wait('chat launcher in the reloaded document', (beforeReload) => {
@@ -1154,6 +1301,7 @@ async function checkChartHistory(ask, callCount) {
     return true
   }, previousDocument)
   await text(last, "Run the decision on the chart I'm looking at.")
+  assert.equal(await evaluate(() => document.querySelector('#chart-agent-question').value), 'Draft kept across reload')
   assert.equal(await chatId(), conversation)
   await selectCandle('14:41')
   const compare = 'Run a new decision for this chart and compare it with the earlier assessment.'
@@ -1180,8 +1328,50 @@ async function checkChartHistory(ask, callCount) {
   await evaluate(() => document.querySelectorAll('.saved-chat')[1].click())
   await text(last, 'Earlier SMOKE')
   assert.equal(await chatId(), conversation)
+  await checkChatTools(ask)
   await button('Close chat')
   console.log('Browser PASS: rule, first assessment, comparison after refresh, matching choices and probabilities, and New chat isolation.')
+}
+
+async function checkChatTools(ask) {
+  // Prompt 79: safe Markdown, cancel and retry, history search, rename and delete.
+  const last = '#chart-agent-chat article:last-child'
+  await ask('Format check')
+  await text(last + ' .md strong', 'Rules')
+  await text(last + ' .md', '<script>window.__bullwardXss = 1</script>')
+  assert.deepEqual(await evaluate(selector => {
+    const article = document.querySelector(selector)
+    return { items: article.querySelectorAll('.md li').length, ticker: article.querySelector('.md-ticker')?.dataset.ticker,
+      script: !!article.querySelector('script'), xss: window.__bullwardXss ?? null }
+  }, last), { items: 2, ticker: 'SPY', script: false, xss: null })
+  await ask('Explain WAIT, pause first.')
+  await wait('chat cancel button', () => {
+    const cancel = document.querySelector('#chart-agent-chat .chat-pending button')
+    cancel?.click()
+    return Boolean(cancel)
+  })
+  await text(last + ' .chat-error', 'Cancelled.')
+  await button('Retry')
+  await text(last, 'WAIT means stay flat')
+  await field('#chart-agent-chat .history-search', 'no-such-chat-xyz')
+  await text('#chart-agent-chat .history', 'No chats match')
+  await field('#chart-agent-chat .history-search', '')
+  const chats = await evaluate(() => document.querySelectorAll('.saved-chat').length)
+  await evaluate(() => document.querySelector('.saved-row.current .saved-tools button').click())
+  await wait('rename field', () => {
+    const input = document.querySelector('.saved-row.current .rename input')
+    if (!input) return false
+    input.value = 'Smoke renamed chat'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    input.form.requestSubmit()
+    return true
+  })
+  await text('.saved-row.current .saved-chat', 'Smoke renamed chat')
+  await button('Delete chat: Smoke renamed chat')
+  await button('Confirm delete chat: Smoke renamed chat')
+  await wait('deleted chat', count => document.querySelectorAll('.saved-chat').length === count - 1 &&
+    !document.querySelector('#chart-agent-chat').innerText.includes('Smoke renamed chat'), chats)
+  console.log('Browser PASS: chat Markdown stays inert, Cancel and Retry, history search, rename and delete.')
 }
 
 async function checkTickerSelection() {
@@ -1438,21 +1628,54 @@ async function checkRecommendationsAndGate() {
   assert.equal(recState.failingOpen, false)
   assert.ok(recState.failingSummary.includes('Failing candidates (not recommended)'), recState.failingSummary)
   console.log('Browser PASS: seeded recommendations show green PASSED scorecard, collapsed Failing candidates section, and calm none-pass message on empty horizon.')
+  await text('[data-testid="recommendation-badge-0"]', 'Active')
 
-  // Failing-strategy gate: load failing candidate, assert red banner & blocked Start, toggle confirm with keyboard Space.
-  await evaluate(() => document.querySelector('[data-testid="recommendations-failing"] summary').click())
-  await wait('load failing candidate', () => {
-    const btn = document.querySelector('[data-testid="load-failing-0"]')
+  // Prompt 78 E: SPY passes (ema_cross active), MSFT is untested. Python preview first, then the explicit paid AI preview.
+  await field('textarea[aria-describedby="ticker-help"]', 'SPY, MSFT')
+  const sel = () => {
+    const rows = Object.fromEntries([...document.querySelectorAll('[data-testid="selection-row"]')].map(row => [row.dataset.symbol, {
+      text: row.innerText,
+      source: row.querySelector('[data-testid="selection-source"]')?.innerText.trim(),
+      active: row.querySelector('[data-testid="selection-active"]')?.innerText.trim() ?? '',
+      proposal: Boolean(row.querySelector('[data-testid="selection-proposal"]')),
+      confirm: Boolean(row.querySelector('[data-testid^="selection-confirm-"]')),
+    }]))
+    return { rows, mode: document.querySelector('[data-testid="selection-mode"]')?.innerText.trim() }
+  }
+  const selSrc = sel.toString()
+  const before = await fixture('state')
+  const pythonPreview = await wait('Python preview: SPY active, MSFT watch-only', src => {
+    const state = new Function('return (' + src + ')')()()
+    return state.rows.SPY?.source === 'Deterministic fallback' && state.rows.SPY.active.includes('EMA') &&
+      state.rows.MSFT?.source === 'Awaiting confirmation' && state.rows.MSFT.proposal && state.mode === 'PREVIEW' && state
+  }, selSrc)
+  assert.equal(pythonPreview.rows.MSFT.confirm, false, 'Confirm… is only offered on a live run')
+  assert.equal((await fixture('state')).selection_calls.length, before.selection_calls.length, 'Preview must not call a model')
+  await wait('Check with AI enabled', () => {
+    const btn = document.querySelector('[data-testid="selection-preview-ai"]')
     if (!btn || btn.disabled) return false
     btn.click()
     return true
   })
-  const bannerState = await wait('red failing-strategy banner blocking Start automation', () => {
+  await wait('AI preview picks SPY strategy and keeps MSFT awaiting confirmation', src => {
+    const state = new Function('return (' + src + ')')()()
+    return state.rows.SPY?.source === 'AI pick' && state.rows.SPY.text.includes('fixture') &&
+      state.rows.SPY.text.includes('Fixture pick') && state.rows.MSFT?.source === 'Awaiting confirmation'
+  }, selSrc)
+  const aiCalls = (await fixture('state')).selection_calls.slice(before.selection_calls.length)
+  assert.deepEqual(aiCalls.filter(call => call.symbol === 'SPY').map(call => call.task), ['strategy_check', 'strategy_pick'])
+  assert.ok(aiCalls.every(call => ['SPY', 'MSFT'].includes(call.symbol)), JSON.stringify(aiCalls))
+  await evaluate(() => document.querySelector('[data-testid="selection-row"][data-symbol="SPY"] .sel-expand').click())
+  await text('[aria-label="Candidate checks for SPY"]', 'Fixture fit.')
+
+  // Failing/untested gate: MSFT proposal needs the confirm checkbox (keyboard Space); Start is never blocked.
+  const bannerState = await wait('red banner names MSFT and the confirm box is outside the alert', () => {
     const banner = document.querySelector('[data-testid="failing-strategy-banner"]')
+    const warning = document.querySelector('#start-gate-warning')
     const checks = [...document.querySelectorAll('[data-testid="failing-strategy-banner"] .gate-failing-checks li')]
     const box = document.querySelector('[data-testid="gate-acknowledge-checkbox"]')
-    const startBtn = [...document.querySelectorAll('button')].find(item => item.innerText.trim() === 'Start automation')
-    if (!banner || !checks.length || !box || !startBtn) return false
+    const startBtn = document.querySelector('[data-testid="automation-start"]')
+    if (!banner || !warning || !checks.length || !box || !startBtn || warning.contains(box)) return false
     const style = getComputedStyle(banner)
     return {
       borderLeftColor: style.borderLeftColor,
@@ -1460,66 +1683,105 @@ async function checkRecommendationsAndGate() {
       checksText: checks.map(el => el.innerText).join(' | '),
       startDisabled: startBtn.disabled,
       describedBy: startBtn.getAttribute('aria-describedby'),
+      role: warning.getAttribute('role'),
       checked: box.checked,
     }
   })
   assert.equal(bannerState.borderLeftColor, 'rgb(220, 38, 38)')
   assert.equal(bannerState.backgroundColor, 'rgb(254, 242, 242)')
-  assert.equal(bannerState.startDisabled, true)
+  assert.equal(bannerState.startDisabled, false)
   assert.equal(bannerState.describedBy, 'start-gate-warning')
+  assert.equal(bannerState.role, 'alert')
   assert.equal(bannerState.checked, false)
-  assert.ok(bannerState.checksText.includes('Profit factor') || bannerState.checksText.includes('trades'), bannerState.checksText)
-
-  // Keyboard toggle on the confirm checkbox (focus + Space).
-  await evaluate(() => {
-    const box = document.querySelector('[data-testid="gate-acknowledge-checkbox"]')
-    box.focus()
-  })
+  assert.ok(bannerState.checksText.includes('MSFT') && !bannerState.checksText.includes('SPY'), bannerState.checksText)
+  await evaluate(() => document.querySelector('[data-testid="gate-acknowledge-checkbox"]').focus())
   assert.equal(await evaluate(() => document.activeElement?.getAttribute('data-testid')), 'gate-acknowledge-checkbox')
   await send('Input.dispatchKeyEvent', { type: 'keyDown', key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' })
   await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ' ', code: 'Space', windowsVirtualKeyCode: 32 })
-  await wait('confirm checkbox checked via keyboard and Start automation enabled', () => {
-    const box = document.querySelector('[data-testid="gate-acknowledge-checkbox"]')
-    const startBtn = [...document.querySelectorAll('button')].find(item => item.innerText.trim() === 'Start automation')
-    return Boolean(box?.checked && startBtn && !startBtn.disabled)
-  })
+  await wait('confirm checkbox checked via keyboard', () =>
+    document.querySelector('[data-testid="gate-acknowledge-checkbox"]')?.checked === true)
   await button('Start automation')
-  await text('main [role=status]', '(AUTO TRADING) · Running')
-  const afterFailStart = await fixture('state')
-  const failStart = afterFailStart.automation_starts.at(-1)
-  assert.equal(failStart.symbol, 'SPY')
-  assert.equal(failStart.mode, 'rsi')
-  assert.equal(failStart.horizon, 'intraday')
-  assert.equal(failStart.interval, '15m')
-  assert.equal(failStart.gate_acknowledged, true)
+  await standingEnabledBadge()
+  const confirmedStart = (await fixture('state')).automation_starts.at(-1)
+  assert.deepEqual(confirmedStart.symbols, ['SPY', 'MSFT'])
+  assert.equal(confirmedStart.selection, 'auto')
+  assert.equal(confirmedStart.ai_review, true)
+  assert.equal(confirmedStart.horizon, 'intraday')
+  assert.equal(confirmedStart.interval, '15m')
+  assert.deepEqual(Object.keys(confirmedStart.confirmed), ['MSFT'])
+  await wait('live run reuses the AI preview for SPY and records the MSFT confirmation', src => {
+    const state = new Function('return (' + src + ')')()()
+    return state.mode === 'LIVE RUN' && state.rows.SPY?.source === 'AI pick' && state.rows.MSFT?.source === 'Owner confirmed' &&
+      Boolean(document.querySelector('[data-testid="selection-recheck"]'))
+  }, selSrc)
+  await button('Pause automation')
+  await text('main [role=status]', 'Paused')
+  await send('Page.reload')
+  const card = '[data-testid="automation-resume-card"]'
+  await text(card, 'Automation paused')
+  await text(card, 'elapsed')
+  await text(card, 'SPY')
+  await text(card, 'MSFT')
+  await text('[data-testid="automation-feasibility"]', 'Feasible')
+  await text('[aria-label="Automation run history"]', 'Paused by you')
+  const theme = await evaluate(() => document.documentElement.dataset.theme)
+  for (const [width, height, landscape] of [[1440, 900, true], [390, 844, false]]) {
+    await send('Emulation.setDeviceMetricsOverride', {
+      width, height, deviceScaleFactor: 1, mobile: false,
+      screenOrientation: { type: landscape ? 'landscapePrimary' : 'portraitPrimary', angle: landscape ? 90 : 0 },
+    })
+    for (const mode of ['light', 'dark']) {
+      if (await evaluate(() => document.documentElement.dataset.theme) !== mode) {
+        await evaluate(() => document.querySelector('.theme-toggle').click())
+        await wait(mode + ' mode', expected => document.documentElement.dataset.theme === expected, mode)
+      }
+      const layout = await evaluate(selector => {
+        const element = document.querySelector(selector)
+        const bounds = element.getBoundingClientRect()
+        const controls = [...element.querySelectorAll('button')].map(btn => btn.getBoundingClientRect().right)
+        return { width: bounds.width, within: bounds.right <= innerWidth, controlsFit: controls.every(right => right <= bounds.right) }
+      }, card)
+      assert.ok(layout.width > 0 && layout.within && layout.controlsFit, JSON.stringify({ mode, width, layout }))
+    }
+  }
+  await send('Emulation.clearDeviceMetricsOverride')
+  if (theme !== 'dark') await evaluate(() => document.querySelector('.theme-toggle').click())
+  await wait('owner can confirm resume', () => {
+    const resume = document.querySelector('[data-testid="automation-resume"]')
+    if (!resume || resume.disabled) return false
+    resume.click()
+    return true
+  })
+  await standingEnabledBadge()
+  await text('[aria-label="Automation run history"]', 'Resumed by you')
+  assert.equal((await fixture('state')).automation_starts.length, before.automation_starts.length + 1)
+  console.log('Browser PASS: pause, reload, review feasibility at desktop and portrait widths in both themes, and resume the same run.')
   await button('Stop automation')
   await text('main [role=status]', 'Stopped')
 
-  // Passing strategy starts cleanly without the failing banner.
-  await wait('select passing recommendation', () => {
-    const btn = document.querySelector('[data-testid="use-recommendation-0"]')
-    if (!btn || btn.disabled) return false
-    btn.click()
-    return true
-  })
-  await wait('passing strategy selected without failing banner', () => {
-    const strategy = document.querySelector('[data-testid="automation-strategy"]')?.value
-    const banner = document.querySelector('[data-testid="failing-strategy-banner"]')
-    const startBtn = [...document.querySelectorAll('button')].find(item => item.innerText.trim() === 'Start automation')
-    return strategy === 'ema' && !banner && Boolean(startBtn && !startBtn.disabled)
+  // Without the confirmation MSFT starts watch-only; Confirm… on the live run activates its proposal.
+  await wait('confirm box unchecked for the next start', () => {
+    const box = document.querySelector('[data-testid="gate-acknowledge-checkbox"]')
+    if (!box || box.disabled) return false
+    if (box.checked) box.click()
+    return !box.checked
   })
   await button('Start automation')
-  await text('main [role=status]', '(AUTO TRADING) · Running')
-  const afterPassStart = await fixture('state')
-  const passStart = afterPassStart.automation_starts.at(-1)
-  assert.equal(passStart.symbol, 'SPY')
-  assert.equal(passStart.mode, 'ema')
-  assert.equal(passStart.horizon, 'intraday')
-  assert.equal(passStart.interval, '15m')
-  assert.ok(!passStart.gate_acknowledged)
+  await standingEnabledBadge()
+  assert.deepEqual((await fixture('state')).automation_starts.at(-1).confirmed, {})
+  await wait('MSFT watch-only with Confirm… on the live run', src => {
+    const state = new Function('return (' + src + ')')()()
+    return state.mode === 'LIVE RUN' && state.rows.MSFT?.source === 'Awaiting confirmation' && state.rows.MSFT.confirm &&
+      state.rows.MSFT.text.includes('Watch-only')
+  }, selSrc)
+  await evaluate(() => {
+    window.confirm = () => true
+    document.querySelector('[data-testid="selection-confirm-MSFT"]').click()
+  })
+  await wait('MSFT owner-confirmed after Confirm…', src => new Function('return (' + src + ')')()().rows.MSFT?.source === 'Owner confirmed', selSrc)
   await button('Stop automation')
   await text('main [role=status]', 'Stopped')
-  console.log('Browser PASS: failing strategy shows red gate banner, blocks Start until keyboard-toggled confirm sends gate_acknowledged=true; passing strategy starts without banner.')
+  console.log('Browser PASS: auto selection previews per ticker without model calls, Check with AI picks SPY, untested MSFT needs keyboard confirm or live Confirm…, and Start sends selection=auto.')
 }
 
 async function checkBacktestComparison() {
@@ -1738,6 +2000,101 @@ async function submitAuth() {
   })
 }
 
+async function checkAccountAutomations(profile) {
+  const setup = await fixture('standing?profile=' + encodeURIComponent(profile), 'POST')
+  const [first, second] = setup.books
+  await fixture('automation-clock/open', 'POST')
+  const pause = await evaluate(run => fetch('/api/paper/automation/' + run + '/pause', { method: 'POST' })
+    .then(response => response.status), setup.runs[1])
+  assert.equal(pause, 200)
+  await evaluate((profileId, book) => localStorage.setItem('invest-workspace-portfolio-' + profileId, book), profile, first)
+  await send('Page.navigate', { url: new URL('/', base).href })
+  const state = await workspace()
+  assert.equal(state.portfolio_profile_id, profile)
+  assert.ok(state.portfolios.every(portfolio => portfolio.profile_id === profile))
+  assert.deepEqual(state.automations_by_state, { running: 1, waiting_open: 0, paused: 1 })
+  assert.equal(state.automations_total, 2)
+  await wait('Dashboard automation marks', (running, paused) =>
+    [...document.querySelectorAll('.books .book')].some(card => card.textContent.includes('Standing A') &&
+      card.querySelector('.portfolio-auto-badge')?.dataset.state === running) &&
+    [...document.querySelectorAll('.books .book')].some(card => card.textContent.includes('Standing B') &&
+      card.querySelector('.portfolio-auto-badge')?.dataset.state === paused), 'running', 'paused')
+  await text('.book .portfolio-auto-badge', 'AUTO')
+  await link('Paper portfolios')
+  await text('#portfolio-details', 'Standing A')
+  await wait('running badge on the paper portfolio switcher', () =>
+    document.querySelector('.portfolio-picker .portfolio-auto-badge')?.dataset.state === 'running')
+  const paper = await labeledField('Paper portfolio')
+  assert.ok(paper.options.some(option => option.value === second && /Auto paused/.test(option.label)))
+  await link('Paper Trade automation')
+  const list = '[data-testid="account-automations"]'
+  await text(list, '2 auto')
+  await text(list, 'Automation paused')
+  const positionSelect = await labeledField('Positions portfolio')
+  assert.ok(positionSelect.options.some(item => item.value === '__all__' && /2 auto/.test(item.label)))
+  await labeledField('Positions portfolio', '__all__')
+  await text('.all-totals', '2 auto')
+  await wait('select the paused portfolio while the first remains enabled', (selector, id) => {
+    const button = document.querySelector(selector + ' [data-book="' + id + '"] button')
+    if (!button || button.disabled) return false
+    button.click()
+    return true
+  }, list, second)
+  await text('[data-testid="automation-resume-card"]', 'Standing B')
+  assert.equal((await workspace()).automations_total, 2)
+  await wait('select the running portfolio', (selector, id) => {
+    const button = document.querySelector(selector + ' [data-book="' + id + '"] button')
+    if (!button || button.disabled) return false
+    button.click()
+    return true
+  }, list, first)
+  await wait('running portfolio is selected', (selector, id) =>
+    document.querySelector(selector + ' [data-book="' + id + '"] button')?.getAttribute('aria-current') === 'true', list, first)
+  await fixture('automation-clock/weekend', 'POST')
+  await text(list, 'Waiting for the open')
+  await text(list, 'Mon 9:30 AM ET')
+  const weekend = await workspace()
+  assert.deepEqual(weekend.automations_by_state, { running: 0, waiting_open: 1, paused: 1 })
+  const directory = process.env.INVEST_H_SCREENSHOTS
+  if (directory) await mkdir(directory, { recursive: true })
+  try {
+    for (const theme of ['light', 'dark']) {
+      if (await evaluate(() => document.documentElement.dataset.theme) !== theme) {
+        await button(theme === 'dark' ? 'Dark mode' : 'Light mode')
+      }
+      for (const [width, height] of [[1440, 900], [390, 844]]) {
+        await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false })
+        await wait('account automation list fits the viewport', async selector => {
+          const box = document.querySelector(selector)
+          box.scrollIntoView({ block: 'center' })
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+          return box.getBoundingClientRect().right <= innerWidth + 1 && box.scrollWidth <= box.clientWidth + 1
+        }, list)
+        assert.deepEqual(await evaluate(selector => {
+          const dots = document.querySelector(selector)
+          return ['waiting_open', 'paused'].map(state =>
+            getComputedStyle(dots.querySelector(`[data-state="${state}"] i`)).backgroundColor)
+        }, list), ['rgba(0, 0, 0, 0)', theme === 'dark' ? 'rgb(237, 186, 100)' : 'rgb(137, 83, 9)'])
+        if (directory) {
+          const { data } = await send('Page.captureScreenshot', { format: 'png' })
+          await writeFile(join(directory, `account-automations-${theme}-${width}.png`), Buffer.from(data, 'base64'))
+        }
+      }
+    }
+  } finally {
+    await send('Emulation.clearDeviceMetricsOverride')
+    if (await evaluate(() => document.documentElement.dataset.theme) !== 'light') await button('Light mode')
+    await fixture('automation-clock/reset', 'POST')
+  }
+  const stopped = await evaluate(async (ids) => {
+    return Promise.all(ids.map(id => fetch('/api/paper/automation/' + id + '/stop', { method: 'POST' })
+      .then(response => response.status)))
+  }, setup.runs)
+  assert.deepEqual(stopped, [200, 200])
+  await link('User accounts')
+  console.log('Browser PASS: two authorized portfolios switch while enabled, Dashboard and switchers match SQLite, and the account list updates from running to waiting while the other stays paused in both themes and viewport sizes.')
+}
+
 async function checkAccountsAndOnboarding() {
   const password = 'Smoke!Trader-2026'
   await send('Page.navigate', { url: base + '/?source=signup' })
@@ -1792,6 +2149,22 @@ async function checkAccountsAndOnboarding() {
 
   await link('User accounts')
   await text('[data-testid="account-security"]', 'smoke.trader')
+  await text('[data-testid="ai-providers"] [data-task="scanner_screen"]', 'Scanner pre-screen')
+  await text('[data-testid="ai-health"]', 'No DeepSeek key')
+  await text('[data-testid="ai-data-note"]', 'never account IDs, emails or keys')
+  await text('[data-testid="ai-providers"] .ai-spend', 'of $5.00 today (estimate)')
+  const pickFallback = value => evaluate(choice => {
+    const select = document.querySelector('[data-task="news_relevance"] select[aria-label$="fallback"]')
+    select.value = choice
+    select.dispatchEvent(new Event('change'))
+  }, value)
+  await pickFallback('none')
+  await wait('news fallback saved', async () => (await (await fetch('/api/ai/providers')).json())
+    .tasks.find(task => task.task === 'news_relevance').fallback === 'none')
+  await pickFallback('openai')
+  await wait('news fallback restored', async () => (await (await fetch('/api/ai/providers')).json())
+    .tasks.find(task => task.task === 'news_relevance').fallback === 'openai')
+  await checkAccountAutomations(account.id)
   await button('Sign out')
   await text('.auth-card h1', 'Sign in to Smoke trader', true)
   await labeledField('Username or email', 'smoke.trader')
@@ -1825,4 +2198,183 @@ async function checkSchwabAndNews() {
   await text('h1', 'Technical', true)
   await text('[data-testid="schwab-panel"] [data-testid="schwab-status-chip"]', 'Schwab')
   console.log('Browser PASS: Schwab status chip (Dashboard & Technical) and offline News panel render cleanly.')
+}
+
+async function checkWatchlistScanner() {
+  const profile = await evaluate(() => localStorage.getItem('invest-workspace-profile'))
+  const saved = await fixture(profile ? 'scanner?profile=' + encodeURIComponent(profile) : 'scanner', 'POST')
+  await link('Dashboard')
+  const panel = '[data-testid="watchlist-scanner"]'
+  await text(panel + ' [data-symbol="SPY"]', saved.label.reason)
+  await text(panel + ' [data-symbol="SPY"]', 'Score ' + saved.score)
+  await text(panel + ' [data-symbol="SPY"]', saved.change_pct.toFixed(2) + '%')
+  for (const theme of ['light', 'dark']) {
+    if (await evaluate(() => document.documentElement.dataset.theme) !== theme) {
+      await button(theme === 'dark' ? 'Dark mode' : 'Light mode')
+    }
+    for (const width of [1280, 390]) {
+      await send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false })
+      const fits = await evaluate(async selector => {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        const el = document.querySelector(selector)
+        return el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= innerWidth + 1
+      }, panel)
+      assert.ok(fits, `scanner fits ${width}px in ${theme} mode`)
+    }
+  }
+  await send('Emulation.clearDeviceMetricsOverride')
+  await button('Light mode')
+  const actions = await evaluate(selector => [...document.querySelectorAll(selector + ' [data-symbol="SPY"] a')]
+    .map(anchor => [anchor.textContent, anchor.getAttribute('href')]), panel)
+  assert.deepEqual(actions, [['Open chart', '/?source=live&symbol=SPY'],
+    ['Add to automation', '/?source=automation&symbol=SPY']])
+  console.log('Browser PASS: Watchlist scanner matches SQLite at 1280px and 390px in both themes, with chart and prefill links.')
+}
+
+async function checkDemo() {
+  const origin = new URL(base).origin
+  const currentAccount = () => evaluate(async () => (await (await fetch('/api/auth/current')).json()).account)
+  const sessionCookie = async () => {
+    const { cookies } = await send('Network.getCookies', { urls: [origin] })
+    return cookies.find(cookie => cookie.name === 'bullward_session')
+  }
+  function assertDemoTraffic() {
+    assert.ok(demoRequests.some(({ url }) => new URL(url).pathname === '/api/demo/session'))
+    for (const { url, headers } of demoRequests.splice(0)) {
+      const parsed = new URL(url)
+      // Vite's development transport reconnects when Page.reload replaces the document.
+      if (parsed.protocol === 'ws:' && parsed.host === new URL(origin).host &&
+        parsed.pathname === '/' && parsed.searchParams.has('token')) continue
+      assert.equal(parsed.origin, origin)
+      assert.ok(!parsed.pathname.startsWith('/api/') || parsed.pathname.startsWith('/api/demo/'), url)
+      assert.ok(!Object.keys(headers).some(key => key.toLowerCase() === 'cookie'), url)
+    }
+  }
+  await send('Network.enable')
+  await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+  await send('Page.navigate', { url: origin + '/?source=signin' })
+  await text('.auth-card h1', 'Sign in', true)
+  assert.equal(await currentAccount(), null)
+  trackDemo = true
+  await button('Enter Demo mode')
+  await text('.demo-clock strong', '2017-02-14', true)
+  await wait('historical chart canvas', () => document.querySelector('.demo-chart canvas')?.width > 100)
+  const chart = await evaluate(() => {
+    const canvas = document.querySelector('.demo-chart canvas')
+    const box = canvas.getBoundingClientRect()
+    return { x: box.left + box.width / 2, y: box.top + box.height / 2, before: canvas.toDataURL() }
+  })
+  await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: chart.x, y: chart.y, deltaX: 0, deltaY: -200 })
+  await wait('wheel zoom redraws historical candles', before =>
+    document.querySelector('.demo-chart canvas').toDataURL() !== before, chart.before)
+  await text('.chart-footer', 'Huge Stock Market Dataset')
+  assert.equal(await evaluate(() => document.querySelector('.demo-sidebar').getBoundingClientRect().left >
+    document.querySelector('.demo-chart').getBoundingClientRect().left), true)
+  assert.deepEqual(await evaluate(() => [...document.querySelector('.demo-toolbar select').options].map(item => item.value)),
+    ['SPY', 'AAPL', 'MSFT', 'AMZN', 'GOOGL', 'META', 'NVDA', 'TSLA'])
+  await field('.demo-toolbar select', 'TSLA')
+  await text('#demo-chart-title', 'TSLA')
+  await button('Simulate buy')
+  await text('.demo-ledger section:last-child', 'Manual')
+  await button('Start demo automation')
+  await button('Play replay')
+  await wait('backend advances replay', () => document.querySelector('.demo-clock strong')?.textContent > '2017-02-14')
+  await button('Pause')
+  await text('.demo-ledger section:last-child', 'SMA entry')
+  await button('Stop automation')
+  await text('.demo-sidebar', 'Protective exits active')
+  await send('Page.reload')
+  await text('.demo-clock', 'Paused')
+  await text('.demo-ledger section:last-child', 'Manual')
+  assert.ok(demoRequests.length >= 7)
+  assertDemoTraffic()
+  trackDemo = false
+  await button('Exit demo')
+  await text('.auth-card h1', 'Sign in', true)
+  assert.equal(await evaluate(() => location.search), '?source=signin')
+  assert.equal(await currentAccount(), null)
+  assert.equal(await sessionCookie(), undefined)
+
+  await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
+  await send('Page.navigate', { url: origin + '/?source=signup' })
+  await text('.auth-card h1', 'Create your account', true)
+  trackDemo = true
+  await button('Enter Demo mode')
+  await text('.demo-clock strong', '2017-02-14', true)
+  await text('.demo-ledger section:last-child', 'No simulated fills yet.')
+  await button('Next day')
+  await text('.demo-clock strong', '2017-02-15', true)
+  await wait('mobile chart and sidebar stack within viewport', () =>
+    document.documentElement.scrollWidth === innerWidth &&
+    document.querySelector('.demo-sidebar').getBoundingClientRect().top >
+      document.querySelector('.demo-chart').getBoundingClientRect().bottom)
+  await button('Reset demo')
+  await text('.demo-clock strong', '2017-02-14', true)
+  assertDemoTraffic()
+  trackDemo = false
+  await button('Exit demo')
+  await text('.auth-card h1', 'Create your account', true)
+  assert.equal(await evaluate(() => location.search), '?source=signup')
+  assert.equal(await currentAccount(), null)
+  assert.equal(await sessionCookie(), undefined)
+
+  const password = 'A!7' + crypto.randomUUID()
+  await labeledField('Display name', 'Demo smoke trader')
+  await labeledField('Username or email', 'demo.smoke')
+  await labeledField('Password', password)
+  await labeledField('Confirm password', password)
+  await submitAuth()
+  await text('[data-testid="onboarding"] h1', 'What are you trading for?', true)
+  assert.equal(await evaluate(() => !!document.querySelector('.auth-demo')), false)
+  await button('Skip for now')
+  await wait('signed-in account after onboarding', () =>
+    document.querySelector('.profile-button.signed-in')?.title === 'Demo smoke trader')
+  const account = await currentAccount()
+  const cookie = await sessionCookie()
+  assert.equal(account.login, 'demo.smoke')
+  assert.ok(cookie?.httpOnly)
+  await link('User accounts')
+  await text('[data-testid="account-security"]', 'demo.smoke')
+  assert.equal(await evaluate(() => !!document.querySelector('main button.auth-demo')), false)
+  const storedSelection = () => evaluate(() => {
+    const profile = localStorage.getItem('invest-workspace-profile')
+    return { profile, portfolio: localStorage.getItem('invest-workspace-portfolio-' + profile) }
+  })
+  const selection = await storedSelection()
+  assert.equal(selection.profile, account.id)
+  assert.ok(selection.portfolio)
+  await button('Open menu')
+  await wait('sole workstation Demo entry belongs to Settings and tools', () => {
+    const entries = [...document.querySelectorAll('button')].filter(item => item.textContent.trim() === 'Enter Demo mode')
+    return entries.length === 1 && !!entries[0].closest('[aria-label="Settings and tools"]')
+  })
+  trackDemo = true
+  await button('Enter Demo mode')
+  await text('.demo-clock strong', '2017-02-14', true)
+  await button('Simulate buy')
+  await text('.demo-ledger section:last-child', 'Manual')
+  await send('Page.reload')
+  await text('.demo-ledger section:last-child', 'Manual')
+  assertDemoTraffic()
+  trackDemo = false
+  await button('Exit demo')
+  await text('h1', 'User accounts', true)
+  await wait('authenticated profile restored', () => document.querySelector('.profile-button.signed-in')?.title === 'Demo smoke trader')
+  assert.equal(await evaluate(() => location.search), '?source=profile')
+  assert.deepEqual(await storedSelection(), selection)
+  assert.deepEqual(await currentAccount(), account)
+  assert.ok((await sessionCookie())?.value === cookie.value, 'Demo exit must preserve the original HttpOnly session')
+  await button('Sign out')
+  await text('.auth-card h1', 'Sign in to Demo smoke trader', true)
+  await button('Create account')
+  await text('.auth-card h1', 'Create your account', true)
+  await button('Enter Demo mode')
+  await text('.demo-clock strong', '2017-02-14', true)
+  await send('Page.reload')
+  await text('.demo-clock strong', '2017-02-14', true)
+  await button('Exit demo')
+  await text('.auth-card h1', 'Create your account', true)
+  assert.equal(await evaluate(() => location.search), '?source=profile')
+  assert.equal(await currentAccount(), null)
+  console.log('Browser PASS: signed-out sign-in and sign-up round trips, authenticated Settings round trip with original cookie and portfolio, desktop and mobile replay, simulated fills and Demo-only network.')
 }

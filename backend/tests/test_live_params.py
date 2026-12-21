@@ -290,11 +290,11 @@ class WebullStrategySelectionTests(EntryCutoffCase):
             trade(self.db, "AAPL", price - 0.02, at + timedelta(seconds=20))
         run_id = self.start(mode="sma", webull_paper=True)["run"]["id"]
         pos_id = uuid4().hex
-        plan = json.dumps({"entry_price": 105.0, "stop_loss": 97.0, "take_profit": 120.0})
+        plan = json.dumps({"side": "long", "entry_price": 105.0, "stop_loss": 97.0, "take_profit": 120.0})
         with transaction(self.db) as connection:
             connection.execute("UPDATE paper_automation_runs SET started_at=? WHERE id=?",
                                (start.isoformat(), run_id))
-            # Fixed-plan Webull stock position (exit_state IS NULL) uses _claim_webull_exit / _finish_webull_exit_claim.
+            # Fixed-plan Webull stock position (exit_state IS NULL) uses the protective exit claim.
             connection.execute("UPDATE automation_run_settings SET horizon=NULL, exit_profile=NULL WHERE run=?",
                                (run_id,))
             connection.execute(
@@ -306,43 +306,35 @@ class WebullStrategySelectionTests(EntryCutoffCase):
                 (pos_id, run_id, plan, stamp(start), stamp(start)),
             )
 
-        def fail_route(db_path, job_id, *_args):
+        def fail_route(db_path, book, code, option, action, qty, limit, ref, **kwargs):
             assert self.rows("SELECT status FROM automation_positions WHERE id=?", pos_id)[0]["status"] == "exiting"
-            with transaction(db_path) as connection:
-                connection.execute("UPDATE paper_automation_jobs SET status='skipped', reason='network fail' WHERE id=?",
-                                   (job_id,))
+            assert (code, option, action, qty) == ("AAPL", False, "SELL", 5)
+            raise ValueError("network fail")
 
         first_now = start + timedelta(minutes=6, seconds=30)
-        with clock(first_now), patch.object(pa.option_strategy, "route", fail_route):
+        with clock(first_now), patch.object(pa.venues, "submit", fail_route):
             failed = pa.claim_candle(self.db, run_id,
                                      SnapshotRequest(symbol="AAPL", timestamp=start + timedelta(minutes=5)), "Webull")
         assert failed["status"] == "skipped", failed
-        assert self.rows("SELECT status, exit_ref FROM automation_positions WHERE id=?", pos_id)[0] == {
-            "status": "open", "exit_ref": None,
+        assert self.rows("SELECT status, exit_ref, exit_reason FROM automation_positions WHERE id=?", pos_id)[0] == {
+            "status": "open", "exit_ref": None, "exit_reason": "signal_reversal",
         }
 
-        # Re-cross up then down on subsequent candles so a second deterministic sell routes and attaches exit_ref.
-        for extra, price in enumerate((110.0, 112.0, 95.0, 92.0), start=7):
-            at = start + timedelta(minutes=extra, seconds=5)
-            trade(self.db, "AAPL", price, at)
-            trade(self.db, "AAPL", price, at + timedelta(seconds=20))
+        # Retry the original reversal without requiring a fresh signal or a review.
+        second_now = first_now + timedelta(seconds=pa.EXIT_RETRY_SECONDS + 1)
 
-        second_now = start + timedelta(minutes=10, seconds=30)
-        def succeed_route(db_path, job_id, facts, action, qty):
-            assert action == "sell" and qty == 5
+        def succeed_route(db_path, book, code, option, action, qty, limit, ref, **kwargs):
+            assert (book, code, option, action, qty) == ("live", "AAPL", False, "SELL", 5)
             assert self.rows("SELECT status FROM automation_positions WHERE id=?", pos_id)[0]["status"] == "exiting"
             with transaction(db_path) as connection:
-                connection.execute("INSERT INTO tickets VALUES ('webull-sell-1', 'live', 'AAPL', 'SELL', ?, '95.00', "
-                                   "'submitted', ?, ?)", (qty, stamp(second_now), job_id))
-                connection.execute("UPDATE paper_automation_jobs SET status='submitted' WHERE id=?", (job_id,))
+                connection.execute("INSERT INTO tickets VALUES (?, 'live', 'AAPL', 'SELL', ?, '95.00', "
+                                   "'submitted', ?, NULL)", (ref, qty, stamp(second_now)))
+            return "submitted", "Fixture sell"
 
-        with clock(second_now), patch.object(pa.option_strategy, "route", succeed_route):
-            routed = pa.claim_candle(self.db, run_id,
-                                     SnapshotRequest(symbol="AAPL", timestamp=start + timedelta(minutes=9)), "Webull")
-        assert routed["status"] == "submitted", routed
-        assert self.rows("SELECT status, exit_ref FROM automation_positions WHERE id=?", pos_id)[0] == {
-            "status": "exiting", "exit_ref": "webull-sell-1",
-        }
+        with clock(second_now), patch.object(pa.venues, "submit", succeed_route):
+            assert (pos_id, "signal_reversal", "submitted") in pa.monitor_exits(self.db, now=second_now)
+        assert self.rows("SELECT status, exit_ref IS NOT NULL AS routed FROM automation_positions WHERE id=?",
+                         pos_id)[0] == {"status": "exiting", "routed": 1}
 
 
 class StockEntryGateTests(EntryCutoffCase):
@@ -437,7 +429,8 @@ async def test_engine_loops_report_pass_events_to_an_optional_callback():
         except Stop:
             pass
     engine = automation_engine.EntryEngine("unused.sqlite3")
-    with patch.object(engine, "claim_pass", return_value=([("run", "job", "pending")], [])), \
+    with patch.object(engine, "recover"), patch.object(engine, "selection_due", return_value=[]), \
+            patch.object(engine, "claim_pass", return_value=([("run", "job", "pending")], [])), \
             patch.object(automation_engine.asyncio, "sleep", one_pass):
         try:
             await engine.run(on_events=seen.append)

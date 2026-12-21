@@ -1,0 +1,224 @@
+<script setup>
+import { computed, ref, watch } from 'vue'
+import { createChart, LineSeries } from 'lightweight-charts'
+import { postJson, putJson, requestJson } from '../api'
+import { getHorizon } from '../horizons'
+
+const props = defineProps({ run: Object, profile: String, book: String, webull: Boolean })
+const emit = defineEmits(['changed'])
+const history = ref(null)
+const edit = ref(null)
+const templates = ref([])
+const selected = ref('')
+const name = ref('')
+const error = ref('')
+const busy = ref(false)
+const open = ref(false)
+const chartHost = ref(null)
+const endpoint = computed(() => props.run && '/api/paper/automation/' + encodeURIComponent(props.run.id))
+const profileEndpoint = computed(() => props.profile && '/api/profiles/' + encodeURIComponent(props.profile) + '/automation')
+const currency = new Intl.NumberFormat(undefined, { style: 'currency', currency: 'USD' })
+const money = value => value == null ? '—' : currency.format(value)
+const percentage = value => value == null ? '—' : value.toFixed(2) + '%'
+const asPercent = value => value == null ? '' : value * 100
+const fromPercent = value => value === '' ? null : Number(value) / 100
+const lifecycle = computed(() => ({ running: 'Running', waiting_open: 'Waiting for the open', paused: 'Paused', stopped: 'Stopped' })[props.run?.state])
+const today = computed(() => history.value?.days?.find(day => !day.final))
+let sequence = 0
+
+function adopt(payload) {
+  history.value = payload
+  const setup = payload?.settings
+  edit.value = setup?.symbols ? {
+    ...setup, symbols: setup.symbols.join(', '), daily_loss: asPercent(setup.daily_loss),
+    account_daily_loss: asPercent(setup.account_daily_loss), max_positions: setup.max_positions ?? 5,
+    max_position_pct: asPercent(setup.max_position_pct ?? .20),
+    pre_open_minutes: setup.pre_open_minutes ?? 15, max_daily_switches: setup.max_daily_switches ?? 2,
+    swing_min_sessions: setup.swing_min_sessions ?? 3, intraday_hold_to_close: setup.intraday_hold_to_close ?? true,
+    expectancy_margin: asPercent(setup.expectancy_margin ?? .10), fit_margin: asPercent(setup.fit_margin ?? .10),
+  } : null
+}
+
+async function load() {
+  if (!open.value) return
+  const ticket = ++sequence
+  try {
+    const [details, saved] = await Promise.all([
+      endpoint.value ? requestJson(endpoint.value + '/history') : null,
+      profileEndpoint.value ? requestJson(profileEndpoint.value + '/templates') : { templates: [] },
+    ])
+    if (ticket !== sequence) return
+    adopt(details)
+    templates.value = saved.templates
+    if (!templates.value.some(item => item.id === selected.value)) selected.value = ''
+  } catch (cause) {
+    if (ticket === sequence) error.value = cause.message
+  }
+}
+
+watch([endpoint, profileEndpoint, open], () => {
+  sequence++
+  error.value = ''
+  history.value = null
+  edit.value = null
+  load()
+})
+
+watch([chartHost, history], ([host, payload], _, cleanup) => {
+  const days = (payload?.days ?? []).filter(day => day.final).slice().reverse()
+  if (!host || days.length < 2) return
+  const textColor = getComputedStyle(host).color
+  const chart = createChart(host, {
+    autoSize: true, height: 160, layout: { background: { color: 'transparent' }, textColor },
+    grid: { vertLines: { visible: false }, horzLines: { visible: false } },
+  })
+  const theme = new MutationObserver(() => {
+    chart.applyOptions({ layout: { textColor: getComputedStyle(host).color } })
+  })
+  theme.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
+  cleanup(() => { theme.disconnect(); chart.remove() })
+  for (const [field, color] of [['return_pct', '#27977c'], ['spy_return_pct', '#8296c2']]) {
+    const line = chart.addSeries(LineSeries, { color, lineWidth: 2, priceFormat: { type: 'percent' } })
+    let equity = 1
+    line.setData(days.map(day => {
+      const change = day.metrics[field]
+      if (change == null) return { time: day.session }
+      equity *= 1 + change / 100
+      return { time: day.session, value: (equity - 1) * 100 }
+    }))
+  }
+  chart.timeScale().fitContent()
+}, { flush: 'post' })
+
+async function action(work) {
+  busy.value = true
+  error.value = ''
+  try {
+    await work()
+    emit('changed')
+    await load()
+  } catch (cause) {
+    error.value = cause.message
+  } finally {
+    busy.value = false
+  }
+}
+
+function save() {
+  const data = edit.value
+  const payload = {
+    expected_version: history.value.version,
+    symbols: [...new Set(data.symbols.toUpperCase().split(/[\s,]+/).filter(Boolean))],
+    horizon: data.horizon || undefined, interval: data.interval, risk_level: data.risk_level,
+    options: data.options, mixed: data.options && data.mixed, ai_review: data.ai_review,
+    daily_loss: fromPercent(data.daily_loss), account_daily_loss: fromPercent(data.account_daily_loss),
+    max_positions: data.max_positions, max_position_pct: fromPercent(data.max_position_pct),
+    pre_open_minutes: data.pre_open_minutes, max_daily_switches: data.max_daily_switches,
+    swing_min_sessions: data.swing_min_sessions, intraday_hold_to_close: data.intraday_hold_to_close,
+    expectancy_margin: fromPercent(data.expectancy_margin), fit_margin: fromPercent(data.fit_margin),
+  }
+  return action(() => putJson(endpoint.value + '/settings', payload))
+}
+
+function templateAction(kind) {
+  const url = profileEndpoint.value + '/templates'
+  if (kind === 'save') return action(() => postJson(url, { name: name.value, run: props.run.id }))
+  const item = url + '/' + selected.value
+  if (kind === 'rename') return action(() => putJson(item, { name: name.value }))
+  if (kind === 'start') return action(() => postJson(item + '/start', { book: props.book, webull_paper: props.webull }))
+  return action(async () => {
+    const response = await fetch(item, { method: 'DELETE' })
+    if (!response.ok) throw new Error('Could not delete template.')
+  })
+}
+</script>
+
+<template>
+  <section class="panel tool-panel standing-automation">
+    <details @toggle="open = $event.target.open">
+      <summary><strong>Standing automation</strong><span v-if="lifecycle"> · {{ lifecycle }}</span></summary>
+      <p v-if="run?.next_open">Next open {{ new Date(run.next_open).toLocaleString() }}</p>
+      <p v-if="today?.metrics?.loss_limit_hit" role="status">Daily loss limit reached. Exits remain active.</p>
+      <p v-if="error" role="alert">{{ error }}</p>
+      <template v-if="history">
+        <h3>History</h3>
+        <button type="button" :disabled="busy" @click="load">Refresh history</button>
+        <p v-if="!history.days.length">No session history yet.</p>
+        <p v-else>{{ history.track_record.days }} completed sessions · Net {{ money(history.track_record.net_pnl) }}
+          · PF {{ history.track_record.profit_factor?.toFixed(2) ?? '—' }}
+          · Expectancy {{ history.track_record.expectancy_r?.toFixed(2) ?? '—' }} R
+          · Drawdown {{ percentage(history.track_record.max_drawdown * 100) }}
+          · Sharpe {{ history.track_record.sharpe?.toFixed(2) ?? '—' }}
+          · Sortino {{ history.track_record.sortino?.toFixed(2) ?? '—' }}</p>
+        <figure v-if="history.track_record.days >= 2" class="standing-curve">
+          <figcaption><span>Portfolio</span> · <span>SPY</span> cumulative return</figcaption>
+          <div ref="chartHost" aria-label="Cumulative standing automation and SPY returns"></div>
+        </figure>
+        <div v-if="history.days.length" class="standing-days">
+          <details v-for="day in history.days" :key="day.session">
+            <summary>{{ day.session }} · {{ money(day.metrics.net_pnl) }} ({{ percentage(day.metrics.return_pct) }})
+              · SPY {{ percentage(day.metrics.spy_return_pct) }} · {{ day.metrics.trades ?? 0 }} exits · v{{ day.settings_version }}</summary>
+            <p>Win rate {{ percentage(day.metrics.win_rate == null ? null : 100 * day.metrics.win_rate) }}
+              · Drawdown {{ percentage(day.metrics.max_drawdown == null ? null : 100 * day.metrics.max_drawdown) }}</p>
+            <p v-for="(record, strategy) in day.metrics.by_strategy" :key="strategy">
+              {{ strategy }} · {{ record.exits }} exits · {{ money(record.realized) }} realized
+            </p>
+            <ul v-if="day.metrics.switches?.length">
+              <li v-for="(change, index) in day.metrics.switches" :key="index">{{ change.symbol }} · {{ change.trigger }} · {{ change.rationale }}</li>
+            </ul>
+          </details>
+        </div>
+      </template>
+      <form v-if="edit && run?.enabled" class="standing-form" @submit.prevent="save">
+        <h3>Settings · v{{ history?.version }}</h3>
+        <label>Tickers <input v-model="edit.symbols" required></label>
+        <label>Horizon <select v-model="edit.horizon" @change="edit.interval = getHorizon(edit.horizon).defaultInterval">
+          <option v-if="!edit.horizon" :value="null">Original</option>
+          <option value="scalp">Scalp</option><option value="intraday">Intraday</option><option value="swing">Swing</option>
+        </select></label>
+        <label>Interval <input v-model="edit.interval" required></label>
+        <label>Risk <select v-model="edit.risk_level"><option>conservative</option><option>balanced</option><option>aggressive</option></select></label>
+        <label><input type="checkbox" v-model="edit.ai_review" :disabled="!edit.selection"> AI trade review</label>
+        <label><input type="checkbox" v-model="edit.options"> Options</label>
+        <label v-if="edit.options"><input type="checkbox" v-model="edit.mixed"> Shares and options</label>
+        <label>Daily loss % <input type="number" min=".1" max="10" step=".1" v-model="edit.daily_loss" placeholder="Risk default"></label>
+        <label>Account daily loss % <input type="number" min=".1" max="10" step=".1" v-model="edit.account_daily_loss" placeholder="Off"></label>
+        <label>Maximum positions <input type="number" min="1" max="5" v-model="edit.max_positions" required></label>
+        <label>Maximum position % <input type="number" min="1" max="20" step=".1" v-model="edit.max_position_pct" required></label>
+        <label>Pre-open lead, minutes <input type="number" min="0" max="60" v-model="edit.pre_open_minutes" required></label>
+        <label>Daily switches per ticker <input type="number" min="0" max="5" v-model="edit.max_daily_switches" required></label>
+        <label>Swing dwell, sessions <input type="number" min="1" max="20" v-model="edit.swing_min_sessions" required></label>
+        <label><input type="checkbox" v-model="edit.intraday_hold_to_close"> Hold intraday selections to close</label>
+        <label>Challenger expectancy margin % <input type="number" min="1" max="100" v-model="edit.expectancy_margin" required></label>
+        <label>Challenger fit margin % <input type="number" min="1" max="50" v-model="edit.fit_margin" required></label>
+        <button :disabled="busy">Save automation settings</button>
+      </form>
+      <div v-if="profileEndpoint" class="standing-form">
+        <h3>Templates</h3>
+        <label>Saved template <select v-model="selected"><option value="">Choose…</option>
+          <option v-for="item in templates" :key="item.id" :value="item.id">{{ item.name }}</option>
+        </select></label>
+        <label>Template name <input v-model="name" maxlength="60"></label>
+        <div class="standing-actions">
+          <button :disabled="busy || !name.trim() || !run" @click="templateAction('save')">Save as template</button>
+          <button :disabled="busy || !name.trim() || !selected" @click="templateAction('rename')">Rename</button>
+          <button :disabled="busy || !selected || run?.enabled" @click="templateAction('start')">Start template</button>
+          <button :disabled="busy || !selected" @click="templateAction('delete')">Delete template</button>
+          <button :disabled="busy" @click="action(() => postJson(profileEndpoint + '/pause-all', {}))">Pause all automations</button>
+        </div>
+      </div>
+    </details>
+  </section>
+</template>
+
+<style scoped>
+.standing-form { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr)); gap:.65rem; margin-block:1rem; }
+.standing-form h3,.standing-actions { grid-column:1/-1; }
+.standing-form label { display:grid; gap:.3rem; align-content:start; }
+.standing-form label:has(input[type="checkbox"]) { display:flex; align-items:center; }
+.standing-actions { display:flex; gap:.5rem; flex-wrap:wrap; }
+.standing-days { display:grid; gap:.5rem; }
+.standing-curve { margin:1rem 0; }
+.standing-curve figcaption span:first-child { color:#27977c; }
+.standing-curve figcaption span:nth-child(2) { color:#8296c2; }
+</style>

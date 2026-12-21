@@ -6,17 +6,20 @@ export async function freezeChart(selection, take, signal) {
   return { snapshot, attachment: { snapshot_id: snapshot.id, image_url } }
 }
 
-export async function askChartAgent(question, selection, take, signal, conversation) {
-  let frozen = null
+export async function askChartAgent(question, selection, take, signal, conversation, onStage, chartRetry = {}) {
+  let frozen = chartRetry.frozen ?? null
   let captureError = ''
-  if (selection) {
+  if (selection && !frozen) {
+    onStage?.('chart')
     try {
       frozen = await freezeChart(selection, take, signal)
+      chartRetry.onFrozen?.(frozen)
     } catch (error) {
       if (signal?.aborted) throw error
       captureError = error.message
     }
   }
+  onStage?.('model')
   const result = await postJson('/api/chart-agent', { ...conversation, question, chart: frozen?.attachment ?? null }, signal)
   return { ...result, frozen, captureError }
 }

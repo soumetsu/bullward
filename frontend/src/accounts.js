@@ -29,7 +29,8 @@ export async function signOut() {
   const response = await fetch('/api/auth/sign-out', { method: 'POST', cache: 'no-store' })
   if (!response.ok && response.status !== 204) throw new Error(`Sign out failed (HTTP ${response.status}).`)
 }
-export const loadPreferences = profileId => requestJson(`/api/profiles/${encodeURIComponent(profileId)}/preferences`)
+export const loadPreferences = (profileId, signal) =>
+  requestJson(`/api/profiles/${encodeURIComponent(profileId)}/preferences`, { signal })
 export const savePreferences = (profileId, preferences) =>
   putJson(`/api/profiles/${encodeURIComponent(profileId)}/preferences`, preferencesPayload(preferences))
 
@@ -310,9 +311,73 @@ export function portfolioTotals(portfolios = []) {
   }
 }
 
+const AUTOMATION_LABEL = {
+  running: 'Automation running', waiting_open: 'Waiting for the open', paused: 'Automation paused',
+}
+const AUTOMATION_SUFFIX = { running: 'Auto', waiting_open: 'Auto waiting', paused: 'Auto paused' }
+const openTime = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York', weekday: 'short', hour: 'numeric', minute: '2-digit',
+})
+
+export function portfolioAutomation(portfolio) {
+  if (!portfolio) return null
+  if ('automation' in portfolio) {
+    const state = portfolio.automation?.state
+    return Object.hasOwn(AUTOMATION_LABEL, state) ? portfolio.automation : null
+  }
+  if (portfolio.paused_symbols?.length) return { state: 'paused', tickers: portfolio.paused_symbols }
+  if (portfolio.automated_symbols?.length) return { state: 'running', tickers: portfolio.automated_symbols }
+  return null
+}
+
+export function automationNextOpen(automation) {
+  const time = Date.parse(automation?.next_open)
+  return automation?.state === 'waiting_open' && Number.isFinite(time) ? openTime.format(time) + ' ET' : ''
+}
+
+export function automationLabel(automation) {
+  if (!automation) return ''
+  const tickers = automation.tickers?.length ?? 0
+  return [AUTOMATION_LABEL[automation.state], tickers ? `${tickers} ticker${tickers === 1 ? '' : 's'}` : '',
+    automationNextOpen(automation)].filter(Boolean).join(' · ')
+}
+
+export function automationCounts(portfolios = []) {
+  const counts = { total: 0, running: 0, waiting_open: 0, paused: 0 }
+  for (const portfolio of portfolios) {
+    const automation = portfolioAutomation(portfolio)
+    if (!automation) continue
+    counts.total++
+    counts[automation.state]++
+  }
+  return counts
+}
+
+export function automationCountLabel(counts) {
+  if (!counts?.total) return ''
+  return `${counts.total} automation${counts.total === 1 ? '' : 's'} · ${counts.running} running · ${counts.waiting_open} waiting · ${counts.paused} paused`
+}
+
+export function accountAutomationRows(portfolios, profileId) {
+  if (!profileId) return []
+  return portfolios.flatMap(portfolio => {
+    if (portfolio.profile_id !== profileId) return []
+    const automation = portfolioAutomation(portfolio)
+    if (!automation) return []
+    return [{
+      id: portfolio.id, name: portfolio.name, automation, tickers: (automation.tickers ?? []).join(', '),
+      nextOpen: automationNextOpen(automation), pnl: money(portfolio.day_change),
+      change: dayChange(portfolio.day_change_percent), stateLabel: AUTOMATION_LABEL[automation.state],
+      sinceImport: Boolean(portfolio.since_import),
+    }]
+  })
+}
+
 export function switcherOptionText(portfolio) {
   const imported = portfolio.since_import ? ' since import' : ''
-  return `${portfolio.symbol} ${portfolio.name} · ${money(portfolio.value)} · ${dayChange(portfolio.day_change_percent)}${imported} · ${accountKind(portfolio).label}`
+  const automation = portfolioAutomation(portfolio)
+  const suffix = automation ? ' · ' + AUTOMATION_SUFFIX[automation.state] : ''
+  return `${portfolio.symbol} ${portfolio.name} · ${money(portfolio.value)} · ${dayChange(portfolio.day_change_percent)}${imported} · ${accountKind(portfolio).label}${suffix}`
 }
 
 /** Options for the shared switcher; "All portfolios" first when requested. */
@@ -327,13 +392,16 @@ export function switcherOptions(portfolios = [], { includeAll = false } = {}) {
     day_change_percent: num(item.day_change_percent),
     day_text: dayChange(item.day_change_percent) + (item.since_import ? ' since import' : ''),
     webull: Boolean(item.webull),
-    automated: (item.automated_symbols?.length ?? 0) > 0,
+    automation: portfolioAutomation(item),
+    automated: portfolioAutomation(item)?.state === 'running',
   }))
   if (!includeAll) return options
   const totals = portfolioTotals(portfolios)
+  const counts = automationCounts(portfolios)
   return [{
     value: ALL_PORTFOLIOS,
-    text: `All portfolios · ${totals.count} · ${money(totals.value)} · ${dayChange(totals.day_change_percent)}`,
+    text: `All portfolios · ${totals.count} · ${money(totals.value)} · ${dayChange(totals.day_change_percent)}`
+      + (counts.total ? ` · ${counts.total} auto` : ''),
     kind: { id: 'all', label: `${totals.count} portfolio${totals.count === 1 ? '' : 's'}`, short: 'ALL' },
     symbol: '∑',
     name: 'All portfolios',
@@ -342,6 +410,7 @@ export function switcherOptions(portfolios = [], { includeAll = false } = {}) {
     day_text: dayChange(totals.day_change_percent),
     webull: false,
     automated: false,
+    counts,
   }, ...options]
 }
 
@@ -385,6 +454,7 @@ export function aggregatePositions(portfolios = []) {
         portfolioName: portfolio.name,
         portfolioSymbol: portfolio.symbol,
         kind: accountKind(portfolio),
+        automation: portfolioAutomation(portfolio),
       })
     }
   }

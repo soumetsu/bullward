@@ -12,6 +12,11 @@ structured frozen facts by default, or an optional server-rendered PNG when ``ch
 and ``chart_render.rendered_evidence`` matches the facts.
 
 Replay runs stay browser-stepped: their clock is the replay cursor, not wall time.
+
+Auto-selected runs (Prompt 78 E): the same loop schedules Tier-2 strategy selection tasks
+(``strategy_selection.SelectionSupervisor``) at run start, about every 30 minutes and on an owner re-check. Those
+tasks call the AI router out of band and write the active set; ``claim_candle`` only reads the latest active set
+(in memory) and never awaits a model.
 """
 
 import asyncio
@@ -34,6 +39,7 @@ logger = logging.getLogger(__name__)
 PASS_SECONDS = 2.0
 MAX_ATTEMPTS = 3
 ANALYSIS_CONCURRENCY = 4
+HEARTBEAT_INTERVAL = timedelta(seconds=30)
 SUPPORTED_INTERVALS = ("1m", "5m", "15m", "1h")
 _FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _MINUTE = timedelta(minutes=1)
@@ -45,15 +51,27 @@ def _reader(db_path):
     return closing(connection)
 
 
-def active_runs(db_path):
-    """Enabled live runs with their symbols, read in one short read-only transaction."""
+def active_runs(db_path, include_paused=False):
+    """Enabled live runs with their symbols, read in one short read-only transaction. Paused runs (Prompt 79 E2) are
+    left out unless ``include_paused``: they claim no candles and get no selection re-checks."""
     with _reader(db_path) as reader:
         if not has_automation(reader):
             return []
+        pausable = "paused_at" in {row[1] for row in reader.execute("PRAGMA table_info(paper_automation_runs)")}
+        unpaused = "" if include_paused or not pausable else " AND paused_at IS NULL"
         runs = [dict(row) for row in reader.execute(
-            "SELECT * FROM paper_automation_runs WHERE enabled = 1 AND replay_start IS NULL ORDER BY rowid")]
+            "SELECT * FROM paper_automation_runs WHERE enabled = 1 AND replay_start IS NULL" + unpaused
+            + " ORDER BY rowid")]
         members = venues.exists(reader, "run_symbols")
+        settings = venues.exists(reader, "automation_run_settings")
+        columns = {row[1] for row in reader.execute("PRAGMA table_info(automation_run_settings)")} if settings else set()
         for run in runs:
+            run["selection"], run["horizon"] = None, None
+            if "selection" in columns:
+                found = reader.execute("SELECT selection, horizon FROM automation_run_settings WHERE run = ?",
+                                       (run["id"],)).fetchone()
+                if found:
+                    run["selection"], run["horizon"] = found["selection"], found["horizon"]
             tickers = [r[0] for r in reader.execute(
                 "SELECT ticker FROM run_symbols WHERE run = ? ORDER BY rowid", (run["id"],))] if members else []
             run["symbols"] = tickers or [run["symbol"]]
@@ -153,7 +171,8 @@ def due_candles(reader, run, symbol, now):
         """SELECT candle FROM paper_automation_jobs WHERE book = ? AND strategy = ? AND symbol = ?
            AND interval = ? AND candle >= ?""",
         (run["book"], run["strategy"], symbol, interval, lower.strftime(_FORMAT)))}
-    started = datetime.fromisoformat(run["started_at"]).astimezone(UTC)
+    # A resumed run never claims a candle that closed before the resume (missed candles are not replayed).
+    started = datetime.fromisoformat(max(run["started_at"], run.get("resumed_at") or "")).astimezone(UTC)
     due = []
     for item in aggregate_candles(minutes, interval, now_utc):
         if not item["ended"]:
@@ -188,18 +207,22 @@ def awaiting_analysis(reader, run, symbol, now):
 class EntryEngine:
     """One instance per backend process. ``claim_pass`` is synchronous (run it in a worker thread)."""
 
-    def __init__(self, db_path, source="Webull", decide=request_decision):
+    def __init__(self, db_path, source="Webull", decide=request_decision, selector=None):
+        from . import strategy_selection
         self.db_path = db_path
         self.source = source
         self.decide = decide
+        self.selector = selector or strategy_selection.SUPERVISOR
         self.attempts = {}
         self.analyzing = set()
+        self.last_beat = None
 
     def claim_pass(self, now=None):
         """Claim every due candle of every enabled live run. Returns (events, jobs awaiting AI analysis)."""
+        from .run_pause import recovery_blocks_entries
         now = now or datetime.now(UTC)
         events, awaiting = [], []
-        runs = active_runs(self.db_path)
+        runs = [run for run in active_runs(self.db_path) if not recovery_blocks_entries(self.db_path, run["id"])]
         live = {run["id"] for run in runs}
         self.attempts = {key: count for key, count in self.attempts.items() if key[0] in live}
         for run in runs:
@@ -225,7 +248,7 @@ class EntryEngine:
                         # Not claimable yet (clock skew) or before the run; try again next pass, bounded.
                         self.attempts[key] = self.attempts.get(key, 0) + 1
                     events.append((run["id"], symbol, start.strftime(_FORMAT), status))
-                    if status == "stopped":
+                    if status in ("stopped", "paused"):
                         stopped = True
                         break
                 if stopped:
@@ -234,6 +257,60 @@ class EntryEngine:
                     awaiting.extend(job for job in awaiting_analysis(reader, run, symbol, now)
                                     if job["id"] not in self.analyzing)
         return events, awaiting
+
+    def heartbeat(self, now=None):
+        """Record that the entry engine is alive (short write; detects backend downtime after a restart)."""
+        from . import run_pause
+        now = now or datetime.now(UTC)
+        run_pause.beat(self.db_path, now)
+        self.last_beat = now
+
+    def recover(self, now=None):
+        """Downtime check (Prompt 79 E2): when the engine (re)starts longer than
+        run_pause.DOWNTIME_THRESHOLD after its last heartbeat, every running live run gets the deterministic
+        feasibility check. A failing run is paused with the reason; a passing run continues with re-seeded strategy
+        states and without replaying the candles it missed. Pure Python and SQLite, no model call."""
+        from . import run_pause
+        now = now or datetime.now(UTC)
+        last = self.last_beat if self.last_beat is not None else run_pause.last_beat(self.db_path)
+        results = []
+        from . import standing
+        with _reader(self.db_path) as c:
+            bounds = trading_bounds(now) if standing.armed(c) else None
+            scheduled_break = standing.armed(c) and (not bounds or not bounds[0] <= now < bounds[1]
+                                                     or last is not None and last < bounds[0])
+        if not scheduled_break and last is not None and now - last >= run_pause.DOWNTIME_THRESHOLD:
+            results = run_pause.recover_downtime(self.db_path, since=last, now=now)
+        self.heartbeat(now)
+        return results
+
+    async def checkpoint(self):
+        """Save recovery context outside the candle loop."""
+        while True:
+            await asyncio.sleep(HEARTBEAT_INTERVAL.total_seconds())
+            try:
+                await asyncio.to_thread(self.heartbeat)
+            except Exception:
+                logger.exception("Automation heartbeat failed")
+
+    def selection_due(self, now=None):
+        """Tier-2 selections due now (cheap, synchronous; run it in a worker thread)."""
+        from .run_pause import recovery_blocks_entries
+        from . import standing
+        now = now or datetime.now(UTC)
+        runs = [run for run in active_runs(self.db_path)
+                if not recovery_blocks_entries(self.db_path, run["id"])]
+        with _reader(self.db_path) as c:
+            if standing.armed(c):
+                if not standing._session_window(now, 60):
+                    return []
+                runs = [run for run in runs if c.execute(
+                    "SELECT 1 FROM standing_run_days WHERE run=? AND session=?", (run["id"], standing._day(now)),
+                ).fetchone()]
+                for run in runs:
+                    run["standing_session"] = standing._day(now)
+                    run["standing_version"] = standing.settings(c, run["id"])[0]
+        return self.selector.due(self.db_path, runs, now)
 
     def analyze(self, run_id, job_id):
         """OpenAI review (sync entry point). Model calls happen outside any database transaction."""
@@ -264,6 +341,15 @@ class EntryEngine:
             finally:
                 self.analyzing.discard(job["id"])
 
+        if self.last_beat is None:
+            while True:
+                try:
+                    await asyncio.to_thread(self.recover)
+                    break
+                except Exception:
+                    logger.exception("Automation downtime check failed")
+                    await asyncio.sleep(interval)
+        checkpoint = asyncio.create_task(self.checkpoint())
         try:
             while True:
                 try:
@@ -279,16 +365,24 @@ class EntryEngine:
                         task.add_done_callback(tasks.discard)
                 except Exception:
                     logger.exception("Automation entry engine pass failed")
+                try:
+                    due = await asyncio.to_thread(self.selection_due)
+                    self.selector.schedule(self.db_path, due)
+                except Exception:
+                    logger.exception("Strategy selection scheduling failed")
                 await asyncio.sleep(interval)
         finally:
+            checkpoint.cancel()
             for task in tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(checkpoint, *tasks, return_exceptions=True)
+            await self.selector.shutdown()
 
 
 def automation_symbols(db_path):
-    """Symbols of enabled live runs, so the backend feeds them without a browser chart open."""
+    """Symbols of enabled live runs, so the backend feeds them without a browser chart open. Paused runs stay fed: the
+    exit engine still manages their positions and the resume feasibility check reads fresh data."""
     try:
-        return {symbol for run in active_runs(db_path) for symbol in run["symbols"]}
+        return {symbol for run in active_runs(db_path, include_paused=True) for symbol in run["symbols"]}
     except sqlite3.Error:
         return set()

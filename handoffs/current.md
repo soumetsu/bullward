@@ -1,80 +1,39 @@
 # Current project state
 
-Updated: 2026-12-18 22:20 ET. **The owner is switching this coordinator chat to Codex `gpt-6.2-sol`** because the Claude plan is nearly used up. Antigravity's Claude is out until 2026-12-25 07:03 ET.
+## Prompt 83 · High review fixes
 
-**Codex coordinator, start here:**
-1. Read `AGENTS.md`, this file and `handoffs/coordinator-notes.md` (the owner's standing rules: models, Orca commands, stash safety, test rhythm, UI style).
-2. Check `git status`.
-3. Run `orca orchestration run-use run_f665cb0f3b56`.
+- Active checkout is `p83-integration` at `c95128f`. The owner narrowed this pass to findings 2–5. Verified the pre-review backup in `.bullward-local/p83/pre-neon-5hzvddir/` by restoring and comparing 71 tracked and 53 untracked paths and checking the three SHA-256 entries.
+- Local reversal jobs now link only the sell they claim. Startup recovers exact durable tickets and fences ambiguous legacy dispatches. Paused books establish standing session equity, and cumulative Webull buy reports maintain protection while execution cost is pending.
+- Final isolated pytest passed 1,309 tests and 283 subtests. Node passed 186 tests, Vite built 141 modules, and workstation, Demo and standing smoke passed. Comparison against the backup showed changes limited to nine in-scope source, test and documentation paths. See `.bullward-local/specs/p83-neon-verification.md` for findings and residual risks. Independent re-review remains pending.
 
-**State: wrapped up (owner, 16:40 ET).** All workers have finished and nothing is running. Leftover work below is noted for later or to be dropped; start nothing until the owner asks.
+## Prompt 83 D3, E3 and Demo integration · 2026-12-20
 
-## Workers (Orca run `run_f665cb0f3b56`). Nothing is merged; all changes are uncommitted in the worktrees.
+- Worktree `p83-integration`, branch `soumetsu/p83-integration`, HEAD `c95128f`, observed `origin/main` `b26fc52`. Combined changes are uncommitted and unpublished for independent review. No workstation services were started here.
+- Imported D3 and E3 source, tests, fixtures, UI, supporting prompts and verification records from the two worker trees at `591207e`. The coordinator's notes and existing numbered prompts are preserved. Include the untracked source, tests, prompts, and review screenshots when carrying the changes forward.
+- Migrations use v10 for provider routing and quick scans, v11 for scanner membership and local fill provenance, and v12 for strategy selection, pause and recovery.
+- Dashboard scanner membership feeds `run_symbols`. E3 selection uses current members and can read fresh numeric evidence owned by the portfolio profile. Fixed local scanner reversals reserve the exact position and recheck original fill provenance. E3's protective exits, Webull settlement and entry reservations continue through the exit engine and venue paths.
+- All 183 Node tests passed. Vite built 132 modules with the runner config loader, with the existing chunk-size warning. The final targeted offline backend gate passed 338 tests and 39 subtests, including fresh and v9-upgrade v12 schema checks for both databases. The initial regression failures and successful rerun are recorded in `docs/verification.md`.
+- Coordinator next step is cross-family review of the combined scanner, venue and exit paths. Before the first live v13 startup, take a SQLite backup into `.bullward-local/backups/`, verify `quick_check` and record the path. For rollback, stop the workstation, restore that backup and start matching code.
+- Standing daily-loss defaults were approved December 20. Directional correlation and Compare remain separate.
 
-| Worktree (`/home/henry/orca/workspaces/bullward/…`) | Contents | State |
-| --- | --- | --- |
-| `p78-deepseek` | D (router, DeepSeek routes, schema v10), D2 (Chat/Ask-chart UX), D3 (Prompt 81 go-live: review fixes, quick scanner, live check passed on all 5 routes for about $0.0003) | **D3 done** (full gate passed: 1185 pytest + 279 subtests, 175 node, Vite, SmokeTest). Report: `.bullward-local/specs/p78-D-verification.md` |
-| `p78-auto-strategy` | E (AI-selected strategies, v10 → renumber **v11**), E2 (pause/resume), E3 (fixes for the E review's 4 critical and 7 important findings) | **E3 done, partly.** Focused gate passed (266 pytest + 31 subtests, 155 node, Vite, SmokeTest desktop and 390px); no clean full pytest run yet. Report: `.bullward-local/specs/p78-E-verification.md` |
-| `p79-compare-ux` | F (compare with indexes and small chart/dashboard features; Gemini review: 1 critical, 7 important) | F2 fixes **not started** (spec `.bullward-local/specs/p79-F2-review-fixes.md`) |
+## Demo follow-up
 
-- Worker reports are Orca mail (`orca orchestration inbox --run run_f665cb0f3b56`). Worker terminals have been released.
-- **E3 left over** (review finding numbers):
-  - #2: a test for concurrent different-strike Webull entries, and a test racing an option reversal against its protective stop.
-  - #3: a deterministic dispatch-versus-pause test.
-  - #7: race coverage.
-  - #5: reversal signals that arrive while paused, and an option reversal test case.
-  - #9: incremental live indicators.
-  - #10: setting the baseline at resume time, plus a dedicated regression test for older runs.
-  - Then a clean full pytest run on its own.
-  - Not verified against the broker: Webull acceptance and cancellation races; reconciling a partial SELL at final status.
-- **D3 left over:**
-  - cross-model review;
-  - integration with E's order-path changes;
-  - a browser assertion for the saved-429 case (finding 11);
-  - live tool-conversation and paper-route coverage;
-  - the scanner panel on the Live chart (it is on the Dashboard only).
-- **D3 edited `backend/paper_automation.py` despite the scope note.** It added a deterministic scanner-exit path that routes a sell with no AI decision (`decision_id=None`), to fix critical finding 1. This is an order-path change that overlaps E3. The Gemini review must check it, and the merge must reconcile it with E3's exit rules (only positions the automation opened, exact position).
-- D3 also edited `handoffs/current.md`, `handoffs/archive.md` and `prompts/81-…` in its worktree. Keep main's versions at merge.
-- **Shared stash:** `e3-rebase` and `d3-rebase` are shared by all worktrees. Exact refs only, and drop them only after the merge.
+- Pre-Demo D3/E3 backup is in `.bullward-local/p83/pre-demo-wdnd_vzx/`. Reverse-apply check, archive byte checks and SHA-256 manifest passed.
+- Enter Demo from Settings or credential sign-in and sign-up. `backend/demo.py` and bundled bars serve ephemeral replay through a separate API. The Vue shell remounts the workstation on exit and preserves the authenticated session and selection. Changes touch the router, frontend entry and account screens, smoke harness, tests, prompts and deployment notes.
+- Targeted backend 197 tests and 8 subtests passed. Node 183 passed and Vite built 135 modules. Signed-out and authenticated Demo SmokeTest passed. Normal workstation SmokeTest passed with 29 browser, 7 chart and 4 SQLite checks. Both smoke runs stopped their fixture services.
+- Demo sessions expire in memory and disappear at restart. The current deployment assumes a single API process or sticky routing for Demo. See `docs/verification.md`.
 
-## Where things stand
+## Prompt 80 G · Standing automation
 
-- **Main:** not pushed. The last commit adds prompts 80–82, the preferences entries and these handoff files (owner approved). Leave the untracked `prompts/BIG.md` and `.vite/` alone.
-- **Services: down since the machine rebooted at 17:10 ET.** The launcher's transient systemd units do not survive a reboot.
-  - Start with `python3 -m scripts.services start` when the owner wants them.
-  - The SPY scalp automation on the Webull paper portfolio is still enabled and will trade at the next open once the backend runs.
-  - Follow-up: make the units persistent (installed and enabled user units, plus linger) and note it in `Proxmox/migration-plan.md`.
-- **Database:** live DB at schema v9. Before the first restart on merged code, back it up to `.bullward-local/backups/market-observations.pre-p78-v9.sqlite3` and run `quick_check`.
-- **Schwab:** refresh token valid until about 2026-12-23 14:02 ET.
-- **Quotas:** Gemini about 11% weekly. DeepSeek $10 available (D3 spent about $0.0003).
+- Verified the pre-G combined backup in `.bullward-local/p83/pre-standing-6gpq828z/`, with a reverse patch check, 46 untracked file byte comparisons and SHA-256 checks.
+- v13 adds standing portfolio and account session budgets, daily history, immutable settings versions, templates, exit settlements and forced-strategy records. New entry guards and venue cancellation paths preserve E3 protective exits. The desk includes standing history and controls.
+- Task H contract is `backend.standing.lifecycle_state(run, now=None)`, returning `{"state": "running|waiting_open|paused|stopped", "next_open": ISO_UTC_or_null}`. Inputs are `enabled`, optional `paused_at` and optional `replay_start`. The same keys are present under `run` in the automation API. Portfolio summary and account-list surfaces are for H.
+- Checks passed: targeted pytest 211 and 10 subtests, legacy-path follow-up 50 and 6 subtests, final standing/migration follow-up 18 and 4 subtests, Node 183, Vite 137 modules, workstation SmokeTest 30 browser/7 chart/4 SQLite, and dedicated standing smoke with four desktop/portrait light/dark screenshots in `.bullward-local/p83/g-screenshots/`. Fixture services stopped.
+- G report: `.bullward-local/specs/p80-G-verification.md`. Daily returns use sampled portfolio equity, which also reflects manual trading. Fee and cost-drag values remain unavailable from the current fill sources. News and volatility switching are evaluated on the scheduled Tier-2 cadence. Prompt 82 review, real-money routing and the full post-H gate remain outside this dispatch.
 
-## Next steps when resumed, in order
+## Prompt 80 H · Portfolio indicators and account list
 
-1. Gemini 4 Neon high, read-only: review E (with E2 and E3 as the focus), then D3. AGENTS.md requires a cross-family review before merge.
-2. F2 on Codex 6.1-sol, or 6.2-sol at medium since it is mostly UI.
-3. Merge D, then E (renumber to v11), then F.
-   - Expected conflicts: `scanner.py` and `paper_automation.py` (D3 and E2/E3), `main.py`, `database.py`, `App.vue`, smoke scripts and docs.
-   - Back up the DB, run the full gate, then `scripts.services restart`.
-   - Live check: providers health, scanner, desk, chat, compare.
-   - Ask the owner to approve the commit.
-4. **Prompt 82, daily automation review** (planned today).
-   - Specs: `.bullward-local/specs/p82-I-daily-review-backend.md` (Codex 6.2-sol high) and `p82-J-daily-review-ui.md` (6.2-sol medium).
-   - It takes over Prompt 80's day entry and history. Recommended to build before Prompt 80.
-   - Owner to confirm: AI provider for the review (OpenAI recommended), and whether lessons feed selection automatically.
-5. **Prompt 80, standing automation** (G and H specs ready). The owner still has to confirm the defaults.
-
-## Found in today's Webull paper run (open; Prompt 82's flags should catch these)
-
-- **The run:** scalp automation `0a5f485a`, 10 option round trips, about −$18.7k before fees. The Dec 16 AVGO stock take-profit added about +$20.6k. Net about +$1.9k.
-- **Exit plans did not follow the scalp profile** (still true after E3: `option_strategy.py` `EXIT_DEFAULTS` 35/50/20). Option exit plans used fixed 35% stop / 50% target / 20% trail instead of the profile's ATR stop/target. Holds ran 14–78 min against the profile's `max_hold_bars=12`, and `time_cutoff` was set to the expiry day (Dec 21 15:30), not session close.
-  - Every exit was a trailing stop. The 20% trail sits inside the 35% stop that sizing used.
-- **Correlated entries:** four bullish entries in the same second at 3:24 PM.
-
-## Open items
-
-- Reminder until built: spoken alerts (voice setting that reads alerts aloud; Gemini voice code kept).
-- `pydantic` is not pinned in `requirements.txt`.
-- Pending owner decision: may automations add or drop tickers from the scanner? For now it only suggests.
-- Not verified: multi-tab sign-in sync, pop-outs with the switcher, Windows launcher detachment. Accounts are local-only (see `Proxmox/migration-plan.md`).
-
-Older milestones are in `handoffs/archive.md` and `git log`.
+- Workspace summaries and automation counts are scoped to the selected profile. The backend uses G's lifecycle helper and retains the legacy ticker fields. Protected portfolio reads require the matching primary session. The browser keeps the local passwordless profile flow and Demo stays separate.
+- Shared badges cover portfolio switchers and their native options, Dashboard cards, Paper portfolios, the drawer/account settings, order and position surfaces, the Analyzer switcher, and Welcome back. The automation desk list navigates between enabled portfolios.
+- Final isolated checks passed: 1,302 pytest tests and 283 subtests, 186 Node tests, Vite 141 modules, workstation SmokeTest 31 browser/7 chart/4 SQLite, Demo, and standing. Fresh v13 matched v9 and v12 upgrades for primary and bars. All fixture services stopped.
+- H report: `.bullward-local/specs/p80-H-verification.md`. The four final screenshots are in `.bullward-local/p83/h-screenshots/`. Independent review and the live backup remain with the coordinator.

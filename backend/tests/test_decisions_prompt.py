@@ -264,9 +264,9 @@ class ScannerTests(unittest.TestCase):
                                            reply=veto)
         self.assertTrue(selected)
 
-    def test_requires_openai_key_without_injected_model(self):
+    def test_requires_an_available_provider_without_injected_model(self):
         selected, evidence = asyncio.run(scanner.screen({"id": "s", "facts": facts(), "missing": []}))
-        self.assertEqual((selected, evidence), (False, "Scanner requires an OpenAI key."))
+        self.assertEqual((selected, evidence), (False, "Scanner requires an available AI provider."))
 
 
 if __name__ == "__main__":

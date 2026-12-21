@@ -128,6 +128,10 @@ class ListEdit(BaseModel):
 @router.get("/api/profiles/{profile}/fills")
 def fills(profile: UUID, request: Request, after: int = -1):
     path = request.app.state.feed.db_path
+    try:
+        auth.require_profile_write(path, str(profile), request.cookies.get(auth.COOKIE_NAME))
+    except auth.AuthError as error:
+        raise HTTPException(error.status, str(error)) from error
     with transaction(path) as db:
         if after < 0:
             return {"cursor": db.execute("SELECT coalesce(max(id),0) FROM paper_pnl").fetchone()[0], "fills": []}
