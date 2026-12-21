@@ -3,6 +3,7 @@
 ## Prompt 85 · Fill notifications · December 21, 2026
 
 - Dark mode follow-up. The global dark palette overrode the scoped BUY, SELL and P&L colors. Added targeted dark palette rules and verified computed colors in both themes with the isolated workstation SmokeTest. All 150 Node tests and the 124-module Vite build passed again. Backend was unchanged since the 1,153-test gate below.
+- Restarted the workstation on `b39a35a` with `python -m scripts.services restart`. The launcher reported healthy backend and frontend units. HTTP checks passed for the backend health route and the frontend root.
 
 - Full offline pytest passed 1,153 tests and 279 subtests. Diff check passed.
 
