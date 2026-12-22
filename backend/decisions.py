@@ -150,10 +150,42 @@ class ProviderFailure(Exception):
 
 def _candle_end(start, interval):
     session = session_bounds(start.astimezone(EASTERN).date())
+    if interval == "1d":
+        if session and start == session[0]:
+            return session[1]
+        raise ValueError("Select a regular-session daily candle start aligned to the session open.")
     duration = timedelta(minutes=INTERVAL_MINUTES[interval])
     if session and session[0] <= start < session[1] and (start - session[0]) % duration == timedelta():
         return min(start + duration, session[1])
     raise ValueError("Select a regular-session candle start aligned to the requested interval.")
+
+
+def _daily_history_candles(db_path, symbol, before_utc, *, limit=420):
+    """Cached daily bars from history_bars strictly BEFORE ``before_utc`` (zero look-ahead) in engine candle shape."""
+    from . import horizons as horizon_mod
+    cutoff_ms = int(before_utc.astimezone(UTC).timestamp() * 1000)
+    try:
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+            if not connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_bars'"
+            ).fetchone():
+                return []
+            rows = connection.execute(
+                """SELECT ts_ms, open, high, low, close, volume FROM history_bars
+                   WHERE symbol = ? AND interval = '1d' AND source = 'schwab' AND ts_ms < ?
+                   ORDER BY ts_ms DESC LIMIT ?""",
+                (symbol, cutoff_ms, int(limit)),
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+    if not rows:
+        return []
+    raw = [{"ts_ms": r[0], "open": r[1], "high": r[2], "low": r[3], "close": r[4], "volume": r[5]}
+           for r in reversed(rows)]
+    return [
+        {"session": "RTH", "ended": True, "observed_minutes": 390, "expected_minutes": 390, "candle": bar}
+        for bar in horizon_mod.to_engine_bars(raw, "1d")
+    ]
 
 
 def _order_size(variable, fallback):
@@ -306,6 +338,15 @@ def create_snapshot(db_path, request, source, *, risk=None, strategy="sma", auto
     if provider != SOURCE:
         source = SOURCE_LABELS[provider]
     ended = [row for row in aggregate_candles(minutes, request.interval, cutoff) if row["ended"]]
+    if request.interval == "1d" and request.replay is None:
+        # Warm up daily indicators from cached Schwab daily history strictly before the selected session open
+        # (zero look-ahead), preferring live observed/webull bars for any session present in both.
+        hist = _daily_history_candles(db_path, symbol, start, limit=max(420, request.long + 20))
+        if hist:
+            by_ts = {row["candle"]["timestamp"]: row for row in hist}
+            for row in ended:
+                by_ts[row["candle"]["timestamp"]] = row
+            ended = [by_ts[key] for key in sorted(by_ts)]
     if live_claim:
         ended = ended[-max(400, request.long + 2):]
     candles = [row["candle"] for row in ended]

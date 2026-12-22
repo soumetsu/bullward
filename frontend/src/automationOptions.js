@@ -1,3 +1,5 @@
+import { normalizeUniverseCatalog } from './universe.js'
+
 /**
  * Display and request-shaping helpers for the Paper Trade automation desk.
  *
@@ -88,6 +90,13 @@ export function normalizeAutomationOptions(data) {
     newsModeDefault: normalizeNewsMode(source.news_mode_default, source.ignore_news_default),
     ignoreNewsDefault: normalizeNewsMode(source.news_mode_default, source.ignore_news_default) === 'off',
     riskPctByLevel: riskPctByLevel(source.risk_pct_by_level),
+    horizonModeDefault: source.horizon_mode_default === 'pinned' ? 'pinned' : 'auto',
+    allowOvernightDefault: source.allow_overnight_default !== false,
+    optionExpiryCutoffDefault: 'day_before',
+    smallPortfolioOptionThreshold: Number.isFinite(Number(source.small_portfolio_option_threshold)) && Number(source.small_portfolio_option_threshold) > 0
+      ? Number(source.small_portfolio_option_threshold) : 6000,
+    universe: normalizeUniverseCatalog(source.universe),
+    scorecardCoverage: source.scorecard_coverage && typeof source.scorecard_coverage === 'object' ? source.scorecard_coverage : {},
   }
 }
 
@@ -245,10 +254,12 @@ export function buildRiskOverrides(values, defaults) {
  */
 export function buildStartPayload(base, {
   strategy = null, newsMode, ignoreNews, supervisor = false, chartImage, interval, riskOverrides = {},
-  horizon, gateAcknowledged, exitProfile, params, selection, aiReview, confirmed,
+  horizon, horizonMode, allowOvernight, optionExpiryCutoff, smallPortfolioOptionsOverride, universe,
+  gateAcknowledged, exitProfile, params, selection, aiReview, confirmed,
 } = {}) {
   const payload = { ...base, news_mode: normalizeNewsMode(newsMode, ignoreNews), supervisor: supervisor === true }
   const auto = selection === 'auto'
+  const autoHorizon = auto && horizonMode === 'auto'
   if (auto) {
     payload.selection = 'auto'
     payload.ai_review = aiReview !== false
@@ -259,6 +270,22 @@ export function buildStartPayload(base, {
     const map = confirmedMap(confirmed)
     if (Object.keys(map).length) payload.confirmed = map
   }
+  if (autoHorizon) {
+    payload.horizon_mode = 'auto'
+    delete payload.horizon
+  } else if (horizonMode === 'pinned') {
+    payload.horizon_mode = 'pinned'
+  }
+  if (typeof allowOvernight === 'boolean') payload.allow_overnight = allowOvernight
+  if (optionExpiryCutoff === 'day_before') {
+    payload.option_expiry_cutoff = 'day_before'
+  }
+  if (smallPortfolioOptionsOverride === true) {
+    payload.small_portfolio_options_override = true
+  }
+  if (universe && typeof universe === 'object' && !Array.isArray(universe)) {
+    payload.universe = { ...universe }
+  }
   if (interval !== undefined) {
     const rawInterval = typeof interval === 'string' ? interval.trim().toLowerCase() : ''
     payload.interval = rawInterval === '1d' ? '1d' : normalizeAutomationInterval(interval)
@@ -266,12 +293,12 @@ export function buildStartPayload(base, {
   if (chartImage !== undefined && !auto) payload.chart_image = payload.mode === 'openai' && chartImage === true
   if (strategy && !auto) payload.strategy = strategy
   if (riskOverrides && Object.keys(riskOverrides).length) payload.risk_overrides = { ...riskOverrides }
-  if (typeof horizon === 'string' && ['scalp', 'intraday', 'swing'].includes(horizon.trim().toLowerCase())) {
+  if (!autoHorizon && typeof horizon === 'string' && ['scalp', 'intraday', 'swing'].includes(horizon.trim().toLowerCase())) {
     payload.horizon = horizon.trim().toLowerCase()
   }
   if (typeof gateAcknowledged === 'boolean' && !auto) payload.gate_acknowledged = gateAcknowledged
   if (params && typeof params === 'object' && !Array.isArray(params) && !auto) payload.params = { ...params }
-  if (exitProfile && typeof exitProfile === 'object' && !Array.isArray(exitProfile) && Object.keys(exitProfile).length) {
+  if (!autoHorizon && exitProfile && typeof exitProfile === 'object' && !Array.isArray(exitProfile) && Object.keys(exitProfile).length) {
     const profileHorizon = typeof exitProfile.horizon === 'string' ? exitProfile.horizon.trim().toLowerCase() : ''
     if (!profileHorizon || !payload.horizon || profileHorizon === payload.horizon) {
       payload.exit_profile = { ...exitProfile }
@@ -346,6 +373,11 @@ export function normalizeSelection(raw, symbol = '') {
   const members = list => (Array.isArray(list) ? list.map(normalizeMember).filter(Boolean) : [])
   return {
     symbol: (text(raw.symbol, 16) || symbol).toUpperCase(),
+    horizon: text(raw.horizon, 16).toLowerCase(),
+    interval: text(raw.interval, 8).toLowerCase(),
+    focus: text(raw.focus, 12).toLowerCase() || 'normal',
+    category: text(raw.category, 32),
+    inPosition: raw.in_position === true || raw.inPosition === true,
     status,
     source: SELECTION_SOURCES.has(raw.source) ? raw.source : 'deterministic',
     active: status === 'active' ? members(raw.active) : [],

@@ -869,14 +869,36 @@ test('MEDIUM 12 & LOW 14: AutomationDesk clears stale config on restore/ticker/i
   assert.doesNotMatch(src, /Short \{\{|v-model\.number="short"|v-model\.number="long"/, 'no Short/Long inputs')
   assert.doesNotMatch(src, /OpenAI \+ SMA|Uses OpenAI|⭐/, 'no OpenAI + SMA or star labels')
   const startBlock = src.match(/async function start\(\)\s*\{[\s\S]*?\n\}/)?.[0] || ''
-  assert.match(startBlock, /selection:'auto'/, 'start() must request auto selection')
+  assert.match(startBlock, /selection:\s*'auto'/, 'start() must request auto selection')
   assert.doesNotMatch(startBlock, /\b(?:strategy|params|mode):/, 'start() must not send a strategy, params or mode')
 
   // MEDIUM 12: restore() must reset the confirmation of proposed strategies
   const restoreBlock = src.match(/function restore\(\)\s*\{[\s\S]*?\n\}/)?.[0] || ''
-  assert.match(restoreBlock, /confirmProposals\.value=false/, 'restore() must clear a previous confirmation')
+  assert.match(restoreBlock, /confirmProposals\.value\s*=\s*false/, 'restore() must clear a previous confirmation')
 
   // HIGH 3: loadRecommendations must not clear recommendationsLoading unconditionally outside the latest-request guard
   const loadRecBlock = src.match(/async function loadRecommendations\(\)\s*\{[\s\S]*?\n\}/)?.[0] || ''
   assert.doesNotMatch(loadRecBlock, /finally\s*\{\s*if\s*\([^)]+\)\s*recRead\s*=\s*null\s*\n\s*recommendationsLoading\.value\s*=\s*false/, 'aborted request must not clear recommendationsLoading')
+})
+
+test('pollRecommendationJob reports live progress and extends deadline while progress advances', async () => {
+  let clock = 0
+  const calls = [
+    { status: 'running', progress: { done: 0, total: 3, current: 'GLD|swing' } },
+    { status: 'running', progress: { done: 1, total: 3, current: 'GLD|intraday' } },
+    { status: 'running', progress: { done: 2, total: 3, current: 'GLD|scalp' } },
+    { status: 'done', progress: { done: 3, total: 3, current: 'GLD|scalp' } },
+  ]
+  let idx = 0
+  const seen = []
+  const fakeFetch = async () => ({ ok: true, json: async () => calls[Math.min(idx++, calls.length - 1)] })
+  const job = await pollRecommendationJob('job-progress', fakeFetch, {
+    intervalMs: 4000,
+    timeoutMs: 5000,
+    now: () => clock,
+    wait: async ms => { clock += ms },
+    onProgress: j => seen.push(j.progress.done),
+  })
+  assert.equal(job.status, 'done')
+  assert.deepEqual(seen, [0, 1, 2, 3])
 })

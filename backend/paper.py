@@ -7,7 +7,7 @@ from itertools import groupby
 import sqlite3
 
 from .candles import load_observed_minutes
-from .database import migrate_database
+from .database import BUSY_TIMEOUT_MS, migrate_database
 from .observations import SOURCE
 from .timeframes import EASTERN, aggregate_candles
 
@@ -18,8 +18,9 @@ MAX_DECISION_AGE = timedelta(minutes=5)
 
 @contextmanager
 def transaction(db_path):
-    with closing(sqlite3.connect(db_path)) as connection, connection:
+    with closing(sqlite3.connect(db_path, timeout=BUSY_TIMEOUT_MS / 1000)) as connection, connection:
         connection.row_factory = sqlite3.Row
+        connection.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("BEGIN IMMEDIATE")
         yield connection

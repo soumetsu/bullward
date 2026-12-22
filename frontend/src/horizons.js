@@ -782,7 +782,7 @@ export async function triggerRecommendationsRefresh(
 export async function pollRecommendationJob(
   jobId,
   fetchImpl = globalThis.fetch,
-  { intervalMs = 1000, timeoutMs = 180_000, wait, now = Date.now, signal } = {},
+  { intervalMs = 1000, timeoutMs = 180_000, wait, now = Date.now, signal, onProgress } = {},
 ) {
   const sleep = wait ?? (ms => new Promise((resolve, reject) => {
     const timer = setTimeout(resolve, ms)
@@ -793,7 +793,8 @@ export async function pollRecommendationJob(
       }, { once: true })
     }
   }))
-  const deadline = now() + timeoutMs
+  let deadline = now() + timeoutMs
+  let lastDone = -1
   for (;;) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
     const response = await fetchImpl(`${RECOMMENDATIONS_JOB_URL}/${encodeURIComponent(jobId)}`, {
@@ -809,6 +810,14 @@ export async function pollRecommendationJob(
       throw new Error(detail)
     }
     const job = await response.json()
+    if (typeof onProgress === 'function') {
+      try { onProgress(job) } catch { /* ignore observer errors */ }
+    }
+    const done = Number(job?.progress?.done)
+    if (Number.isFinite(done) && done > lastDone) {
+      lastDone = done
+      deadline = now() + timeoutMs
+    }
     const status = text(job?.status, 32).toLowerCase()
     if (status === 'done' || status === 'completed' || status === 'succeeded') return job
     if (status === 'error' || status === 'failed') {

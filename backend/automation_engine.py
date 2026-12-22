@@ -40,7 +40,7 @@ PASS_SECONDS = 2.0
 MAX_ATTEMPTS = 3
 ANALYSIS_CONCURRENCY = 4
 HEARTBEAT_INTERVAL = timedelta(seconds=30)
-SUPPORTED_INTERVALS = ("1m", "5m", "15m", "1h")
+SUPPORTED_INTERVALS = ("1m", "5m", "15m", "1h", "1d")
 _FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _MINUTE = timedelta(minutes=1)
 
@@ -65,6 +65,9 @@ def active_runs(db_path, include_paused=False):
         members = venues.exists(reader, "run_symbols")
         settings = venues.exists(reader, "automation_run_settings")
         columns = {row[1] for row in reader.execute("PRAGMA table_info(automation_run_settings)")} if settings else set()
+        has_standing = venues.exists(reader, "standing_versions")
+        has_positions = venues.exists(reader, "automation_positions")
+        from . import universe
         for run in runs:
             run["selection"], run["horizon"] = None, None
             if "selection" in columns:
@@ -72,10 +75,59 @@ def active_runs(db_path, include_paused=False):
                                        (run["id"],)).fetchone()
                 if found:
                     run["selection"], run["horizon"] = found["selection"], found["horizon"]
+            standing_cfg = {}
+            if has_standing:
+                srow = reader.execute(
+                    "SELECT settings FROM standing_versions WHERE run = ? ORDER BY version DESC LIMIT 1",
+                    (run["id"],),
+                ).fetchone()
+                if srow and srow[0]:
+                    try:
+                        standing_cfg = json.loads(srow[0]) or {}
+                    except ValueError:
+                        standing_cfg = {}
+            run["horizon_mode"] = (
+                "auto" if standing_cfg.get("horizon_mode") == "auto"
+                or (run["selection"] == "auto" and run["horizon"] is None and standing_cfg.get("horizon_mode") != "pinned"
+                    and "universe" in standing_cfg)
+                else "pinned"
+            )
+            run["allow_overnight"] = bool(standing_cfg.get(
+                "allow_overnight",
+                True if run["horizon_mode"] == "auto" else run["horizon"] == "swing",
+            ))
+            run["focus_map"] = dict((standing_cfg.get("universe") or {}).get("focus") or {})
+            held_symbols = []
+            if has_positions:
+                held_symbols = [
+                    r[0] for r in reader.execute(
+                        "SELECT DISTINCT symbol FROM automation_positions WHERE run = ? "
+                        "AND status IN ('pending', 'open', 'exiting', 'error')",
+                        (run["id"],),
+                    )
+                ]
+            run["held_symbols"] = held_symbols
             tickers = [r[0] for r in reader.execute(
                 "SELECT ticker FROM run_symbols WHERE run = ? ORDER BY rowid", (run["id"],))] if members else []
-            run["symbols"] = tickers or [run["symbol"]]
+            base_symbols = tickers or [run["symbol"]]
+            # Owner priority invariant: open positions ALWAYS go first, followed by High -> Normal -> Low focus.
+            if held_symbols or run["focus_map"]:
+                run["symbols"] = universe.prioritize_symbols(
+                    base_symbols, held_symbols=held_symbols, focus_map=run["focus_map"]
+                )
+            else:
+                run["symbols"] = base_symbols
     return runs
+
+
+def symbol_interval(db_path, run, symbol):
+    """Effective candle interval for ``(run, symbol)``: per-symbol selection interval in Auto-Horizon mode, else run interval."""
+    if run.get("horizon_mode") == "auto" or (run.get("selection") == "auto" and run.get("horizon") is None):
+        from . import strategy_selection
+        sel = strategy_selection.current(db_path, run["id"], symbol)
+        if sel and sel.get("interval") in SUPPORTED_INTERVALS:
+            return sel["interval"]
+    return run["interval"]
 
 
 def _bucket(minute, interval):
@@ -154,16 +206,20 @@ def _completed_minutes(reader, symbol, lower, now):
     return [combined[key] for key in sorted(combined)]
 
 
-def due_candles(reader, run, symbol, now):
+def due_candles(reader, run, symbol, now, *, interval=None):
     """Completed aligned bucket starts in ET regular session that ended by ``now``, end after the run
     started, are still within MAX_DECISION_AGE, and have no job yet. Bounded index range reads only."""
-    interval = run["interval"]
+    interval = interval or run["interval"]
     if interval not in INTERVAL_MINUTES:
         return []
     now_utc = now.astimezone(UTC)
     lower = (now_utc - MAX_DECISION_AGE - timedelta(minutes=INTERVAL_MINUTES[interval])).replace(
         second=0, microsecond=0,
     )
+    if interval == "1d":
+        bounds = trading_bounds(now_utc, "RTH")
+        if bounds and bounds[0] < lower:
+            lower = bounds[0]
     minutes = _completed_minutes(reader, symbol, lower, now_utc)
     if not minutes:
         return []
@@ -190,9 +246,9 @@ def due_candles(reader, run, symbol, now):
     return due
 
 
-def awaiting_analysis(reader, run, symbol, now):
+def awaiting_analysis(reader, run, symbol, now, *, interval=None):
     """Jobs claimed for this run symbol that still need the OpenAI review (fresh candles only)."""
-    interval = run["interval"]
+    interval = interval or run["interval"]
     if interval not in INTERVAL_MINUTES:
         return []
     now_utc = now.astimezone(UTC)
@@ -228,14 +284,15 @@ class EntryEngine:
         self.attempts = {key: count for key, count in self.attempts.items() if key[0] in live}
         for run in runs:
             for symbol in run["symbols"]:
+                sym_interval = symbol_interval(self.db_path, run, symbol)
                 with _reader(self.db_path) as reader:
-                    due = due_candles(reader, run, symbol, now)
+                    due = due_candles(reader, run, symbol, now, interval=sym_interval)
                 stopped = False
                 for start in due:
-                    key = (run["id"], symbol, start)
+                    key = (run["id"], symbol, sym_interval, start)
                     if self.attempts.get(key, 0) >= MAX_ATTEMPTS:
                         continue
-                    request = SnapshotRequest(symbol=symbol, interval=run["interval"], timestamp=start,
+                    request = SnapshotRequest(symbol=symbol, interval=sym_interval, timestamp=start,
                                               short=run["short_window"], long=run["long_window"], book=run["book"])
                     try:
                         result = pa.claim_candle(self.db_path, run["id"], request, self.source)
@@ -255,7 +312,7 @@ class EntryEngine:
                 if stopped:
                     break
                 with _reader(self.db_path) as reader:
-                    awaiting.extend(job for job in awaiting_analysis(reader, run, symbol, now)
+                    awaiting.extend(job for job in awaiting_analysis(reader, run, symbol, now, interval=sym_interval)
                                     if job["id"] not in self.analyzing)
         return events, awaiting
 

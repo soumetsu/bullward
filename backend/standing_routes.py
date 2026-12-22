@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from . import auth, exits, paper_automation as pa, risk, run_pause, standing, strategy_selection, venues
+from . import auth, exits, paper_automation as pa, risk, run_pause, standing, strategy_selection, universe, venues
 from .paper import stamp, transaction
 from .pause_routes import _call, _db, _run_write
 
@@ -22,7 +22,12 @@ class SettingsEdit(BaseModel):
     model_config = {"extra": "forbid"}
     expected_version: Annotated[int, Field(ge=1)] | None = None
     symbols: list[Ticker] | None = Field(default=None, min_length=1, max_length=30)
+    universe: dict | None = None
+    horizon_mode: Literal["auto", "pinned"] | None = None
     horizon: Literal["scalp", "intraday", "swing"] | None = None
+    allow_overnight: bool | None = None
+    option_expiry_cutoff: Literal["day_before"] | None = None
+    small_portfolio_options_override: bool | None = None
     interval: pa.Interval | None = None
     risk_level: Literal["conservative", "balanced", "aggressive"] | None = None
     options: bool | None = None
@@ -87,17 +92,39 @@ def update_settings(db, run_id, edit, now=None):
         for key in ("daily_loss", "account_daily_loss", "max_positions", "max_position_pct"):
             if key in changes and changes[key] is None:
                 next_settings.pop(key, None)
+        if changes.get("horizon_mode") == "auto":
+            if not saved.get("selection"):
+                raise ValueError("Auto-horizon mode requires auto strategy selection.")
+            next_settings["horizon_mode"] = "auto"
+            next_settings["horizon"] = None
+            next_settings["exit_profile"] = None
+            if "allow_overnight" not in next_settings:
+                next_settings["allow_overnight"] = True
+            if "option_expiry_cutoff" not in next_settings:
+                next_settings["option_expiry_cutoff"] = "day_before"
+        elif changes.get("horizon") is not None:
+            next_settings["horizon_mode"] = "pinned"
+        if "universe" in changes and changes["universe"] is not None:
+            resolved_u = universe.resolve_universe(changes["universe"])
+            next_settings["universe"] = resolved_u
+            next_settings["symbols"] = resolved_u["symbols"]
         if next_settings == saved:
             return {"version": version, "settings": saved}
         symbols = next_settings["symbols"]
         if len(set(symbols)) != len(symbols):
             raise ValueError("Choose distinct symbols.")
+        horizon_mode = next_settings.get("horizon_mode") or ("auto" if saved.get("horizon_mode") == "auto" else "pinned")
         horizon, interval = next_settings.get("horizon"), next_settings["interval"]
-        if horizon and interval not in exits.HORIZON_INTERVALS[horizon]:
+        if horizon_mode != "auto" and horizon and interval not in exits.HORIZON_INTERVALS[horizon]:
             raise ValueError("Choose an interval supported by this time horizon.")
-        if horizon != saved.get("horizon"):
-            profile = exits.default_profile(horizon).to_dict()
-            if pa._overnight_refusal({"exit_profile": profile}):
+        if next_settings.get("allow_overnight") is True and pa.overnight_disabled_by_env():
+            raise ValueError(pa.OVERNIGHT_REFUSAL)
+        if horizon_mode != "auto" and horizon != saved.get("horizon"):
+            profile = exits.default_profile(horizon).to_dict() if horizon else None
+            check_cfg = {"exit_profile": profile}
+            if "allow_overnight" in next_settings:
+                check_cfg["allow_overnight"] = next_settings["allow_overnight"]
+            if profile and pa._overnight_refusal(check_cfg):
                 raise ValueError(pa.OVERNIGHT_REFUSAL)
             next_settings["exit_profile"] = profile
         if not saved.get("selection") and "ai_review" in changes and changes["ai_review"] != saved["ai_review"]:
@@ -107,6 +134,8 @@ def update_settings(db, run_id, edit, now=None):
             raise ValueError("Options, scanner and supervisor settings require AI trade review.")
         if next_settings["mixed"] and not next_settings["options"]:
             raise ValueError("Mixed mode requires options.")
+        if next_settings["options"]:
+            next_settings["option_expiry_cutoff"] = "day_before"
         mode = ("openai" if review else pa.AUTO) if saved.get("selection") else saved["mode"]
         next_settings["mode"] = mode
         switch = c.execute("SELECT managed_json FROM scanner_membership WHERE run=?", (run_id,)).fetchone()

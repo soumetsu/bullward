@@ -686,15 +686,41 @@ def pause(db_path, run_id, *, actor="owner", reason=None, now=None, at=None, res
 
 def _reselect(db_path, run_id, cfg, symbols, now):
     """Deterministic re-selection results for ``symbols`` (bounded scorecard reads, before any write lock)."""
-    from . import strategy_selection
+    from . import paper_automation as pa, strategy_selection
+    auto_horizon = cfg.get("horizon_mode") == "auto"
+    allow_overnight = pa.overnight_permitted(cfg) if auto_horizon else bool(cfg.get("allow_overnight", False))
+    allowed = strategy_selection.allowed_horizons(allow_overnight=allow_overnight) if auto_horizon else ()
     out = []
     for symbol in symbols:
-        horizon = strategy_selection.horizon_for(cfg.get("horizon"), cfg["interval"])
-        candidates = strategy_selection.build_candidates(db_path, symbol, horizon, cfg["interval"])
         current = strategy_selection.current(db_path, run_id, symbol)
-        out.append((strategy_selection.deterministic(
-            candidates, symbol=symbol, horizon=horizon, interval=cfg["interval"], now=now, current=current,
-            reason="Resume: deterministic re-selection; the AI re-check runs in the background."), current))
+        horizon_summary = None
+        if auto_horizon:
+            horizon, interval, horizon_summary = strategy_selection.resolve_multi_horizon(
+                db_path, symbol, allow_overnight=allow_overnight, fallback_interval=cfg["interval"]
+            )
+            candidates = strategy_selection.build_candidates(db_path, symbol, horizon, interval)
+            if (not any(c["passed"] for c in candidates)
+                    and current
+                    and current.get("horizon") in allowed
+                    and current.get("interval")
+                    and (current.get("horizon") != horizon or current.get("interval") != interval)):
+                cur_candidates = strategy_selection.build_candidates(
+                    db_path, symbol, current["horizon"], current["interval"]
+                )
+                if (any(c["passed"] for c in cur_candidates)
+                        or (current.get("source") == "owner" and current.get("status") == "active")
+                        or (current.get("status") == "active" and not strategy_selection.is_expired(current, now))):
+                    horizon, interval, candidates = current["horizon"], current["interval"], cur_candidates
+        else:
+            horizon = strategy_selection.horizon_for(cfg.get("horizon"), cfg["interval"])
+            interval = cfg["interval"]
+            candidates = strategy_selection.build_candidates(db_path, symbol, horizon, interval)
+        result = strategy_selection.deterministic(
+            candidates, symbol=symbol, horizon=horizon, interval=interval, now=now, current=current,
+            reason="Resume: deterministic re-selection; the AI re-check runs in the background.")
+        if horizon_summary:
+            result["horizon_summary"] = horizon_summary
+        out.append((result, current))
     return out
 
 

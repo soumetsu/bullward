@@ -268,35 +268,44 @@ def _merge_coverage(connection, symbol, interval, source, start, end, fetched_at
                        (symbol, interval, source, lo, hi, fetched_at))
 
 
+WRITE_BATCH_SIZE = 2000
+
+
 def store_fetch(db_path, symbol: str, interval: str, source: str, bars: list[dict],
                 covered: tuple[int, int] | None, fetched_at: int) -> int:
-    """Upsert bars and merge the answered range into coverage in one short write transaction."""
+    """Upsert bars in short bounded transactions and merge coverage on the final batch so live writers never stall."""
+    rows = _rows(bars, fetched_at) if bars else []
+    batches = [rows[i:i + WRITE_BATCH_SIZE] for i in range(0, len(rows), WRITE_BATCH_SIZE)] or [[]]
     with closing(_connect(db_path)) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        try:
-            if bars:
-                connection.executemany(_UPSERT, _rows(bars, fetched_at))
-            if covered and covered[1] > covered[0]:
-                _merge_coverage(connection, symbol, interval, source, covered[0], covered[1], fetched_at)
-            connection.commit()
-        except BaseException:
-            connection.rollback()
-            raise
+        for index, batch in enumerate(batches):
+            is_last = index == len(batches) - 1
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                if batch:
+                    connection.executemany(_UPSERT, batch)
+                if is_last and covered and covered[1] > covered[0]:
+                    _merge_coverage(connection, symbol, interval, source, covered[0], covered[1], fetched_at)
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
     return len(bars)
 
 
 def upsert_bars(db_path, bars: list[dict], fetched_at: int | None = None) -> int:
-    """Idempotent upsert keyed by (symbol, interval, ts_ms, source)."""
+    """Idempotent upsert keyed by (symbol, interval, ts_ms, source) in bounded short transactions."""
     if not bars:
         return 0
+    rows = _rows(bars, fetched_at or now_ms())
     with closing(_connect(db_path)) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        try:
-            connection.executemany(_UPSERT, _rows(bars, fetched_at or now_ms()))
-            connection.commit()
-        except BaseException:
-            connection.rollback()
-            raise
+        for i in range(0, len(rows), WRITE_BATCH_SIZE):
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.executemany(_UPSERT, rows[i:i + WRITE_BATCH_SIZE])
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
     return len(bars)
 
 

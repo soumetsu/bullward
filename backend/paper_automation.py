@@ -4,7 +4,7 @@ import asyncio
 from contextlib import closing
 from .decisions import authorizing_signal, get_snapshot, request_decision
 from .scanner import reducing_actions, screen
-from . import chart_render, exits, venues, option_chain, option_strategy, run_handoff, scanner_exit, scanner_membership, signal_params, ticker_ranking
+from . import chart_render, exits, venues, option_chain, option_strategy, run_handoff, scanner_exit, scanner_membership, signal_params, ticker_ranking, universe
 from .risk import risk_level
 from datetime import UTC, datetime, timedelta
 import json
@@ -56,6 +56,11 @@ class AutomationStart(BaseModel):
     # fixed ATR stop / R target / trail exits. gate_acknowledged records that the owner started a strategy that
     # did not pass the strategy gate.
     horizon: Literal["scalp", "intraday", "swing"] | None = None
+    horizon_mode: Literal["auto", "pinned"] | None = None
+    allow_overnight: bool | None = None
+    option_expiry_cutoff: Literal["day_before"] | None = None
+    small_portfolio_options_override: bool = False
+    universe: dict | None = None
     exit_profile: dict | None = None
     gate_acknowledged: bool | None = None
     # Strategy params from a recommendation (sweep shape, e.g. {"rsi": {"period": 7}}) or flat shape.
@@ -75,8 +80,11 @@ class AutomationStart(BaseModel):
                 raise ValueError("Auto-selected runs choose strategies per ticker; omit strategy and params.")
             if self.ai_review is None:
                 self.ai_review = True
-        elif self.confirmed:
-            raise ValueError("Confirmations apply to auto-selected runs only.")
+        else:
+            if self.confirmed:
+                raise ValueError("Confirmations apply to auto-selected runs only.")
+            if self.horizon_mode == "auto":
+                raise ValueError("Auto-horizon mode requires auto strategy selection.")
         return self
 
     @model_validator(mode="after")
@@ -248,17 +256,40 @@ def start_automation(db_path, settings, *, replace_paused=None, standing_limits=
         strategy = chosen.lower().replace(" ", "") + "-v1"
     else:
         strategy = STRATEGY_ID if settings.mode in ("sma", "openai") else settings.mode + "-crossover-v1"
-    symbol = settings.symbol.upper()
     replay = settings.replay
-    symbols = settings.symbols or [symbol]
-    if settings.horizon and settings.interval not in exits.HORIZON_INTERVALS[settings.horizon]:
+    resolved_universe = None
+    if settings.universe is not None:
+        if replay:
+            raise ValueError("Replay uses its recorded symbol.")
+        resolved_universe = universe.resolve_universe(settings.universe)
+        symbols = resolved_universe["symbols"]
+        symbol = symbols[0]
+    else:
+        symbol = settings.symbol.upper()
+        symbols = settings.symbols or [symbol]
+    auto_horizon = auto and not replay and (
+        settings.horizon_mode == "auto" or (settings.horizon is None and resolved_universe is not None)
+    )
+    effective_allow_overnight = (
+        (True if settings.allow_overnight is None else bool(settings.allow_overnight))
+        if auto_horizon else settings.allow_overnight
+    )
+    effective_expiry_cutoff = settings.option_expiry_cutoff or (
+        "day_before" if (effective_allow_overnight or auto_horizon or settings.options) else None
+    )
+    if not auto_horizon and settings.horizon and settings.interval not in exits.HORIZON_INTERVALS[settings.horizon]:
         raise ValueError(f"A {settings.horizon} run uses {' or '.join(exits.HORIZON_INTERVALS[settings.horizon])} "
                          "candles.")
     if symbol != symbols[0] or len(set(symbols)) != len(symbols):
         raise ValueError("Choose distinct symbols with the primary symbol first.")
-    if settings.horizon and not replay and _overnight_refusal(
-            {"exit_profile": settings.exit_profile or exits.default_profile(settings.horizon).to_dict()}):
+    if effective_allow_overnight is True and not replay and overnight_disabled_by_env():
         raise ValueError(OVERNIGHT_REFUSAL)
+    if not auto_horizon and settings.horizon and not replay:
+        check_cfg = {"exit_profile": settings.exit_profile or exits.default_profile(settings.horizon).to_dict()}
+        if effective_allow_overnight is not None:
+            check_cfg["allow_overnight"] = effective_allow_overnight
+        if _overnight_refusal(check_cfg):
+            raise ValueError(OVERNIGHT_REFUSAL)
     if auto and replay:
         raise ValueError("Replay runs use the SMA crossover rule from the replay panel; auto selection is live only.")
     selections = None
@@ -266,9 +297,14 @@ def start_automation(db_path, settings, *, replace_paused=None, standing_limits=
         # Per-ticker selection before the write lock: bounded indexed scorecard reads, no network. A ticker without a
         # passing strategy starts watch-only until the owner confirms its proposal (never a 409).
         from . import strategy_selection
-        selections = strategy_selection.start_results(db_path, symbols, horizon=settings.horizon,
-                                                      interval=settings.interval, confirmed=settings.confirmed,
-                                                      book=settings.book, use_preview=not replace_paused)
+        selections = strategy_selection.start_results(
+            db_path, symbols,
+            horizon="auto" if auto_horizon else settings.horizon,
+            interval=settings.interval, confirmed=settings.confirmed,
+            book=settings.book, use_preview=not replace_paused,
+            horizon_mode="auto" if auto_horizon else "pinned",
+            allow_overnight=bool(effective_allow_overnight) if auto_horizon else True,
+        )
     elif settings.horizon:
         # Wave 7: a stored scorecard that fails the current strategy gate needs an explicit acknowledgement (409).
         from .recommend import require_acknowledgement
@@ -322,15 +358,17 @@ def start_automation(db_path, settings, *, replace_paused=None, standing_limits=
         overrides = dict(settings.risk_overrides)
         # The optional chart image compares a drawn SMA crossover, so it stays with the legacy SMA review path.
         chart_image = int(bool(settings.chart_image and mode == "openai" and not auto))
-        profile = (settings.exit_profile or exits.default_profile(settings.horizon).to_dict()) if settings.horizon \
-            else None
+        profile = (settings.exit_profile or exits.default_profile(settings.horizon).to_dict()) if (
+            not auto_horizon and settings.horizon
+        ) else None
         connection.execute(
             """INSERT INTO automation_run_settings
                (run, strategy, ignore_news, supervisor, allow_0dte, risk_overrides, chart_image,
                 horizon, exit_profile, gate_acknowledged, params_json)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (run_id, chosen, int(settings.news_mode == "off"), int(settings.supervisor and mode == "openai"),
-             int(bool(overrides.get("allow_0dte"))), json.dumps(overrides), chart_image, settings.horizon,
+             int(bool(overrides.get("allow_0dte"))), json.dumps(overrides), chart_image,
+             None if auto_horizon else settings.horizon,
              json.dumps(profile) if profile else None,
              None if settings.gate_acknowledged is None else int(settings.gate_acknowledged),
              json.dumps(settings.params, separators=(",", ":")) if settings.params is not None else None),
@@ -338,15 +376,30 @@ def start_automation(db_path, settings, *, replace_paused=None, standing_limits=
         stored = []
         if auto:
             from . import strategy_selection
-            horizon = strategy_selection.horizon_for(settings.horizon, settings.interval)
+            horizon = None if auto_horizon else strategy_selection.horizon_for(settings.horizon, settings.interval)
             connection.execute("UPDATE automation_run_settings SET selection = ?, ai_review = ?, horizon = ? "
                                "WHERE run = ?", (AUTO, int(bool(settings.ai_review)), horizon, run_id))
             stored = [strategy_selection.insert(connection, run_id, result, trigger="start") for result in selections]
         if not replay:
             from . import standing
-            if standing_limits and standing_limits.get("risk_level"):
-                risk_level(connection, book, standing_limits["risk_level"])
-            standing.record_version(connection, run_id, standing.snapshot_settings(connection, run_id, standing_limits),
+            extra_limits = dict(standing_limits or {})
+            if auto_horizon:
+                extra_limits["horizon_mode"] = "auto"
+                extra_limits["allow_overnight"] = bool(effective_allow_overnight)
+                extra_limits["option_expiry_cutoff"] = effective_expiry_cutoff
+            elif settings.horizon_mode is not None:
+                extra_limits["horizon_mode"] = settings.horizon_mode
+            if effective_allow_overnight is not None and not auto_horizon:
+                extra_limits["allow_overnight"] = bool(effective_allow_overnight)
+            if effective_expiry_cutoff is not None and not auto_horizon:
+                extra_limits["option_expiry_cutoff"] = effective_expiry_cutoff
+            if resolved_universe is not None:
+                extra_limits["universe"] = resolved_universe
+            if settings.small_portfolio_options_override:
+                extra_limits["small_portfolio_options_override"] = True
+            if extra_limits.get("risk_level"):
+                risk_level(connection, book, extra_limits["risk_level"])
+            standing.record_version(connection, run_id, standing.snapshot_settings(connection, run_id, extra_limits),
                                     datetime.fromisoformat(started))
     for state in stored:
         strategy_selection.remember(run_id, state["symbol"], state)
@@ -365,9 +418,10 @@ def stop_automation(db_path, run_id):
 def _scope_clock(connection, run, request):
     member = connection.execute("SELECT mode FROM run_symbols WHERE run=? AND ticker=?",
                                 (run["id"], request.symbol.upper())).fetchone()
-    if not member or (request.interval, request.short, request.long) != (
-        run["interval"], run["short_window"], run["long_window"],
-    ):
+    cfg = _settings(connection, run["id"]) if member else None
+    auto_horizon = bool(cfg and cfg.get("horizon_mode") == "auto")
+    interval_ok = (request.interval in INTERVAL_MINUTES) if auto_horizon else (request.interval == run["interval"])
+    if not member or not interval_ok or (request.short, request.long) != (run["short_window"], run["long_window"]):
         raise ValueError("The candle must match the current automation symbol, interval, and SMA windows.")
     replay = request.replay
     if run["replay_start"] is None:
@@ -392,6 +446,7 @@ def claim_candle(db_path, run_id, request, source):
     start = request.timestamp.astimezone(UTC)
     cutoff = stamp(_candle_end(start, request.interval))
     candle = start.strftime("%Y-%m-%dT%H:%M:%SZ")
+    candle_interval = request.interval
     with transaction(db_path) as connection:
         run = _run(connection, run_id)
         if not run["enabled"]:
@@ -402,7 +457,7 @@ def claim_candle(db_path, run_id, request, source):
         existing = connection.execute(
             """SELECT 1 FROM paper_automation_jobs WHERE book = ? AND strategy = ? AND symbol = ?
                AND interval = ? AND candle = ?""",
-            (run["book"], run["strategy"], request.symbol.upper(), run["interval"], candle),
+            (run["book"], run["strategy"], request.symbol.upper(), candle_interval, candle),
         ).fetchone()
         if existing:
             return {"status": "already_handled"}
@@ -429,7 +484,7 @@ def claim_candle(db_path, run_id, request, source):
             """INSERT INTO paper_automation_jobs
                (id, run_id, book, symbol, interval, strategy, candle, cutoff, cursor, status, settings_version)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'preparing', ?)""",
-            (job_id, run_id, run["book"], request.symbol.upper(), run["interval"], run["strategy"], candle, cutoff,
+            (job_id, run_id, run["book"], request.symbol.upper(), candle_interval, run["strategy"], candle, cutoff,
              request.replay.cursor if request.replay else None, version),
         )
         if datetime.fromisoformat(clock) - datetime.fromisoformat(cutoff) > MAX_DECISION_AGE:
@@ -463,10 +518,12 @@ def claim_candle(db_path, run_id, request, source):
                                    supervisor=cfg["supervisor"] if cfg else None,
                                    live_claim=not request.replay)
         decision = None
+        sym_cfg = cfg
         if auto:
             from . import strategy_selection
             selection = strategy_selection.current(db_path, run_id, request.symbol.upper())
-            record, crossover, decision = _enrich_auto(db_path, snapshot, cfg, selection=selection, held=held,
+            sym_cfg = _symbol_cfg(cfg, selection=selection, interval=request.interval)
+            record, crossover, decision = _enrich_auto(db_path, snapshot, sym_cfg, selection=selection, held=held,
                                                        previous=prior_record, options=options, level=level,
                                                        basis=basis, live=not request.replay)
         else:
@@ -524,7 +581,7 @@ def claim_candle(db_path, run_id, request, source):
             _skip(connection, job_id, reason, "no_order")
             result = dict(_job(connection, run_id, job_id))
         elif row and allowed and allowed["action"] == "sell":
-            result = _apply_indicator(connection, run_id, job_id, snapshot, "Primary strategy", cfg=cfg,
+            result = _apply_indicator(connection, run_id, job_id, snapshot, "Primary strategy", cfg=sym_cfg,
                                       level=level, crossover="down", combined=True, routed=routed)
         elif row and auto and not crossover:
             # No actionable Python edge from any evaluated strategy: no order and no model call. (A review could
@@ -532,7 +589,7 @@ def claim_candle(db_path, run_id, request, source):
             _skip(connection, job_id, decision["reason"], "no_order")
             result = dict(_job(connection, run_id, job_id))
         elif row and auto and mode == AUTO:
-            result = _apply_indicator(connection, run_id, job_id, snapshot, decision["label"], cfg=cfg, level=level,
+            result = _apply_indicator(connection, run_id, job_id, snapshot, decision["label"], cfg=sym_cfg, level=level,
                                       crossover=crossover, combined=True, routed=routed)
         elif row and mode != "openai":
             registry = bool(cfg) and (is_combined(cfg["strategy"]) or cfg.get("params") is not None)
@@ -777,7 +834,8 @@ def _apply_saved(db_path,run_id,job_id,decision_id):
                 return
             return _submit_scanner_exit(connection, run, job, facts, instrument, plan, why,
                                         exact=allowed["position_id"] if allowed else None)
-        cfg = _settings(connection, run_id)
+        cfg = _entry_cfg(_settings(connection, run_id), facts, connection=connection, run_id=run_id,
+                         symbol=job["symbol"], interval=job["interval"])
         live = bool(cfg) and run["replay_start"] is None
         if action == "buy" and cfg is None and run["replay_start"] is None:
             from . import standing
@@ -1376,6 +1434,12 @@ def strategy_options():
             "intervals": ["1m", "5m", "15m", "1h"], "interval_default": "1m",
             "risk_pct_by_level": dict(risk_rules.RISK_PCT),
             "risk_profiles": {k: v.to_dict() for k, v in risk_rules.RISK_PROFILES.items()},
+            "horizon_mode_default": "auto",
+            "allow_overnight_default": not overnight_disabled_by_env(),
+            "option_expiry_cutoff_default": "day_before",
+            "small_portfolio_option_threshold": int(risk_rules.SMALL_PORTFOLIO_OPTION_THRESHOLD),
+            "small_portfolio_option_max_pct": float(risk_rules.SMALL_PORTFOLIO_OPTION_MAX_PCT),
+            "universe": universe.catalog_payload(),
             "selection": {"default": AUTO, "ai_review_default": True, "max_active": 3,
                           "recheck_minutes": _selection().recheck_minutes(),
                           "calls_per_ticker_per_hour": _selection().calls_per_hour(1)["per_ticker"]}}
@@ -1413,17 +1477,31 @@ def _settings(connection, run_id):
     params = row["params_json"] if "params_json" in keys else None
     from .standing import settings as standing_settings
     limits = standing_settings(connection, run_id)[1] if venues.exists(connection, "standing_versions") else {}
-    return dict(strategy=row["strategy"], ignore_news=bool(row["ignore_news"]),
-                news_mode="off" if row["ignore_news"] else "auto", supervisor=bool(row["supervisor"]),
-                allow_0dte=bool(row["allow_0dte"]), chart_image=chart_image,
-                risk_overrides=json.loads(row["risk_overrides"]),
-                max_position_pct=limits.get("max_position_pct", float(MAX_POSITION_PCT)),
-                horizon=row["horizon"] if "horizon" in keys else None,
-                exit_profile=json.loads(profile) if profile else None,
-                gate_acknowledged=None if acknowledged is None else bool(acknowledged),
-                params=json.loads(params) if params is not None else None,
-                selection=row["selection"] if "selection" in keys else None,
-                ai_review=bool(row["ai_review"]) if "ai_review" in keys else False)
+    selection_val = row["selection"] if "selection" in keys else None
+    horizon_val = row["horizon"] if "horizon" in keys else None
+    horizon_mode = limits.get("horizon_mode") or (
+        "auto" if selection_val == AUTO and horizon_val is None and "universe" in limits else "pinned"
+    )
+    out = dict(strategy=row["strategy"], ignore_news=bool(row["ignore_news"]),
+               news_mode="off" if row["ignore_news"] else "auto", supervisor=bool(row["supervisor"]),
+               allow_0dte=bool(row["allow_0dte"]), chart_image=chart_image,
+               risk_overrides=json.loads(row["risk_overrides"]),
+               max_position_pct=limits.get("max_position_pct", float(MAX_POSITION_PCT)),
+               horizon=horizon_val,
+               horizon_mode=horizon_mode,
+               option_expiry_cutoff=limits.get("option_expiry_cutoff") or (
+                   "day_before" if limits.get("allow_overnight") else None
+               ),
+               small_portfolio_options_override=bool(limits.get("small_portfolio_options_override", False)),
+               universe=limits.get("universe"),
+               exit_profile=json.loads(profile) if profile else None,
+               gate_acknowledged=None if acknowledged is None else bool(acknowledged),
+               params=json.loads(params) if params is not None else None,
+               selection=selection_val,
+               ai_review=bool(row["ai_review"]) if "ai_review" in keys else False)
+    if "allow_overnight" in limits and limits["allow_overnight"] is not None:
+        out["allow_overnight"] = bool(limits["allow_overnight"])
+    return out
 
 
 # --- Strategy signals -------------------------------------------------------
@@ -1483,12 +1561,20 @@ def _option_plan(db_path, facts, cfg, level, crossover, now=None, *, snapshot=No
     effective_cap = min(o["max_position_pct"], rp_cap)
     if snapshot:
         effective_cap = min(effective_cap, cfg.get("max_position_pct", float(MAX_POSITION_PCT)))
+    profile = _run_profile(cfg)
+    session_window = _option_session_window(cfg, now)
+    if session_window and now.astimezone(UTC) >= session_window[0]:
+        return {"reason": _entry_time_refusal(cfg, now) or "Option entry is inside or past the session flatten cutoff."}
+    session_cutoff = session_window[1] if session_window else None
     view = dict(facts, allow_0dte=cfg["allow_0dte"], risk_pct=o["risk_pct"], max_contracts=o["max_contracts"] or None,
                 max_position_pct=effective_cap,
+                horizon=profile.horizon if profile else cfg.get("horizon"),
+                option_expiry_cutoff=cfg.get("option_expiry_cutoff"),
+                session_cutoff=session_cutoff.isoformat() if session_cutoff else None,
+                small_portfolio_options_override=bool(cfg.get("small_portfolio_options_override", False)),
                 option_exits={"stop_pct": o["option_stop_pct"], "take_profit_pct": o["option_take_profit_pct"] or None,
                               "trail_pct": o["option_trail_pct"] or None})
     view["sma"] = dict(facts["sma"], crossover=crossover)
-    profile = _run_profile(cfg)
     scalp = None
     if snapshot is not None and profile and profile.horizon == "scalp":
         bars = [bar for bar in snapshot["candles"] if bar["timestamp"] <= facts["candle_timestamp"]]
@@ -1500,10 +1586,7 @@ def _option_plan(db_path, facts, cfg, level, crossover, now=None, *, snapshot=No
         bounds = trading_bounds(now, "RTH")
         if not bounds or now < bounds[0] or now >= bounds[1]:
             return {"reason": "Scalp option entries require the regular session."}
-        window = entry_deadline(cfg, now)
-        if window and now >= window[0]:
-            return {"reason": _entry_time_refusal(cfg, now)}
-        scalp = dict(profile=profile, underlying_atr=atr, time_cutoff=window[1] if window else None,
+        scalp = dict(profile=profile, underlying_atr=atr, time_cutoff=session_cutoff,
                      max_hold_seconds=60 * interval * profile.max_hold_bars if profile.max_hold_bars else None)
     try:
         plan = option_strategy.candidate(db_path, view, now, **({"scalp": scalp} if scalp else {}))
@@ -1528,6 +1611,8 @@ def _option_plan(db_path, facts, cfg, level, crossover, now=None, *, snapshot=No
             plan["quote"], price, account["value"], risk_pct=o["risk_pct"], now=now,
             buying_power=min(Decimal(str(account["cash"])), Decimal(str(account["option_power"]))),
             max_contracts=o["max_contracts"] or None, max_position_pct=view["max_position_pct"],
+            expiry_cutoff_mode=cfg.get("option_expiry_cutoff"), session_cutoff=session_cutoff,
+            small_portfolio_override=bool(cfg.get("small_portfolio_options_override", False)),
             exits={"stop_pct": o["zero_dte_stop_pct"], "take_profit_pct": o["zero_dte_take_profit_pct"] or None,
                    "trail_pct": o["zero_dte_trail_pct"] or None})
         if sized["quantity"] <= 0:
@@ -1584,6 +1669,7 @@ def _finish_enrich(db_path, snapshot, cfg, record, crossover, *, options, level,
     """Run policy, risk sizing and the option plan on the frozen facts, then persist the snapshot."""
     facts = snapshot["facts"]
     facts.update(allow_0dte=cfg["allow_0dte"], risk_overrides=cfg["risk_overrides"], news_mode=cfg["news_mode"])
+    _freeze_entry_policy(facts, cfg)
     if live:
         o = effective_risk(cfg["risk_overrides"], level)
         facts.update(risk_level=level or "balanced", risk_pct=o["risk_pct"])
@@ -1790,12 +1876,18 @@ def auto_decision(edges, active, *, managed=(), shares=0, options=False, states=
                 reason="No entry or exit signal from " + ", ".join(_label(n) for n in active) + ".")
 
 
+def _variant_state_key(interval, name, serialized):
+    """Canonical signal-state key scoped to both candle interval and strategy variant."""
+    return json.dumps((str(interval or ""), name, serialized), separators=(",", ":"))
+
+
 def _enrich_auto(db_path, snapshot, cfg, *, selection, held, previous, options, level, basis=None, live=False):
     """Evaluate every active strategy (plus the entry strategy of each open position) on completed bars, combine the
     edges (auto_decision) and freeze the result as facts["authorizing"]. Pure Python, no model call."""
     from .strategy_selection import spec_for, variant_key
     facts = snapshot["facts"]
     candle = facts["candle_timestamp"]
+    interval = str(facts.get("interval") or (selection or {}).get("interval") or "")
     bars = [c for c in snapshot["candles"] if c["timestamp"] <= candle]
     active_members = (selection or {}).get("active") or [] if (selection or {}).get("status") == "active" else []
     active_variants = {m["strategy"]: variant_key(m["strategy"], m.get("params")) for m in active_members}
@@ -1804,29 +1896,33 @@ def _enrich_auto(db_path, snapshot, cfg, *, selection, held, previous, options, 
                          if p.get("strategy")}
     evaluated.update(dict.fromkeys(position_variants.values()))
     prior_states = (previous or {}).get("variant_states") or {}
+    prior_interval = (previous or {}).get("interval")
+    interval_switched = bool(
+        previous is not None and interval and prior_interval and str(prior_interval) != interval
+    )
     first = previous is None
-    # Resume or downtime-continue (Prompt 79 E2): every state re-seeds from current completed bars on this candle, so
-    # an edge that formed while the run was paused never trades; the next fresh transition can.
+    # Resume, downtime-continue (Prompt 79 E2), or timeframe switch: every state re-seeds from current completed
+    # bars on this candle, so neither a missed paused edge nor a cross-timeframe state mismatch can fabricate an order.
     reseed = bool((previous or {}).get("reseed"))
     states, regimes, edges, signals, votes = {}, {}, {}, {}, []
     variant_states, variant_regimes, variant_edges = {}, {}, {}
     for name, serialized in evaluated:
         params = json.loads(serialized)
-        variant = json.dumps((name, serialized), separators=(",", ":"))
+        variant = _variant_state_key(interval, name, serialized)
         try:
             result = indicators.evaluate_strategy(spec_for(name, params), bars)
             state, ready, regime = int(result["signal"]), bool(result["ready"]), result.get("regime", "unknown")
             reasons = list(result.get("reasons") or [])[:3]
         except Exception as error:      # one broken strategy never blocks the others
             state, ready, regime, reasons = 0, False, "unknown", [f"Evaluation failed ({type(error).__name__})."]
-        if reseed:
+        if reseed or interval_switched:
             edge = None
         elif first:
             edge = _edge(state, None)
         elif variant in prior_states:
             edge = _edge(state, prior_states[variant])
         else:
-            edge = None     # newly selected mid-run: seeded now, it needs a fresh transition before it can act
+            edge = None     # newly selected or new interval: seeded now, needs a fresh transition on this timeframe
         edge = edge if ready else None
         variant_states[variant], variant_regimes[variant], variant_edges[(name, serialized)] = state, regime, edge
         if name in active_variants and active_variants[name] != (name, serialized):
@@ -1846,6 +1942,11 @@ def _enrich_auto(db_path, snapshot, cfg, *, selection, held, previous, options, 
     if reseed:
         decision["reason"] = ("Re-seeded after the pause: strategy states were recorded from current completed bars. "
                               "Missed signals are not replayed; the next fresh transition can trade.")
+    elif interval_switched:
+        decision["reason"] = (
+            f"Re-seeded after timeframe switch ({prior_interval} -> {interval}): strategy states were recorded from "
+            f"current completed {interval} bars; the next fresh transition can trade."
+        )
     fired = decision["fired"]
     decision["label"] = " + ".join(_label(n) for n in fired) if fired else "Selected strategies"
     crossover = decision["direction"]
@@ -1866,11 +1967,12 @@ def _enrich_auto(db_path, snapshot, cfg, *, selection, held, previous, options, 
     # The legacy SMA evidence is informational for auto runs; only the registry results above authorize.
     legacy_missing = (facts.get("signal") or {}).get("explanation")
     snapshot["missing"] = [m for m in snapshot["missing"] if m not in ("both completed-candle SMAs", legacy_missing)]
-    record = {"strategy": AUTO, "signal": value, "score": float(value),
+    record = {"strategy": AUTO, "signal": value, "score": float(value), "interval": interval,
               "regime": regimes.get(fired[0]) if fired else (next(iter(regimes.values()), "unknown")),
               "ready": any(v["ready"] for v in votes), "votes": votes, "reasons": [decision["reason"]],
               "candle": candle, "crossover": crossover, "states": states, "regimes": regimes,
-              "variant_states": variant_states, "variant_regimes": variant_regimes, "reseeded": reseed,
+              "variant_states": variant_states, "variant_regimes": variant_regimes,
+              "reseeded": bool(reseed or interval_switched),
               "active": [m["strategy"] for m in active_members], "conflict": decision["conflict"]}
     _finish_enrich(db_path, snapshot, cfg, record, crossover, options=options, level=level, basis=basis, live=live,
                    held=held, exit_position=decision.get("position"),
@@ -1987,6 +2089,7 @@ def _cap_live_position(cfg, level):
 
 
 def _position_size_refusal(connection, book, price, qty, *, option=False):
+    from . import standing
     link = venues.linked(connection, book)
     basis = json.loads(link["snapshot"]).get("value") if link else (portfolio_equity(connection, book) or {}).get("equity")
     equity = risk_rules._dec(basis)
@@ -1994,6 +2097,13 @@ def _position_size_refusal(connection, book, price, qty, *, option=False):
     if equity is None or equity <= 0:
         return "Current portfolio equity is unavailable."
     cap = _effective_max_position_pct(connection, book)
+    if (
+        option
+        and int(qty) == 1
+        and equity < risk_rules.SMALL_PORTFOLIO_OPTION_THRESHOLD
+        and standing.portfolio_setting(connection, book, "small_portfolio_options_override", False)
+    ):
+        cap = max(cap, risk_rules.SMALL_PORTFOLIO_OPTION_MAX_PCT)
     if Decimal(str(price)) * qty * multiplier > equity * cap:
         return f"The order would exceed {cap:.0%} of current portfolio equity."
     return None
@@ -2182,6 +2292,8 @@ def _stock_entry(snapshot, cfg, level, order_size=None, gates=None):
                   "atr": atr, "interval": snapshot["facts"].get("interval"),
                   "entry_candle": snapshot["facts"].get("candle_timestamp"),
                   "cost_allowance": 2 * float(o["stock_slippage"] or 0), "pending": None}
+    if "allow_overnight" in cfg and cfg["allow_overnight"] is not None:
+        exit_state["allow_overnight"] = bool(cfg["allow_overnight"])
     return qty, {"plan": plan, "sizing": sizing, "gates": gates, "exit_state": exit_state}
 
 
@@ -2348,9 +2460,118 @@ def _run_profile(cfg):
     return exits.ExitProfile.from_dict(data) if data else None
 
 
+def overnight_disabled_by_env():
+    """Server-side kill-switch: blocks overnight holds globally even if a run opts in."""
+    return (
+        os.environ.get("INVEST_DISABLE_OVERNIGHT") == "1"
+        or os.environ.get("INVEST_ALLOW_OVERNIGHT") == "0"
+    )
+
+
 def overnight_allowed():
-    """Overnight carry in the live engine is opt-in (INVEST_ALLOW_OVERNIGHT=1); default off."""
-    return os.environ.get("INVEST_ALLOW_OVERNIGHT") == "1"
+    """Legacy env opt-in for runs that do not specify an explicit per-run allow_overnight flag."""
+    return os.environ.get("INVEST_ALLOW_OVERNIGHT") == "1" and not overnight_disabled_by_env()
+
+
+def overnight_permitted(cfg=None):
+    """Whether overnight carry is permitted for ``cfg`` (honors server kill-switch, per-run flag, then legacy env)."""
+    if overnight_disabled_by_env():
+        return False
+    if isinstance(cfg, dict) and "allow_overnight" in cfg and cfg["allow_overnight"] is not None:
+        return bool(cfg["allow_overnight"])
+    return overnight_allowed()
+
+
+def _symbol_cfg(cfg, *, selection=None, interval=None):
+    """In Unified Auto-Horizon mode, materialize this ticker's concrete horizon and ExitProfile from its selection."""
+    if not cfg or cfg.get("horizon_mode") != "auto":
+        return cfg
+    sym_horizon = (
+        (selection or {}).get("horizon")
+        or (exits.horizon_for_interval(interval) if interval else None)
+        or "intraday"
+    )
+    allow_overnight = overnight_permitted(cfg)
+    profile = exits.default_profile(sym_horizon)
+    if not allow_overnight:
+        profile = _dc_replace(profile, flatten="session_close")
+    elif sym_horizon == "intraday":
+        profile = _dc_replace(profile, flatten="none")
+    return dict(cfg, horizon=sym_horizon, exit_profile=profile.to_dict(), allow_overnight=allow_overnight)
+
+
+def _freeze_entry_policy(facts, cfg):
+    """Freeze the resolved ticker exit profile & overnight/cutoff policy inside snapshot facts."""
+    if not isinstance(facts, dict) or not isinstance(cfg, dict):
+        return
+    policy = {
+        "horizon_mode": cfg.get("horizon_mode"),
+        "horizon": cfg.get("horizon"),
+        "exit_profile": cfg.get("exit_profile"),
+        "option_expiry_cutoff": cfg.get("option_expiry_cutoff"),
+    }
+    if "allow_overnight" in cfg and cfg["allow_overnight"] is not None:
+        policy["allow_overnight"] = bool(cfg["allow_overnight"])
+    facts["entry_policy"] = policy
+
+
+def _entry_cfg(cfg, facts=None, *, connection=None, run_id=None, symbol=None, interval=None):
+    """Resolve the concrete ticker config for entry validation and position reservation.
+
+    Prefers the frozen ``facts['entry_policy']`` captured when the candle was evaluated (so Webull order
+    validation and post-route position reservation never fall back to an empty Auto-Horizon base exit_profile),
+    while still honoring server-side overnight kill-switches. Falls back to ``_symbol_cfg`` for older snapshots.
+    """
+    if not cfg:
+        return cfg
+    out = dict(cfg)
+    policy = (facts or {}).get("entry_policy") if isinstance(facts, dict) else None
+    if isinstance(policy, dict) and policy.get("exit_profile") is not None:
+        out["horizon"] = policy.get("horizon") or out.get("horizon")
+        out["exit_profile"] = policy["exit_profile"]
+        if policy.get("option_expiry_cutoff") is not None:
+            out["option_expiry_cutoff"] = policy["option_expiry_cutoff"]
+        if "allow_overnight" in policy and policy["allow_overnight"] is not None:
+            out["allow_overnight"] = bool(policy["allow_overnight"]) and not overnight_disabled_by_env()
+        elif overnight_disabled_by_env():
+            out["allow_overnight"] = False
+        if out.get("allow_overnight") is False:
+            prof = exits.ExitProfile.from_dict(out["exit_profile"])
+            if prof.flatten == "none":
+                out["exit_profile"] = _dc_replace(prof, flatten="session_close").to_dict()
+        return out
+    if out.get("horizon_mode") == "auto":
+        sel = None
+        if connection is not None and run_id and symbol:
+            from . import strategy_selection
+            sel = strategy_selection.current(None, run_id, symbol, connection=connection)
+        eff_interval = interval or ((facts or {}).get("interval") if isinstance(facts, dict) else None)
+        return _symbol_cfg(out, selection=sel, interval=eff_interval)
+    return out
+
+
+def _option_session_window(cfg, now):
+    """(entry_cutoff, session_flatten_deadline) when options must flatten today, else None."""
+    window = entry_deadline(cfg, now)
+    if window is not None:
+        return window
+    if isinstance(cfg, dict) and cfg.get("allow_overnight") is False:
+        now_utc = now.astimezone(UTC)
+        bounds = trading_bounds(now_utc, "RTH")
+        if not bounds:
+            return now_utc, now_utc
+        deadline = bounds[1] - SESSION_FLATTEN_LEAD
+        return deadline - ENTRY_CUTOFF_LEAD, deadline
+    return None
+
+
+def _required_option_cutoff(cfg, expiry, now):
+    """Earliest mandatory flatten cutoff for an option entry at ``now``."""
+    window = _option_session_window(cfg, now)
+    return option_strategy.earliest_option_cutoff(
+        expiry, now=now, session_cutoff=window[1] if window else None,
+        expiry_cutoff_mode=(cfg or {}).get("option_expiry_cutoff"),
+    )
 
 
 def _holds_overnight(profile):
@@ -2358,14 +2579,15 @@ def _holds_overnight(profile):
 
 
 OVERNIGHT_REFUSAL = ("This exit profile holds positions overnight (swing horizon or no session flatten), and the "
-                     "live engine stays flat at the close. Set INVEST_ALLOW_OVERNIGHT=1 to allow overnight holds.")
+                     "live engine stays flat at the close. Enable overnight holds on the run or set "
+                     "INVEST_ALLOW_OVERNIGHT=1 (ensure INVEST_DISABLE_OVERNIGHT is not set).")
 
 
 def _overnight_refusal(cfg):
-    """OVERNIGHT_REFUSAL when the run's exit profile would hold overnight and the flag is off, else None. Checked
-    before any entry order is submitted (stock, Webull-routed and option entries); replay runs are exempt."""
+    """OVERNIGHT_REFUSAL when the run's exit profile would hold overnight and overnight is not permitted, else None.
+    Checked before any entry order is submitted (stock, Webull-routed and option entries); replay runs are exempt."""
     profile = _run_profile(cfg)
-    return OVERNIGHT_REFUSAL if profile and _holds_overnight(profile) and not overnight_allowed() else None
+    return OVERNIGHT_REFUSAL if profile and _holds_overnight(profile) and not overnight_permitted(cfg) else None
 
 
 # No new live entry inside this lead before the profile's flatten time: a position opened later would be flattened
@@ -2381,7 +2603,7 @@ def entry_deadline(cfg, now):
     profile = _run_profile(cfg)
     if not profile:
         return None
-    flatten = "session_close" if _holds_overnight(profile) and not overnight_allowed() else profile.flatten
+    flatten = "session_close" if _holds_overnight(profile) and not overnight_permitted(cfg) else profile.flatten
     if flatten not in ("session_close", "zero_dte"):
         return None
     now = now.astimezone(UTC)
@@ -2456,6 +2678,7 @@ def _reserve_routed_position(c, run_id, job_id, *, gates=None, observed_fill=Fal
         if not snapshot:
             return
         facts = snapshot["facts"]
+        cfg = _entry_cfg(cfg, facts, connection=c, run_id=run_id, symbol=job["symbol"], interval=job["interval"])
         plan = facts.get("option_plan") or {}
         venue = "webull" if venues.linked(c, run["book"]) else "local"
         exit_state = None
@@ -2999,9 +3222,19 @@ def _profile_context(reader, row, data, now):
     if entry and "variant_states" in record:
         from .strategy_selection import variant_key
         params = json.loads(row["entry_params"]) if row["entry_params"] else None
-        variant = json.dumps(variant_key(entry, params), separators=(",", ":"))
-        flipped = after_entry and record["variant_states"].get(variant) == -1
-        regime = record["variant_regimes"].get(variant) if after_entry else None
+        rec_interval = str(record.get("interval") or "")
+        name_key, ser_key = variant_key(entry, params)
+        variant = _variant_state_key(rec_interval, name_key, ser_key)
+        legacy_variant = json.dumps((name_key, ser_key), separators=(",", ":"))
+        state_val = record["variant_states"].get(variant)
+        if state_val is None and not rec_interval:
+            state_val = record["variant_states"].get(legacy_variant)
+        regime_val = (record.get("variant_regimes") or {}).get(variant)
+        if regime_val is None and not rec_interval:
+            regime_val = (record.get("variant_regimes") or {}).get(legacy_variant)
+        same_interval = not data.get("interval") or not rec_interval or str(data.get("interval")) == rec_interval
+        flipped = after_entry and same_interval and state_val == -1
+        regime = regime_val if (after_entry and same_interval) else None
     elif entry and isinstance(record.get("states"), dict):
         # Auto-selected runs: the position's own entry strategy decides a signal reversal, not the active set.
         flipped = after_entry and record["states"].get(entry) == -1
@@ -3017,13 +3250,13 @@ def _profile_context(reader, row, data, now):
 
 def _live_profile(data):
     """The stored profile adapted to 1-minute evaluation: max hold in run bars becomes minutes, and a profile
-    that would hold overnight is flattened at the session close unless INVEST_ALLOW_OVERNIGHT=1."""
+    that would hold overnight is flattened at the session close unless overnight is permitted for this position."""
     profile = exits.ExitProfile.from_dict(data["profile"])
     minutes = INTERVAL_MINUTES.get(data.get("interval") or "1m", 1)
     changes = {}
     if profile.max_hold_bars is not None and minutes > 1:
         changes["max_hold_bars"] = profile.max_hold_bars * minutes
-    if _holds_overnight(profile) and not overnight_allowed():
+    if _holds_overnight(profile) and not overnight_permitted(data):
         changes["flatten"] = "session_close"
     return _dc_replace(profile, **changes) if changes else profile
 
@@ -3393,6 +3626,8 @@ def _flatten_at(row, plan):
     expiry = option_chain.contract(row["code"])["expiry"]
     if plan.get("zero_dte") or expiry == risk_rules.to_eastern(datetime.now(UTC)).date().isoformat():
         return risk_rules.flatten_time(expiry).isoformat()
+    if plan.get("time_cutoff"):
+        return plan["time_cutoff"]
     return None
 
 
@@ -3469,7 +3704,12 @@ def _wave2_state(connection, run, latest_news=None):
         policy = dict(strategy=cfg["strategy"], news_mode=cfg["news_mode"], ignore_news=cfg["ignore_news"],
                       supervisor=cfg["supervisor"], allow_0dte=cfg["allow_0dte"],
                       chart_image=cfg["chart_image"], risk_overrides=cfg["risk_overrides"],
-                      horizon=cfg.get("horizon"), exit_profile=cfg.get("exit_profile"),
+                      horizon=cfg.get("horizon"), horizon_mode=cfg.get("horizon_mode", "pinned"),
+                      allow_overnight=overnight_permitted(cfg),
+                      option_expiry_cutoff=cfg.get("option_expiry_cutoff"),
+                      small_portfolio_options_override=bool(cfg.get("small_portfolio_options_override", False)),
+                      universe=cfg.get("universe"),
+                      exit_profile=cfg.get("exit_profile"),
                       gate_acknowledged=cfg.get("gate_acknowledged"), params=cfg.get("params"),
                       selection=cfg.get("selection"), ai_review=any(m[1] == "openai" for m in members))
     else:
@@ -3477,19 +3717,33 @@ def _wave2_state(connection, run, latest_news=None):
         legacy = news.resolve_news_mode(None, None)
         policy = dict(strategy="ai" if mode in ("openai", None) else mode, news_mode=legacy,
                       ignore_news=legacy == "off", supervisor=False, allow_0dte=False,
-                      chart_image=False, risk_overrides={}, horizon=None, exit_profile=None,
+                      chart_image=False, risk_overrides={}, horizon=None, horizon_mode="pinned",
+                      allow_overnight=overnight_allowed(), option_expiry_cutoff=None,
+                      small_portfolio_options_override=False, universe=None,
+                      exit_profile=None,
                       gate_acknowledged=None, params=None, selection=None, ai_review=mode in ("openai", None))
     flatten = sorted(p["flatten_at"] for p in positions if p["flatten_at"] and p["status"] != "error")
     latest_news = latest_news or {}
     membership = scanner_membership.run_state(connection, run_id) if venues.exists(connection, "scanner_membership") else None
     managed_symbols = set(membership["managed_symbols"]) if membership else set()
+    held_symbols = {p["symbol"] for p in positions}
+    focus_map = ((policy.get("universe") or {}).get("focus") or {})
     symbols = []
     auto = bool(cfg) and cfg.get("selection") == AUTO
     if auto:
         from . import strategy_selection
-    for ticker, mode in members:
+    mode_by_ticker = {ticker: mode for ticker, mode in members}
+    ordered_tickers = universe.prioritize_symbols(
+        [ticker for ticker, _ in members], held_symbols=held_symbols, focus_map=focus_map
+    ) if (held_symbols or focus_map) else [ticker for ticker, _ in members]
+    for ticker in ordered_tickers:
+        mode = mode_by_ticker[ticker]
         record = signals.get(ticker) or {}
-        item = {"symbol": ticker, "mode": mode, "scanner_managed": ticker in managed_symbols, "signal": signals.get(ticker),
+        item = {"symbol": ticker, "mode": mode, "scanner_managed": ticker in managed_symbols,
+                "focus": focus_map.get(ticker, universe.default_focus_for(ticker)),
+                "category": universe.category_for(ticker),
+                "in_position": ticker in held_symbols,
+                "signal": signals.get(ticker),
                 "sizing": record.get("option_sizing") or record.get("sizing"),
                 "news": _news_note(policy, mode, latest_news.get(ticker))}
         if auto:

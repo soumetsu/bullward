@@ -39,6 +39,17 @@ def settings(c,book):
                           # AI trade review was the legacy "openai" mode; auto runs store it explicitly.
                           ai_review=bool(saved["ai_review"]) if "selection" in keys and saved["selection"]
                           else members[0][1]=="openai")
+    if exists(c, "standing_versions"):
+        vrow = c.execute("SELECT settings FROM standing_versions WHERE run=? ORDER BY version DESC LIMIT 1",
+                         (run,)).fetchone()
+        if vrow and vrow[0]:
+            try:
+                vdata = json.loads(vrow[0]) or {}
+            except ValueError:
+                vdata = {}
+            for extra_key in ("horizon_mode", "allow_overnight", "option_expiry_cutoff", "small_portfolio_options_override", "universe"):
+                if extra_key in vdata and vdata[extra_key] is not None:
+                    result[extra_key] = vdata[extra_key]
     return result
 
 

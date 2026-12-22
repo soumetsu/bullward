@@ -301,7 +301,7 @@ class ParseRefreshTests(unittest.TestCase):
     def test_bounds_and_validation(self):
         self.assertEqual(recommend.parse_refresh({"symbols": ["amd", "BRK.B"], "fetch": True})["symbols"],
                          ["AMD", "BRK.B"])
-        for body in ({"horizon": "weekly"}, {"symbols": [f"S{i}" for i in range(13)]}, {"symbols": ["bad sym"]},
+        for body in ({"horizon": "weekly"}, {"symbols": [f"S{i}" for i in range(recommend.MAX_REFRESH_SYMBOLS + 1)]}, {"symbols": ["bad sym"]},
                      {"symbols": "SPY"}, {"symbols": [5]}, {"fetch": "yes"}, {"extra": 1}, ["SPY"], {"symbol": ""}):
             with self.subTest(body=body), self.assertRaises(ValueError):
                 recommend.parse_refresh(body)
@@ -548,7 +548,7 @@ class HttpTests(DbCase):
             await asyncio.gather(*recommend.REFRESH.tasks.values())
             job = await call("GET", f"/api/recommendations/jobs/{job_id}")
             missing = await call("GET", "/api/recommendations/jobs/unknown")
-            bad = await call("POST", "/api/recommendations/refresh", {"symbols": [f"S{i}" for i in range(13)]})
+            bad = await call("POST", "/api/recommendations/refresh", {"symbols": [f"S{i}" for i in range(recommend.MAX_REFRESH_SYMBOLS + 1)]})
             unknown = await call("POST", "/api/recommendations/refresh", {"horizon": "weekly"})
             empty = await call("POST", "/api/recommendations/refresh")
             await asyncio.gather(*recommend.REFRESH.tasks.values())

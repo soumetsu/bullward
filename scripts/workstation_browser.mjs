@@ -989,8 +989,15 @@ async function checkListsAndDesk() {
   await upload()
   await button('Save watchlist')
   await text('main table','SPY')
+  await wait('overhauled watchlists renders KPI summary and ticker icon', () =>
+    Boolean(document.querySelector('[data-testid="watchlist-summary"]')) &&
+    Boolean(document.querySelector('[data-testid="watchlist-table"] .stock-icon')))
   await send('Page.reload')
-  await text('main table','$10.00')
+  await text('[data-testid="watchlist-table"]','$1,000.00')
+  const analyzeHref = await evaluate(() => document.querySelector('[data-testid="watchlist-table"] a[title="Open Trade Analyzer"]')?.getAttribute('href') || '')
+  assert.equal(analyzeHref, '/?source=analyzer&symbol=SPY')
+  await button('CSV snapshot')
+  await text('[data-testid="watchlist-table"]','$10.00')
   await link('Paper portfolios')
   await button('New paper portfolio')
   await labeledField('Portfolio name','Imported desk')
@@ -1034,13 +1041,22 @@ async function checkListsAndDesk() {
   await wait('weekly excludes 10-day-old AMD', () => !document.querySelector('.closed-positions').innerText.includes('AMD'))
   await labeledField('Closed positions range','daily')
   await text('.paper-balances','Since import')
-  // Prompt 78 E: no Strategy dropdown or Short/Long inputs; strategies are selected per ticker.
-  await text('[data-testid="automation-selection-note"]','Strategies are selected per ticker')
+  // Prompt 78 E + Auto-Horizon UniversePicker: no Strategy dropdown or Short/Long inputs; curated universe defaults on.
+  await text('[data-testid="automation-selection-note"]','Strategies and timeframes are chosen per ticker')
   assert.equal(await evaluate(()=>Boolean(document.querySelector('[data-testid="automation-strategy"]'))),false)
   assert.equal(await evaluate(()=>/OpenAI \+ SMA|Uses OpenAI|⭐/.test(document.querySelector('main').innerText)),false)
-  await wait('AI trade review defaults on', ()=>document.querySelector('[data-testid="automation-ai-review"]')?.checked===true)
+  await wait('AI trade review and overnight holds default on with curated 24-ticker universe', () =>
+    document.querySelector('[data-testid="automation-ai-review"]')?.checked === true &&
+    document.querySelector('[data-testid="allow-overnight-toggle"]')?.checked === true &&
+    document.querySelector('[data-testid="universe-count"]')?.textContent.includes('24 / 30') &&
+    /highest priority/i.test(document.querySelector('[data-testid="universe-group-precious_metals"]')?.textContent || '') &&
+    /high/i.test(document.querySelector('[data-testid="focus-toggle-GLD"]')?.textContent || '') &&
+    Boolean(document.querySelector('[data-testid="universe-ticker-SPY"] [data-testid="in-position-badge"]')))
   await labeledField('Trade instrument','true')
   await text('main','Long options only')
+  await wait('small portfolio (< $6,000) shows options warning and override checkbox', () =>
+    Boolean(document.querySelector('[data-testid="small-portfolio-options-warning"]')) &&
+    document.querySelector('[data-testid="small-portfolio-options-override"]')?.checked === false)
   await wait('automation action spacing', () => {
     const style=getComputedStyle(document.querySelector('.automation-actions'))
     return parseFloat(style.columnGap)>0 && style.flexWrap==='wrap'
@@ -1053,9 +1069,15 @@ async function checkListsAndDesk() {
   await labeledField('Risk per entry','balanced')
   await text('.risk-settings','Risks 1% of portfolio equity')
   await text('.paper-balances .positive-change','%')
-  await field('textarea[aria-describedby="ticker-help"]','SPY, msft\nSPY')
-  await text('.ticker-editor','2 / 30')
-  assert.equal(await evaluate(()=>document.querySelectorAll('.ticker-actions .stock-icon').length),2)
+  // Switch to SPY & QQQ Only preset, exclude QQQ, include MSFT -> 2 / 30 (SPY held + MSFT custom).
+  await evaluate(() => document.querySelector('[data-testid="universe-preset-spy_qqq"]').click())
+  await text('[data-testid="universe-count"]', '2 / 30')
+  await evaluate(() => document.querySelector('[data-testid="exclude-toggle-QQQ"]').click())
+  await text('[data-testid="universe-count"]', '1 / 30')
+  await field('[data-testid="universe-search-input"]', 'msft')
+  await evaluate(() => document.querySelector('[data-testid="universe-add-btn"]').click())
+  await text('[data-testid="universe-count"]', '2 / 30')
+  assert.equal(await evaluate(() => document.querySelector('[data-testid="exclude-toggle-SPY"]').disabled), true)
   assert.match(await evaluate(()=>document.querySelector('.return-rate').innerText),/\.\d{2}%$/)
   assert.equal(await evaluate(()=>document.querySelectorAll('.return-rate').length),2)
   await wait('untested tickers preview watch-only with proposals; confirm box outside the alert', () => {
@@ -1084,6 +1106,8 @@ async function checkListsAndDesk() {
   await standingEnabledBadge()
   const deskStart = (await fixture('state')).automation_starts.at(-1)
   assert.equal(deskStart.selection, 'auto')
+  assert.equal(deskStart.horizon_mode, 'auto')
+  assert.equal(deskStart.allow_overnight, true)
   assert.equal(deskStart.ai_review, false)
   assert.equal(deskStart.strategy, null)
   assert.deepEqual(Object.keys(deskStart.confirmed).sort(), ['MSFT', 'SPY'])
@@ -1649,6 +1673,12 @@ async function checkStrategyGateSettings() {
 }
 
 async function checkHorizonPicker() {
+  // Expand the collapsed Advanced single-horizon override and pin to verify scalp/intraday/swing synchronization.
+  await evaluate(() => {
+    const details = document.querySelector('[data-testid="advanced-horizon-override"]')
+    if (details && !details.open) details.open = true
+    document.querySelector('[data-testid="horizon-mode-pinned"]')?.click()
+  })
   for (const [horizon, expectedInterval] of [['scalp', '1m'], ['intraday', '15m'], ['swing', '1d'], ['intraday', '15m']]) {
     await wait('select horizon ' + horizon, id => {
       const btn = document.querySelector(`[data-testid="horizon-picker"] button[data-horizon="${id}"]`)
@@ -1661,7 +1691,7 @@ async function checkHorizonPicker() {
       document.querySelector('[data-testid="automation-interval"]')?.value === interval,
       horizon, expectedInterval)
   }
-  console.log('Browser PASS: horizon picker switches scalp (1m), intraday (15m), and swing (1d) with synchronized interval selector.')
+  console.log('Browser PASS: advanced horizon override pins scalp (1m), intraday (15m), and swing (1d) with synchronized interval selector.')
 }
 
 async function checkRecommendationsAndGate() {
@@ -1670,7 +1700,10 @@ async function checkRecommendationsAndGate() {
   assert.equal(seeded.failing_strategy, 'rsi')
 
   await labeledField('Paper portfolio', 'live')
-  await field('textarea[aria-describedby="ticker-help"]', 'SPY')
+  await evaluate(() => document.querySelector('[data-testid="universe-preset-spy_qqq"]').click())
+  await text('[data-testid="universe-count"]', '2 / 30')
+  await evaluate(() => document.querySelector('[data-testid="exclude-toggle-QQQ"]').click())
+  await text('[data-testid="universe-count"]', '1 / 30')
 
   // Empty horizon (swing) shows the calm none-pass message.
   await evaluate(() => document.querySelector('[data-testid="horizon-picker"] button[data-horizon="swing"]').click())
@@ -1703,7 +1736,9 @@ async function checkRecommendationsAndGate() {
   await text('[data-testid="recommendation-badge-0"]', 'Active')
 
   // Prompt 78 E: SPY passes (ema_cross active), MSFT is untested. Python preview first, then the explicit paid AI preview.
-  await field('textarea[aria-describedby="ticker-help"]', 'SPY, MSFT')
+  await field('[data-testid="universe-search-input"]', 'MSFT')
+  await evaluate(() => document.querySelector('[data-testid="universe-add-btn"]').click())
+  await text('[data-testid="universe-count"]', '2 / 30')
   const sel = () => {
     const rows = Object.fromEntries([...document.querySelectorAll('[data-testid="selection-row"]')].map(row => [row.dataset.symbol, {
       text: row.innerText,
@@ -1941,7 +1976,8 @@ async function checkAnalyzerFlow() {
   await evaluate(() => document.querySelector('[data-testid="make-paper-plan-btn"]').click())
   await wait('Make a paper plan navigates to Automation with AAPL and swing pre-filled and stopped', () =>
     document.querySelector('h1')?.innerText.trim() === 'Paper Trade automation' &&
-    document.querySelector('textarea[aria-describedby="ticker-help"]')?.value.trim() === 'AAPL' &&
+    Boolean(document.querySelector('[data-testid="universe-ticker-AAPL"]')) &&
+    document.querySelector('[data-testid="universe-count"]')?.innerText.includes('1 / 30') &&
     document.querySelector('[data-testid="horizon-picker"] button[data-horizon="swing"]')?.getAttribute('aria-pressed') === 'true' &&
     document.querySelector('[data-testid="automation-interval"]')?.value === '1d' &&
     document.querySelector('main [role=status]')?.innerText.includes('Stopped'))
@@ -2280,9 +2316,9 @@ async function checkAccountsAndOnboarding() {
   await wait('Analyzer preselects the account horizon', () =>
     document.querySelector('[data-testid="horizon-picker"] button[data-horizon="swing"]')?.getAttribute('aria-pressed') === 'true')
   await link('Paper Trade automation')
-  await wait('Automation preselects swing (1d) without starting', () =>
-    document.querySelector('[data-testid="horizon-picker"] button[data-horizon="swing"]')?.getAttribute('aria-pressed') === 'true' &&
-    document.querySelector('[data-testid="automation-interval"]')?.value === '1d' &&
+  await wait('Automation opens on Unified Auto-Horizon with overnight enabled and stopped', () =>
+    document.querySelector('[data-testid="auto-horizon-card"]')?.innerText.includes('UNIFIED AUTO') &&
+    document.querySelector('[data-testid="allow-overnight-toggle"]')?.checked === true &&
     document.querySelector('main [role=status]')?.innerText.includes('Stopped'))
   assert.equal((await fixture('state')).automation_starts.length, startsBefore, 'onboarding must never start automation')
 

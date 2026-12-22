@@ -128,7 +128,7 @@ TASKS: dict[str, TaskSpec] = {
                                _decision_model),
     "chat_agent": TaskSpec("chat_agent", "Chat agent (typed)", DEEPSEEK, OPENAI, 25.0, 450, "fast",
                            "gpt-4.1-mini"),
-    "strategy_check": TaskSpec("strategy_check", "Strategy check", DEEPSEEK, OPENAI, 20.0, 400, "fast",
+    "strategy_check": TaskSpec("strategy_check", "Strategy check", DEEPSEEK, OPENAI, 30.0, 1800, "fast",
                                "gpt-4.1-mini"),
     "strategy_pick": TaskSpec("strategy_pick", "Strategy pick", OPENAI, DEEPSEEK, 90.0, 6000, "pro",
                               _reasoning_model),
@@ -235,9 +235,9 @@ _DEEPSEEK_FIELDS = {
     "scanner_screen": {"symbol", "interval", "close", "signals", "risk_level", "position_shares", "news"},
     "news_relevance": {"symbol", "interval", "signal", "position", "headlines"},
     "strategy_check": {"symbol", "interval", "horizon", "as_of", "features", "candidates", "pass_bar",
-                       "tax_rate", "news", "scanner"},
+                       "tax_rate", "news", "scanner", "owner_focus", "category", "in_position"},
     "strategy_pick": {"symbol", "interval", "horizon", "regime", "catalyst", "max_strategies", "current_active",
-                      "shortlist"},
+                      "shortlist", "owner_focus", "category", "in_position"},
     "rapid_scan": {"tickers"},
     "profit_target": {"symbol", "horizon", "instrument", "side", "entry_price", "current_price", "current_target",
                       "initial_target", "stop_loss", "atr", "r_multiple_open", "regime", "bars_held",
@@ -369,9 +369,10 @@ def _connect():
     """Read-write connection to an existing, migrated database. Never creates a file or runs DDL."""
     if _memory_mode:
         raise sqlite3.OperationalError("Explicit in-memory accounting mode")
+    from .database import BUSY_TIMEOUT_MS
     path = database_path()
-    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True, timeout=5)
-    connection.execute("PRAGMA busy_timeout = 5000")
+    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True, timeout=BUSY_TIMEOUT_MS / 1000)
+    connection.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
     return connection
 
 

@@ -628,6 +628,14 @@ test('Analyzer.vue and AnalyzerResult.vue enforce accessibility, disclaimers, an
 
   // AutomationDesk consumes pre-fill query params without auto-starting
   assert.match(deskSrc, /parseAutomationPlanParams/)
+
+  // Medium #5: Analyzer initializes from route symbol prop / query parameter; StandingAutomation omits expiry_day
+  const appSrc = readFileSync(new URL('./App.vue', import.meta.url), 'utf8')
+  const standingSrc = readFileSync(new URL('./components/StandingAutomation.vue', import.meta.url), 'utf8')
+  assert.match(analyzerSrc, /initialSymbol/)
+  assert.match(analyzerSrc, /resolveInitialSymbol/)
+  assert.match(appSrc, /<Analyzer[^>]*:initial-symbol="route\.symbol"/)
+  assert.doesNotMatch(standingSrc, /value="expiry_day"/)
 })
 
 test('HIGH 6: option unit formatting avoids 100x errors for iv_percentile, spread_pct, and iv', async () => {

@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import sqlite3
 
-from .database import migrate_database
+from .database import BUSY_TIMEOUT_MS, migrate_database
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "data" / "market-observations.sqlite3"
 SOURCE = "webull"
@@ -43,7 +43,8 @@ def record_observation(
     received_at_utc = received_at.astimezone(UTC).isoformat(timespec="microseconds")
     source_json = json.dumps(message, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
-    with closing(sqlite3.connect(db_path)) as connection, connection:
+    with closing(sqlite3.connect(db_path, timeout=BUSY_TIMEOUT_MS / 1000)) as connection, connection:
+        connection.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
         connection.execute("PRAGMA foreign_keys = ON")
         # Serialize the duplicate and revision lookups with the insert.
         connection.execute("BEGIN IMMEDIATE")

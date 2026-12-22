@@ -226,6 +226,10 @@ export function routeHref(view = 'dashboard', options = {}) {
         params.set('risk_pct', String(Number(riskPct.toFixed(6))))
       }
     }
+  } else if (normalizedView === 'analyzer') {
+    if (options.symbol && isValidSymbol(options.symbol)) {
+      params.set('symbol', normalizeSymbol(options.symbol))
+    }
   } else if (normalizedView === 'replay') {
     if (POPOUTS_BY_VIEW.replay.has(options.panel)) {
       params.set('panel', options.panel)

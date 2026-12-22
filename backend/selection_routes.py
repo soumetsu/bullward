@@ -29,7 +29,10 @@ Ticker = Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9.-]{0,15}$")]
 class PreviewRequest(BaseModel):
     book: UUID | Literal["live"] = "live"
     symbols: list[Ticker] = Field(min_length=1, max_length=30)
-    horizon: Literal["scalp", "intraday", "swing"] | None = None
+    horizon: Literal["auto", "scalp", "intraday", "swing"] | None = None
+    horizon_mode: Literal["auto", "pinned"] | None = None
+    allow_overnight: bool = True
+    focus: dict[Ticker, Literal["high", "normal", "low"]] | None = None
     interval: Interval = "1m"
     ai: bool = False
 
@@ -92,8 +95,12 @@ async def selection_preview(body: PreviewRequest, request: Request):
         if not reader.execute("SELECT 1 FROM paper_portfolios WHERE id=?", (book,)).fetchone():
             raise HTTPException(status_code=404, detail="Paper portfolio not found.")
     try:
-        return await strategy_selection.preview(db_path, list(dict.fromkeys(body.symbols)), book=book,
-                                                horizon=body.horizon, interval=body.interval, use_ai=body.ai)
+        return await strategy_selection.preview(
+            db_path, list(dict.fromkeys(body.symbols)), book=book,
+            horizon=body.horizon, interval=body.interval, use_ai=body.ai,
+            horizon_mode=body.horizon_mode, allow_overnight=body.allow_overnight,
+            focus_map=body.focus,
+        )
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 

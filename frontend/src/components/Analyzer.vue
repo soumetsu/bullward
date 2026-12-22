@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import HorizonPicker from './HorizonPicker.vue'
 import AnalyzerResult from './AnalyzerResult.vue'
 import SymbolSuggestInput from './SymbolSuggestInput.vue'
-import { DEFAULT_SYMBOL } from '../routes'
+import { DEFAULT_SYMBOL, isValidSymbol, normalizeSymbol } from '../routes'
 import { ANALYZER_HORIZON_LIST, DEFAULT_HORIZON, formatTimestamp } from '../horizons'
 import PortfolioSwitcher from './PortfolioSwitcher.vue'
 import {
@@ -29,11 +29,29 @@ const props = defineProps({
   portfolios: { type: Array, default: () => [] },
   // Account onboarding default (scalp, intraday, swing or long_term). Applied once, before the user picks.
   preferredHorizon: { type: String, default: null },
+  initialSymbol: { type: String, default: '' },
 })
 const emit = defineEmits(['select'])
 
+function resolveInitialSymbol(value) {
+  if (value && isValidSymbol(value)) return normalizeSymbol(value)
+  if (typeof window !== 'undefined') {
+    const querySymbol = new URLSearchParams(window.location.search).get('symbol')
+    if (querySymbol && isValidSymbol(querySymbol)) return normalizeSymbol(querySymbol)
+  }
+  return DEFAULT_SYMBOL
+}
+
 const analysisMode = ref(DEFAULT_ANALYSIS_MODE)
-const targets = ref([{ ...createEmptyTarget('stock'), symbol: DEFAULT_SYMBOL }])
+const targets = ref([{ ...createEmptyTarget('stock'), symbol: resolveInitialSymbol(props.initialSymbol) }])
+watch(() => props.initialSymbol, value => {
+  if (!value || !isValidSymbol(value) || running.value) return
+  const next = normalizeSymbol(value)
+  if (targets.value.length === 1 && targets.value[0].kind === 'stock' && targets.value[0].symbol !== next) {
+    targets.value[0].symbol = next
+    if (response.value) invalidateResults()
+  }
+})
 const horizon = ref(props.preferredHorizon || DEFAULT_HORIZON)
 let horizonTouched = false
 watch(() => props.preferredHorizon, value => {

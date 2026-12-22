@@ -16,7 +16,7 @@ or exits for an already open position.
 from collections import defaultdict
 import math
 
-from . import risk
+from . import risk, universe
 
 CORRELATION_OVERLAP_THRESHOLD = 0.90
 MIN_CORRELATION_POINTS = 20
@@ -360,6 +360,12 @@ def _catalyst_factor(row: dict) -> float:
 
 def _comparison_reasons(winner: dict, loser: dict, *, options_mode: bool) -> list[str]:
     reasons = []
+    if winner.get("in_position") and not loser.get("in_position"):
+        reasons.append("active open position")
+    w_focus = winner.get("focus") or "normal"
+    l_focus = loser.get("focus") or "normal"
+    if universe.FOCUS_RANK.get(w_focus, 1) < universe.FOCUS_RANK.get(l_focus, 1):
+        reasons.append(f"higher owner focus ({w_focus} vs {l_focus})")
     if options_mode:
         w_opt = winner.get("option_liquidity") or {}
         l_opt = loser.get("option_liquidity") or {}
@@ -386,6 +392,13 @@ def _comparison_reasons(winner: dict, loser: dict, *, options_mode: bool) -> lis
 def _selection_summary(item: dict, *, options_mode: bool) -> str:
     parts = []
     factors = item["factors"]
+    if item.get("in_position"):
+        parts.append("active open position (top priority)")
+    focus = item.get("focus")
+    if focus == "high":
+        parts.append("high-priority focus")
+    elif focus == "low":
+        parts.append("reduced focus")
     if factors["liquidity"] >= 0.7:
         parts.append("strong liquidity")
     sp = _finite(item.get("spread_pct"))
@@ -418,11 +431,15 @@ def rank_instruments(
     option_snapshots: dict | None = None,
     return_series: dict | None = None,
     correlation_threshold: float = CORRELATION_OVERLAP_THRESHOLD,
+    focus_map: dict[str, str] | None = None,
+    prioritize_held: bool = False,
     now=None,
 ) -> list[dict]:
     """Rank candidate instruments with multi-factor scores and overlapping exposure deduplication.
 
     Returns a new list of annotated dicts ordered by (not excluded, composite_score desc, score desc, symbol).
+    When ``focus_map`` is supplied, applies bounded focus modifiers (never overriding hard disqualifiers).
+    When ``prioritize_held`` is True, open positions sort strictly first among non-excluded instruments.
     Excluded items remain in the returned list with ``excluded=True`` and plain-language ``excluded_reason``
     so callers and UI can explain both selections and exclusions transparently.
     """
@@ -431,6 +448,10 @@ def rank_instruments(
     existing = held | active
     snapshots = {str(k).upper(): v for k, v in (option_snapshots or {}).items()}
     returns = {str(k).upper(): v for k, v in (return_series or {}).items()}
+    normalized_focus = {
+        str(k).upper(): universe.normalize_focus(v)
+        for k, v in (focus_map or {}).items()
+    } if focus_map else {}
 
     items = []
     seen = set()
@@ -494,9 +515,17 @@ def rank_instruments(
         if options_mode:
             factors["option_liquidity"] = opt_info["score"]
 
+        focus_level = normalized_focus.get(symbol) if normalized_focus else None
+        focus_delta = universe.FOCUS_SCORE_DELTA[focus_level] if focus_level else 0.0
+        if focus_level:
+            factors["focus_delta"] = focus_delta
+        composite_pts = round(max(0.0, min(100.0, composite * 100.0 + focus_delta)), 1)
+
         row.update(
-            composite_score=round(composite * 100.0, 1),
+            composite_score=composite_pts,
             factors=factors,
+            focus=focus_level or "normal",
+            in_position=already_held,
             overlap_group=group_key,
             overlap_label=group_label,
             overlaps_with=None,
@@ -636,6 +665,7 @@ def rank_instruments(
 
     items.sort(key=lambda item: (
         item["excluded"],
+        0 if (prioritize_held and item.get("in_position")) else 1,
         -item["composite_score"],
         -(item.get("score") or 0),
         -((item.get("label") or {}).get("attention") or 0),

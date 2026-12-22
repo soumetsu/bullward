@@ -119,6 +119,9 @@ test('routeHref and chartHref build canonical query URLs', () => {
   )
   assert.equal(routeHref('automation', { symbol: 'BAD TICKER', horizon: 'bogus', interval: '99m', riskPct: 2 }), '/?source=automation')
   assert.equal(routeHref('analyzer'), '/?source=analyzer')
+  assert.equal(routeHref('analyzer', { symbol: 'nvda' }), '/?source=analyzer&symbol=NVDA')
+  assert.equal(routeHref('analyzer', { symbol: 'BAD TICKER' }), '/?source=analyzer')
+  assert.equal(parseRoute('http://127.0.0.1:5175/?source=analyzer&symbol=nvda').symbol, 'NVDA')
   assert.equal(routeHref('voice', { decision: '1111-2222' }), '/?source=voice&decision=1111-2222')
   assert.equal(routeHref('unknown'), '/')
 

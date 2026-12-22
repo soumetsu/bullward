@@ -30,7 +30,12 @@ function adopt(payload) {
   history.value = payload
   const setup = payload?.settings
   edit.value = setup?.symbols ? {
-    ...setup, symbols: setup.symbols.join(', '), daily_loss: asPercent(setup.daily_loss),
+    ...setup,
+    horizon_choice: setup.horizon_mode === 'auto' ? 'auto' : (setup.horizon || ''),
+    allow_overnight: setup.allow_overnight ?? (setup.horizon_mode === 'auto' || setup.horizon === 'swing'),
+    option_expiry_cutoff: 'day_before',
+    small_portfolio_options_override: Boolean(setup.small_portfolio_options_override),
+    symbols: setup.symbols.join(', '), daily_loss: asPercent(setup.daily_loss),
     account_daily_loss: asPercent(setup.account_daily_loss), max_positions: setup.max_positions ?? 5,
     max_position_pct: asPercent(setup.max_position_pct ?? .20),
     pre_open_minutes: setup.pre_open_minutes ?? 15, max_daily_switches: setup.max_daily_switches ?? 2,
@@ -106,10 +111,16 @@ async function action(work) {
 
 function save() {
   const data = edit.value
+  const isAutoHorizon = data.horizon_choice === 'auto'
   const payload = {
     expected_version: history.value.version,
     symbols: [...new Set(data.symbols.toUpperCase().split(/[\s,]+/).filter(Boolean))],
-    horizon: data.horizon || undefined, interval: data.interval, risk_level: data.risk_level,
+    horizon_mode: isAutoHorizon ? 'auto' : 'pinned',
+    horizon: isAutoHorizon ? undefined : (data.horizon_choice || undefined),
+    allow_overnight: Boolean(data.allow_overnight),
+    option_expiry_cutoff: 'day_before',
+    small_portfolio_options_override: Boolean(data.options && data.small_portfolio_options_override),
+    interval: data.interval, risk_level: data.risk_level,
     options: data.options, mixed: data.options && data.mixed, ai_review: data.ai_review,
     daily_loss: fromPercent(data.daily_loss), account_daily_loss: fromPercent(data.account_daily_loss),
     max_positions: data.max_positions, max_position_pct: fromPercent(data.max_position_pct),
@@ -172,11 +183,15 @@ function templateAction(kind) {
       <form v-if="edit && run?.enabled" class="standing-form" @submit.prevent="save">
         <h3>Settings · v{{ history?.version }}</h3>
         <label>Tickers <input v-model="edit.symbols" required></label>
-        <label>Horizon <select v-model="edit.horizon" @change="edit.interval = getHorizon(edit.horizon).defaultInterval">
-          <option v-if="!edit.horizon" :value="null">Original</option>
+        <label>Horizon <select v-model="edit.horizon_choice" @change="edit.horizon_choice && edit.horizon_choice !== 'auto' && (edit.interval = getHorizon(edit.horizon_choice).defaultInterval)">
+          <option v-if="edit.selection" value="auto">Auto (Scalp · Intraday · Swing)</option>
+          <option v-if="!edit.horizon && edit.horizon_choice !== 'auto'" value="">Original</option>
           <option value="scalp">Scalp</option><option value="intraday">Intraday</option><option value="swing">Swing</option>
         </select></label>
-        <label>Interval <input v-model="edit.interval" required></label>
+        <label v-if="edit.horizon_choice !== 'auto'">Interval <input v-model="edit.interval" required></label>
+        <label><input type="checkbox" v-model="edit.allow_overnight"> Hold overnight / multi-day</label>
+        <p v-if="edit.options" class="standing-cutoff-note">Multi-day options always flatten by 15:30 ET one trading day before expiry (0DTE at 15:30 ET).</p>
+        <label v-if="edit.options"><input type="checkbox" v-model="edit.small_portfolio_options_override"> Small portfolio (&lt;$6k) 1-contract option override</label>
         <label>Risk <select v-model="edit.risk_level"><option>conservative</option><option>balanced</option><option>aggressive</option></select></label>
         <label><input type="checkbox" v-model="edit.ai_review" :disabled="!edit.selection"> AI trade review</label>
         <label><input type="checkbox" v-model="edit.options"> Options</label>
@@ -213,7 +228,8 @@ function templateAction(kind) {
 
 <style scoped>
 .standing-form { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr)); gap:.65rem; margin-block:1rem; }
-.standing-form h3,.standing-actions { grid-column:1/-1; }
+.standing-form h3,.standing-actions,.standing-cutoff-note { grid-column:1/-1; }
+.standing-cutoff-note { margin:0; font-size:.85rem; opacity:.82; }
 .standing-form label { display:grid; gap:.3rem; align-content:start; }
 .standing-form label:has(input[type="checkbox"]) { display:flex; align-items:center; }
 .standing-actions { display:flex; gap:.5rem; flex-wrap:wrap; }

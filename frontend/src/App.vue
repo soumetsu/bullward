@@ -882,7 +882,7 @@ onBeforeUnmount(() => {
   </main>
   <main v-else-if="voice"><DecisionVoice /></main>
   <main v-else-if="backtest"><Backtest /></main>
-  <main v-else-if="analyzerView"><Analyzer :portfolio="portfolio" :portfolios="portfolios" :preferred-horizon="analyzerHorizon(activePreferences)" @select="selectPortfolio" /></main>
+  <main v-else-if="analyzerView"><Analyzer :portfolio="portfolio" :portfolios="portfolios" :preferred-horizon="analyzerHorizon(activePreferences)" :initial-symbol="route.symbol" @select="selectPortfolio" /></main>
   <main v-else-if="profilePage || paper">
     <ProfileSettings v-if="profilePage && profile" :profile="profile" :profiles="workspace.profiles" :account="account" :portfolios="portfolios"
                      :preferences="activePreferences" :locked="portfolioLocked"
@@ -1131,7 +1131,7 @@ onBeforeUnmount(() => {
   main:not(.popout) .analysis-grid.has-viewer > .inspector { grid-column:1/-1; contain:none; }
 }
 @media (min-width:1220px) {
-  main:has(.analysis-grid.has-viewer) { max-width:1780px; }
+  main:has(.analysis-grid.has-viewer), main:has(.watchlists-workspace) { max-width:1780px; }
   .analysis-grid.has-viewer { grid-template-columns:clamp(280px, 20vw, 330px) minmax(0, 1fr) 280px; gap:14px; }
   .analysis-grid.has-viewer > .notice { grid-column:2/-1; }
 }

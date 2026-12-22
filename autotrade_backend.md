@@ -1,18 +1,42 @@
-# Automated trading engine improvements
+# Trade Analyzer and automated trading improvements
 
 ## Before starting
 
-Treat integration and publication of existing work as a separate task. Read AGENTS.md, handoffs/current.md, handoffs/unfinished.md, docs/user_preferences.md and docs/design-pipeline.md. Verify the handoffs against Git.
-
-Before implementing this prompt, verify that the owner-approved existing work has been reviewed, merged into main where applicable, committed and pushed. Confirm a clean main checkout and matching local and remote main commit IDs. Specifically check the disposition of soumetsu/p83-integration, its database migrations and the open Webull exit settlement finding. If anything is unresolved, report the gaps and stop. This prompt does not authorize merging unrelated branches, committing, pushing or migrating running databases.
+Prompt 86 completed integration, schema v13 rollout and verification. Read AGENTS.md, handoffs/current.md, handoffs/unfinished.md, docs/user_preferences.md and docs/design-pipeline.md. Check Git status and confirm the starting revision contains the integrated main baseline. Preserve local changes, including edits to this prompt. Leave deferred branches and running services alone. Do not repeat integration, migration or rollout.
 
 Use one implementation agent. Do not spawn workers or start orchestration. Work in milestones and keep the handoff current. Leave the final diff and verification evidence ready for a separate read-only review by a different model family before merge.
 
 ## Objective
 
-Make paper automation simple to operate and improve risk-adjusted performance after realistic costs. Focus on the backend and keep frontend changes small. Use the integrated main baseline. Identify what already works, measure it before changing it and extend existing capabilities without duplicating them.
+Make Trade Analyzer useful with or without a portfolio. Make paper automation simple to operate and improve risk-adjusted performance after realistic costs. Keep automation UI changes small. Improve the analyzer UI wherever needed for clarity and usability. Use the integrated main baseline. Identify what already works, measure it before changing it and extend existing capabilities without duplicating them.
 
 Choose the architecture, algorithms and parameters within the project safeguards. Explain consequential choices and the evidence behind them. Preserve saved configurations, portfolio isolation, history, standing automation and supported paper venues.
+
+## First milestone — Trade Analyzer
+
+Complete and verify this independently before continuing to automation. Share existing market data and indicator utilities where appropriate. Keep the analyzer advisory and separate from order execution. Recheck analyzer behavior after any shared code changes.
+
+### Diagnose repeated WAIT results
+
+The owner reports WAIT across stocks and intermittent symbol-specific cache warnings. Reproduce with representative stocks, horizons and market sessions. Trace the request through quote sourcing, history coverage, indicators, portfolio sizing, deterministic checks, model response, overrides and rendered result. Record the actual causes and distinguish confirmed defects from hypotheses.
+
+Separate the market assessment from account suitability and data availability. Show the primary reason first, what would change the verdict and a practical next action. Distinguish a genuine WAIT for a setup from insufficient evidence, provider failure or a portfolio constraint. Keep useful partial analysis visible. Preserve horizon-specific safeguards and existing API compatibility. Never target a verdict distribution or weaken checks to generate more DO signals.
+
+### Add a visible Stock only / My portfolio choice
+
+Keep the current portfolio behavior as the initial default. Make the mode obvious on both the form and result. Switching modes must clear or invalidate prior results and ignore late responses without changing the globally selected portfolio.
+
+In Stock only, analyze the symbol and horizon independently of account size or holdings. Use an explicit API mode. Omitting portfolio_id currently falls back to the live account in backend/analyzer.py. Skip account lookup entirely, exclude account context from model input, cache keys and output, and omit sizing, exposure and account-specific warnings. Do not substitute fictional equity or fail the analysis for missing equity. Preserve authentication, user isolation and market-data checks. Keep My portfolio sizing and exposure analysis intact.
+
+### Improve data recovery and usability
+
+Investigate backend/analyzer.py, backend/analyzer_routes.py, frontend/src/analyzer.js and the Analyzer and AnalyzerResult components. Distinguish missing historical bars from a cached verdict, stale quote, unsupported symbol, rate limit or provider error. The history loader currently uses fetch=False. Check symbol normalization, interval, lookback and cache invalidation before changing it.
+
+Where supported, recover missing history through existing authorized data paths with bounded timeouts, deduplicated requests and a clear retry action. Avoid repeated model charges. Show data source, as-of time and missing coverage when relevant. Explain when retrying will not help. Never silently display stale results as current.
+
+### Acceptance checks
+
+Use fixtures for justified DO, WAIT and AVOID outcomes, missing and recovered history, delayed quotes, closed markets and unavailable providers. Demonstrate that changing holdings or equity cannot change a Stock only assessment with identical data and mocked AI. Assert no account reads or portfolio data in model requests in that mode. Test cache isolation, rapid symbol and mode changes, portfolio sizing and existing options behavior. Verify both modes and recovery in the rendered UI. Report before-and-after examples and any failures that could not be reproduced.
 
 ## 1. One Auto experience
 
@@ -62,6 +86,6 @@ Distinguish measured results from estimates and untested behavior. Identify miss
 
 Use isolated test databases, mocked model calls and paper simulation. Keep production execution disabled. Do not touch running brokerage sessions or start another engine against a shared database or account.
 
-Run targeted regression tests during each milestone. Finish with the full backend and Node suites, Vite build and workstation SmokeTest. Verify the simplified setup, displayed decisions and persisted state. Record checks, failures and limitations in docs/verification.md and update the handoff and architecture documentation.
+Run targeted regression tests during each milestone. Finish with the full backend and Node suites, Vite build and workstation, standing and demo SmokeTests. Verify the simplified setup, displayed decisions and persisted state. Record checks, failures and limitations in docs/verification.md and update the handoff and architecture documentation.
 
 Provide a concise summary of changed behavior, before-and-after evidence, verification results, remaining risks and decisions requiring owner approval. Identify the files and high-risk paths for the independent reviewer. Do not commit, merge, push or deploy this implementation without approval.

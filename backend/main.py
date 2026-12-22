@@ -867,7 +867,13 @@ def read_recommendation_job(job_id: Annotated[str, Path_(max_length=64)]):
 
 @app.get("/api/automation/options")
 def automation_options():
-    return strategy_options()
+    from . import recommend, universe
+    payload = strategy_options()
+    try:
+        payload["scorecard_coverage"] = recommend.scorecard_coverage(app.state.feed.db_path, universe.CURATED_SYMBOLS)
+    except Exception:
+        payload["scorecard_coverage"] = {}
+    return payload
 
 
 @app.post("/api/paper/automation/start", status_code=201)

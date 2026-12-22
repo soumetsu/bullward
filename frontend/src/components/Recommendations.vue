@@ -20,6 +20,7 @@ const props = defineProps({
   recommendations: { type: Object, default: null },
   loading: Boolean,
   refreshing: Boolean,
+  refreshProgress: { type: Object, default: null },
   refreshError: { type: String, default: '' },
   disabled: Boolean,
   selections: { type: Array, default: () => [] },
@@ -33,11 +34,26 @@ const props = defineProps({
   checking: Boolean,
 })
 
-const emit = defineEmits(['refresh', 'refresh-symbols', 'preview-ai', 'recheck', 'confirm'])
+const emit = defineEmits(['refresh', 'refresh-symbols', 'fetch-symbols', 'preview-ai', 'recheck', 'confirm'])
 
-const horizonInfo = computed(() => getHorizon(normalizeHorizon(props.horizon)))
+const isAutoHorizon = computed(() => String(props.horizon || '').toLowerCase() === 'auto')
+const horizonInfo = computed(() => isAutoHorizon.value
+  ? { id: 'auto', label: 'All Horizons (Auto)', description: 'Evaluates scalp, intraday, and swing setups per ticker.' }
+  : getHorizon(normalizeHorizon(props.horizon)))
+function horizonTag(selection) {
+  if (!selection?.horizon) return ''
+  const label = { scalp: 'Scalp', intraday: 'Intraday', swing: 'Swing' }[selection.horizon] || selection.horizon
+  return selection.interval ? `${label} · ${selection.interval}` : label
+}
 const expandedCards = ref(new Set())
 const openCandidates = ref(new Set())
+const showAllSelections = ref(false)
+const COLLAPSED_SELECTION_LIMIT = 8
+const visibleSelections = computed(() =>
+  showAllSelections.value || props.selections.length <= COLLAPSED_SELECTION_LIMIT
+    ? props.selections
+    : props.selections.slice(0, COLLAPSED_SELECTION_LIMIT),
+)
 
 // Templates auto-unwrap refs, so the template passes a name rather than the ref itself.
 const toggleSets = { cards: expandedCards, candidates: openCandidates }
@@ -55,6 +71,15 @@ const failingItems = computed(() => available.value ? (props.recommendations.fai
 const nonePass = computed(() => available.value && (props.recommendations.nonePass || passingItems.value.length === 0))
 const primarySelection = computed(() => props.selections.find(s => s.symbol === props.symbol.toUpperCase()) ?? null)
 const untested = computed(() => untestedSymbols(props.selections))
+const refreshProgressLabel = computed(() => {
+  if (!props.refreshing) return ''
+  const p = props.refreshProgress
+  if (p && Number.isFinite(Number(p.total)) && Number(p.total) > 0) {
+    const cur = p.current ? ` · ${String(p.current).replace('|', ' ')}` : ''
+    return `Refreshing ${p.done ?? 0}/${p.total}${cur}…`
+  }
+  return 'Refreshing…'
+})
 const callsText = computed(() => aiCallsText(props.callsPerHour, { tickers: props.selections.length, aiReview: props.aiReview }))
 
 function itemBadge(item) {
@@ -101,7 +126,7 @@ function confirm(selection) {
                 title="Runs the AI check and pick now for every ticker (paid model calls)" @click="emit('preview-ai')">
           {{ checking ? 'Checking with AI…' : 'Check with AI' }}</button>
         <button v-if="available" type="button" class="quiet" :disabled="disabled || loading || refreshing"
-                data-testid="recommendations-refresh" @click="emit('refresh')">{{ refreshing ? 'Refreshing…' : 'Refresh scorecards' }}</button>
+                data-testid="recommendations-refresh" @click="emit('refresh')">{{ refreshing ? refreshProgressLabel : 'Refresh scorecards' }}</button>
       </div>
     </div>
     <p v-if="!paused" class="sel-calls" data-testid="selection-calls">{{ callsText }}</p>
@@ -111,16 +136,30 @@ function confirm(selection) {
 
     <div v-if="untested.length" class="sel-untested" data-testid="selection-untested">
       <span>No walk-forward scorecards for <strong>{{ untested.join(', ') }}</strong>. Unconfirmed tickers without scorecards stay watch-only until you confirm a proposal or scorecards exist.</span>
-      <button v-if="!paused" type="button" class="quiet" :disabled="refreshing" data-testid="refresh-untested" @click="emit('refresh-symbols', untested)">
-        {{ refreshing ? 'Refreshing…' : 'Evaluate these tickers (cached history)' }}</button>
+      <div class="sel-untested-actions">
+        <button v-if="!paused" type="button" class="quiet" :disabled="refreshing" data-testid="refresh-untested" @click="emit('refresh-symbols', untested)">
+          {{ refreshing ? refreshProgressLabel : 'Evaluate cached history' }}</button>
+        <button v-if="!paused" type="button" class="quiet" :disabled="refreshing" data-testid="fetch-untested"
+                title="Downloads Schwab historical bars and runs walk-forward sweeps for these tickers"
+                @click="emit('fetch-symbols', untested)">
+          {{ refreshing ? 'Working…' : 'Fetch Schwab history &amp; score' }}</button>
+      </div>
     </div>
 
     <table v-if="selections.length" class="sel-table" aria-label="Selected strategies per ticker">
       <colgroup><col class="sel-col-sym"><col><col class="sel-col-source"><col class="sel-col-time"></colgroup>
       <thead><tr><th scope="col">Ticker</th><th scope="col">Active strategies</th><th scope="col">Source</th><th scope="col">Chosen</th></tr></thead>
-      <tbody v-for="s in selections" :key="s.symbol" data-testid="selection-row" :data-symbol="s.symbol">
+      <tbody v-for="s in visibleSelections" :key="s.symbol" data-testid="selection-row" :data-symbol="s.symbol">
         <tr class="sel-main">
-          <th scope="row" class="sel-sym">{{ s.symbol }}</th>
+          <th scope="row" class="sel-sym">
+            <div>{{ s.symbol }}</div>
+            <div class="sel-sym-tags">
+              <span v-if="s.inPosition" class="sel-tag is-pos" title="Open position — highest priority">In pos</span>
+              <span v-if="horizonTag(s)" class="sel-tag is-hz" data-testid="selection-horizon-tag">{{ horizonTag(s) }}</span>
+              <span v-if="s.focus === 'high'" class="sel-tag is-high" title="High owner focus">★ High</span>
+              <span v-else-if="s.focus === 'low'" class="sel-tag is-low" title="Reduced owner focus">Low</span>
+            </div>
+          </th>
           <td>
             <strong v-if="s.active.length" data-testid="selection-active">{{ formatActiveSet(s.active) }}</strong>
             <span v-else class="sel-watch">Watch-only</span>
@@ -166,6 +205,11 @@ function confirm(selection) {
         </tr>
       </tbody>
     </table>
+    <div v-if="selections.length > COLLAPSED_SELECTION_LIMIT" class="sel-more-bar">
+      <button type="button" class="quiet" data-testid="selection-toggle-all" @click="showAllSelections = !showAllSelections">
+        {{ showAllSelections ? `Show top ${COLLAPSED_SELECTION_LIMIT} priority tickers` : `Show all ${selections.length} tickers` }}
+      </button>
+    </div>
 
     <h4 class="sel-subhead">Walk-forward scorecards<span v-if="symbol" class="rec-symbol">{{ symbol.toUpperCase() }}</span>
       <small v-if="available">Generated {{ formatTimestamp(recommendations.generatedAt) }}</small>
@@ -230,8 +274,17 @@ function confirm(selection) {
   border: 1px solid var(--term-warn-border); border-radius: var(--term-radius); background: var(--term-warn-soft); color: var(--term-text); }
 .sel-table { width: 100%; border-collapse: collapse; font-size: 12.5px; color: var(--term-text); background: var(--term-surface);
   border: 1px solid var(--term-border); border-radius: var(--term-radius); }
+.sel-more-bar { margin-top: 6px; display: flex; justify-content: flex-end; }
 .sel-table { table-layout: fixed; }
-.sel-col-sym { width: 64px; }
+.sel-col-sym { width: 118px; }
+.sel-untested-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.sel-sym-tags { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 3px; }
+.sel-tag { font: 600 9.5px/1.25 var(--term-mono); padding: 1px 5px; border-radius: 3px; border: 1px solid var(--term-border-strong); color: var(--term-text-muted); white-space: nowrap; }
+.sel-tag.is-pos { color: var(--term-buy); border-color: var(--term-buy); background: var(--term-buy-soft); }
+.sel-tag.is-hz { color: var(--term-accent); border-color: var(--term-accent); }
+.sel-tag.is-high { color: #9a6b00; border-color: #d4a12a88; background: #d4a12a1c; }
+[data-theme=dark] .sel-tag.is-high { color: #f6c959; }
+.sel-tag.is-low { opacity: 0.7; }
 .sel-col-source { width: 168px; }
 .sel-col-time { width: 150px; }
 .sel-table { white-space: normal; }

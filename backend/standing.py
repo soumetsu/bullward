@@ -309,6 +309,7 @@ def _prepare(db_path, run, now, bounds):
         existing = c.execute("SELECT 1 FROM standing_run_days WHERE run=? AND session=?",
                              (run["id"], session)).fetchone()
         target_version = settings(c, run["id"])[0]
+        run_cfg = dict(pa._settings(c, run["id"]) or {}, interval=run["interval"])
     if existing or pa.paused(run):
         return
     prior = min(bounds[0], now) - timedelta(hours=18)
@@ -320,7 +321,7 @@ def _prepare(db_path, run, now, bounds):
     prepared = []
     if run.get("selection") == "auto":
         from . import strategy_selection
-        prepared = run_pause._reselect(db_path, run["id"], run, run["symbols"], now)
+        prepared = run_pause._reselect(db_path, run["id"], run_cfg, run["symbols"], now)
     with transaction(db_path) as c:
         latest = pa._run(c, run["id"])
         if (not latest["enabled"] or pa.paused(latest) or latest["resumed_at"] != run["resumed_at"]
@@ -356,14 +357,20 @@ def switch_policy(c, run, previous, result, now, trigger):
                     rationale="Strategy forced out after two consecutive stop-outs.", error="switch:forced_out")
     proposed = [item for item in proposed if item["strategy"] not in forced]
     result["active"] = proposed
-    if not active or selection._variants(active) == selection._variants(proposed):
+    prev_h, prev_i = (previous or {}).get("horizon"), (previous or {}).get("interval")
+    res_h, res_i = result.get("horizon"), result.get("interval")
+    same_timeframe = (
+        (prev_h is None or res_h is None or prev_h == res_h)
+        and (prev_i is None or res_i is None or prev_i == res_i)
+    )
+    if not active or (selection._variants(active) == selection._variants(proposed) and same_timeframe):
         return result
     bounds = trading_bounds(now)
     session = _day(now)
     day = c.execute("SELECT prepared_at FROM standing_run_days WHERE run=? AND session=?",
                     (run, session)).fetchone()
     since = run_pause._parse(previous.get("since"))
-    horizon = result.get("horizon")
+    horizon = (previous or {}).get("horizon") or result.get("horizon")
     policy = settings(c, run)[1]
     swing_sessions = policy.get("swing_min_sessions", 3)
     session_dwell = policy.get("intraday_hold_to_close", True)
@@ -372,25 +379,28 @@ def switch_policy(c, run, previous, result, now, trigger):
     reason = None
     if trigger != "pre_open":
         latest = {item["strategy"]: item for item in result.get("candidates", [])}
-        failed = [item for item in active if latest.get(item["strategy"], {}).get("passed") is False
-                  or (latest.get(item["strategy"], {}).get("fit") is not None
-                      and latest[item["strategy"]]["fit"] < selection.FIT_FLOOR)]
+        incumbent_latest = latest if same_timeframe else {
+            item["strategy"]: item for item in (previous.get("candidates") or [])
+        }
+        failed = [item for item in active if incumbent_latest.get(item["strategy"], {}).get("passed") is False
+                  or (incumbent_latest.get(item["strategy"], {}).get("fit") is not None
+                      and incumbent_latest[item["strategy"]]["fit"] < selection.FIT_FLOOR)]
         if not failed and trigger == "schedule":
             reason = "intraday confirmation"
         elif since and (horizon == "swing" and run_pause.session_opens(since, now) < swing_sessions
                         or horizon != "swing" and session_dwell and bounds and since >= bounds[0]):
             reason = "minimum active time"
         else:
-            def evidence(member):
-                candidate = latest.get(member["strategy"], {})
+            def evidence(member, pool):
+                candidate = pool.get(member["strategy"], {})
                 card = candidate.get("scorecard") or {}
                 return card.get("expectancy"), candidate.get("fit")
 
-            replaced = [item for item in active if item not in proposed]
-            challengers = [item for item in proposed if item not in active]
+            replaced = active if not same_timeframe else [item for item in active if item not in proposed]
+            challengers = proposed if not same_timeframe else [item for item in proposed if item not in active]
             if replaced and challengers:
-                incumbents = [evidence(item) for item in replaced]
-                scores = [evidence(item) for item in challengers]
+                incumbents = [evidence(item, incumbent_latest) for item in replaced]
+                scores = [evidence(item, latest) for item in challengers]
                 if (any(value is None for score in (*incumbents, *scores) for value in score)
                         or min(score[0] for score in scores) < max(score[0] + max(.01, abs(score[0]) * relative_margin)
                                                                  for score in incumbents)
@@ -401,8 +411,14 @@ def switch_policy(c, run, previous, result, now, trigger):
                          (run, result["symbol"], day[0])).fetchone()[0] >= policy.get("max_daily_switches", 2):
         reason = "daily switch limit"
     if reason:
-        return dict(result, active=active, status=previous["status"], source=previous["source"],
+        kept_horizon = prev_h if prev_h is not None else res_h
+        kept_interval = prev_i if prev_i is not None else res_i
+        kept = dict(result, active=active, status=previous["status"], source=previous["source"],
+                    horizon=kept_horizon, interval=kept_interval,
                     rationale=f"Switch blocked: {reason}.", error=f"switch:{reason}")
+        if "revision" in kept:
+            kept["revision"] = selection.evidence_revision(c, result["symbol"], kept_horizon)
+        return kept
     return result
 
 

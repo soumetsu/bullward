@@ -200,3 +200,17 @@ def save(profile: UUID, item: ListEdit, request: Request):
                    "name=excluded.name,tag=excluded.tag,items=excluded.items",
                    (key, owner, item.name, item.tag, json.dumps(list(rows.values()), default=str)))
     return {"id": key}
+
+
+@router.delete("/api/profiles/{profile}/watchlists/{watchlist_id}", status_code=204)
+def delete_watchlist(profile: UUID, watchlist_id: UUID, request: Request):
+    path = request.app.state.feed.db_path
+    owner, key = str(profile), str(watchlist_id)
+    try:
+        auth.require_profile_write(path, owner, request.cookies.get(auth.COOKIE_NAME))
+    except auth.AuthError as error:
+        raise HTTPException(error.status, str(error)) from error
+    with transaction(path) as db:
+        deleted = db.execute("DELETE FROM watchlists WHERE id=? AND owner=?", (key, owner)).rowcount
+        if not deleted:
+            raise HTTPException(404, "Unknown watchlist.")

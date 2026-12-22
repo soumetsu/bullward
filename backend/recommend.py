@@ -48,7 +48,7 @@ DEFAULT_MAX_AGE = timedelta(days=7)
 MAX_FAILING = 5
 MAX_STORED_PNLS = 5_000            # per-trade OOS P&L values kept per scorecard (bounded)
 MAX_STORED_FOLDS = 64
-MAX_REFRESH_SYMBOLS = 12
+MAX_REFRESH_SYMBOLS = 30
 MAX_JOBS = 20
 SYMBOL_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9.\-]{0,15}$")
 FAIL_NOTE_PREFIX = "Did not pass the bar:"
@@ -290,10 +290,11 @@ def _rows_for(result: dict, sweep_id: str, generated_at: str) -> list[tuple]:
     return rows
 
 
-def save_sweep(db_path, sweep_result: dict, *, fetch: bool = False, now: datetime | None = None) -> str:
+def save_sweep(db_path, sweep_result: dict, *, fetch: bool = False, now: datetime | None = None,
+               sweep_id: str | None = None) -> str:
     """Persist one sweep.run_sweep result; each scorecard replaces the previous one for its
     (symbol, horizon, interval, strategy). Returns the sweep id."""
-    sweep_id = uuid4().hex
+    sweep_id = sweep_id or uuid4().hex
     generated_at = sweep_result.get("generated_at") or _iso(_now(now))
     config = sweep_result.get("config") or {}
     summary = {k: v for k, v in (sweep_result.get("summary") or {}).items() if k != "ranked"}
@@ -305,7 +306,11 @@ def save_sweep(db_path, sweep_result: dict, *, fetch: bool = False, now: datetim
     with _connect(db_path, write=True) as connection:
         connection.execute(
             """INSERT INTO strategy_sweeps (id, generated_at, finished_at, horizons, symbols, config_hash, fetch,
-               pass_bar, tax_rate, summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               pass_bar, tax_rate, summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET generated_at = excluded.generated_at, finished_at = excluded.finished_at,
+               horizons = excluded.horizons, symbols = excluded.symbols, config_hash = excluded.config_hash,
+               fetch = excluded.fetch, pass_bar = excluded.pass_bar, tax_rate = excluded.tax_rate,
+               summary = excluded.summary""",
             (sweep_id, generated_at, _iso(_now(now)), json.dumps(horizons), json.dumps(symbols),
              sweep_result.get("config_hash"), int(bool(fetch)),
              json.dumps(sweep_result.get("pass_bar") or DEFAULT_GATE.to_dict()),
@@ -320,6 +325,38 @@ def save_sweep(db_path, sweep_result: dict, *, fetch: bool = False, now: datetim
                deflated_t = excluded.deflated_t, scorecard = excluded.scorecard, oos_pnls = excluded.oos_pnls,
                fold_net = excluded.fold_net, detail = excluded.detail""", rows)
     return sweep_id
+
+
+def _save_unit_scorecards(db_path, sweep_id: str, job: dict, unit_results: list[dict],
+                          gate: GateConfig, tax_rate: float) -> None:
+    """Persist one completed (symbol, horizon) unit immediately so scorecards appear as each ticker finishes."""
+    scorecards = [item["scorecard"] for item in unit_results if isinstance(item, dict) and item.get("scorecard")]
+    if not scorecards:
+        return
+    details = {
+        item["detail"]["key"]: item["detail"]
+        for item in unit_results
+        if isinstance(item, dict) and isinstance(item.get("detail"), dict) and item["detail"].get("key")
+    }
+    generated_at = _iso(_now())
+    rows = _rows_for({"scorecards": scorecards, "details": details, "summary": {}}, sweep_id, generated_at)
+    if not rows:
+        return
+    with _connect(db_path, write=True) as connection:
+        connection.execute(
+            """INSERT OR IGNORE INTO strategy_sweeps (id, generated_at, finished_at, horizons, symbols, config_hash,
+               fetch, pass_bar, tax_rate, summary) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)""",
+            (sweep_id, generated_at, generated_at, json.dumps(job["horizons"]), json.dumps(job["symbols"]),
+             int(bool(job["fetch"])), json.dumps(gate.to_dict()), float(tax_rate), json.dumps({"in_progress": True})))
+        connection.executemany(
+            """INSERT INTO strategy_scorecards (symbol, horizon, interval, strategy, sweep_id, generated_at, passed,
+               rank, expectancy_after_tax, fold_fraction, deflated_t, scorecard, oos_pnls, fold_net, detail)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(symbol, horizon, interval, strategy) DO UPDATE SET sweep_id = excluded.sweep_id,
+               generated_at = excluded.generated_at, passed = excluded.passed, rank = excluded.rank,
+               expectancy_after_tax = excluded.expectancy_after_tax, fold_fraction = excluded.fold_fraction,
+               deflated_t = excluded.deflated_t, scorecard = excluded.scorecard, oos_pnls = excluded.oos_pnls,
+               fold_net = excluded.fold_net, detail = excluded.detail""", rows)
 
 
 # --------------------------------------------------------------------------- loading
@@ -430,6 +467,46 @@ def gate_evidence(db_path, symbol: str, horizon: str, strategy: str | None, inte
     card = pool[0]
     return {"status": "failed", "failing_checks": [c["label"] for c in card["checks"] if not c["ok"]],
             "scorecard": card}
+
+
+def scorecard_coverage(db_path, symbols: list[str] | tuple[str, ...]) -> dict[str, dict]:
+    """Bounded read of stored scorecard coverage per symbol across all horizons (re-scored against current gate)."""
+    clean = [str(s).upper() for s in symbols if s]
+    out = {sym: {"horizons": [], "passing": 0, "total": 0, "scored": False} for sym in clean}
+    if not clean:
+        return out
+    placeholders = ",".join("?" for _ in clean)
+    try:
+        with _connect(db_path) as connection:
+            rows = connection.execute(
+                f"SELECT symbol, horizon, scorecard, oos_pnls FROM strategy_scorecards WHERE symbol IN ({placeholders})",
+                clean,
+            ).fetchall()
+    except sqlite3.OperationalError as error:
+        if _missing_table(error):
+            return out
+        raise
+    gate, tax_rate = get_gate(db_path)
+    horizons_by_sym: dict[str, set[str]] = {sym: set() for sym in clean}
+    for row in rows:
+        sym = str(row["symbol"]).upper()
+        if sym not in out:
+            continue
+        card = rescore(json.loads(row["scorecard"]), gate, tax_rate, oos_pnls=json.loads(row["oos_pnls"]))
+        out[sym]["total"] += 1
+        out[sym]["scored"] = True
+        horizons_by_sym[sym].add(row["horizon"])
+        if card["passed"]:
+            out[sym]["passing"] += 1
+    for sym, hs in horizons_by_sym.items():
+        out[sym]["horizons"] = [h for h in ("scalp", "intraday", "swing") if h in hs]
+    return out
+
+
+def unscored_symbols(db_path, symbols: list[str] | tuple[str, ...]) -> list[str]:
+    """Symbols from ``symbols`` that currently have zero stored scorecards (preserving input priority order)."""
+    coverage = scorecard_coverage(db_path, symbols)
+    return [sym for sym in (str(s).upper() for s in symbols if s) if not coverage.get(sym, {}).get("scored")]
 
 
 def require_acknowledgement(db_path, symbol: str, horizon: str | None, strategy: str | None,
@@ -545,19 +622,29 @@ class RefreshRegistry:
         return self.public(job), False
 
     async def _run(self, job: dict, db_path: Path) -> None:
-        def progress(unit, _results):
+        gate_ref = [DEFAULT_GATE, DEFAULT_TAX_RATE]
+
+        def progress(unit, unit_results):
             job["progress"]["done"] += 1
             job["progress"]["current"] = unit
+            if unit_results:
+                try:
+                    _save_unit_scorecards(db_path, job["job_id"], job, unit_results, gate_ref[0], gate_ref[1])
+                except sqlite3.Error:
+                    log.warning("Incremental scorecard save skipped for %s; final save will persist.", unit)
 
         try:
             gate, tax_rate = await asyncio.to_thread(get_gate, db_path)
+            gate_ref[:] = [gate, tax_rate]
             runner = self.runner
             if runner is None:
                 from .sweep import run_sweep_async
                 runner = run_sweep_async
             result = await runner(job["symbols"], job["horizons"], db_path=db_path, fetch=job["fetch"], gate=gate,
                                   tax_rate=tax_rate, progress=progress)
-            job["sweep_id"] = await asyncio.to_thread(save_sweep, db_path, result, fetch=job["fetch"])
+            job["sweep_id"] = await asyncio.to_thread(
+                save_sweep, db_path, result, fetch=job["fetch"], sweep_id=job["job_id"]
+            )
             summary = result.get("summary") or {}
             job["summary"] = {k: summary.get(k) for k in ("total", "passed", "none_pass", "passed_after_haircut",
                                                           "message")}

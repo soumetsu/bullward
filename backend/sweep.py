@@ -56,6 +56,7 @@ import hashlib
 import json
 import math
 import os
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from statistics import NormalDist
@@ -331,6 +332,8 @@ def evaluate_series(symbol: str, horizon: str, interval: str, bars: list[dict], 
                            "variant": best["variant"], "profile_index": best["profile_index"],
                            "params": best["params"], "train_score": round(best_score, 6),
                            "test_net_pnl": round(net, 6), "test_trades": len(run["trades"])})
+            # Release the GIL briefly between folds so live market streams, heartbeats, and HTTP requests never stall.
+            time.sleep(0.002)
         if not folds:
             sessions = len(horizon_mod.session_groups(bars))
             notes.append(f"Not enough history: {sessions} sessions, a fold needs {fold_spec.train_sessions} train + "

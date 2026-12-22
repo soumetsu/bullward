@@ -456,19 +456,20 @@ def _check_automation_order(c, job, book, code, option, side, qty, quote=None, *
         if pa._book_entry_position(c, book, row["symbol"]):
             raise ValueError("Managed exposure must be closed by the position's exit engine.")
         return row
-    cfg = pa._settings(c, row["run_id"])
+    cfg = pa._entry_cfg(pa._settings(c, row["run_id"]), snapshot["facts"], connection=c,
+                        run_id=row["run_id"], symbol=row["symbol"], interval=row["interval"])
     moment = pa.datetime.now(UTC)
     refusal = (pa._entry_refusal(c, book, row["symbol"], job=row) or pa._selection_entry_refusal(c, row, snapshot["facts"])
-               or pa._entry_time_refusal(cfg, moment))
+               or pa._overnight_refusal(cfg) or pa._entry_time_refusal(cfg, moment))
     if price is not None:
         refusal = refusal or pa._position_size_refusal(c, book, price, qty, option=option)
     if refusal:
         raise ValueError(refusal)
     if option:
         profile = pa._run_profile(cfg)
+        data = (snapshot["facts"].get("option_plan") or {}).get("exit_plan")
+        plan = risk.ExitPlan.from_dict(data) if data else None
         if profile and profile.horizon == "scalp":
-            data = (snapshot["facts"].get("option_plan") or {}).get("exit_plan")
-            plan = risk.ExitPlan.from_dict(data) if data else None
             if plan is None or plan.premium_atr is None or (plan.time_cutoff and moment >= plan.time_cutoff):
                 raise ValueError("The frozen scalp option exit plan is missing or past its cutoff.")
         expiry = options.contract(code)["expiry"]
@@ -476,6 +477,23 @@ def _check_automation_order(c, job, book, code, option, side, qty, quote=None, *
         zero = risk.is_zero_dte(expiry, moment)
         if failures or (zero and not cfg["allow_0dte"]):
             raise ValueError(failures[0].message if failures else "0DTE entries are disabled.")
+        session_window = pa._option_session_window(cfg, moment)
+        if session_window and moment >= session_window[0]:
+            raise ValueError(pa._entry_time_refusal(cfg, moment) or "Option entry is inside or past its session cutoff.")
+        if not zero and cfg.get("option_expiry_cutoff") == "day_before":
+            day_before_cut = risk.option_time_cutoff(expiry, mode="day_before", now=moment)
+            if moment + pa.ENTRY_CUTOFF_LEAD >= day_before_cut.astimezone(UTC):
+                raise ValueError("Option contract is within or past its 1-day-before-expiry flatten cutoff.")
+        required_cutoff = pa._required_option_cutoff(cfg, expiry, moment)
+        if plan is None:
+            raise ValueError("The frozen option exit plan is missing.")
+        if plan.time_cutoff is not None and moment >= plan.time_cutoff.astimezone(UTC):
+            raise ValueError("The frozen option exit plan is past its flatten cutoff.")
+        if required_cutoff is not None:
+            if moment >= required_cutoff.astimezone(UTC):
+                raise ValueError("The option's mandatory flatten cutoff has passed.")
+            if plan.time_cutoff is None or plan.time_cutoff.astimezone(UTC) > required_cutoff.astimezone(UTC):
+                raise ValueError("The frozen option exit plan misses a mandatory session or pre-expiry flatten cutoff.")
         limits = pa._tightened(risk.ZERO_DTE_LIMITS if zero else risk.OPTION_LIMITS, cfg["risk_overrides"])
         spot = pa._last_trade(c, row["symbol"])
         gates = risk.entry_gates(quote, now=moment, spot_time_ms=spot["source_time_ms"] if spot else None,

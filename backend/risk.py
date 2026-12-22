@@ -83,6 +83,9 @@ RISK_PROFILES = {
     ),
 }
 
+SMALL_PORTFOLIO_OPTION_THRESHOLD = Decimal("6000")
+SMALL_PORTFOLIO_OPTION_MAX_PCT = Decimal("0.50")
+
 
 def risk_profile(level):
     """Return the validated RiskProfile for ``level``, defaulting safely to balanced."""
@@ -519,6 +522,37 @@ def flatten_deadline(expiry):
     regular = datetime.combine(day, ZERO_DTE_FLATTEN_DEADLINE, EASTERN)
     bounds = session_bounds(day)
     return min(regular, bounds[1].astimezone(EASTERN)) if bounds else regular
+
+
+OPTION_EXPIRY_CUTOFF_MODES = ("day_before", "expiry_day")
+
+
+def previous_trading_day(day):
+    """Latest NYSE regular trading session strictly prior to ``day`` (uses exchange_calendars via session_bounds)."""
+    cursor = _expiry_date(day) - timedelta(days=1)
+    for _ in range(14):
+        if session_bounds(cursor) is not None:
+            return cursor
+        cursor -= timedelta(days=1)
+    return _expiry_date(day) - timedelta(days=1)
+
+
+def option_time_cutoff(expiry, mode="day_before", *, now=None):
+    """Aware ET datetime for mandatory pre-expiry option flatten.
+
+    - 0DTE (``expiry == today``): ALWAYS returns today's 15:30 ET flatten (immutable invariant).
+    - Multi-day (DTE > 0) with ``mode == 'day_before'``: 15:30 ET on the previous NYSE trading session
+      (avoids expiry-day gamma spikes, pin risk, and exercise/assignment).
+    - Multi-day (DTE > 0) with ``mode == 'expiry_day'``: 15:30 ET on the expiry date.
+    """
+    exp = _expiry_date(expiry)
+    if now is not None and is_zero_dte(exp, now):
+        return flatten_time(exp)
+    if mode == "day_before":
+        return flatten_time(previous_trading_day(exp))
+    if mode == "expiry_day":
+        return flatten_time(exp)
+    raise ValueError(f"option_expiry_cutoff must be one of {', '.join(OPTION_EXPIRY_CUTOFF_MODES)}.")
 
 
 def expiry_gate(expiry, now=None, cutoff=ZERO_DTE_ENTRY_CUTOFF):
