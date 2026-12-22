@@ -317,7 +317,9 @@ def test_model_do_is_overridden_when_gate_fails():
     fakes = Fakes(quote=stock_quote(bid=49.5, ask=50.5), ask=model_reply(("do", 0.95)), model_configured=True)
     result = run(stock_request(), fakes)["results"][0]
     assert not result["gate"]["passed"]
-    assert {"spread_abs_too_wide", "spread_pct_too_wide"} <= {f["code"] for f in result["gate"]["failures"]}
+    codes = {f["code"] for f in result["gate"]["failures"]}
+    # Stock spread caps are price-scaled basis points (Prompt 87): no fixed-dollar rejection for stocks.
+    assert "spread_pct_too_wide" in codes and "spread_abs_too_wide" not in codes
     assert result["verdict"] == "avoid"
     assert result["ai"]["used"] is True and result["ai"]["overridden_by_gate"] is True
     assert result["ai"]["model"] == "gpt-test"

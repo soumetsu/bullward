@@ -149,19 +149,30 @@ OPTION_LIMITS = LiquidityLimits()
 ZERO_DTE_LIMITS = LiquidityLimits(max_spread_abs=0.10, max_spread_pct=0.05, min_bid_size=10, min_ask_size=10,
                                   min_volume=1_000, min_open_interest=1_000, max_quote_age_ms=5_000,
                                   max_future_skew_ms=1_000, max_feed_latency_ms=2_000, max_spot_skew_ms=3_000)
-STOCK_LIMITS = LiquidityLimits(max_spread_abs=0.05, max_spread_pct=0.0005, min_bid_size=1, min_ask_size=1,
-                               min_volume=0, min_open_interest=0, max_quote_age_ms=5_000,
-                               require_spot_sync=False)
-# Swing holds for days: a spread of a few cents is a small one-time cost against a multi-day move, so the 5 bps /
-# $0.05 scalp-grade spread cap would wrongly block most stocks under ~$100. Quote freshness at execution is unchanged.
-SWING_STOCK_LIMITS = LiquidityLimits(max_spread_abs=0.50, max_spread_pct=0.0025, min_bid_size=1, min_ask_size=1,
-                                     min_volume=0, min_open_interest=0, max_quote_age_ms=5_000,
-                                     require_spot_sync=False)
+# Stock spread caps scale with share price (Prompt 87, owner decision 2026-12-22): a stock entry passes when
+# (ask - bid) / mid stays within its horizon's basis-point cap. There is no fixed dollar cap, so a $600 stock is no
+# longer held to the 5-cent spread of a $100 stock, and a cheap stock is never allowed a wider spread in basis points
+# than before. Scalp keeps the original 5 bps, intraday allows 10 bps and swing keeps 25 bps (a few cents is a small
+# one-time cost against a multi-day move). Quote freshness at execution is unchanged for every horizon.
+STOCK_SPREAD_BPS = {"scalp": 5, "intraday": 10, "swing": 25}
+_UNCAPPED = float("inf")
+
+
+def _stock_limits(bps):
+    return LiquidityLimits(max_spread_abs=_UNCAPPED, max_spread_pct=bps / 10_000, min_bid_size=1, min_ask_size=1,
+                           min_volume=0, min_open_interest=0, max_quote_age_ms=5_000, require_spot_sync=False)
+
+
+STOCK_LIMITS = _stock_limits(STOCK_SPREAD_BPS["scalp"])
+INTRADAY_STOCK_LIMITS = _stock_limits(STOCK_SPREAD_BPS["intraday"])
+SWING_STOCK_LIMITS = _stock_limits(STOCK_SPREAD_BPS["swing"])
+_STOCK_LIMITS_BY_HORIZON = {"intraday": INTRADAY_STOCK_LIMITS, "swing": SWING_STOCK_LIMITS}
 
 
 def stock_limits_for(horizon):
-    """Stock entry gate for a horizon: scalp and intraday keep the strict STOCK_LIMITS; swing relaxes the spread cap."""
-    return SWING_STOCK_LIMITS if horizon == "swing" else STOCK_LIMITS
+    """Stock entry gate for a horizon. The spread cap is a price-scaled basis-point limit (STOCK_SPREAD_BPS); scalp
+    and unknown horizons use the strictest (STOCK_LIMITS)."""
+    return _STOCK_LIMITS_BY_HORIZON.get(horizon, STOCK_LIMITS)
 
 
 @dataclass(frozen=True)

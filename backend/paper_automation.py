@@ -857,7 +857,8 @@ def _apply_saved(db_path,run_id,job_id,decision_id):
             entry_gates = None
             if live and action == "buy" and "option_plan" not in facts:
                 # A Webull-routed STOCK entry passes the same Level 1 gate before any network submission.
-                entry_gates, refusal = _stock_quote_gate(connection, job["symbol"], datetime.now(UTC))
+                entry_gates, refusal = _stock_quote_gate(connection, job["symbol"], datetime.now(UTC),
+                                                         interval=job["interval"])
                 if refusal:
                     _skip(connection, job_id, refusal, "no_order")
                     return

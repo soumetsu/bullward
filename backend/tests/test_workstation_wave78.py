@@ -88,7 +88,7 @@ class WorkstationWave78Tests(unittest.TestCase):
         self.assertNotEqual(res_bad["verdict"], "do")
         self.assertEqual(res_bad["verdict"], "avoid")
         self.assertTrue(res_bad["ai"]["overridden_by_gate"])
-        self.assertTrue(any(f["code"] == "spread_abs_too_wide" for f in res_bad["gate"]["failures"]))
+        self.assertTrue(any(f["code"] == "spread_pct_too_wide" for f in res_bad["gate"]["failures"]))
 
         fx.set_mode("normal")
         opt = asyncio.run(analyzer.analyze({

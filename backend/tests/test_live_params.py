@@ -373,7 +373,7 @@ class StockEntryGateTests(EntryCutoffCase):
         self.assert_blocked(self.buy_on_quote(delayed=True), "Quote is marked delayed")
 
     def test_wide_spread_blocks(self):
-        self.assert_blocked(self.buy_on_quote(bid=99.80, ask=100.20), "Spread 0.4000 exceeds 0.0500.")
+        self.assert_blocked(self.buy_on_quote(bid=99.80, ask=100.20), "Spread 0.40% of mid exceeds 0.10%.")
 
     def test_crossed_quote_blocks(self):
         self.assert_blocked(self.buy_on_quote(bid=100.02, ask=99.98), "Crossed quote")
@@ -408,6 +408,29 @@ class StockEntryGateTests(EntryCutoffCase):
 
     def test_webull_routed_buy_is_gated_before_routing(self):
         self.reviewed_stale_buy(linked=True)
+
+    def linked_buy_on_spread(self, bid, ask):
+        """Prompt 87 A0-1: the linked branch passes the job interval, so the intraday 10 bps cap applies."""
+        run_id = self.start(mode="openai", horizon="intraday", interval="15m")["run"]["id"]
+        with transaction(self.db) as connection:
+            connection.execute("INSERT INTO sandbox_book VALUES ('live', 'paper-fingerprint', '{}')")
+        trade(self.db, "AAPL", 100.0, GATE_NOW - timedelta(seconds=1), bid=bid, ask=ask)
+        job_id = self.saved_buy_at(run_id, GATE_NOW, {"close": 100.0})
+        with clock(GATE_NOW), patch.object(pa.option_strategy, "route",
+                                           side_effect=RuntimeError("router reached")) as route:
+            try:
+                pa.apply_saved_decision(self.db, run_id, job_id, "dec-w8")
+            except RuntimeError:
+                pass
+        return route.called, self.job_row(job_id)
+
+    def test_webull_routed_buy_clears_the_intraday_cap_at_7_bps(self):
+        routed, row = self.linked_buy_on_spread(99.965, 100.035)
+        assert routed, row
+
+    def test_webull_routed_buy_is_refused_above_the_intraday_cap(self):
+        routed, row = self.linked_buy_on_spread(99.925, 100.075)
+        assert not routed and row["status"] == "no_order" and "exceeds 0.10%" in row["reason"], row
 
 
 # --- Optional on_events seam (live verification tool) ---------------------------------------------------------

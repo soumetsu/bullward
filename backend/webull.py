@@ -45,6 +45,7 @@ ERRORS = {
     "unavailable": "Webull could not be reached or returned a service error.",
     "empty": "Webull returned no matching stock snapshot.",
     "invalid": "Webull returned an invalid snapshot or rejected the request.",
+    "production_path_blocked": "Production Webull trading and account paths are fenced; only market data is allowed.",
 }
 
 
@@ -276,7 +277,18 @@ def normalize_snapshot(rows, ticker, recv_ts_ms=None):
     return message
 
 
+# Prompt 87 fence: the production host serves these exact market-data routes only (method, canonical path).
+# Trading and account paths (/trading/*, orders, accounts) reach production only through the future locked
+# live gateway; anything else, including non-canonical spellings of an allowed path, is refused before signing.
+PRODUCTION_ROUTES = frozenset({
+    ("GET", SNAPSHOTS), ("POST", BARS),
+    ("GET", "/market-data/options/snapshots/list"), ("GET", "/market-data/crypto/snapshots/list"),
+})
+
+
 async def _market_request_in_pool(path, params, body=None, *, paper=False):
+    if not paper and (("GET" if body is None else "POST"), path) not in PRODUCTION_ROUTES:
+        raise WebullError("production_path_blocked")
     host, prefix = (PAPER_HOST, "WEBULL_PAPER_") if paper else (HOST, "WEBULL_")
     key, secret = setting(prefix + "API_KEY"), setting(prefix + "API_SECRET")
     if not key or not secret:

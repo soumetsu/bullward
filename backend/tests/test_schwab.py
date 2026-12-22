@@ -500,13 +500,14 @@ class LiveGatingTests(SchwabCase):
         result, _ = self.place(True, handler)
         self.assertEqual(result["status"], "SIMULATED")
         self.assertIn("disabled", result["reason"])
+        self.assertNotIn("SCHWAB_LIVE_ORDERS", result["reason"])   # no enablement instructions (Prompt 87)
         self.assertEqual(handler.requests, [])
 
     def test_env_without_confirm_is_simulated(self):
         handler = Handler({})
         with patch.dict(os.environ, {"SCHWAB_LIVE_ORDERS": "1"}):
             result, _ = self.place(False, handler)
-            self.assertTrue(schwab.preview(self.order())["live_orders_enabled"])
+            self.assertFalse(schwab.preview(self.order())["live_orders_enabled"])  # Prompt 87 fence
         self.assertEqual(result["status"], "SIMULATED")
         self.assertEqual(handler.requests, [])
 
@@ -524,13 +525,28 @@ class LiveGatingTests(SchwabCase):
             with self.assertRaises(schwab.LiveOrderBlocked):
                 schwab.check_live(order, True)
 
-    def test_live_send_when_all_gates_pass(self):
+    def test_fence_blocks_send_even_when_all_env_gates_pass(self):
+        """Prompt 87: SCHWAB_LIVE_ORDERS=1 plus confirm=True no longer reaches Schwab."""
         handler = Handler({"/trader/v1/accounts/ABCDEF0123456789/orders": httpx.Response(
             201, headers={"Location": "https://api.schwabapi.com/trader/v1/accounts/ABCDEF0123456789/orders/987"})})
         with patch.dict(os.environ, {"SCHWAB_LIVE_ORDERS": "1"}):
             result, _ = self.place(True, handler)
-        self.assertEqual((result["status"], result["order_id"]), ("ACCEPTED", "987"))
-        self.assertEqual(json.loads(handler.requests[0].content), self.order().payload)
+            self.assertFalse(schwab.live_orders_enabled())
+            with self.assertRaises(schwab.LiveOrderBlocked) as blocked:
+                schwab.check_live(self.order(), True)
+        self.assertIn("fenced", str(blocked.exception))
+        self.assertEqual(result["status"], "SIMULATED")
+        self.assertIn("fenced", result["reason"])
+        self.assertEqual(handler.requests, [])
+
+    def test_client_refuses_write_methods(self):
+        handler = Handler({})
+        client = self.logged_in(handler)
+        for method in ("POST", "PUT", "DELETE", "patch"):
+            with self.assertRaises(schwab.SchwabError) as refused:
+                asyncio.run(client.request(method, "/trader/v1/accounts/ABCDEF0123456789/orders", json_body={}))
+            self.assertEqual(refused.exception.status, 403)
+        self.assertEqual(handler.requests, [])
 
     def test_preview_has_no_network_and_warns(self):
         preview = schwab.preview(schwab.build_single_option("SPY261216C00600000", "BUY_TO_OPEN", 1, 1, now=NOW))

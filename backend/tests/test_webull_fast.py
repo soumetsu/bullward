@@ -102,6 +102,40 @@ class WebullHttpTests(unittest.TestCase):
         self.assertEqual((caught.exception.status, caught.exception.http_status), ("limited", 429))
         self.assertNotIn("sensitive", str(caught.exception))
 
+    def test_production_host_refuses_trading_and_account_paths(self):
+        """Prompt 87 fence: only /market-data/* may reach api.webull.com; sandbox trading still works."""
+        hosts = []
+
+        async def handler(request):
+            hosts.append((request.url.host, request.url.path))
+            return webull.httpx.Response(200, json=[])
+
+        webull.install_http_transport(webull.httpx.MockTransport(handler))
+        env = {"WEBULL_API_KEY": "test-key", "WEBULL_API_SECRET": "test-secret",
+               "WEBULL_PAPER_API_KEY": "paper-key", "WEBULL_PAPER_API_SECRET": "paper-secret"}
+        blocked = [(path, body) for path in (
+            "/trading/orders/place", "/trading/orders/cancel", "/trading/accounts/list",
+            "/trading/assets/positions/list", "/openapi/account/list", "/market-data/../trading/orders/place",
+            "/market-data/stocks/snapshots/list?x=/trading", "/market-data/stocks/%2e%2e/snapshots/list",
+            "//market-data/stocks/snapshots/list", "/market-data//stocks/snapshots/list",
+            "/market-data/stocks/snapshots/list/", "/MARKET-DATA/stocks/snapshots/list",
+            "/market-data/streaming/subscribe", "trading/orders/place", "") for body in (None, b"{}")]
+        blocked += [(webull.SNAPSHOTS, b"{}"), (webull.BARS, None)]   # allowed path, wrong method
+        allowed = [(webull.SNAPSHOTS, None), (webull.BARS, b"{}"), ("/market-data/options/snapshots/list", None),
+                   ("/market-data/crypto/snapshots/list", None)]
+        with patch.dict(os.environ, env):
+            for path, body in blocked:
+                with self.subTest(path=path, method="GET" if body is None else "POST"):
+                    with self.assertRaises(webull.WebullError) as caught:
+                        webull._market_request(path, {}, body)
+                    self.assertEqual(caught.exception.status, "production_path_blocked")
+            self.assertEqual(hosts, [])
+            for path, body in allowed:
+                webull._market_request(path, {}, body)
+            webull._market_request("/trading/accounts/list", {}, paper=True)
+        self.assertEqual(hosts, [(webull.HOST, path) for path, _ in allowed]
+                         + [(webull.PAPER_HOST, "/trading/accounts/list")])
+
     def test_concurrent_single_symbol_feeds_are_coalesced(self):
         requests = []
 

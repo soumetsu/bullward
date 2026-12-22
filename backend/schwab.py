@@ -15,9 +15,9 @@ Credentials come only from the environment or the git-ignored .env via settings.
 They never appear in status payloads, errors, logs or repr output.
 
 Orders
-  Builders are pure functions producing Schwab Trader API JSON. place_order() is preview/simulation by
-  default and never touches the network unless SCHWAB_LIVE_ORDERS=1, SCHWAB_KILL_SWITCH is not set,
-  and the caller passes confirm=True. Schwab has no paper sandbox.
+  Builders are pure functions producing Schwab Trader API JSON. place_order() only simulates: real
+  submission is fenced in code (LIVE_SUBMISSION_FENCED) until the locked Prompt 87 live gateway replaces
+  it, so SCHWAB_LIVE_ORDERS=1 and confirm=True are no longer enough. Schwab has no paper sandbox.
 """
 
 from __future__ import annotations
@@ -134,9 +134,14 @@ def kill_switch() -> bool:
     return _truthy("SCHWAB_KILL_SWITCH")
 
 
+# Prompt 87 fence: this module never submits a real order. Live submission moves to the single locked
+# live gateway (backend/live_execution.py, Milestone E); until then the environment flag alone is inert.
+LIVE_SUBMISSION_FENCED = True
+
+
 def live_orders_enabled() -> bool:
-    """Live routing needs SCHWAB_LIVE_ORDERS=1 and no kill switch. Callers still need confirm=True."""
-    return setting("SCHWAB_LIVE_ORDERS") == "1" and not kill_switch()
+    """Always False while the fence holds; otherwise SCHWAB_LIVE_ORDERS=1 and no kill switch."""
+    return not LIVE_SUBMISSION_FENCED and setting("SCHWAB_LIVE_ORDERS") == "1" and not kill_switch()
 
 
 def max_live_contracts() -> int:
@@ -485,6 +490,8 @@ class SchwabClient:
     # ----- authenticated requests
 
     async def request(self, method: str, path: str, *, params=None, json_body=None) -> httpx.Response:
+        if LIVE_SUBMISSION_FENCED and method.upper() != "GET":
+            raise SchwabError("Schwab write requests are fenced until the locked live gateway is built.", 403)
         token = await self.access_token()
         await self.limiter.acquire()
         try:
@@ -968,30 +975,26 @@ def check_live(order: BuiltOrder, confirm: bool) -> None:
     if kill_switch():
         raise LiveOrderBlocked("Schwab kill switch is on (SCHWAB_KILL_SWITCH).")
     if setting("SCHWAB_LIVE_ORDERS") != "1":
-        raise LiveOrderBlocked("Live Schwab orders are disabled (set SCHWAB_LIVE_ORDERS=1 to enable).")
+        raise LiveOrderBlocked("Live Schwab orders are disabled; this build only simulates them.")
     if confirm is not True:
         raise LiveOrderBlocked("Live Schwab orders need an explicit confirm.")
     if order_contracts(order.payload) > max_live_contracts():
         raise LiveOrderBlocked(f"Order exceeds the live limit of {max_live_contracts()} contracts.")
+    if LIVE_SUBMISSION_FENCED:
+        raise LiveOrderBlocked("Live Schwab submission is fenced until the locked live gateway is built.")
 
 
 async def place_order(order: BuiltOrder, *, confirm: bool = False, account_hash: str | None = None,
                       client: SchwabClient | None = None) -> dict:
-    """Simulate by default. Sends to Schwab only when SCHWAB_LIVE_ORDERS=1, no kill switch, and confirm=True."""
+    """Simulate only. No code path here sends to Schwab; check_live supplies the blocking reason."""
+    del account_hash, client  # kept for call compatibility; never used to reach the network
     try:
         check_live(order, confirm)
+        reason = "Live Schwab submission is fenced until the locked live gateway is built."
     except LiveOrderBlocked as exc:
-        return {"status": "SIMULATED", "mode": "simulation", "order_id": f"sim-{uuid.uuid4().hex[:12]}",
-                "reason": str(exc), "payload": order.payload, "meta": order.meta}
-    account = account_hash or setting("SCHWAB_ACCOUNT_HASH")
-    if not account or not re.fullmatch(r"[A-Za-z0-9]{8,128}", account):
-        raise SchwabError("Set SCHWAB_ACCOUNT_HASH (the encrypted account hash) before live orders.", 400)
-    client = client or get_client()
-    response = await client.request("POST", ORDERS_PATH.format(account=account), json_body=order.payload)
-    location = response.headers.get("location", "")
-    order_id = location.rstrip("/").rsplit("/", 1)[-1] if location else None
-    log.info("Schwab live order accepted (%s).", order.meta.get("strategy"))
-    return {"status": "ACCEPTED", "mode": "live", "order_id": order_id, "payload": order.payload, "meta": order.meta}
+        reason = str(exc)
+    return {"status": "SIMULATED", "mode": "simulation", "order_id": f"sim-{uuid.uuid4().hex[:12]}",
+            "reason": reason, "payload": order.payload, "meta": order.meta}
 
 
 # --------------------------------------------------------------------------- singleton

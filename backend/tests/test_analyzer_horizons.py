@@ -166,10 +166,11 @@ def test_swing_old_quote_is_a_note_not_a_forced_wait():
 
 def test_stock_limits_for_each_horizon():
     assert risk.stock_limits_for("scalp") is risk.STOCK_LIMITS
-    assert risk.stock_limits_for("intraday") is risk.STOCK_LIMITS
+    assert risk.stock_limits_for("intraday") is risk.INTRADAY_STOCK_LIMITS
     assert risk.stock_limits_for(None) is risk.STOCK_LIMITS
     assert risk.stock_limits_for("swing") is risk.SWING_STOCK_LIMITS
     assert risk.SWING_STOCK_LIMITS.max_quote_age_ms == risk.STOCK_LIMITS.max_quote_age_ms
+    assert risk.INTRADAY_STOCK_LIMITS.max_quote_age_ms == risk.STOCK_LIMITS.max_quote_age_ms
 
 
 def test_engine_swing_entry_uses_the_swing_spread_cap(monkeypatch):
