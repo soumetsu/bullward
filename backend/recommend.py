@@ -14,7 +14,7 @@ per-trade OOS P&L (``detail["oos_pnls"]``) a bounded copy is stored and used for
 
 Refresh jobs: one in-memory registry, at most one running refresh at a time (a second request gets the running
 job id back). The sweep runs as a background asyncio task through sweep.run_sweep_async (its CPU loop runs in a
-worker thread); it reads the local history cache only unless the request explicitly asks for ``fetch``, which
+process of its own, at low priority); it reads the local history cache only unless the request explicitly asks for ``fetch``, which
 spends Schwab price-history API calls and is logged (price history is Schwab only). Nothing here calls a model.
 
 Costs: every entry carries ``cost_profile`` (the half-spread and slippage the scorecard's backtest charged, its

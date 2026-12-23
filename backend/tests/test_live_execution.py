@@ -40,6 +40,7 @@ def clock(monkeypatch):
         def now(cls, tz=None):
             return clock.now().astimezone(tz)
     monkeypatch.setattr(live, "_now", clock.now)
+    monkeypatch.setattr(live, "monotonic", clock.elapsed, raising=False)
     monkeypatch.setattr(live, "FOLLOW_SECONDS", 0)
     monkeypatch.setattr(schwab_accounts, "datetime", Moment)
     monkeypatch.setattr(schwab, "time", SimpleNamespace(time=lambda: clock.now().timestamp(), monotonic=schwab.time.monotonic))
@@ -1881,13 +1882,15 @@ def test_a_later_read_of_the_positions_releases_the_rest_at_once(http, broker, c
 
 
 def test_a_sell_that_the_positions_show_before_the_orders_do(http, broker, clock):
-    """Our own order explains the smaller holding while Schwab does not list it yet."""
+    """A holding that shrank before any sell was listed proves nothing about the sell, so the rest waits for the bound."""
     hold(broker, 200)
     http.send(SELL, quantity=100)
     late = broker.orders.pop()
     hold(broker, 100)
     assert free(http) == "0"                        # it may still be open
     broker.orders.append({**late, **broker.fill(100)})
+    assert free(http) == "0"
+    clock.advance(LAG + 1)
     assert free(http) == "100"
 
 
@@ -2005,17 +2008,22 @@ def position(quantity):
 @pytest.mark.parametrize("seed", range(40))
 def test_no_order_of_events_frees_more_than_is_held(seed):
     """A random account: outside sells and buys that fill in parts, positions that show each fill up to the bound later and in
-    any order, times that Schwab states or not, reads that arrive late, and restarts. What is free never exceeds what is
-    really held and unclaimed, and it is all of it once every fill is older than the bound."""
+    any order, times that Schwab states or not, reads that arrive late, buys that the order list has late or that it reports
+    smaller again, steps of our clock, and restarts. What is free never exceeds what is really held and unclaimed, and it is all
+    of it once every fill is older than the bound."""
     rng, now = random.Random(seed), datetime(2026, 12, 23, 15, 0, tzinfo=UTC)
     lag, moment, start = live.POSITIONS_LAG, [now], rng.randrange(0, 300)
-    orders, fills, late = [], [], None          # fills: (signed units, at, shown from)
+    orders, fills, late = [], [], None          # fills: (signed units, at, shown from), in Schwab's time
+    jumped = [timedelta(0)]                     # our clock minus Schwab's, which is ``moment``
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(live, "_now", lambda: moment[0])
+        patch.setattr(live, "_now", lambda: moment[0] + jumped[0])
+        patch.setattr(live, "monotonic", lambda: moment[0].timestamp(), raising=False)
         patch.setattr(live, "_sales", {})
         patch.setattr(live, "_looked", {})
 
         def listed(item):
+            if item["side"] == "BUY" and rng.random() < 0.1:        # an older report of it
+                item = {**item, "fills": item["fills"][:-1], "over": False}
             sold = sum(units for units, _ in item["fills"])
             over = item["over"] or sold == item["quantity"]
             stated = tuple(Fill(Decimal(units), Decimal(1), at if item["timed"] else None) for units, at in item["fills"])
@@ -2029,11 +2037,13 @@ def test_no_order_of_events_frees_more_than_is_held(seed):
             return start + sum(units for units, _, _ in fills)
 
         def read():
-            begun = moment[0]
+            begun, ours = moment[0], moment[0] + jumped[0]
             shown = start + sum(units for units, _, seen in fills if seen <= begun)
             moment[0] += timedelta(milliseconds=200)
             step(0.3)                                       # something may happen between the two requests
-            return live.Facts(begun, positions=position(max(shown, 0)), orders=tuple(map(listed, orders)), orders_complete=True)
+            seen = [item for item in orders if item["side"] == "SELL" or item["at"] + item["unlisted"] <= moment[0]]
+            return live.Facts(ours, positions=position(max(shown, 0)), orders=tuple(map(listed, seen)), orders_complete=True,
+                              ahead=jumped[0])
 
         def step(chance=1.0):
             if rng.random() > chance:
@@ -2044,7 +2054,8 @@ def test_no_order_of_events_frees_more_than_is_held(seed):
             if action in ("sell", "buy") and (action == "buy" or true() - claimed > 0):
                 quantity = rng.randint(1, true() - claimed if action == "sell" else 100)
                 orders.append(dict(ref=f"r{len(orders)}", side=action.upper(), quantity=quantity, fills=[], over=False, at=moment[0],
-                                   timed=rng.random() < 0.6, closes=rng.random() < 0.5))
+                                   timed=rng.random() < 0.6, closes=rng.random() < 0.5,
+                                   unlisted=timedelta(seconds=rng.choice((0, 0, 5, 60)))))
             elif action == "fill" and working:
                 item = rng.choice(working)
                 units = rng.randint(1, item["quantity"] - sum(units for units, _ in item["fills"]))
@@ -2055,10 +2066,11 @@ def test_no_order_of_events_frees_more_than_is_held(seed):
                 rng.choice(working)["over"] = True
 
         def check(facts, settled=False):
-            live._learn("a", facts, [], {})
-            free = live._free_to_sell(facts, "a", "AAPL", [], moment[0])
+            live._learn("a", facts, {})
+            free = live._free_to_sell(facts, "a", "AAPL", [], live._now())
             claimed = live._working_sells(facts.orders, "AAPL")
-            assert 0 <= free <= max(true() - claimed, 0), (seed, free, true(), claimed)
+            assert (free is None) is bool(jumped[0])        # no exit while our clock is off
+            assert free is None or 0 <= free <= max(true() - claimed, 0), (seed, free, true(), claimed)
             if settled:
                 assert free == max(true() - claimed, 0), (seed, free, true(), claimed)
         for _ in range(60):
@@ -2067,15 +2079,18 @@ def test_no_order_of_events_frees_more_than_is_held(seed):
             if rng.random() < 0.1:
                 live._sales.clear()
                 live._looked.clear()
+            if rng.random() < 0.1:                          # our clock is set, to a wrong time or to the right one
+                jumped[0] = timedelta(seconds=rng.choice((0, 0, 0, 150, -150, 4000, -4000)))
             if late is not None:                            # the answer of a read that began earlier
-                live._learn("a", late, [], {})
+                live._learn("a", late, {})
                 late = None
             facts = read()
             if rng.random() < 0.2:
                 late = facts
             else:
                 check(facts)
-        live._learn("a", read(), [], {})
+        jumped[0] = timedelta(0)
+        live._learn("a", read(), {})
         rng.random = lambda: 1.0                            # nothing happens any more
         moment[0] += lag + timedelta(seconds=1)
         check(read(), settled=True)
@@ -2246,7 +2261,11 @@ def test_a_cancel_that_never_shows_up_sends_the_owner_to_schwab(http, broker):
 def test_the_id_of_an_order_is_forgotten_after_a_while(http, broker, clock):
     http.send()
     broker.orders.clear()
+    http.orders()
+    assert len(live._order_ids) == 1
     clock.advance(live.MATCH_WINDOW.total_seconds() + 1)
+    http.orders()                                   # the next read takes it out of memory, not only the next order
+    assert live._order_ids == {}
     assert http.ok("post", "/execution/kill")["accounts"][0]["cancelled"][0]["request"] == "not_sent" and deleted(broker) == []
 
 
@@ -2328,3 +2347,163 @@ def test_an_open_sell_without_a_symbol_leaves_nothing_provably_free(http, broker
     assert failed(review) == {"held"} and "at Schwab" in held_gate(review)
     broker.orders[-1]["orderLegCollection"][0]["instruction"] = "BUY"
     assert http.prepare(SELL)["can_confirm"]
+
+
+@pytest.mark.parametrize("kind, blocks", [("EQUITY", True), ("OPTION", True), ("ETF", True), ("COLLECTIVE_INVESTMENT", True), (None, True),
+                                          ("SOMETHING_NEW", True), ("FIXED_INCOME", False), ("MUTUAL_FUND", False),
+                                          ("CASH_EQUIVALENT", False), ("CURRENCY", False)])
+@pytest.mark.parametrize("filled", [False, True])
+def test_a_sell_without_a_symbol_blocks_only_when_it_can_be_a_stock_or_an_option(http, broker, clock, kind, blocks, filled):
+    """L2: a bond that rests at Schwab for weeks says nothing about any stock. What Schwab does not say is taken for one."""
+    broker.rest(order("SELL", quantity=5), **(broker.fill(5) if filled else {}))
+    broker.orders[-1]["orderLegCollection"][0]["instrument"] = {"cusip": "037833100", **({"assetType": kind} if kind else {})}
+    assert http.prepare(SELL)["can_confirm"] is not blocks
+    assert free(http) == ("100" if not blocks else "0" if filled else None)
+
+
+# ------------------------------------------------------------------------------- round 6: credits, clocks, bought-back shares
+
+def sale(ref, quantity, at, side="SELL", filled=None):
+    filled = quantity if filled is None else filled
+    return outside(ref=ref, side=side, quantity=Decimal(quantity), filled=Decimal(filled), remaining=Decimal(0), entered_at=at,
+                   raw_status="FILLED" if filled else "REJECTED", outcome="known", duration="GOOD_TILL_CANCEL",
+                   fills=(Fill(Decimal(filled), Decimal(1), at),) if filled else ())
+
+
+@pytest.fixture
+def account(monkeypatch):
+    """The accounting alone. ``read(seconds, held, *orders)`` takes in one read at that moment and returns what is free."""
+    start, state = datetime(2026, 12, 23, 15, 0, tzinfo=UTC), SimpleNamespace(now=0.0, jumped=0.0, ahead=0)
+    at = lambda seconds: start + timedelta(seconds=seconds)
+    monkeypatch.setattr(live, "_now", lambda: at(state.now))
+    monkeypatch.setattr(live, "monotonic", lambda: state.now - state.jumped, raising=False)
+    monkeypatch.setattr(live, "_sales", {})
+    monkeypatch.setattr(live, "_looked", {})
+
+    def read(seconds, held, *orders):
+        state.now = seconds + 0.3
+        facts = live.Facts(at(seconds), positions=position(held), orders=orders, orders_complete=True,
+                           ahead=timedelta(seconds=state.ahead))
+        live._learn("a", facts, {})
+        return live._free_to_sell(facts, "a", "AAPL", [], at(state.now))
+    state.read, state.at = read, at
+    return state
+
+
+def test_an_own_sell_that_never_filled_leaves_no_credit(http, broker, clock):
+    """R1: 50 left without an order that Schwab lists, while our sell of 30 was not listed. It is rejected, and 20 more are sold."""
+    assert free(http) == "100"
+    http.send(SELL, quantity=30)
+    ours = broker.orders.pop()
+    hold(broker, 50)
+    clock.advance(3)
+    assert free(http) == "20"
+    broker.orders.append({**ours, "status": "REJECTED", "remainingQuantity": 0})
+    broker.rest(order("SELL", quantity=20, price="190.00"), **broker.fill(20, time=clock.text()))
+    assert free(http) == "30"                       # the positions do not show the last 20 yet
+    assert failed(http.prepare(SELL, quantity=31)) == {"held"}
+
+
+@pytest.mark.parametrize("jump", [150, 86400, -150, -86400, live.POSITIONS_LAG.total_seconds() + 1])
+@pytest.mark.parametrize("known", [True, False])
+def test_a_step_of_the_clock_does_not_end_the_bound(account, jump, known):
+    """R2: 100 sold 1 s after a read. The clock is set, or the machine slept, before (or after) the sell was first seen."""
+    account.read(0, 100)
+    sell = sale("o", 100, account.at(1))
+    if known:
+        assert account.read(3, 100, sell) == 0
+    account.jumped = jump
+    begun = 5 + jump
+    assert account.read(begun, 100, sell) == 0
+    assert account.read(begun + LAG - 10, 100, sell) == 0
+    assert account.read(begun + LAG + 1, 100, sell) == 100      # one bound from the step, whichever way it went
+
+
+@pytest.mark.parametrize("jump", [150, -150])
+def test_a_step_of_the_clock_during_a_read(account, jump):
+    """The read began by the old clock and is taken in by the new one, and so may an even older one that arrives after it."""
+    account.read(0, 100)
+    sell = sale("o", 100, account.at(1))
+    late = live.Facts(account.at(3), positions=position(100), orders=(sell,), orders_complete=True)
+    account.now, account.jumped = 3 + jump, jump
+    for _ in range(2):
+        live._learn("a", late, {})
+        assert live._free_to_sell(late, "a", "AAPL", [], account.at(account.now)) == 0
+
+
+def test_a_step_of_the_clock_keeps_what_was_certain(account):
+    """It makes no holding wait that earlier reads had proven, and a clock that is only a little off changes nothing."""
+    sell = sale("o", 100, account.at(1))
+    account.read(0, 200)
+    assert account.read(5, 100, sell) == 100
+    account.jumped = 500
+    assert account.read(510, 100, sell) == 100
+    account.jumped += live.CLOCK_SLACK.total_seconds() - 0.5
+    new = sale("p", 50, account.at(511))
+    assert account.read(700, 100, sell, new) == 100             # the bound of the new sell is over
+
+
+def test_small_steps_of_the_clock_add_up(account):
+    """Each is within the slack. Together they are most of the bound."""
+    account.read(0, 100)
+    sell, begun = sale("o", 100, account.at(1)), 1.0
+    for _ in range(60):
+        account.jumped += 2
+        begun += 2.5
+        assert account.read(begun, 100, sell) == 0, begun
+
+
+def test_a_wrong_clock_that_is_corrected_without_a_step(account):
+    """Sold 2 s before the second read. Our clock was 100 s ahead of the time Schwab states, and is slowly put right."""
+    account.ahead = 100
+    assert account.read(0, 100) is None
+    sell = sale("o", 100, account.at(-2))
+    assert account.read(100, 100, sell) is None
+    account.ahead = 0
+    assert account.read(130, 100, sell) == 0
+    assert account.read(100 + LAG + 1, 100, sell) == 100
+
+
+def test_a_step_of_the_clock_counts_for_each_account(account):
+    sell = sale("o", 100, account.at(1))
+    late = lambda: live.Facts(account.at(160), positions=position(100), orders=(sell,), orders_complete=True)
+    live._learn("b", live.Facts(account.at(0), positions=position(100), orders=(), orders_complete=True), {})
+    account.read(0, 100)
+    account.jumped = 150
+    assert account.read(160, 100, sell) == 0
+    live._learn("b", late(), {})
+    assert live._free_to_sell(late(), "b", "AAPL", [], account.at(account.now)) == 0
+
+
+@pytest.mark.parametrize("ahead, ok", [(0, True), (1, True), (-1, True), (None, True), (30, False), (-30, False), (3600, False)])
+def test_no_exit_while_our_clock_differs_from_schwabs(http, broker, ahead, ok):
+    """R2: the fill times in Schwab's list mean nothing to a clock that is off, and nothing else would tell after a start."""
+    broker.ahead = ahead
+    review = http.prepare(STOP)
+    assert (failed(review) == set()) is ok and free(http) == ("100" if ok else None)
+    plan = http.call("post", "/accounts/{a}/liquidate/prepare")
+    assert plan.status_code == (200 if ok else 409)
+    if not ok:
+        for text in (held_gate(review), plan.json()["detail"]):
+            assert re.search(r"clock is \d+ seconds (ahead of|behind) Schwab's", text) and "at Schwab" in text, text
+
+
+def test_a_clock_that_goes_wrong_after_the_review_stops_the_exit(http, broker):
+    review = http.prepare(SELL)
+    broker.ahead = 30
+    assert "clock" in str(http.confirm(review, 409)) and broker.placed() == []
+    broker.ahead = 0
+    assert http.confirm(review)["state"] == "accepted"
+
+
+@pytest.mark.parametrize("listed", ["late", "regressing"])
+def test_a_buy_that_the_order_list_does_not_have_yet_is_not_counted_twice(account, listed):
+    """Item 3: why a listed buy does not count. The positions show 200 with the buy of 100, the order list has it later, and all
+    200 are sold meanwhile. Adding the buy to what was certain would free 100 of 0."""
+    buy, sell = sale("b", 100, account.at(1), side="BUY"), sale("o", 200, account.at(6))
+    assert account.read(0, 100) == 100
+    if listed == "regressing":
+        assert account.read(3, 200, buy) == 200
+    earlier = [sale("b", 100, account.at(1), side="BUY", filled=60)] if listed == "regressing" else []
+    assert account.read(5, 200, *earlier) == 200
+    assert account.read(8, 200, buy, sell) == 0

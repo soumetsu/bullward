@@ -6,7 +6,7 @@ Money and quantities are ``Decimal``. A value the broker did not state stays ``N
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 import json
@@ -136,10 +136,12 @@ class Order:
 @dataclass(frozen=True)
 class Page:
     """Rows of a list read. ``complete`` is False when the broker holds more than was read. ``as_of`` is set when the
-    rows come from a response that was read earlier for something else."""
+    rows come from a response that was read earlier for something else. ``ahead``: how far our clock was ahead of the
+    broker's in this read (negative: behind), as far as that is certain. None when the answer does not say."""
     rows: tuple
     complete: bool = True
     as_of: datetime | None = None
+    ahead: timedelta | None = None
 
 
 @dataclass(frozen=True)

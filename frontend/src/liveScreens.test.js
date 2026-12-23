@@ -573,7 +573,8 @@ describe('the LIVE screens', () => {
     const rest = { cancelled: [], open: [], read: true, complete: true, as_of: '2026-12-23T15:00:00Z' }
     const left = { ...PROTECTION, side: 'BUY', role: 'entry', protective: false, ended: false, request: 'refused', filled: '0', message: '' }
     for (const [item, words] of [[{ problem: 'The open orders could not be cancelled. Cancel them at Schwab.' }, /Alpha: The open orders could not be cancelled/],
-      [{ ...rest, cancelled: [left] }, /not cancelled/], [{ ...rest, read: false }, /what is still open is not known/], [{ ...rest, complete: false }, /holds more orders than were read/]]) {
+      [{ ...rest, cancelled: [left] }, /not cancelled/], [{ ...rest, read: false }, /what is still open is not known/], [{ ...rest, complete: false }, /holds more orders than were read/],
+      ...['unclear', 'entry'].map(role => [{ ...rest, open: [{ ...PROTECTION, role, protective: false }] }, /Still open at the broker/])]) {
       let now = execution()
       const { release } = backend(routes({ '/live/execution': () => now, '/execution/kill': HOLD }))
       await open('LiveBar', { ready: true, profile: 'p' })

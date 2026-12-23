@@ -206,7 +206,7 @@ export function killAnswers(result, accounts) {
   const lines = result.accounts.length ? result.notes : [...result.notes, 'No activated account had orders to cancel.']
   return [{ kind: 'done', title: 'The kill switch is on. No new buy order can be sent.', lines }, ...result.accounts.map(item => {
     const name = accounts.find(row => row.account === item.account)?.name ?? 'Account'
-    if (!item.problem) return { kind: 'done', title: name, unsure: !item.read || !item.complete || item.cancelled.some(row => !row.ended), ...item }
+    if (!item.problem) return { kind: 'done', title: name, unsure: !item.read || !item.complete || item.cancelled.some(row => !row.ended) || item.open.some(row => row.role !== 'exit'), ...item }
     return { kind: 'done', unsure: true, title: `${name}: ${item.problem.message ?? item.problem}`, lines: closedLocks(item.problem.locks) }
   })]
 }

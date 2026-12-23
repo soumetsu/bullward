@@ -20,6 +20,7 @@ import logging
 import math
 import os
 from threading import Lock
+from time import monotonic
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -55,6 +56,7 @@ FOLLOW_READS, FOLLOW_SECONDS = 3, 1.0           # until the broker lists an orde
 RECORD_WAITS = (0.2, 1.0)                       # before each further try to save the broker's answer
 # How long after a fill Schwab's positions may still be without it, at most. To be measured at Gate D-RO.
 POSITIONS_LAG = timedelta(seconds=120)
+CLOCK_SLACK = timedelta(seconds=3)              # how far a clock may be off before the times of fills mean nothing
 EXTENDED_HOURS = timedelta(hours=4)             # after the regular close, an order entered at Schwab can still fill
 EVERYTHING = Decimal(10**9)                     # sold, when an order does not say how much
 RECENTLY_SENT = timedelta(minutes=15)           # longer than any confirmation can wait and a request can take
@@ -65,6 +67,7 @@ SUGGESTED_LIMITS = dict(max_order_notional="1000", max_market_notional="500", ma
 LIMITS = tuple(SUGGESTED_LIMITS)
 FINAL = ("void", "rejected", "filled", "cancelled", "expired")
 _FINAL = f"({', '.join(repr(state) for state in FINAL)})"
+OTHER_ASSETS = {"fixed_income", "mutual_fund", "cash_equivalent", "currency"}       # Schwab's names, in lower case
 BUYS = {"BUY", "BUY_TO_OPEN", "BUY_TO_COVER", "BUY_TO_CLOSE"}
 SELLS = {"SELL", "SELL_TO_CLOSE", "SELL_SHORT", "SELL_TO_OPEN", "SELL_SHORT_EXEMPT"}
 REFUSED = {"sell_short": "Short selling is not available.", "buy_to_cover": "Short positions are not traded here.",
@@ -75,7 +78,7 @@ _sending: Counter = Counter()           # orders this process is admitting or se
 _tasks: set[asyncio.Task] = set()       # keeps them alive when the request that asked goes away
 _order_ids: dict[str, tuple] = {}       # intent -> (Schwab's own order id, when): memory only, for ``MATCH_WINDOW``
 _sales: dict[str, dict] = {}            # account -> {instrument: _Sales}, see "what the positions may not show yet"
-_looked: dict[str, datetime] = {}       # account -> when its last complete read began
+_looked: dict[str, tuple] = {}          # account -> (when its last complete read began, wall clock minus monotonic clock)
 _sales_lock = Lock()
 
 
@@ -309,6 +312,7 @@ class Facts:
     message: str = ""
     quote: dict | None = None
     spot: dict | None = None
+    ahead: timedelta | None = None      # see ``Page.ahead``
     before: tuple = ()          # the orders of an earlier read, when the account was read twice
 
 
@@ -334,6 +338,8 @@ def _may_be_new(row: Order, begun):
 
 
 async def _snapshot(account):
+    for intent in [key for key in list(_order_ids) if _order_id(key) is None]:
+        _order_ids.pop(intent, None)
     service = get_service()
     service.invalidate(account["provider"], account["fingerprint"])
     begun = service.now()
@@ -353,7 +359,8 @@ async def _snapshot(account):
     balances, positions, orders = (fresh(name) for name in ("balances", "positions", "orders"))
     return Facts(begun, found.account.account_type, found.account.options_level, balances,
                  positions.rows if positions and positions.complete else None,
-                 orders.rows if orders else None, bool(orders and orders.complete), snapshot.message)
+                 orders.rows if orders else None, bool(orders and orders.complete), snapshot.message,
+                 ahead=orders.ahead if orders else None)
 
 
 async def _quotes(order):
@@ -445,14 +452,20 @@ def _roles(orders, positions, ledger):
     return roles
 
 
+def _sells(order: Order):
+    """The legs that sell something an exit could sell too: a stock, an option, or what Schwab does not say."""
+    return [leg for leg in _legs(order) if leg.side not in BUYS
+            and (leg.symbol is not None or (leg.asset_type or "").lower() not in OTHER_ASSETS)]
+
+
 def _working_sells(orders, name):
     """Units of a holding that open sell orders already claim, or None when one does not say how many, or of what."""
     total = Decimal(0)
     for order in orders:
         if not _is_open(order):
             continue
-        for leg in _legs(order):
-            if leg.symbol in (None, name) and leg.side not in BUYS:
+        for leg in _sells(order):
+            if leg.symbol in (None, name):
                 if leg.symbol is None or leg.quantity is None or leg.quantity < 0:
                     return None
                 total += leg.quantity
@@ -475,8 +488,13 @@ def _hidden(ledger, facts):
 #     the day it was good for, or the moment this process first saw it), or
 #   - the holding has shrunk as far as the sells explain: ``before`` is a holding that was certain, with every sell known
 #     then added back, so ``before`` minus all sells known now is still there, whatever the positions show.
-# A buy is never counted before the positions show it, so it can only make the wait longer. Nothing of this is saved: after
-# a restart only the first case is left, which waits for the bound.
+# A buy never counts before the positions show it, so it can only make the wait longer. Adding the buys in the order list to
+# ``before`` would end that wait, but the positions can have a buy before that list does: it would count twice, and free
+# shares that are gone. Nothing of this is saved: after a restart only the first case is left, which waits for the bound.
+#
+# The bound needs a clock that can be trusted. When the wall clock moved against the monotonic one since an earlier read, or
+# differs from Schwab's, every known sell counts as just made. Linux stops the monotonic clock while the machine sleeps, so
+# waking up looks like such a step too.
 
 @dataclass
 class _Sales:
@@ -534,59 +552,72 @@ def _dated(order: Order, name, known, total, now, looked):
     return [(units, min(now, max(at, looked or at))) for units, at in parts]
 
 
-def _learn(account, facts, hidden, own):
+def _clock_problem(facts):
+    """Why the times Schwab states mean nothing here, or None."""
+    if facts.ahead is None or abs(facts.ahead) <= CLOCK_SLACK:
+        return None
+    return (f"This computer's clock is {round(abs(facts.ahead).total_seconds())} seconds "
+            f"{'ahead of' if facts.ahead > timedelta(0) else 'behind'} Schwab's, so it is not certain what was sold a moment ago. "
+            "Correct the clock, or sell at Schwab.")
+
+
+def _learn(account, facts, own):
     """Take in one read of an account: what its orders have sold, and what is certain of each holding. Reads can arrive in
     any order. ``own`` are our orders in this list by their reference."""
     if facts.orders is None:
         return
-    now, sold = _now(), {}
+    sold = {}
     for order in facts.orders:
-        for leg in _legs(order):
-            if leg.side not in BUYS and (units := _sold_units(order, leg, own)):
+        for leg in _sells(order):
+            if units := _sold_units(order, leg, own):
                 key = leg.symbol, order.ref or (order.entered_at, order.quantity, order.limit_price, order.stop_price)
                 sold[key] = sold.get(key, (0,))[0] + units, order
     with _sales_lock:
-        sales, looked = _sales.setdefault(account, {}), _looked.get(account)
+        now = _now()
+        begun, clock = min(facts.begun, now), timedelta(seconds=now.timestamp() - monotonic())
+        sales, (looked, reference) = _sales.setdefault(account, {}), _looked.get(account, (None, clock))
         for (name, key), (units, order) in sold.items():
             parts = sales.setdefault(name, _Sales()).parts.setdefault(key, [])
             if units > (known := sum((units for units, _ in parts), Decimal(0))):
                 parts += _dated(order, name, known, units, now, looked)
-        if not facts.orders_complete:
-            return
-        _looked[account] = max(facts.begun, looked or facts.begun)
-        if facts.positions is None:
+        if abs(clock - reference) > CLOCK_SLACK or _clock_problem(facts):
+            looked, reference = now, clock
+            for item in sales.values():
+                item.parts = {key: [(units, now) for units, _ in parts] for key, parts in item.parts.items()}
+        if facts.orders_complete:
+            looked = max(begun, looked or begun)
+        _looked[account] = looked, reference
+        if not facts.orders_complete or facts.positions is None:
             return
         for name in {*sales, *(row.symbol for row in facts.positions)} - {None}:
             if (held := _held(facts.positions, name)) is None:
                 continue
             item = sales.setdefault(name, _Sales())
             with_sales = held[0] + item.total()
-            certain = with_sales - sum(units for units, _ in item.recent(facts.begun))
+            certain = with_sales - sum(units for units, _ in item.recent(begun))
             # A holding that is smaller than the known sells explain lost shares in another way: that is the new ``before``.
-            # An order of ours that was just sent and is not listed can explain it too.
-            sent = sum(row["reserved_quantity"] for row in hidden if row["instrument"] == name
-                       and facts.begun - datetime.fromisoformat(row["dispatched_at"]) < POSITIONS_LAG)
-            item.before = certain if item.before is None else max(min(item.before, with_sales + sent), certain)
+            item.before = certain if item.before is None else max(min(item.before, with_sales), certain)
 
 
 def _certain(facts, account, name, long, now):
     """(how much of a shown holding is there for certain, how many seconds until the rest is)."""
+    begun = min(facts.begun, now)
     with _sales_lock:
         sales = _sales.get(account, {})
         item, nameless = sales.get(name), sales.get(None)
         certain = Decimal(0) if item is None or item.before is None else max(min(long, item.before - item.total()), Decimal(0))
-        recent = nameless.recent(facts.begun) if nameless else []       # a sell that does not say of what
+        recent = nameless.recent(begun) if nameless else []       # a sell that does not say of what
         if recent:
             certain = Decimal(0)
-        recent += item.recent(facts.begun) if item else []
+        recent += item.recent(begun) if item else []
     wait = max((at for _, at in recent), default=now - POSITIONS_LAG) + POSITIONS_LAG - now
     return certain, max(math.ceil(wait.total_seconds()), 1)
 
 
 def _free_to_sell(facts, account, name, hidden, now):
     """Whole units of a holding that an exit may sell: what is there for certain, minus what open sell orders claim, minus
-    our own orders Schwab does not show. None when Schwab does not state enough to know."""
-    if facts.positions is None or facts.orders is None or not facts.orders_complete:
+    our own orders Schwab does not show. None when Schwab does not state enough to know, or our clock is off."""
+    if facts.positions is None or facts.orders is None or not facts.orders_complete or _clock_problem(facts):
         return None
     held, claimed = _held(facts.positions, name), _working_sells(_claims(facts), name)
     if held is None or claimed is None:
@@ -699,6 +730,8 @@ def _exit_gates(review, account, order, facts, hidden, now):
         if not facts.orders_complete:
             review.gate("held", False, "", f"Schwab listed only a part of the orders, so it is not certain how much of {name} is "
                                            "free to sell. Sell it at Schwab.")
+        elif problem := _clock_problem(facts):
+            review.gate("held", False, "", problem)
         elif free is None:
             review.gate("held", False, "", f"Schwab does not say how much of {name} is free to sell: a holding or an open order "
                                            "there has no quantity or no symbol. Sell it at Schwab.")
@@ -1113,8 +1146,6 @@ async def _send(path, account, row):
 
 def _remember_id(intent, order_id):
     """Schwab's own id of an order it just took, so that it can be cancelled before Schwab lists it. Never saved or logged."""
-    for old in [key for key in list(_order_ids) if _order_id(key) is None]:
-        _order_ids.pop(old, None)
     _order_ids[intent] = order_id, _now()
 
 
@@ -1215,9 +1246,8 @@ def _sync(path, account, facts, last=False):
     be over by now, is missing: the ``last`` read of several gives it up."""
     missing = _settle_all(path, account, facts, last)
     with _reading(path) as db:
-        hidden = _hidden(_open_rows(db, account["id"]), facts)
         own = _bound(db, [order for order in facts.orders or () if (order.side or "").upper() not in BUYS])
-    _learn(account["id"], facts, hidden, own)
+    _learn(account["id"], facts, own)
     return missing
 
 
@@ -1567,6 +1597,8 @@ async def prepare_liquidation(path, profile, session, account):
         raise HTTPException(409, "Liquidating uses market orders, which are available during regular hours only.")
     if facts.positions is None or facts.orders is None:
         raise HTTPException(503, f"Schwab's positions and orders could not be read just now. {facts.message}".strip())
+    if problem := _clock_problem(facts):        # its sells would be refused after the open orders were cancelled
+        raise HTTPException(409, problem)
     items, skipped = [], []
     for name in dict.fromkeys(position.symbol for position in facts.positions):
         held = _held(facts.positions, name)

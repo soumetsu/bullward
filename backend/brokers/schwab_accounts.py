@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
 import re
 import time
 from urllib.parse import quote
@@ -37,6 +38,7 @@ class SchwabAccounts:
         self._client = client
         self._recent: dict[str, tuple[float, datetime, dict]] = {}      # fingerprint -> (monotonic, as of, payload)
         self._types: dict[str, str] = {}        # fingerprint -> account type
+        self._ahead: timedelta | None = None    # see ``Page.ahead``, of the last answer
         redaction.guard_http_logs()
 
     @property
@@ -80,6 +82,7 @@ class SchwabAccounts:
             raise _broker_error(status) from None
         finally:
             self._register_tokens()     # the client may have renewed them
+        self._ahead = _ahead(response)
         try:
             return parse_json(response.content)
         except ValueError:
@@ -176,7 +179,7 @@ class SchwabAccounts:
                 order_id = text(row.get("orderId"))
                 found[order_id or object()] = self._order(row, order_id, group)     # windows share their boundary
             start = end
-        return Page(tuple(found.values()), complete)
+        return Page(tuple(found.values()), complete, ahead=self._ahead)
 
     def _order(self, row: dict, order_id: str | None, group: str | None = None) -> Order:
         legs = tuple(map(_leg, rows_of(row.get("orderLegCollection"))))
@@ -227,6 +230,16 @@ def _broker_error(status: int) -> BrokerError:
     if status == 429:
         return BrokerError(State.RATE_LIMITED, "The Schwab request limit was reached.", http_status=429)
     return BrokerError(State.PROVIDER_ERROR, f"Schwab could not answer ({status}).", http_status=status)
+
+
+def _ahead(response) -> timedelta | None:
+    """Schwab writes its time as whole seconds at some moment of the request. Only what neither explains is counted."""
+    received = datetime.now(UTC)
+    try:
+        since = received - parsedate_to_datetime(response.headers.get("Date", ""))
+    except (ValueError, TypeError, OverflowError):      # no date, no zone or no such day
+        return None
+    return max(since - response.elapsed - timedelta(seconds=1), timedelta(0)) + min(since, timedelta(0))
 
 
 # --------------------------------------------------------------------------- parsing

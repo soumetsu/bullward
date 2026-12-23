@@ -1,6 +1,7 @@
 """A Schwab account behind mocked HTTP transports, for the LIVE execution tests. Reads go through the app's real client to
 the real (GET-only) paths; writes go to a host that does not exist, so the production trap of conftest stays untouched."""
 from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 import json
 import re
 import time
@@ -22,8 +23,19 @@ class Clock:
     def __init__(self, start=OPEN):
         self.set(start)
 
+    jumped = 0
+
     def set(self, start):
         self.start, self.zero = start, time.monotonic()
+
+    def jump(self, seconds):
+        """The wall clock is set to another time. No time passes."""
+        self.jumped += seconds
+        self.advance(seconds)
+
+    def elapsed(self):
+        """A monotonic clock: it does not notice a jump."""
+        return self.now().timestamp() - self.jumped
 
     def advance(self, seconds):
         self.start += timedelta(seconds=seconds)
@@ -61,12 +73,19 @@ class FakeSchwab:
                        CALL: dict(bidPrice=5.0, askPrice=5.1, openInterest=5000),
                        TODAY: dict(bidPrice=1.0, askPrice=1.02, openInterest=5000)}
         self.hook = None        # called with each read before it is answered
+        self.ahead = 0          # seconds that our clock is ahead of Schwab's, or None: its answers have no Date
         self.reads, self.writes, self.next_id, self.broken = [], [], 7000000001, set()
         self.place, self.cancel, self.preview = self.accept, self.cancelled, lambda order: httpx.Response(200, json={})
 
     # ----- reads
 
     def read(self, request):
+        response = self.answer(request)
+        if self.ahead is not None:
+            response.headers["Date"] = format_datetime(self.clock.now() - timedelta(seconds=self.ahead), usegmt=True)
+        return response
+
+    def answer(self, request):
         path = request.url.path
         if self.hook:
             self.hook(request)

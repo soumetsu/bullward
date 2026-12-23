@@ -70,7 +70,8 @@ class WatchCase(ProfileCase):
     async def fetch(self, ticker=None, *, limit=8, lookback=news.LOOKBACK):
         self.fetched.append(ticker)
         self.lookbacks.add(lookback)
-        items = [i for i in self.items if ticker and ticker in i["tickers"]]
+        items = sorted((i for i in self.items if ticker and ticker in i["tickers"]),   # like Massive: the newest few
+                       key=lambda i: i["published_utc"], reverse=True)[:limit]
         return {"status": "ok" if items else "empty", "scope": "ticker" if ticker else "market", "ticker": ticker,
                 "items": items, "fetched_at": None, "error": None}
 
@@ -460,6 +461,174 @@ class JudgeTests(WatchCase):
         for private in (run_id, row["id"], '"book"', "quantity", "entry_price", "pnl", *SECRETS.values()):
             if private:
                 self.assertNotIn(private, body)
+
+
+class WaitingTests(WatchCase):
+    """Headlines that were seen but not judged are remembered, whatever the news request returns later (NW-4)."""
+
+    def later(self, minute, *replies):
+        """A pass at a time when the providers' circuit breakers, which use the real clock, have closed again."""
+        ai_router.reset_state()
+        return self.check(minute, *replies)
+
+    def fail_both(self, minute):
+        self.providers.openai.append(httpx.Response(500))
+        self.later(minute, httpx.Response(500))
+        self.assertEqual((self.providers.deepseek, self.providers.openai), ([], []))
+
+    def burst(self, minute, count=8, title="AAPL item", **changes):
+        """Headlines that push everything older out of the news request."""
+        self.items += [{**headline(f"m{minute}-{n}", f"{title} {minute}-{n}",
+                                   at=CLOCK + timedelta(minutes=minute, seconds=-n - 1)), **changes}
+                       for n in range(count)]
+
+    def waiting(self, side="long"):
+        return set(news_watch._waiting.get(("AAPL", side), ()))
+
+    def test_a_bad_headline_survives_a_failed_call_and_busy_news(self):
+        self.hold(opened=CLOCK - timedelta(hours=2))
+        self.items = [headline("bad", "AAPL recalls every phone")]
+        self.fail_both(0)
+        self.burst(2)
+        first = self.calls()
+        self.later(6, MATERIAL)
+        self.assertIn("recalls every phone", "\n".join(self.asked()[first:]))
+        self.assertEqual([self.acts(m) for m in (5, 6, 36, 37)], [False, True, True, False])
+        for minute in range(12, 120, 6):                                     # judged once, so it acts once
+            self.later(minute, QUIET)
+        self.assertEqual(sum("recalls every phone" in text for text in self.asked()[first:]), 1)
+        self.assertFalse(any(self.acts(minute) for minute in range(37, 120)))
+        self.assertEqual(self.waiting(), set())
+
+    def test_a_headline_seen_between_two_requests_is_remembered(self):
+        self.hold(opened=CLOCK - timedelta(hours=2))
+        self.check(0, QUIET)
+        self.items.append(headline("bad", "AAPL recalls every phone", at=CLOCK + timedelta(minutes=1)))
+        self.check(2)                                                        # seen, but too soon for a request
+        self.assertEqual((self.calls(), self.waiting()), (1, {"bad"}))
+        self.burst(4)
+        self.check(6, MATERIAL)
+        self.assertIn("recalls every phone", self.asked()[1])
+        self.assertTrue(self.acts(6))
+
+    def test_a_crashed_check_keeps_its_headlines(self):
+        self.hold(opened=CLOCK - timedelta(hours=2))
+        with patch.object(ai_router, "ask_json", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.check(0), ["AAPL"])
+        self.burst(2)
+        self.check(6, MATERIAL)
+        self.assertIn("cuts its outlook", self.asked()[0])
+
+    def sixteen_requests(self, reply):
+        """The worst case: a full memory, lines so long that two fit, and more news than the requests can take."""
+        self.hold(opened=CLOCK - timedelta(hours=2))
+        self.items = []
+        line = dict(title="AAPL " + "x" * 190, publisher="P" * 60, macro=True,
+                    insights=[{"ticker": "AAPL", "sentiment": "negative", "reasoning": ""}])
+        ai_router.update_settings(daily_cap_usd=0)                           # nothing can be sent yet
+        for minute in (0, 2, 4, 5, 7):
+            self.burst(minute, **line)
+            self.later(minute)
+        full = self.waiting()
+        self.assertEqual((len(full), news_watch.MAX_WAITING), (32, 32))
+        self.assertFalse(any(marker.startswith("m7-") for marker in full))   # newer ones took no place
+        ai_router.update_settings(daily_cap_usd=5)
+        for minute in range(12, 12 + 6 * 16, 6):
+            self.burst(minute, **line)
+            self.later(minute, reply)
+            self.assertLessEqual(len(self.waiting()), 32)
+        sent = [re.findall(r"x (\d+-\d)", text) for text in self.asked()]
+        self.assertEqual([len(batch) for batch in sent], [2] * 16)
+        self.assertEqual(full - {f"m{marker}" for marker in sum(sent, [])}, set())
+
+    def test_every_waiting_headline_is_judged_within_sixteen_requests(self):
+        self.sixteen_requests(QUIET)
+
+    def test_every_waiting_headline_is_sent_within_sixteen_failing_requests(self):
+        self.sixteen_requests(httpx.Response(500))
+
+    def test_the_newest_headline_does_not_wait_behind_the_backlog(self):
+        self.hold(opened=CLOCK - timedelta(hours=2))
+        ai_router.update_settings(daily_cap_usd=0)
+        for minute in (0, 2, 4):
+            self.burst(minute)
+            self.check(minute)
+        ai_router.update_settings(daily_cap_usd=5)
+        self.items.append(headline("bad", "AAPL recalls every phone", at=CLOCK + timedelta(minutes=5)))
+        self.check(6, MATERIAL)
+        self.assertIn("recalls every phone", self.asked()[0])
+        self.assertEqual(self.asked()[0].count("\n") + 1, 6)
+
+    def two_busy_hours(self, reply):
+        self.hold(opened=CLOCK - timedelta(hours=2))
+        self.hold_too(CLOCK - timedelta(minutes=30))                         # so up to two requests at a time
+        self.items = [headline("old", at=CLOCK - timedelta(minutes=40))]
+        for minute in range(0, 120, 2):
+            self.burst(minute, 6)
+            self.providers.deepseek.clear()
+            self.later(minute, reply, reply)
+        return self.calls(), len(self.providers.calls("api.openai.com"))
+
+    def test_paid_calls_stay_bounded_on_a_day_of_constant_news(self):
+        self.assertEqual(self.two_busy_hours(QUIET), (21, 0))                # every 6 minutes, and one for "old"
+
+    def test_paid_calls_stay_bounded_when_every_call_fails(self):
+        # 20 rounds of two groups, one fallback each. DeepSeek's circuit breaker skips it for the second group.
+        self.assertEqual(self.two_busy_hours(httpx.Response(500)), (20, 40))
+
+    def test_waiting_headlines_keep_to_the_positions_opened_before_them(self):
+        run_id, _ = self.hold(opened=CLOCK - timedelta(hours=2))
+        self.items = [headline("bad", "AAPL recalls every phone")]
+        self.fail_both(0)
+        self.hold_too(CLOCK + timedelta(minutes=1))                          # opened after the headline
+        self.burst(3)
+        self.later(6, MATERIAL, QUIET)
+        self.assertEqual(["recalls" in text for text in self.asked()[-2:]], [True, False])
+        self.assertEqual((self.acts(6), self.acts(6, opened=CLOCK + timedelta(minutes=1))), (True, False))
+
+        news_watch.clear()
+        self.items = [headline("bad", "AAPL recalls every phone")]
+        self.fail_both(20)
+        with transaction(self.db) as c:                                      # the one position it concerned is sold
+            c.execute("UPDATE automation_positions SET status='closed' WHERE run=?", (run_id,))
+        self.later(26, MATERIAL)
+        self.assertEqual((news_watch._verdicts, self.acts(26)), ({}, False))
+
+    def test_headlines_of_a_closed_position_make_way_in_a_full_memory(self):
+        run_id, _ = self.hold(opened=CLOCK - timedelta(hours=2))
+        self.hold_too(CLOCK + timedelta(minutes=7))
+        ai_router.update_settings(daily_cap_usd=0)
+        for minute in (0, 2, 4, 6):
+            self.burst(minute)
+            self.check(minute)
+        self.items.append(headline("bad", "AAPL recalls every phone", at=CLOCK + timedelta(minutes=8)))
+        self.check(8)
+        self.assertEqual((len(self.waiting()), "bad" in self.waiting()), (32, False))    # full of the first position's
+        with transaction(self.db) as c:
+            c.execute("UPDATE automation_positions SET status='closed' WHERE run=?", (run_id,))
+        self.check(10)
+        self.assertEqual((len(self.waiting()), "bad" in self.waiting()), (32, True))
+
+    def test_waiting_headlines_are_forgotten_with_the_news_window(self):
+        self.hold(opened=CLOCK - timedelta(days=1))
+        self.fail_both(0)
+        self.assertEqual(self.waiting(), {"n1"})
+        calls = self.calls()
+        self.later(24 * 60 - 119)                                            # 09:01 ET, after the next close
+        self.assertEqual((self.calls(), self.waiting()), (calls, set()))
+
+    def test_the_exit_engine_never_reads_the_waiting_headlines(self):
+        class Loaded(dict):
+            def fail(self, *_args):
+                raise AssertionError("the exit engine read the waiting headlines")
+            get = __getitem__ = __iter__ = __len__ = items = values = keys = __contains__ = fail
+
+        self.hold()
+        self.check(0, MATERIAL)
+        self.base = CLOCK
+        with patch.object(news_watch, "_waiting", Loaded()):
+            self.assertEqual(self.bar(0, 101.0), (100.0, "event_tighten"))
+            self.assertEqual(news_watch.status("AAPL", "long", self.opened.isoformat(), CLOCK)["state"], "active")
 
 
 class ScopeTests(WatchCase):

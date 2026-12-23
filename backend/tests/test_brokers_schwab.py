@@ -3,6 +3,7 @@ import asyncio
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal as D
 import itertools
+from types import SimpleNamespace
 
 import httpx2 as httpx
 import pytest
@@ -10,6 +11,7 @@ import pytest
 from backend import ai_router, schwab, venues
 from backend.brokers.base import BrokerError, ConnectionState as State, classify
 from backend.brokers.identity import Identities
+from backend.brokers import schwab_accounts
 from backend.brokers.schwab_accounts import OPEN, SchwabAccounts
 
 MARGIN, CASH = "87654321", "11223344"
@@ -508,3 +510,15 @@ def test_the_start_of_the_day_calls_and_restrictions(broker, current, extra, wan
         return await b.adapter.balances(margin.fingerprint)
     balances = b.run(read())
     assert (balances.start_equity, balances.in_call, balances.closing_only) == wanted
+
+
+@pytest.mark.parametrize("date, took, ahead", [
+    ("Wed, 23 Dec 2026 15:00:00 GMT", 0, 0), ("Wed, 23 Dec 2026 14:59:59 GMT", 0, 0), ("Wed, 23 Dec 2026 14:59:50 GMT", 9, 0),
+    ("Wed, 23 Dec 2026 14:59:50 GMT", 2, 7), ("Wed, 23 Dec 2026 15:00:30 GMT", 2, -30), ("Wed, 23 Dec 2026 15:00:00 -0000", 0, None),
+    ("Wed, 32 Dec 2026 15:00:00 GMT", 0, None), ("soon", 0, None), ("", 0, None), (None, 0, None)])
+def test_how_far_our_clock_is_ahead_of_schwabs(monkeypatch, date, took, ahead):
+    """A slow answer and the missing fraction of a second are no difference. An unreadable date says nothing."""
+    monkeypatch.setattr(schwab_accounts, "datetime", SimpleNamespace(now=lambda zone: NOW))
+    response = SimpleNamespace(headers={} if date is None else {"Date": date}, elapsed=timedelta(seconds=took))
+    found = schwab_accounts._ahead(response)
+    assert found == (None if ahead is None else timedelta(seconds=ahead))

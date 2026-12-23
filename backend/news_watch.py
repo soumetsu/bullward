@@ -12,8 +12,10 @@ only on positions opened before its headlines were published (the entry review s
 stays where it is and the normal exit rules continue. No later verdict shortens a running window.
 
 The watch reads paper automation tables only, writes no trading table and never creates, changes or cancels an order.
-A failed, slow, capped or invalid check marks nothing as judged and is retried after MIN_JUDGE_SECONDS. A backend
-restart forgets what was judged. BULLWARD_HELD_NEWS_WATCH=0 turns the watch off.
+A failed, slow, capped or invalid check marks nothing as judged and is retried after MIN_JUDGE_SECONDS. Headlines wait
+in memory for their verdict (at most MAX_WAITING per symbol and side, until they leave the news window), so newer news
+cannot push them out, and each is in one of the next MAX_WAITING / 2 requests. A backend restart forgets what was judged
+and what was waiting. BULLWARD_HELD_NEWS_WATCH=0 turns the watch off.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ import asyncio
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from itertools import count
 import logging
 from pathlib import Path
 import sqlite3
@@ -46,6 +49,7 @@ PRE_OPEN_LEAD = timedelta(minutes=30)
 MAX_SYMBOLS = 20             # per pass; the symbols checked longest ago go first
 CONCURRENCY = 4
 NEWS_LIMIT = 8               # same request as the entry path, so both share one cached fetch
+MAX_WAITING = 32             # headlines remembered without a verdict, per symbol and side
 
 INSTRUCTIONS = (
     news.NEWS_JUDGE_INSTRUCTIONS
@@ -87,6 +91,11 @@ _verdicts: dict[tuple[str, str], tuple] = {}   # (symbol, side) -> its verdicts,
 _checked: dict[str, datetime] = {}             # symbol -> last time a pass looked at it
 _asked: dict[tuple[str, str], datetime] = {}   # (symbol, side) -> last model request
 
+# (symbol, side) -> {marker: (turn, headline)}: seen, but without a verdict. ``turn`` is when a headline was first seen
+# or last sent; the lowest has waited longest. Only the watch task uses this, never the exit engine, so it has no lock.
+_waiting: dict[tuple[str, str], dict[str, tuple[int, dict]]] = {}
+_turns = count()
+
 
 def enabled() -> bool:
     return setting(ENABLE_NAME).lower() not in ("0", "false", "no", "off")
@@ -95,7 +104,7 @@ def enabled() -> bool:
 def clear() -> None:
     """Test hook."""
     with _lock:
-        for state in (_verdicts, _checked, _asked):
+        for state in (_verdicts, _checked, _asked, _waiting):
             state.clear()
 
 
@@ -188,23 +197,55 @@ def _published(item) -> float:
     return news._published(item).timestamp()
 
 
-def _unjudged(symbol, side, positions, candidates) -> list[tuple[list, list]]:
-    """[(positions, headlines)] still to judge, newest first. A headline concerns the positions opened before it was
-    published. Headlines that concern different positions are judged apart, so that each verdict fits all of its own."""
+def _concerned(positions, item) -> list:
+    return [p for p in positions if p["opened"] <= _published(item)]
+
+
+def _remember(symbol, side, positions, candidates) -> None:
+    """Add the headlines of this pass that concern a held position to those waiting for a verdict, longest waiting
+    first. When the memory is full, new headlines wait for room; only those whose positions are gone make way."""
     with _lock:
         judged = {marker for verdict in _verdicts.get((symbol, side), ()) for marker in verdict["ids"]}
-    groups: dict[int, tuple[list, list]] = {}
+    waiting, turn = dict(_waiting.get((symbol, side), {})), next(_turns)
     for item in candidates:
-        concerned = [p for p in positions if p["opened"] <= _published(item)]
-        if concerned and _marker(item) not in judged:
+        if _marker(item) not in judged and _concerned(positions, item):
+            waiting.setdefault(_marker(item), (turn, item))
+    order = sorted(waiting.items(), key=lambda entry: (
+        not _concerned(positions, entry[1][1]), entry[1][0], -_published(entry[1][1])))
+    _waiting[symbol, side] = dict(order[:MAX_WAITING])
+
+
+def _unjudged(symbol, side, positions) -> list[tuple[list, list]]:
+    """[(positions, headlines)] still to judge, longest waiting first. A headline concerns the positions opened before
+    it was published. Headlines that concern different positions are judged apart, so that each verdict fits all of its
+    own."""
+    groups: dict[int, tuple[list, list]] = {}
+    for _, item in _waiting[symbol, side].values():
+        if concerned := _concerned(positions, item):
             groups.setdefault(len(concerned), (concerned, []))[1].append(item)
     return list(groups.values())
 
 
+def _batch(symbol, items) -> list:
+    """The headlines for one request: the two that waited longest, the newest, then the others in order while they fit.
+    Two of the longest lines fit, and new headlines queue behind the waiting ones, so a request takes at least two
+    from the front and every waiting headline is sent within MAX_WAITING / 2 requests, failed ones included."""
+    batch = []
+    for item in (*items[:2], max(items, key=_published), *items[2:]):
+        if item in batch:
+            continue
+        lines = news._judge_input(symbol, [*batch, item], None)["headlines"].count("\n") + 1
+        if batch and lines != len(batch) + 1:
+            break
+        batch.append(item)
+    return batch
+
+
 async def _judge(symbol, side, positions, items, clock) -> None:
     facts = {key: ", ".join(sorted({p[key] for p in positions if p[key]})) or None for key in ("horizon", "interval")}
+    items, waiting, turn = _batch(symbol, items), _waiting[symbol, side], next(_turns)
+    waiting.update({_marker(item): (turn, item) for item in items})     # without a verdict they queue again, at the end
     payload = {**news._judge_input(symbol, items, facts), "side": side}
-    items = items[:payload["headlines"].count("\n") + 1]        # what did not fit the request waits for the next one
     result = await ai_router.ask_json(TASK, instructions=INSTRUCTIONS, payload=payload, schema=HeldVerdict,
                                       environment="paper")
     if result.output is None:
@@ -217,6 +258,8 @@ async def _judge(symbol, side, positions, items, clock) -> None:
                "acts": _acting(at) if output.material and output.effect != "favorable" else None}
     with _lock:
         _verdicts[symbol, side] = (*_verdicts.get((symbol, side), ()), verdict)
+    for item in items:
+        waiting.pop(_marker(item), None)
 
 
 async def _check_symbol(symbol, positions, clock) -> None:
@@ -229,19 +272,25 @@ async def _check_symbol(symbol, positions, clock) -> None:
     with _lock:
         _checked[symbol] = now
     for side in sorted({p["side"] for p in positions}):
+        own = [p for p in positions if p["side"] == side]
+        _remember(symbol, side, own, candidates)
         with _lock:
             asked = _asked.get((symbol, side))
         if asked is not None and (now - asked).total_seconds() < MIN_JUDGE_SECONDS:
             continue
-        for concerned, items in _unjudged(symbol, side, [p for p in positions if p["side"] == side], candidates):
+        for concerned, items in _unjudged(symbol, side, own):
             with _lock:
                 _asked[symbol, side] = now
             await _judge(symbol, side, concerned, items, clock)
 
 
 def _forget(now) -> None:
-    """Drop verdicts whose headlines have left the window: they can no longer be judged again."""
+    """Drop verdicts and waiting headlines that have left the window: they can no longer be judged (again)."""
     start = (now - _window(now)).timestamp()
+    for key, waiting in list(_waiting.items()):
+        _waiting[key] = {marker: entry for marker, entry in waiting.items() if _published(entry[1]) >= start}
+        if not _waiting[key]:
+            del _waiting[key]
     with _lock:
         for key, verdicts in list(_verdicts.items()):
             kept = tuple(v for v in verdicts if v["newest"] >= start or v["acts"] and v["acts"][1] >= now)

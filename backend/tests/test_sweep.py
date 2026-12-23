@@ -5,9 +5,14 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, date, datetime, time as dtime, timedelta
 import io
 import json
+import multiprocessing
+import os
 from pathlib import Path
 import random
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest import mock
 
@@ -49,6 +54,72 @@ RANDOM = daily(1200, False)
 def run(bars, **options):
     return sweep.run_sweep(["TST"], ["swing"], bars_for=lambda s, h, i: bars,
                            now=datetime(2026, 12, 16, tzinfo=UTC), **{**SMALL, **options})
+
+
+class OwnProcessTests(unittest.TestCase):
+    """The calculation holds the interpreter for minutes, so inside the app it has a process of its own."""
+
+    async def patched(self, folder, **options):
+        async def load_bars(*_args, **_options):
+            return {"bars": PLANTED, "status": "ok", "message": "", "source": "schwab", "start": None, "end": None,
+                    "depth_limited": False}
+        db = Path(folder) / "db.sqlite3"
+        migrate_database(db)
+        with mock.patch.object(sweep.horizon_mod, "load_bars", load_bars):
+            return await sweep.run_sweep_async(["TST"], ["swing"], db_path=db, now=datetime(2026, 12, 16, tzinfo=UTC),
+                                               **{**SMALL, **options})
+
+    def assert_no_process_left(self):
+        deadline = time.monotonic() + 5
+        while multiprocessing.active_children() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(multiprocessing.active_children(), [])
+
+    def test_the_app_calculates_nothing_itself_and_gets_the_same_results(self):
+        expected = run(PLANTED)
+        units = []
+        with TemporaryDirectory() as folder, mock.patch.object(sweep, "simulate_bars", side_effect=AssertionError("in the app")):
+            result = asyncio.run(self.patched(folder, progress=lambda unit, _results: units.append(unit)))
+        self.assertEqual(result["scorecards"], expected["scorecards"])
+        self.assertEqual(result["details"], expected["details"])
+        self.assertEqual(units, ["TST|swing"])
+        self.assert_no_process_left()
+
+    def test_a_cancelled_sweep_ends_its_process(self):
+        async def cancelled(folder):
+            task = asyncio.create_task(self.patched(folder))
+            for _ in range(200):
+                if multiprocessing.active_children():
+                    break
+                await asyncio.sleep(0.02)
+            self.assertTrue(multiprocessing.active_children())
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        with TemporaryDirectory() as folder:
+            asyncio.run(cancelled(folder))
+        self.assert_no_process_left()
+
+    @unittest.skipIf(os.name == "nt", "looks a process up by its POSIX id")
+    def test_an_app_that_is_killed_leaves_no_process_behind(self):
+        app = """if __name__ == "__main__":
+    import os
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
+    from backend import sweep
+    pool = ProcessPoolExecutor(1, mp_context=get_context("spawn"), initializer=sweep._step_back)
+    print(pool.submit(os.getpid).result(), flush=True)
+    os._exit(1)"""
+        with TemporaryDirectory() as folder:
+            script = Path(folder) / "app.py"
+            script.write_text(app)
+            env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(Path(sweep.__file__).parents[1]), *sys.path])}
+            done = subprocess.run([sys.executable, "-B", str(script)], env=env, capture_output=True, text=True, timeout=60)
+        process = int(done.stdout)
+        with self.assertRaises(ProcessLookupError):
+            for _ in range(250):
+                os.kill(process, 0)
+                time.sleep(0.02)
 
 
 class SweepOutcomeTests(unittest.TestCase):

@@ -59,13 +59,14 @@ deflated t. If nothing passes, ``summary["none_pass"]`` is True and the message 
 
 Compute is bounded (candidates per family, bars per series, folds) and deterministic. ``run_sweep``
 is synchronous and CPU-bound: from async code use ``run_sweep_async``, which loads bars through
-backend/horizons.py and runs the sweep in a worker thread. Never call it inside a request handler.
+backend/horizons.py and calculates in a process of its own. Never call it inside a request handler.
 Results can be checkpointed per (symbol, horizon) and resumed.
 """
 
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
 import math
@@ -73,8 +74,10 @@ import os
 import time
 from datetime import UTC, datetime
 from functools import lru_cache
+from multiprocessing import get_context, parent_process
 from pathlib import Path
 from statistics import NormalDist, stdev
+from threading import Thread
 
 from . import horizons as horizon_mod
 from .backtest import atr_series, regime_series, signal_series, simulate_bars
@@ -660,8 +663,9 @@ def run_sweep(symbols, horizons, *, bars_for, intervals: dict | None = None, fam
               max_candidates: int = MAX_CANDIDATES_PER_FAMILY, allow_short: bool = False,
               request_overrides: dict | None = None, checkpoint: str | Path | None = None,
               now: datetime | None = None, progress=None, cost_mode: str = "default",
-              calibration_path: str | Path | None = None) -> dict:
+              calibration_path: str | Path | None = None, evaluate=None) -> dict:
     """Walk-forward sweep over symbols x horizons (x intervals x families). Synchronous and CPU-bound.
+    ``evaluate`` stands in for evaluate_series (run_sweep_async runs it in another process).
 
     bars_for(symbol, horizon, interval) -> list of engine bars (see horizons.load_bars). ``max_folds`` None
     uses each horizon's per-interval fold limit. ``cost_mode`` (default | flat | measured) picks each symbol's
@@ -688,6 +692,7 @@ def run_sweep(symbols, horizons, *, bars_for, intervals: dict | None = None, fam
                      fold_overrides, max_folds, fold_limits, max_exit_profiles, max_candidates, allow_short,
                      request_overrides, cost_mode, profiles)
     config_hash = _config_hash(config)
+    evaluate = evaluate or evaluate_series
     done = _load_checkpoint(checkpoint, config_hash)
     scorecards, details, loads, trials_by_key = [], {}, {}, {}
     for symbol in symbols:
@@ -707,7 +712,7 @@ def run_sweep(symbols, horizons, *, bars_for, intervals: dict | None = None, fam
             else:
                 unit_results = []
                 for interval, bars in series.items():
-                    unit_results.extend(evaluate_series(
+                    unit_results.extend(evaluate(
                         symbol, spec.name, interval, bars, families=families[spec.name], gate=gate,
                         tax_rate=tax_rate, starting_equity=starting_equity,
                         fold_spec=(fold_overrides or {}).get(interval), max_folds=fold_limits[spec.name][interval],
@@ -734,9 +739,18 @@ def run_sweep(symbols, horizons, *, bars_for, intervals: dict | None = None, fam
     }
 
 
+def _step_back():
+    """Runs in the calculating process: the app and its automation go first, and it ends when the app is gone."""
+    if hasattr(os, "nice"):
+        os.nice(10)
+    app = parent_process()
+    Thread(target=lambda: (app.join(), os._exit(1)), daemon=True).start()
+
+
 async def run_sweep_async(symbols, horizons, *, db_path=None, fetch: bool = False, intervals: dict | None = None,
                           lookback_days: dict | None = None, end=None, **options) -> dict:
-    """Load bars through horizons.load_bars (cache only unless fetch=True), then run the sweep in a thread.
+    """Load bars through horizons.load_bars (cache only unless fetch=True), then run the sweep in a thread and its
+    calculation in a process of its own: in a thread of the app it held the interpreter, and every page waited for it.
     ``lookback_days`` maps interval -> calendar days (validated against Schwab's depth). The summary also
     counts the searches stored in that database, so a printed verdict matches the stored cards."""
     symbols = [s.strip().upper() for s in symbols]
@@ -753,9 +767,14 @@ async def run_sweep_async(symbols, horizons, *, db_path=None, fetch: bool = Fals
                     continue
                 statuses[f"{symbol}|{spec.name}|{interval}"] = {k: result[k] for k in (
                     "status", "message", "source", "start", "end", "depth_limited")}
-    result = await asyncio.to_thread(run_sweep, symbols, [s.name for s in specs],
-                                     bars_for=lambda s, h, i: loaded.get((s, h, i), []), intervals=intervals,
-                                     **options)
+    pool = ProcessPoolExecutor(1, mp_context=get_context("spawn"), initializer=_step_back)
+    try:
+        result = await asyncio.to_thread(run_sweep, symbols, [s.name for s in specs],
+                                         bars_for=lambda s, h, i: loaded.get((s, h, i), []), intervals=intervals,
+                                         evaluate=lambda *args, **kwargs: pool.submit(evaluate_series, *args, **kwargs).result(),
+                                         **options)
+    finally:            # also when the app stops: the thread above ends with its process
+        pool.kill_workers() if hasattr(pool, "kill_workers") else pool.shutdown(wait=False, cancel_futures=True)
     for key, status in statuses.items():
         result["loads"].setdefault(key, {}).update(status)
     from .history import default_db_path
