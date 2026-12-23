@@ -1,6 +1,7 @@
 <script setup>
 import {computed,ref,onBeforeUnmount,watch} from 'vue'
 import {requestJson,postJson} from '../api'
+import {forgetTicket,sendTicket,ticketStorage,unansweredTickets} from '../orderRetry'
 const props=defineProps({book:String,symbol:String,remote:Boolean,positions:Array,locked:Boolean,option:Boolean})
 const emit=defineEmits(['ordered'])
 const data=ref(null), expiry=ref(''), count=ref(10), center=ref(''), strategy=ref('Single'), legs=ref([])
@@ -107,15 +108,19 @@ function fmt(q,k){
   if(k==='imp_vol')return (100*q[k]).toFixed(2)+'%'
   return k==='volume'||k==='open_interest'?Number(q[k]).toLocaleString():q[k]
 }
-async function order(){
-  if(!held.value||sending.value||props.locked)return
+const storage=ticketStorage(), unanswered=ref([])
+function readUnanswered(){unanswered.value=unansweredTickets(storage,props.book)}
+watch(()=>props.book,readUnanswered,{immediate:true})
+function dismiss(request){forgetTicket(storage,request);readUnanswered()}
+async function order(saved){
+  if((!saved&&!held.value)||sending.value||props.locked)return
   sending.value=true;message.value=''
+  const intent=saved??{book:props.book,code:held.value,option:props.option,side:side.value,quantity:qty.value,limit:limit.value}
   try{
-    const r=await postJson('/api/paper/tickets',{book:props.book,code:held.value,option:props.option,side:side.value,
-      quantity:qty.value,limit:limit.value,request_id:crypto.randomUUID()})
-    message.value=r.status+' · '+r.message;emit('ordered');limit.value=''
+    const r=await sendTicket(storage,intent,request=>postJson('/api/paper/tickets',request))
+    message.value=r.status+' · '+r.message;emit('ordered');if(!saved)limit.value=''
   }catch(e){message.value=e.message}
-  finally{sending.value=false}
+  finally{sending.value=false;readUnanswered()}
 }
 </script>
 <template>
@@ -162,7 +167,7 @@ async function order(){
       <p v-if="strategy!=='Single'">{{preview}} · Multi-leg submission disabled.</p>
     </template>
   </template>
-  <form v-if="!option||(strategy==='Single'&&held)" class="tool-form" @submit.prevent="order">
+  <form v-if="!option||(strategy==='Single'&&held)" class="tool-form" @submit.prevent="order()">
     <label>Side<select v-model="side"><option>BUY</option><option>SELL</option></select></label>
     <label>{{option?'Contracts':'Shares'}}<input type="number" min="1" step="1" required v-model.number="qty"></label>
     <label>Limit (USD)<input type="number" min=".0001" step=".0001" required v-model="limit"></label>
@@ -171,6 +176,9 @@ async function order(){
   </form>
   <small>{{remote?'Webull sandbox DAY limits. Manage resting orders in Webull PaperTrade.':'Local options fill immediately at the quoted ask or bid if within your limit. Otherwise the order is declined.'}}
     <template v-if="option"> Standard contracts × 100. Long positions only. Close local contracts before expiry. No automatic exercise or settlement.</template></small>
+  <p v-for="t in unanswered" :key="t.request_id">No final answer yet: {{t.side}} {{t.quantity}} {{t.code}} at {{t.limit}}
+    <button :disabled="sending||locked" title="Sends the same order with its original ID, so it cannot fill twice" @click="order(t)">Send again</button>
+    <button :disabled="sending" title="Forget this order here. Check your order history first" @click="dismiss(t)">Dismiss</button></p>
   <p role="status">{{message}}</p>
 </section>
 </template>

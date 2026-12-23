@@ -100,6 +100,13 @@ def _reasoning_model() -> str:
     return setting("BULLWARD_REASONING_MODEL") or _decision_model()
 
 
+def _picker_model() -> str:
+    # Prompt 87 (AC-5): the model the Analyzer will actually call (explicit setting, else the recently discovered
+    # one, else the default), so the spend reservation and ledger price the same model. Never touches the network.
+    from .strategy_picker import current_model
+    return current_model()
+
+
 @dataclass(frozen=True)
 class TaskSpec:
     name: str
@@ -136,7 +143,14 @@ TASKS: dict[str, TaskSpec] = {
                            "gpt-4.1-mini"),
     "profit_target": TaskSpec("profit_target", "Profit-target advisor", OPENAI, NONE, 15.0, 250, "fast",
                               "gpt-4.1-mini"),
+    # Prompt 87 (H7): these keep their own OpenAI clients but reserve and record spend here, under the daily cap.
+    "trade_review": TaskSpec("trade_review", "Trade reviewer (order path)", OPENAI, NONE, 25.0, 2000, "fast",
+                             _decision_model),
+    "analyzer": TaskSpec("analyzer", "Trade Analyzer review", OPENAI, NONE, 45.0, 4000, "fast", _picker_model),
 }
+# Tasks whose provider and fallback are fixed by owner rule (AGENTS.md): the settings panel cannot move them.
+LOCKED_TASKS = {"rapid_scan": (DEEPSEEK, NONE), "profit_target": (OPENAI, NONE),
+                "trade_review": (OPENAI, NONE), "analyzer": (OPENAI, NONE)}
 
 
 @dataclass(frozen=True)
@@ -157,13 +171,18 @@ class Usage:
     output_tokens: int = 0
 
 
+class SpendCapReached(Exception):
+    """A metered call was skipped: the daily AI spend cap is reached (or reserved by in-flight requests)."""
+
+
 class ProviderError(Exception):
     """A classified, secret-free provider failure. ``kind`` decides the breaker action."""
 
-    def __init__(self, kind: str, usage: Usage | None = None):
+    def __init__(self, kind: str, usage: Usage | None = None, retry_after: float | None = None):
         super().__init__(kind)
         self.kind = kind
         self.usage = usage
+        self.retry_after = retry_after   # seconds the provider asked us to wait (429 Retry-After), when known
 
 
 LONG_KINDS = ("auth", "balance")
@@ -193,6 +212,40 @@ _LABELED_ID = re.compile(
     r"\s*(?:[:=]\s*|\s+)[^\s,;]+"
 )
 
+_LABEL_TAIL = r"(?:\\?[\"'])?\s*[:=]\s*"     # an optional closing quote of a JSON key (maybe escaped), then : or =
+_QUOTED_VALUE = (
+    r"\"(?:[^\"\\]|\\.)*\""                                 # "value", where \" and \\ are content
+    r"|'(?:[^'\\]|\\.)*'"
+    # \"value\" inside an encoded JSON string: an inner quote is \\\", a backslash \\\\, another escape \\n
+    r"|\\\"(?:[^\"\\]|\\\\\\\"|\\\\\\\\|\\\\[^\"\\]|\\[^\"\\])*\\\""
+    r"|\\'(?:[^'\\]|\\\\\\'|\\\\\\\\|\\\\[^'\\]|\\[^'\\])*\\'"
+    # AC5-1: an opening quote that never closes (pasted or shortened text) masks the rest of its line.
+    r"|\\?[\"'][^\r\n]*"
+)
+
+# AC2-3: credentials in recognizable formats, even when they are not this install's configured secrets (pasted into a
+# thesis or a headline). Each needs a provider prefix or a label, so tickers, option codes and timestamps survive.
+_CREDENTIAL = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"
+    r"|\b(?:sk|rk|pk)-(?:proj-|ant-|or-|live-|test-|svcacct-)?[A-Za-z0-9_-]{16,}"
+    r"|\bAIza[0-9A-Za-z_-]{30,}"
+    r"|\b(?:gh[opusr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    r"|(?i:\bbearer\s+[A-Za-z0-9._~+/-]{16,}=*)"
+    # AC3-1: a value after a credential label, also as a quoted JSON key. A quoted value is taken whole up to its real
+    # closing quote, escaped quotes included (AC4-1), plain or inside an encoded JSON string.
+    r"|(?i:\b(?:password|passwd|pwd|client[ _-]?secret|app[ _-]?secret|api[ _-]?secret|access[ _-]?token"
+    r"|refresh[ _-]?token|auth[ _-]?token|id[ _-]?token|api[ _-]?key|private[ _-]?key)" + _LABEL_TAIL
+    + r"(?:" + _QUOTED_VALUE + r"|[^\s,;}\]]+))"
+    # AC4-3: a bare "token" or "secret" label is also market prose ("Token: SOL gained 5%"). A quoted value is still
+    # taken whole; an unquoted one must look like a credential: twelve or more characters with a digit, or 24 or more.
+    r"|(?i:\b(?:token|secret)" + _LABEL_TAIL + r"(?:" + _QUOTED_VALUE
+    + r"|(?=[^\s\"',;}\]\\]*\d)[^\s\"',;}\]\\]{12,}|[^\s\"',;}\]\\]{24,}))",
+    re.DOTALL,
+)
+
 
 def _flat(key) -> str:
     return re.sub(r"[^a-z0-9]", "", str(key).lower())
@@ -216,6 +269,30 @@ def scrub_text(text: str, secrets: list[str] | None = None) -> str:
     for secret in secrets if secrets is not None else _secret_values():
         text = text.replace(secret, "[redacted]")
     return _OPAQUE.sub("[redacted]", _LABELED_ID.sub("[redacted]", _UUID.sub("[redacted]", _EMAIL.sub("[email]", text))))
+
+
+def redact_personal(text: str, secrets: list[str] | None = None) -> str:
+    """Emails, UUIDs, labeled account/profile/book identifiers, configured secrets and recognizable credential formats,
+    keeping timestamps, tickers, option codes and figures intact (``scrub_text`` also masks any long token containing a digit, which breaks timestamps)."""
+    for secret in secrets if secrets is not None else _secret_values():
+        text = text.replace(secret, "[redacted]")
+    text = _CREDENTIAL.sub("[redacted]", text)
+    return _LABELED_ID.sub("[redacted]", _UUID.sub("[redacted]", _EMAIL.sub("[email]", text)))
+
+
+def outbound(value, secrets: list[str] | None = None, _parent: str = ""):
+    """Prompt 87 (AC-4): copy of a payload for a custom provider transport (the trade reviewer, the Analyzer).
+    Keys naming accounts, profiles, books, emails, IDs or secrets are dropped as in ``scrub``; free text keeps its
+    numbers and times but loses emails, UUIDs and labeled identifiers."""
+    secrets = _secret_values() if secrets is None else secrets
+    if isinstance(value, dict):
+        return {key: outbound(item, secrets, _flat(key)) for key, item in value.items()
+                if not _sensitive_key(key, item, _parent)}
+    if isinstance(value, (list, tuple)):
+        return [outbound(item, secrets, _parent) for item in value]
+    if isinstance(value, str):
+        return redact_personal(value, secrets)
+    return value
 
 
 def scrub(value, secrets: list[str] | None = None, _parent: str = ""):
@@ -459,6 +536,32 @@ def _reserve(cost: float) -> tuple[str, str] | None:
     return identifier, day
 
 
+def settle_orphan_reservations() -> int:
+    """Startup only (Prompt 87, R1 G22): reservations left by a previous process can never be reconciled. Move them
+    into the usage ledger as one visible 'orphaned' error entry per day at their reserved bound, so the spend stays
+    counted (the call may have been billed) but is explained in the panel instead of hiding as pending."""
+    if _memory_mode:
+        return 0
+    try:
+        with closing(_connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute("SELECT day, COUNT(*), COALESCE(SUM(est_cost_usd), 0) "
+                                      "FROM ai_spend_reservations GROUP BY day").fetchall()
+            for day, count, cost in rows:
+                connection.execute("""
+                    INSERT INTO ai_usage_daily (day, provider, task, calls, input_tokens, output_tokens,
+                                                est_cost_usd, fallbacks, errors)
+                    VALUES (?, ?, 'orphaned', 0, 0, 0, ?, 0, ?)
+                    ON CONFLICT(day, provider, task) DO UPDATE SET
+                        est_cost_usd = est_cost_usd + excluded.est_cost_usd, errors = errors + excluded.errors
+                """, (day, NONE, max(0.0, cost), count))
+            connection.execute("DELETE FROM ai_spend_reservations")
+    except sqlite3.Error:
+        log.error("AI accounting could not settle reservations left by the previous run.")
+        return 0
+    return sum(row[1] for row in rows)
+
+
 async def _reserve_async(cost):
     pending = asyncio.create_task(asyncio.to_thread(_reserve, cost))
     try:
@@ -520,6 +623,7 @@ def _state(task: str) -> tuple[str, str, float, float]:
     row = stored.get(task) or {}
     provider = row.get("provider") if row.get("provider") in PROVIDERS else spec.provider
     fallback = row.get("fallback") if row.get("fallback") in FALLBACKS else spec.fallback
+    provider, fallback = LOCKED_TASKS.get(task, (provider, fallback))
     cap_row = (stored.get(GLOBAL_ROW) or {}).get("daily_cap_usd")
     cap = float(cap_row) if cap_row is not None else default_cap()
     spent = sum(float(item["est_cost_usd"]) for item in _read_usage(today()))
@@ -539,6 +643,7 @@ def task_settings() -> dict:
         row = stored.get(name) or {}
         provider = row.get("provider") if row.get("provider") in PROVIDERS else spec.provider
         fallback = row.get("fallback") if row.get("fallback") in FALLBACKS else spec.fallback
+        provider, fallback = LOCKED_TASKS.get(name, (provider, fallback))
         totals = _empty_usage()
         for item in usage:
             if item["task"] == name:
@@ -550,11 +655,15 @@ def task_settings() -> dict:
             "default_provider": spec.provider, "default_fallback": spec.fallback,
             "models": {DEEPSEEK: spec.model(DEEPSEEK), OPENAI: spec.model(OPENAI)},
             "timeout_s": spec.timeout, "max_tokens": spec.max_tokens, "usage": totals,
+            "locked": name in LOCKED_TASKS,
         })
+    # AC-10: spend that counts toward the cap but belongs to no listed task (reservations settled after a restart).
+    unlisted = round(sum(float(item["est_cost_usd"]) for item in usage if item["task"] not in TASKS), 6)
     return {
         "day": day,
         "tasks": tasks,
-        "cap": {"daily_usd": cap, "spent_usd": spent, "reached": spent >= cap, "estimate": True},
+        "cap": {"daily_usd": cap, "spent_usd": spent, "reached": spent >= cap, "estimate": True,
+                "settled_after_restart_usd": unlisted},
         "providers": {name: {"label": LABELS[name], "configured": configured(name), "breaker": breaker_state(name)}
                       for name in PROVIDERS},
         "usage": usage,
@@ -574,6 +683,8 @@ def update_settings(*, task: str | None = None, provider: str | None = None, fal
             raise ValueError("Watchlist scanning uses DeepSeek with a deterministic fallback.")
         if task == "profit_target" and (provider not in (None, OPENAI) or fallback not in (None, NONE)):
             raise ValueError("Profit-target adjustments stay on OpenAI with a deterministic fallback.")
+        if task in ("trade_review", "analyzer") and (provider not in (None, OPENAI) or fallback not in (None, NONE)):
+            raise ValueError("The trade reviewer and the Analyzer stay on OpenAI with a deterministic fallback.")
         values = {}
         if provider is not None:
             if provider not in PROVIDERS:
@@ -628,7 +739,7 @@ def breaker_state(provider: str) -> dict:
                 "needs_balance": breaker.needs_balance}
 
 
-def trip(provider: str, kind: str, generation: int | None = None) -> None:
+def trip(provider: str, kind: str, generation: int | None = None, retry_after: float | None = None) -> None:
     with _lock:
         breaker = _breakers[provider]
         if generation is not None and generation != breaker.generation:
@@ -640,7 +751,10 @@ def trip(provider: str, kind: str, generation: int | None = None) -> None:
             breaker.needs_balance = provider == DEEPSEEK and kind == "balance"
         elif kind in SHORT_KINDS:
             breaker.failures += 1
-            breaker.open_until = _clock() + min(SHORT_OPEN_MAX, SHORT_OPEN * 2 ** (breaker.failures - 1))
+            backoff = min(SHORT_OPEN_MAX, SHORT_OPEN * 2 ** (breaker.failures - 1))
+            if kind == "rate_limit" and isinstance(retry_after, (int, float)) and math.isfinite(retry_after):
+                backoff = min(SHORT_OPEN_MAX, max(1.0, float(retry_after)))   # the provider said how long to wait
+            breaker.open_until = _clock() + backoff
             breaker.reason = kind
         if kind in LONG_KINDS or kind in SHORT_KINDS:
             breaker.generation += 1
@@ -734,6 +848,35 @@ def client(provider: str, timeout: float, *, meter=None):
     return AsyncOpenAI(**kwargs)
 
 
+def retry_after_seconds(value, now: datetime | None = None) -> float | None:
+    """A Retry-After header as seconds from now: delta-seconds or an HTTP date (RFC 9110). None if unreadable."""
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        from email.utils import parsedate_to_datetime
+        try:
+            when = parsedate_to_datetime(str(value))
+        except (TypeError, ValueError, IndexError):
+            return None
+        if when is None:
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        seconds = (when - (now or datetime.now(UTC))).total_seconds()
+        return max(0.0, seconds)
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
+def _retry_after_seconds(error) -> float | None:
+    try:
+        value = error.response.headers.get("retry-after")
+    except AttributeError:
+        return None
+    return retry_after_seconds(value)
+
+
 def classify(error: BaseException) -> ProviderError:
     if isinstance(error, ProviderError):
         return error
@@ -747,7 +890,7 @@ def classify(error: BaseException) -> ProviderError:
         if status == 402:
             return ProviderError("balance")
         if status == 429:
-            return ProviderError("rate_limit")
+            return ProviderError("rate_limit", retry_after=_retry_after_seconds(error))
         if status >= 500:
             return ProviderError("server")
         return ProviderError("bad_request")
@@ -965,7 +1108,7 @@ async def route(task: str, attempt, *, timeout: float | None = None, input_bound
         total_output += usage.output_tokens
         if failure:
             if generation is not None:
-                trip(name, failure.kind, generation)
+                trip(name, failure.kind, generation, getattr(failure, "retry_after", None))
             reasons.append(f"{name}:{failure.kind}")
             continue
         reset_breaker(name, generation)

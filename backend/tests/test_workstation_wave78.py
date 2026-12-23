@@ -113,6 +113,15 @@ class WorkstationWave78Tests(unittest.TestCase):
         self.assertTrue(res_opt["gate"]["passed"], res_opt["gate"])
         self.assertGreaterEqual(res_opt["risk"]["quantity"], 1)
 
+    def test_regular_session_clock_is_bounded(self):
+        from unittest import mock
+
+        from scripts.workstation_wave78 import regular_session_clock
+        saturday = datetime(2026, 12, 19, 15, 0, tzinfo=UTC)
+        self.assertEqual(regular_session_clock(saturday), datetime(2026, 12, 18, 15, 30, tzinfo=UTC))
+        with mock.patch.object(analyzer, "session_bounds", return_value=None), self.assertRaises(RuntimeError):
+            regular_session_clock(saturday)
+
     def test_fixture_news_offline_shapes(self):
         market = asyncio.run(fixture_news(None, limit=4))
         ticker = asyncio.run(fixture_news("AAPL", limit=4))

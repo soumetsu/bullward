@@ -55,7 +55,7 @@ def check(database):
     initialize_database(database)
     PaperClock.current = at(9, "14:31:00")
     observe(database, 9, "14:30:05", 95)
-    with patch("backend.paper.datetime", PaperClock):
+    with patch("backend.paper.datetime", PaperClock), patch("backend.workspace.datetime", PaperClock):
         existing_order = order(database, LIVE_BOOK, 1)
         first_fill_id = observe(database, 9, "14:31:05", 100)
         PaperClock.current = at(9, "14:31:10")

@@ -994,7 +994,9 @@ async function checkListsAndDesk() {
     Boolean(document.querySelector('[data-testid="watchlist-table"] .stock-icon')))
   await send('Page.reload')
   await text('[data-testid="watchlist-table"]','$1,000.00')
-  const analyzeHref = await evaluate(() => document.querySelector('[data-testid="watchlist-table"] a[title="Open Trade Analyzer"]')?.getAttribute('href') || '')
+  // Wait for the row link itself: the table total can render before the rows do.
+  const analyzeHref = await wait('watchlist row links to the Trade Analyzer', () =>
+    document.querySelector('[data-testid="watchlist-table"] a[title="Open Trade Analyzer"]')?.getAttribute('href') || false)
   assert.equal(analyzeHref, '/?source=analyzer&symbol=SPY')
   await button('CSV snapshot')
   await text('[data-testid="watchlist-table"]','$10.00')
@@ -1049,8 +1051,9 @@ async function checkListsAndDesk() {
     document.querySelector('[data-testid="automation-ai-review"]')?.checked === true &&
     document.querySelector('[data-testid="allow-overnight-toggle"]')?.checked === true &&
     document.querySelector('[data-testid="universe-count"]')?.textContent.includes('24 / 30') &&
-    /highest priority/i.test(document.querySelector('[data-testid="universe-group-precious_metals"]')?.textContent || '') &&
-    /high/i.test(document.querySelector('[data-testid="focus-toggle-GLD"]')?.textContent || '') &&
+    // Owner decision D6 (Prompt 87): metals are reviewed first but no longer default to high focus.
+    /reviewed first/i.test(document.querySelector('[data-testid="universe-group-precious_metals"]')?.textContent || '') &&
+    /normal/i.test(document.querySelector('[data-testid="focus-toggle-GLD"]')?.textContent || '') &&
     Boolean(document.querySelector('[data-testid="universe-ticker-SPY"] [data-testid="in-position-badge"]')))
   await labeledField('Trade instrument','true')
   await text('main','Long options only')
@@ -2310,7 +2313,8 @@ async function checkAccountsAndOnboarding() {
     document.querySelector('.profile-button.signed-in')?.title === 'Smoke trader')
   const account = (await workspace()).profiles.find(profile => profile.name === 'Smoke trader')
   assert.equal(account.has_credentials, true)
-  const lists = await (await fetch(base + '/api/profiles/' + account.id + '/watchlists')).json()
+  // Watchlists are a protected read (Prompt 87 X4): read them with the signed-in page's session cookie.
+  const lists = await evaluate(async id => (await fetch('/api/profiles/' + id + '/watchlists')).json(), account.id)
   assert.deepEqual(lists.find(list => list.name === 'Getting started').rows.map(row => row.symbol), ['NVDA', 'MSFT'])
   await link('Analyzer')
   await wait('Analyzer preselects the account horizon', () =>

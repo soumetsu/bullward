@@ -196,7 +196,8 @@ class CliTests(unittest.TestCase):
             with mock.patch.object(history, "get_history", side_effect=AssertionError("network path used")), \
                     redirect_stdout(stdout), redirect_stderr(stderr):
                 code = run_sweep.main(["--symbols", "TST", "--horizons", "swing", "--out", str(out), "--db", str(db),
-                                       "--end", "2017-12-31", "--max-exit-profiles", "1", "--min-trades", "10"])
+                                       "--end", "2017-12-31", "--max-exit-profiles", "1", "--min-trades", "10",
+                                       "--cost-profile", "default"])   # the CLI default is measured (H3)
             self.assertEqual(code, 0)
             data = json.loads(out.read_text())
             self.assertEqual(len(data["scorecards"]), len(sweep.HORIZON_FAMILIES["swing"]))

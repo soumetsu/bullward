@@ -747,6 +747,19 @@ def _enable_wal(connection, path):
             time.sleep(delays[attempt])
 
 
+# Idempotent repairs for databases already stamped at SCHEMA_VERSION before a statement joined that version's
+# migration (Prompt 87, R1 G14: early v13 databases lack the realized-P&L predecessor index). (index, DDL) pairs.
+STAMPED_REPAIRS = {
+    PRIMARY: (("paper_pnl_account_id", "CREATE INDEX IF NOT EXISTS paper_pnl_account_id ON paper_pnl(account_id, id)"),),
+    BARS: (),
+}
+
+
+def _repairs_needed(connection, kind):
+    return [ddl for name, ddl in STAMPED_REPAIRS[kind]
+            if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (name,)).fetchone()]
+
+
 def migrate_database(db_path: Path, kind: str = PRIMARY) -> None:
     """Upgrade one database atomically and leave it in persistent WAL mode."""
     if kind not in (PRIMARY, BARS):
@@ -762,7 +775,7 @@ def migrate_database(db_path: Path, kind: str = PRIMARY) -> None:
             connection.execute("BEGIN")
             current, metadata = _schema_state(connection)
             _validate_schema_state(current, metadata, kind)
-            if current == SCHEMA_VERSION:
+            if current == SCHEMA_VERSION and not _repairs_needed(connection, kind):
                 connection.commit()
                 return
             connection.rollback()
@@ -770,6 +783,8 @@ def migrate_database(db_path: Path, kind: str = PRIMARY) -> None:
             current, metadata = _schema_state(connection)
             _validate_schema_state(current, metadata, kind)
             if current == SCHEMA_VERSION:
+                for ddl in _repairs_needed(connection, kind):
+                    connection.execute(ddl)
                 connection.commit()
                 return
             for version in range(current + 1, SCHEMA_VERSION + 1):

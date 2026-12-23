@@ -30,7 +30,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from backend import exits, option_chain, paper, paper_automation, replay_soak
+from backend import costs, exits, option_chain, paper, paper_automation, replay_soak, risk
 from backend.observations import initialize_database
 from backend.replay_soak import (
     DEFAULT_SCENARIOS, INVARIANTS, InvariantChecker, MinuteBar, PassContext, Quote, SimClock, Tick,
@@ -67,6 +67,11 @@ def events(result, kind="pass"):
 
 def engine_items(result):
     return [item for event in events(result) for item in event.get("engine", [])]
+
+
+def sold_at(price, symbol="AAPL") -> Decimal:
+    """What a market sell on this print receives: the print less the modeled half-spread and slippage."""
+    return Decimal(str(price)) - Decimal(str(round(costs.fill_friction(symbol, float(price)), 6)))
 
 
 class HarnessCase(unittest.TestCase):
@@ -173,7 +178,13 @@ class TrendAndChopTests(HarnessCase):
     def test_chop_churn_never_double_sells_or_stacks_exits(self):
         result = replay("chop", 3, "scalp")
         self.assertInvariantsHold(result)
-        self.assertGreaterEqual(result.stats["entries"], 4)
+        self.assertGreaterEqual(result.stats["entries"], 3)
+        # A stop is never followed by an immediate re-entry: each new buy waits out the cooldown.
+        fills = [(datetime.fromisoformat(e["t"]), f[1]) for e in events(result) for f in e.get("fills", [])]
+        waits = [at - before for (before, side), (at, next_side) in zip(fills, fills[1:])
+                 if (side, next_side) == ("sell", "buy")]
+        self.assertGreaterEqual(len(waits), 2)
+        self.assertGreaterEqual(min(waits), risk.REENTRY_COOLDOWN)
         for name in ("no_double_sell", "single_exit_in_flight", "position_reconciliation", "cash_conservation",
                      "fill_at_next_print"):
             self.assertNotIn(name, names(result))
@@ -191,7 +202,7 @@ class GapTests(HarnessCase):
                 scenario = build_scenario("gap_down_stop", 3, "AAPL", horizon)
                 gap = next(b for a, b in zip(scenario.bars, scenario.bars[1:]) if b.time - a.time > timedelta(minutes=5))
                 fills = [fill for event in events(result) for fill in event.get("fills", []) if fill[1] == "sell"]
-                self.assertIn(str(Decimal(str(gap.open))), [fill[3] for fill in fills])
+                self.assertIn(sold_at(gap.open), [Decimal(fill[3]) for fill in fills])
 
     def test_gap_up_take_profit_fills_at_the_market_not_the_target(self):
         result = replay("gap_up", 3, "scalp")
@@ -201,7 +212,7 @@ class GapTests(HarnessCase):
         self.assertEqual(routed[0]["last"][0], "open")          # triggered by the gap's opening print
         fill = next(f for e in events(result) for f in e.get("fills", [])
                     if f[1] == "sell" and e["t"] > routed[0]["t"])
-        self.assertEqual(Decimal(fill[3]), Decimal(str(routed[0]["last"][1])))
+        self.assertEqual(Decimal(fill[3]), sold_at(routed[0]["last"][1]))
 
 
 class RestartTests(HarnessCase):

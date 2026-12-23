@@ -38,7 +38,9 @@ from . import venues
 logger = logging.getLogger(__name__)
 PASS_SECONDS = 2.0
 MAX_ATTEMPTS = 3
+RECOVERY_RETRY_SECONDS, RECOVERY_RETRY_MAX_SECONDS = 2.0, 60.0
 ANALYSIS_CONCURRENCY = 4
+DAILY_WAIT, DAILY_LATEST = timedelta(minutes=1), timedelta(minutes=3)
 HEARTBEAT_INTERVAL = timedelta(seconds=30)
 SUPPORTED_INTERVALS = ("1m", "5m", "15m", "1h", "1d")
 _FORMAT = "%Y-%m-%dT%H:%M:%SZ"
@@ -213,13 +215,11 @@ def due_candles(reader, run, symbol, now, *, interval=None):
     if interval not in INTERVAL_MINUTES:
         return []
     now_utc = now.astimezone(UTC)
+    if interval == "1d":
+        return _due_daily(reader, run, symbol, now_utc)
     lower = (now_utc - MAX_DECISION_AGE - timedelta(minutes=INTERVAL_MINUTES[interval])).replace(
         second=0, microsecond=0,
     )
-    if interval == "1d":
-        bounds = trading_bounds(now_utc, "RTH")
-        if bounds and bounds[0] < lower:
-            lower = bounds[0]
     minutes = _completed_minutes(reader, symbol, lower, now_utc)
     if not minutes:
         return []
@@ -246,13 +246,38 @@ def due_candles(reader, run, symbol, now, *, interval=None):
     return due
 
 
+def _due_daily(reader, run, symbol, now):
+    """The previous session's daily candle, due once just after the next regular open (no order can go out when it
+    closes). A ticker with an open position is read at the open; an entry waits for the opening quotes to settle and
+    pass the Level 1 gate, but no later than DAILY_LATEST so a review still fits inside MAX_DECISION_AGE."""
+    from .run_pause import previous_sessions
+    bounds, prior = trading_bounds(now, "RTH"), previous_sessions(now)
+    if not prior or not bounds or not bounds[0] <= now < bounds[0] + MAX_DECISION_AGE:
+        return []
+    [(opened, closed)] = prior
+    started = datetime.fromisoformat(max(run["started_at"], run.get("resumed_at") or "")).astimezone(UTC)
+    if closed <= started or reader.execute(
+            """SELECT 1 FROM paper_automation_jobs WHERE book = ? AND strategy = ? AND symbol = ?
+               AND interval = '1d' AND candle = ?""",
+            (run["book"], run["strategy"], symbol, opened.strftime(_FORMAT))).fetchone():
+        return []
+    if symbol not in run.get("held_symbols", ()):
+        waited = now - bounds[0]
+        if waited < DAILY_WAIT or waited < DAILY_LATEST and pa._stock_quote_gate(reader, symbol, now, "1d")[1]:
+            return []
+    # The daily close must be real: data that stops before the bell would freeze an earlier price as the close.
+    return [opened] if _completed_minutes(reader, symbol, closed - timedelta(minutes=5), closed) else []
+
+
 def awaiting_analysis(reader, run, symbol, now, *, interval=None):
     """Jobs claimed for this run symbol that still need the OpenAI review (fresh candles only)."""
     interval = interval or run["interval"]
     if interval not in INTERVAL_MINUTES:
         return []
     now_utc = now.astimezone(UTC)
-    lower = (now_utc - MAX_DECISION_AGE - timedelta(minutes=INTERVAL_MINUTES[interval])).strftime(_FORMAT)
+    # A daily candle is reviewed at the next open, up to a long weekend after it started.
+    span = timedelta(days=12) if interval == "1d" else timedelta(minutes=INTERVAL_MINUTES[interval])
+    lower = (now_utc - MAX_DECISION_AGE - span).strftime(_FORMAT)
     rows = reader.execute(
         """SELECT id, run_id, cutoff FROM paper_automation_jobs WHERE book = ? AND strategy = ? AND symbol = ?
            AND interval = ? AND candle >= ? AND status = 'awaiting_capture' AND run_id = ?""",
@@ -273,6 +298,7 @@ class EntryEngine:
         self.attempts = {}
         self.analyzing = set()
         self.last_beat = None
+        self.recovery_failures = 0
 
     def claim_pass(self, now=None):
         """Claim every due candle of every enabled live run. Returns (events, jobs awaiting AI analysis)."""
@@ -324,6 +350,22 @@ class EntryEngine:
         self.last_beat = now
 
     def recover(self, now=None):
+        """Run the downtime check without ever raising. On failure entries stay blocked, the reason shows in the run
+        state and None is returned; ``run`` retries with backoff, so a passing error never needs a restart."""
+        from . import run_pause
+        try:
+            results = self._recover(now)
+        except Exception as error:
+            self.recovery_failures += 1
+            run_pause.block_recovery_entries(self.db_path)
+            run_pause.note_recovery(self.db_path, self.recovery_failures, error)
+            logger.exception("Automation downtime check failed; entries stay blocked until it passes")
+            return None
+        self.recovery_failures = 0
+        run_pause.clear_recovery(self.db_path)
+        return results
+
+    def _recover(self, now=None):
         """Downtime check (Prompt 79 E2): when the engine (re)starts longer than
         run_pause.DOWNTIME_THRESHOLD after its last heartbeat, every running live run gets the deterministic
         feasibility check. A failing run is paused with the reason; a passing run continues with re-seeded strategy
@@ -334,9 +376,9 @@ class EntryEngine:
         results = []
         from . import standing
         with _reader(self.db_path) as c:
-            bounds = trading_bounds(now) if standing.armed(c) else None
-            scheduled_break = standing.armed(c) and (not bounds or not bounds[0] <= now < bounds[1]
-                                                     or last is not None and last < bounds[0])
+            # Standing runs rest between sessions. Only a gap that missed no regular-session time is such a rest.
+            scheduled_break = standing.armed(c) and last is not None and run_pause.session_minutes(last, now) < (
+                run_pause.DOWNTIME_THRESHOLD.total_seconds() / 60)
         if not scheduled_break and last is not None and now - last >= run_pause.DOWNTIME_THRESHOLD:
             results = run_pause.recover_downtime(self.db_path, since=last, now=now)
         self.heartbeat(now)
@@ -399,14 +441,10 @@ class EntryEngine:
             finally:
                 self.analyzing.discard(job["id"])
 
-        if self.last_beat is None:
-            while True:
-                try:
-                    await asyncio.to_thread(self.recover)
-                    break
-                except Exception:
-                    logger.exception("Automation downtime check failed")
-                    await asyncio.sleep(interval)
+        delay = RECOVERY_RETRY_SECONDS
+        while self.last_beat is None and await asyncio.to_thread(self.recover) is None:
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, RECOVERY_RETRY_MAX_SECONDS)
         checkpoint = asyncio.create_task(self.checkpoint())
         try:
             while True:

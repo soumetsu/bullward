@@ -675,6 +675,17 @@ def rank_models(ids, default):
     return sorted(model for model in usable if _version(model) == best)[0]
 
 
+def current_model() -> str:
+    """The model a call would use right now without discovery: the explicit setting, else a fresh discovered model,
+    else the default (Prompt 87, AC-5: metered and sent model must match)."""
+    explicit = setting(MODEL_SETTING)
+    if explicit:
+        return explicit
+    if _model_cache["id"] and time.monotonic() - _model_cache["at"] < MODEL_CACHE_SECONDS:
+        return _model_cache["id"]
+    return configured_model()
+
+
 async def resolve_model(client=None):
     """Explicit setting wins; otherwise list models once (cached) and degrade to the default."""
     explicit = setting(MODEL_SETTING)

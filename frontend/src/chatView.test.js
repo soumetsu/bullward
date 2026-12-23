@@ -112,3 +112,11 @@ test('drafts persist per profile and clear when empty', () => {
   assert.equal(storage.data.size, 0)
   assert.equal(loadDraft({ getItem() { throw new Error('blocked') } }, 'p1'), '')
 })
+
+test('a timed provider pause is read again when it ends; a balance pause is not polled', async () => {
+  const { breakerReopenDelayMs } = await import('./chatView.js')
+  assert.equal(breakerReopenDelayMs({ providers: { openai: { breaker: { open: false } } } }), null)
+  assert.equal(breakerReopenDelayMs({ providers: { openai: { breaker: { open: true, retry_in_s: 2 } },
+    deepseek: { breaker: { open: true, retry_in_s: 40 } } } }), 2500)
+  assert.equal(breakerReopenDelayMs({ providers: { deepseek: { breaker: { open: true, needs_balance: true, retry_in_s: 0 } } } }), null)
+})

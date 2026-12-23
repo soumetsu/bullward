@@ -4,7 +4,7 @@ import { requestJson } from '../api'
 import { askChartAgent } from '../chartCapture'
 import { DATA_DISCLOSURE, replyLabel } from '../aiProviders'
 import {
-  cleanTitle, elapsedText, followUps, groupChats, historyTurns, knownTickers, loadDraft, providerChip, routeDetails,
+  breakerReopenDelayMs, cleanTitle, elapsedText, followUps, groupChats, historyTurns, knownTickers, loadDraft, providerChip, routeDetails,
   saveDraft, toolSummary,
 } from '../chatView'
 import { routeHref } from '../routes'
@@ -53,6 +53,7 @@ const now = ref(Date.now())
 const copied = ref(-1)
 const attachChart = ref(true)
 const aiSettings = ref(null)
+let disposedChat = false
 const exporter = ref(null)
 const transcript = ref(null)
 const composer = ref(null)
@@ -73,13 +74,21 @@ const starters = computed(() => [...rules, ...suggestions.value].slice(0, props.
 const waitingLabel = computed(() => stage.value === 'chart' ? 'Freezing the chart'
   : `Waiting for ${chip.value?.label.split(' → ')[0] ?? 'the chart assistant'}`)
 
+let settingsTimer
 async function refreshSettings() {
+  clearTimeout(settingsTimer)
   try { aiSettings.value = await requestJson('/api/ai/providers') } catch { aiSettings.value = null }
+  // A paused provider (for example after an OpenAI 429 with Retry-After) is read again when its pause ends, so the
+  // route chip never keeps showing a pause that is over.
+  const waitMs = breakerReopenDelayMs(aiSettings.value)
+  if (waitMs !== null && !disposedChat) settingsTimer = setTimeout(refreshSettings, waitMs)
 }
 onMounted(refreshSettings)
 watch(() => props.visible, value => { if (value) refreshSettings() })
 watch(question, value => saveDraft(localStorage, props.profile, value))
 onBeforeUnmount(() => {
+  disposedChat = true
+  clearTimeout(settingsTimer)
   pending?.abort()
   clearInterval(requestTimer)
   clearTimeout(copyTimer)

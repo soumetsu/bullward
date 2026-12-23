@@ -537,9 +537,9 @@ def event_state(now, symbol, calendar, news_material=False):
 def risk_adjusted_profile(profile, level):
     """Shape an ExitProfile for conservative/balanced/aggressive within hard limits.
 
-    Balanced returns the profile unchanged. Conservative locks in profit earlier (lower breakeven R,
-    tighter trail/target) and aggressive gives winners bounded room (+10-15% trail/target/breakeven)
-    without EVER widening hard stops or loosening flatten / max-hold safeguards.
+    Balanced and aggressive return the profile unchanged: aggressive only risks more per entry. Conservative locks
+    in profit earlier (lower breakeven R, tighter trail/target). No level widens hard stops or loosens the flatten
+    and max-hold safeguards.
     """
     profile = ExitProfile.from_dict(profile)
     rp = risk.risk_profile(level)

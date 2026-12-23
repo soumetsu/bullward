@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { TAPE_MAX_SYMBOLS, tapeEntry, tapeSource, tapeSymbols } from './tickerTape.js'
+import { TAPE_MAX_SYMBOLS, staleLabel, tapeEntry, tapeSource, tapeSymbols } from './tickerTape.js'
 
 test('tapeSymbols keeps defaults first, adds stock holdings, drops options and junk', () => {
   const symbols = tapeSymbols([
@@ -35,4 +35,12 @@ test('tapeSource names the feed and flags delays', () => {
   assert.equal(tapeSource([{ source: 'schwab' }]), 'Schwab')
   assert.equal(tapeSource([{ source: 'schwab' }, { source: 'webull' }]), 'Schwab + Webull')
   assert.equal(tapeSource([{ source: 'webull', delayed: true }]), 'Webull · delayed')
+})
+
+test('staleLabel states the age of retained quotes after a failed refresh', () => {
+  const now = 1_800_000_000_000
+  assert.equal(staleLabel(now - 45_000, now), 'Stale · 45s')
+  assert.equal(staleLabel(now - 180_000, now), 'Stale · 3m')
+  assert.equal(staleLabel(now - (2 * 3600 + 5 * 60) * 1000, now), 'Stale · 2h 5m')
+  assert.equal(staleLabel(0, now), 'Stale')
 })

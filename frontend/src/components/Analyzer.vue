@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import HorizonPicker from './HorizonPicker.vue'
 import AnalyzerResult from './AnalyzerResult.vue'
 import SymbolSuggestInput from './SymbolSuggestInput.vue'
-import { DEFAULT_SYMBOL, isValidSymbol, normalizeSymbol } from '../routes'
+import { DEFAULT_SYMBOL, isValidSymbol, normalizeSymbol, parseRoute } from '../routes'
 import { ANALYZER_HORIZON_LIST, DEFAULT_HORIZON, formatTimestamp } from '../horizons'
 import PortfolioSwitcher from './PortfolioSwitcher.vue'
 import {
@@ -21,6 +21,7 @@ import {
   fetchAnalyzeReasons,
   formatDuration,
   formatQuoteAge,
+  resultFreshness,
   runAnalyze,
 } from '../analyzer'
 
@@ -33,7 +34,12 @@ const props = defineProps({
 })
 const emit = defineEmits(['select'])
 
+// A link with a ticker the app cannot analyze ("BRK/B", "$SPX") says so and leaves the field empty, instead of
+// quietly analyzing the default symbol.
+const symbolNotice = ref(typeof window === 'undefined' ? '' : parseRoute(window.location.href).symbolNotice)
+
 function resolveInitialSymbol(value) {
+  if (symbolNotice.value) return ''
   if (value && isValidSymbol(value)) return normalizeSymbol(value)
   if (typeof window !== 'undefined') {
     const querySymbol = new URLSearchParams(window.location.search).get('symbol')
@@ -46,6 +52,7 @@ const analysisMode = ref(DEFAULT_ANALYSIS_MODE)
 const targets = ref([{ ...createEmptyTarget('stock'), symbol: resolveInitialSymbol(props.initialSymbol) }])
 watch(() => props.initialSymbol, value => {
   if (!value || !isValidSymbol(value) || running.value) return
+  symbolNotice.value = ''
   const next = normalizeSymbol(value)
   if (targets.value.length === 1 && targets.value[0].kind === 'stock' && targets.value[0].symbol !== next) {
     targets.value[0].symbol = next
@@ -65,6 +72,10 @@ const holdDays = ref('')
 const selectedReasons = ref([])
 const reasoning = ref('')
 const side = ref('long')
+// The verdict was built from these inputs too: an edit makes the one on screen about a different idea.
+watch([holdDays, selectedReasons, reasoning], () => {
+  if (response.value || running.value) invalidateResults()
+}, { deep: true })
 watch(side, () => {
   if (response.value || running.value) invalidateResults()
 })
@@ -84,6 +95,16 @@ const statusMessage = ref('')
 const errorMessage = ref('')
 const unavailableMessage = ref('')
 const response = ref(null)
+const receivedAt = ref(0)
+const clock = ref(0)
+let clockTimer = null
+const freshness = computed(() => resultFreshness({
+  horizon: analyzedHorizon.value,
+  hasOption: Boolean(response.value?.results.some(r => r.target.kind === 'option')),
+  serverAgeMs: response.value?.ageMs,
+  receivedAt: receivedAt.value,
+  now: clock.value,
+}))
 const analyzedHorizon = ref(DEFAULT_HORIZON)
 const analyzedMode = ref(DEFAULT_ANALYSIS_MODE)
 const analyzedPortfolioName = ref('')
@@ -123,6 +144,7 @@ function setAnalysisMode(nextMode) {
 }
 
 function onTargetInput() {
+  symbolNotice.value = ''
   if (response.value || running.value) invalidateResults()
   if (submittedOnce.value) revalidate()
 }
@@ -242,6 +264,7 @@ async function submitAnalysis({ refreshHistory = false } = {}) {
     analyzedHorizon.value = requestedHorizon
     analyzedMode.value = requestedMode
     analyzedPortfolioName.value = requestedPortfolioName
+    receivedAt.value = clock.value = Date.now()
     response.value = outcome.data
     statusMessage.value = ''
   } finally {
@@ -274,6 +297,7 @@ function cancelAnalysis() {
 
 function resetForm() {
   invalidateResults()
+  symbolNotice.value = ''
   analysisMode.value = DEFAULT_ANALYSIS_MODE
   targets.value = [{ ...createEmptyTarget('stock'), symbol: DEFAULT_SYMBOL }]
   horizon.value = props.preferredHorizon || DEFAULT_HORIZON
@@ -288,6 +312,7 @@ function resetForm() {
 }
 
 onMounted(async () => {
+  clockTimer = setInterval(() => { if (response.value) clock.value = Date.now() }, 1000)
   reasonsController = new AbortController()
   try {
     const loaded = await fetchAnalyzeReasons(globalThis.fetch, { signal: reasonsController.signal })
@@ -303,6 +328,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  clearInterval(clockTimer)
   reasonsController?.abort()
   analyzeController?.abort()
 })
@@ -328,6 +354,7 @@ onBeforeUnmount(() => {
 
   <section class="panel tool-panel analyzer-form-panel" aria-labelledby="analyzer-form-heading">
     <h2 id="analyzer-form-heading">Configure trade idea</h2>
+    <p v-if="symbolNotice" class="field-error" role="status" data-testid="analyzer-symbol-notice">{{ symbolNotice }}</p>
     <form class="analyzer-form" novalidate @submit.prevent="submitAnalysis()">
       <fieldset class="analyzer-fieldset analyzer-mode-fieldset">
         <legend>Analysis scope</legend>
@@ -560,9 +587,6 @@ onBeforeUnmount(() => {
         <button type="button" class="quiet" :disabled="running" @click="resetForm">
           Reset
         </button>
-        <small class="muted">
-          Decision support only · Paper trading only · No orders are ever placed here.
-        </small>
       </div>
       <p v-if="validationErrors.portfolio_id" class="field-error" role="alert">{{ validationErrors.portfolio_id }}</p>
     </form>
@@ -582,7 +606,6 @@ onBeforeUnmount(() => {
     <div v-if="unavailableMessage" class="panel notice analyzer-unavailable" role="status" data-testid="analyzer-unavailable">
       <h2>Analyzer temporarily unavailable</h2>
       <p>{{ unavailableMessage }}</p>
-      <p class="muted">Decision support only · Paper trading only · Your paper portfolios are untouched.</p>
     </div>
 
     <div v-if="errorMessage" class="panel notice error analyzer-error" role="alert" data-testid="analyzer-error">
@@ -606,20 +629,26 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div class="analyzer-response-meta">
+      <!-- Not announced: the age ticks every second. The card itself announces when a verdict goes out of date. -->
+      <div class="analyzer-response-meta" aria-live="off">
+        <span data-testid="analyzer-result-age">
+          <strong>Result age:</strong> {{ formatQuoteAge(Math.floor(freshness.ageMs / 1000) * 1000) }}
+          <template v-if="freshness.expired"> · out of date</template>
+          <template v-else> · valid for {{ formatQuoteAge(freshness.limitMs) }}</template>
+        </span>
         <span data-testid="analyzer-response-mode">
           <strong>Mode:</strong>
           {{ response.mode === 'stock_only' ? 'Stock only (no portfolio sizing)' : `My portfolio${analyzedPortfolioName ? ` · ${analyzedPortfolioName}` : ''}` }}
         </span>
         <span><strong>Source:</strong> {{ response.dataStatus.sourceLabel }}</span>
         <span v-if="response.dataStatus.quoteAgeMs !== null">
-          <strong>Quote age:</strong> {{ formatQuoteAge(response.dataStatus.quoteAgeMs) }}
+          <strong>Quote age when analyzed:</strong> {{ formatQuoteAge(response.dataStatus.quoteAgeMs) }}
         </span>
         <span v-if="response.dataStatus.schwabState">
           <strong>Schwab:</strong> {{ response.dataStatus.schwabState }}
         </span>
         <span v-if="response.cached" class="analyzer-cached-verdict-tag" data-testid="analyzer-cached-verdict">
-          <strong>Verdict cache:</strong> Served from short-lived cache
+          <strong>Cache:</strong> reused a recent answer
         </span>
         <span v-if="response.generatedAt">
           <strong>As of:</strong> {{ formatTimestamp(response.generatedAt) }}
@@ -637,6 +666,8 @@ onBeforeUnmount(() => {
         :horizon="analyzedHorizon"
         :portfolio-name="analyzedMode === 'portfolio' ? analyzedPortfolioName : ''"
         :running="running"
+        :expired="freshness.expired"
+        @rerun="submitAnalysis()"
         @retry="submitAnalysis({ refreshHistory: true })"
         @switch-mode="handleSwitchMode"
         @switch-horizon="handleSwitchHorizon"
@@ -854,7 +885,7 @@ label.invalid select {
 
 .analyzer-results-region {
   display: grid;
-  gap: 14px;
+  gap: 8px;
 }
 .analyzer-status-box,
 .analyzer-unavailable,
@@ -874,20 +905,19 @@ label.invalid select {
 .analyzer-data-banner {
   display: flex;
   align-items: flex-start;
-  gap: 12px;
-  padding: 12px 16px;
-  border-radius: 8px;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 3px;
   border: 1px solid #dfe6df;
-  border-left-width: 5px;
-  font-size: 13px;
+  border-left-width: 3px;
+  font-size: 12px;
 }
 .analyzer-data-banner p {
-  margin: 3px 0 0;
+  margin: 1px 0 0;
   line-height: 1.45;
 }
 .banner-icon {
-  font-size: 16px;
-  line-height: 1.2;
+  font-weight: 800;
   flex: none;
 }
 .analyzer-data-banner.banner-warn {
@@ -919,15 +949,21 @@ label.invalid select {
 }
 .analyzer-response-notes {
   margin: 0;
-  padding: 10px 16px 10px 30px;
+  padding: 6px 10px 6px 24px;
   border: 1px solid #dfe6df;
-  border-radius: 8px;
+  border-radius: 3px;
   background: #fafbf9;
-  font-size: 13px;
+  font-size: 12px;
   color: #465b50;
   display: grid;
-  gap: 4px;
+  gap: 2px;
 }
+[data-theme=dark] #app .analyzer-response-notes,
+[data-theme=dark] #app .analyzer-data-banner { background: #141414; border-color: #2a2a2a; color: #d4d4d4; }
+[data-theme=dark] #app .analyzer-data-banner.banner-warn { border-left-color: #fbbf24; }
+[data-theme=dark] #app .analyzer-data-banner.banner-bad { border-left-color: #f87171; }
+[data-theme=dark] #app .analyzer-target-row,
+[data-theme=dark] #app .analyzer-header-mode-pill { background: #141414; border-color: #2a2a2a; }
 
 .analyzer-header-mode-pill {
   display: flex;

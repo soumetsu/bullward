@@ -60,7 +60,7 @@ export const LONG_TERM_HORIZON = Object.freeze({
   intervalText: '1d bars · years',
   intervals: Object.freeze(['1d']),
   defaultInterval: '1d',
-  description: 'Hold within a year or longer; judged on trend, returns and drawdowns.',
+  description: 'Months to years; judged on price trend, strength against SPY and drawdowns, not on valuation.',
 })
 export const ANALYZER_HORIZONS = Object.freeze({ ...HORIZONS, long_term: LONG_TERM_HORIZON })
 export const ANALYZER_HORIZON_LIST = Object.freeze([...HORIZON_LIST, LONG_TERM_HORIZON])
@@ -418,8 +418,22 @@ export function formatParams(params) {
   return formatParamsEntries(unwrapParams(params))
 }
 
+/** Long-term plan: a review stop set by the stock's own volatility (percent units), no target, no ATR trail. */
+function formatLongTermPlan(obj) {
+  const pct = value => `${Number(value.toFixed(1))}%`
+  const [stop, volatility, floor, ceiling] = [obj.stop_pct, obj.volatility_pct, obj.stop_floor_pct, obj.stop_ceiling_pct].map(finiteNumber)
+  const parts = []
+  if (stop !== null) {
+    const range = floor !== null && ceiling !== null ? `, kept within ${pct(floor)}–${pct(ceiling)}` : ''
+    parts.push(`stop ${pct(stop)} from entry (${volatility !== null ? `${pct(volatility)} yearly volatility` : 'volatility unknown'}${range})`)
+  }
+  parts.push('no fixed target', 'review each quarter and after earnings')
+  return parts.join(' · ')
+}
+
 export function formatExitProfile(profile) {
   const obj = plainObject(profile)
+  if (obj.kind === 'long_term') return formatLongTermPlan(obj)
   const parts = []
   if (text(obj.name, 60)) parts.push(text(obj.name, 60))
   const stopAtr = finiteNumber(obj.stop_atr)
@@ -434,9 +448,14 @@ export function formatExitProfile(profile) {
   else if (stopPct !== null && stopPct > 0) parts.push(`stop ${formatRatePercent(stopPct)}`)
   if (targetAtr !== null && targetAtr > 0) parts.push(`target ${targetAtr}× ATR`)
   else if (targetPct !== null && targetPct > 0) parts.push(`target ${formatRatePercent(targetPct)}`)
+  for (const level of Array.isArray(obj.scale_out) ? obj.scale_out : []) {
+    const [r, fraction] = (Array.isArray(level) ? level : []).map(finiteNumber)
+    if (r > 0 && fraction > 0) parts.push(`sell ${fraction === 0.5 ? 'half' : formatRatePercent(fraction)} @ ${r}R`)
+  }
   if (trailAtr !== null && trailAtr > 0) parts.push(`trail ${trailAtr}× ATR`)
   else if (trailPct !== null && trailPct > 0) parts.push(`trail ${formatRatePercent(trailPct)}`)
   if (breakevenR !== null && breakevenR > 0) parts.push(`BE @ ${breakevenR}R`)
+  if (obj.leaps === true && finiteNumber(obj.roll_dte) !== null) parts.push(`roll by ${finiteNumber(obj.roll_dte)} DTE`)
   if (maxBars !== null && maxBars > 0) parts.push(`max ${Math.round(maxBars)} bars`)
   if (obj.flatten === 'zero_dte') parts.push('0DTE flatten')
   else if (obj.flatten === 'session_close' || obj.flatten_eod === true || obj.flatten_session_close === true) parts.push('flat at close')
@@ -598,10 +617,18 @@ export function normalizeScorecard(raw, fallback = {}) {
   if (contradictoryPass && !notes.includes(CONTRADICTORY_PASS_NOTE)) {
     notes.push(CONTRADICTORY_PASS_NOTE)
   }
+  const autoEligible = src.auto_eligible ?? src.autoEligible
+  const lines = value => (Array.isArray(value) ? value.map(n => text(String(n), 300)).filter(Boolean) : [])
+  const scope = src.evidence_scope ?? src.evidenceScope
   return {
     symbol,
     horizon,
     strategy,
+    // The full bar (pass bar, search hurdle and SPY comparison); null when the backend sent no verdict.
+    autoEligible: typeof autoEligible === 'boolean' ? autoEligible : null,
+    evidenceReasons: lines(src.evidence_reasons ?? src.evidenceReasons),
+    evidenceWarnings: lines(src.evidence_warnings ?? src.evidenceWarnings),
+    evidenceScope: scope && typeof scope === 'object' && !Array.isArray(scope) ? scope : null,
     params: plainObject(src.params ?? fallback.params),
     exitProfile: plainObject(src.exit_profile ?? src.exitProfile ?? fallback.exitProfile),
     interval,
@@ -614,6 +641,29 @@ export function normalizeScorecard(raw, fallback = {}) {
     period,
     notes,
   }
+}
+
+const VERDICTS = Object.freeze({
+  passed: Object.freeze({ key: 'passed', label: 'PASSED', short: 'PASS', mark: '✓' }),
+  weak: Object.freeze({ key: 'weak', label: 'PASSES BASE BAR ONLY', short: 'BASE BAR ONLY', mark: '!' }),
+  failed: Object.freeze({ key: 'failed', label: 'FAILED', short: 'FAIL', mark: '✗' }),
+})
+
+/** The one verdict every badge and the start gate use. "weak" passes the base bar but not the full one: automatic
+ * selection never activates it and a fixed-strategy start needs an acknowledgement (recommend.evidence_of). */
+export function scorecardVerdict(card) {
+  if (!card?.passed) return VERDICTS.failed
+  return card.autoEligible === false ? VERDICTS.weak : VERDICTS.passed
+}
+
+/** What the result tested: a rule on the stock that re-picks its settings each fold, next to how the published settings did. */
+export function formatEvidenceScope(scope) {
+  if (!scope || scope.scope !== 'rolling_rule') return ''
+  const latest = plainObject(scope.published_variant)
+  const [folds, net, trades, total] = [latest.folds, latest.net_pnl, latest.trades, scope.folds].map(finiteNumber)
+  const base = 'Tested as a rolling rule on the stock: settings are re-picked in every fold. Options were not tested.'
+  if (folds === null || net === null || total === null) return base
+  return `${base} The published settings ran ${folds} of ${total} folds: ${formatSignedMoney(net)} before tax over ${trades ?? 0} trades.`
 }
 
 export function recommendationItemId(item) {
@@ -1160,8 +1210,9 @@ export function evaluateStartGate({
       interval,
       horizon,
     })
-    if (matched?.scorecard?.passed) {
-      return { symbol: sym, status: 'passed', matched, failingChecks: [] }
+    const verdict = matched?.scorecard ? scorecardVerdict(matched.scorecard).key : ''
+    if (verdict === 'passed' || verdict === 'weak') {
+      return { symbol: sym, status: verdict, matched, failingChecks: [] }
     }
     if (matched?.scorecard) {
       return {
@@ -1203,6 +1254,21 @@ export function evaluateStartGate({
         failingChecks: [],
         scorecard: res.matched.scorecard,
         unpassedSymbols: [],
+      }
+    }
+    if (res.status === 'weak') {
+      return {
+        status: 'weak',
+        showFailingBanner: true,
+        requiresAcknowledgement: true,
+        canStart: ack,
+        gateAcknowledgedForPayload: ack,
+        bannerTitle: 'This strategy passes the base bar only',
+        bannerReason: `${strategy} on ${res.matched.symbol || sym || 'this symbol'} (${horizonInfo.label}): `
+          + (res.matched.scorecard.evidenceReasons.join(' ') || 'it does not pass the full validation bar.'),
+        failingChecks: [],
+        scorecard: res.matched.scorecard,
+        unpassedSymbols: sym ? [sym] : [],
       }
     }
     if (res.status === 'failed') {
@@ -1253,6 +1319,7 @@ export function evaluateStartGate({
   }
 
   const failedResults = results.filter(r => r.status === 'failed')
+  const weakResults = results.filter(r => r.status === 'weak')
   const unvalidatedResults = results.filter(r => r.status === 'unvalidated' || r.status === 'unavailable')
   const unpassedSymbols = results.filter(r => r.status !== 'passed').map(r => r.symbol)
 
@@ -1282,12 +1349,17 @@ export function evaluateStartGate({
     bannerReason = `No passing validation scorecard exists for ${strategy} on ${unvalidatedSymbols.join(', ')} (${horizonInfo.label} horizon).`
   }
 
+  if (weakResults.length) {
+    const weak = `${strategy} passes the base bar only for ${weakResults.map(r => r.symbol).join(', ')} (${horizonInfo.label} horizon).`
+    bannerReason = failedSymbols.length || unvalidatedSymbols.length ? `${bannerReason} ${weak}` : weak
+  }
+
   const failingChecks = failedResults.flatMap(r =>
     r.failingChecks.map(check => ({ ...check, symbol: r.symbol })),
   )
 
   return {
-    status: failedResults.length ? 'failed' : 'unvalidated',
+    status: failedResults.length ? 'failed' : unvalidatedResults.length ? 'unvalidated' : 'weak',
     showFailingBanner: true,
     requiresAcknowledgement: true,
     canStart: ack,
@@ -1295,7 +1367,7 @@ export function evaluateStartGate({
     bannerTitle: 'This strategy did not pass the validation bar',
     bannerReason,
     failingChecks,
-    scorecard: failedResults[0]?.matched?.scorecard ?? null,
+    scorecard: (failedResults[0] ?? weakResults[0])?.matched?.scorecard ?? null,
     unpassedSymbols,
   }
 }
@@ -1336,6 +1408,7 @@ export function buildComparisonRows(payloadsByHorizon, { horizon = 'all', symbol
         strategy: item.strategy,
         interval: item.interval,
         passed: item.scorecard.passed,
+        verdict: scorecardVerdict(item.scorecard),
         netAfterTax: m.net_pnl_after_tax,
         netAfterTaxText: formatSignedMoney(m.net_pnl_after_tax),
         netTone: metricTone(m.net_pnl_after_tax),
@@ -1373,8 +1446,10 @@ export function buildComparisonRows(payloadsByHorizon, { horizon = 'all', symbol
     if (sortBy === 'drawdown') return numAsc(a.maxDrawdownPct, b.maxDrawdownPct) || numDesc(a.netAfterTax, b.netAfterTax)
     if (sortBy === 'trades') return numDesc(a.trades, b.trades) || numDesc(a.netAfterTax, b.netAfterTax)
     if (sortBy === 'symbol') return a.symbol.localeCompare(b.symbol) || a.horizon.localeCompare(b.horizon)
-    // Default: passing first, then highest net after tax
-    if (a.passed !== b.passed) return a.passed ? -1 : 1
+    // Default: full bar first, then base bar only, then failing; inside each the highest net after tax
+    const order = ['passed', 'weak', 'failed']
+    const byVerdict = order.indexOf(a.verdict.key) - order.indexOf(b.verdict.key)
+    if (byVerdict) return byVerdict
     return numDesc(a.netAfterTax, b.netAfterTax) || numDesc(a.profitFactor, b.profitFactor)
   })
 

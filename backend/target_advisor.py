@@ -35,6 +35,7 @@ INSTRUCTIONS = (
 )
 
 CHECK_INTERVAL = timedelta(minutes=5)
+QUOTE_INTERVAL = timedelta(minutes=1)      # broker option positions: at most one quote read per position in this time
 CONCURRENCY = 2
 
 
@@ -71,6 +72,30 @@ def _latest_executable_price(reader, row):
         ).fetchone() else None
         current_price = float(mark_row[0]) if mark_row and mark_row[0] else None
     return current_price, spread_pct
+
+
+def _broker_option(row):
+    """True for an option held at a broker: its price is not in the local ``contracts`` table."""
+    return row["instrument"] == "option" and row["venue"] != "local"
+
+
+def _broker_option_prices(db_path, codes, now):
+    """{code: (bid, spread %)} from live option quotes. Network: call it from a worker thread with no connection open.
+    The bid is what a sale would get. Delayed, stale or one-sided quotes are left out (paper_automation's exit rule)."""
+    from . import option_chain, paper_automation as pa
+    if not codes:
+        return {}
+    try:
+        quotes = option_chain.quotes(db_path, sorted(set(codes)))
+    except Exception as error:
+        log.info("Profit-target option quotes unavailable (%s).", type(error).__name__)
+        return {}
+    out = {}
+    for code, quote in quotes.items():
+        bid, ask = risk_rules._num(quote.get("bid")), risk_rules._num(quote.get("ask"))
+        if pa._live_option_quote(quote, now) and bid and ask and ask >= bid > 0:
+            out[code] = (bid, round((ask - bid) / ((bid + ask) / 2) * 100, 4))
+    return out
 
 
 def _position_context(reader, row, now, *, current_price=None, spread_pct=None):
@@ -278,20 +303,44 @@ def apply_recommendation_to_position(db_path, position_id, *, proposed_target, c
         return outcome
 
 
-async def review_position(db_path, position_id, *, ask=None, now=None, current_price=None,
-                          spread_pct=None, policy=None):
-    """Run one asynchronous Tier-2 profit-target review for an open position. Never raises."""
+def _discover_broker_option(db_path, position_id, now):
+    """(bid, spread %, context fingerprint) of an open broker option, or None. One quote read, in a worker thread."""
     from . import paper_automation as pa
-    now = _now(now)
+    query = "SELECT * FROM automation_positions WHERE id=? AND status='open'"
+    with pa._reader(db_path) as reader:
+        row = reader.execute(query, (position_id,)).fetchone()
+    found = _broker_option_prices(db_path, [row["code"]], now).get(row["code"]) if row else None
+    if found is None:
+        return None
+    with pa._reader(db_path) as reader:
+        row = reader.execute(query, (position_id,)).fetchone()
+        ctx = _position_context(reader, dict(row), now, current_price=found[0], spread_pct=found[1]) if row else None
+    return ctx and (*found, ctx["fingerprint"])
+
+
+async def review_position(db_path, position_id, *, ask=None, now=None, current_price=None,
+                          spread_pct=None, policy=None, discovered=None):
+    """Run one asynchronous Tier-2 profit-target review for an open position. Never raises. ``discovered`` is the
+    (bid, spread %) the scheduler just read for a broker option; the quote after the model's reply is always new."""
+    from . import paper_automation as pa
+    requested, now = now, _now(now)
 
     def load_ctx():
+        price, spread = discovered or (current_price, spread_pct)
+        if price is None:
+            with pa._reader(db_path) as reader:
+                found = reader.execute("SELECT * FROM automation_positions WHERE id=? AND status='open'",
+                                       (position_id,)).fetchone()
+            if found and _broker_option(found):
+                price, spread = _broker_option_prices(db_path, [found["code"]], now).get(found["code"], (None, None))
         with pa._reader(db_path) as reader:
             row = reader.execute(
                 "SELECT * FROM automation_positions WHERE id=? AND status='open'", (position_id,)
             ).fetchone()
             if not row:
                 return None
-            return _position_context(reader, dict(row), now, current_price=current_price, spread_pct=spread_pct)
+            ctx = _position_context(reader, dict(row), now, current_price=price, spread_pct=spread)
+            return ctx and dict(ctx, broker_option=row["code"] if _broker_option(row) else None)
 
     ctx = await asyncio.to_thread(load_ctx)
     if ctx is None:
@@ -317,6 +366,13 @@ async def review_position(db_path, position_id, *, ask=None, now=None, current_p
     if output.action != "adjust" or output.proposed_target is None:
         return {"applied": False, "code": "keep", "reason": output.rationale or "AI kept current target.",
                 "provider": getattr(result, "provider", None), "model": getattr(result, "model", None)}
+
+    if current_price is None and ctx["broker_option"]:
+        # Read a new quote after the reply; the apply step holds a write transaction and never uses the network.
+        latest = await asyncio.to_thread(_broker_option_prices, db_path, [ctx["broker_option"]], _now(requested))
+        if ctx["broker_option"] not in latest:
+            return {"applied": False, "code": "no_executable_price", "reason": "No fresh live option quote."}
+        current_price = latest[ctx["broker_option"]][0]
 
     return await asyncio.to_thread(
         apply_recommendation_to_position,
@@ -350,7 +406,9 @@ class TargetSupervisor:
         self._limit = None
 
     def due(self, db_path, now=None):
-        """Find open positions with an active target whose context fingerprint changed and cooldown elapsed."""
+        """[(position id, fingerprint)] of open positions with an active target whose context changed and whose cooldown
+        elapsed. Local state only: the entry scan waits for this call. A broker option comes back with fingerprint None,
+        at most once per QUOTE_INTERVAL, and its quote is read in the review task (_one)."""
         from . import paper_automation as pa, venues
         now = _now(now)
         if self.ask is None and not ai_router.configured(ai_router.OPENAI):
@@ -373,6 +431,13 @@ class TargetSupervisor:
                     if entry["busy"]:
                         continue
                     if entry["last_at"] is not None and now - entry["last_at"] < CHECK_INTERVAL:
+                        continue
+                    if _broker_option(row):
+                        if entry.get("quoted_at") is None or now - entry["quoted_at"] >= QUOTE_INTERVAL:
+                            # The entry price stands in for the quote: it only shows whether a target can be adjusted.
+                            if _position_context(reader, row, now, current_price=float(row["entry_price"])):
+                                entry["quoted_at"] = now
+                                ready.append((row["id"], None))
                         continue
                     ctx = _position_context(reader, row, now)
                     if ctx is None or ctx["fingerprint"] == entry["fp"]:
@@ -400,7 +465,13 @@ class TargetSupervisor:
         entry = self.state.get(position_id) or {}
         try:
             async with self._limit:
-                await review_position(db_path, position_id, ask=self.ask)
+                discovered = None
+                if fingerprint is None:
+                    found = await asyncio.to_thread(_discover_broker_option, db_path, position_id, _now())
+                    if found is None or found[2] == entry.get("fp"):
+                        return              # no live quote, or nothing changed: no model call
+                    *discovered, fingerprint = found
+                await review_position(db_path, position_id, ask=self.ask, discovered=discovered)
             entry["fp"] = fingerprint
             entry["last_at"] = _now()
         except Exception:

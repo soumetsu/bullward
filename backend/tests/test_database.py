@@ -98,6 +98,27 @@ class DatabaseMigrationTests(unittest.TestCase):
                 self.assertIn("paper_pnl_account_id", plan)
                 self.assertNotIn("TEMP B-TREE", plan)
 
+    def test_early_stamped_v13_database_regains_the_pnl_index_idempotently(self):
+        """Prompt 87 (R1 G14): a database stamped v13 before the index joined v13 gets it on the next start."""
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            path = Path(directory) / "early-v13.sqlite3"
+            migrate_database(path)
+            with closing(sqlite3.connect(path)) as connection, connection:
+                connection.execute("DROP INDEX paper_pnl_account_id")
+            rows_before = self._pnl_rows(path)
+            migrate_database(path)
+            migrate_database(path)   # a second start is a read-only no-op
+            with closing(sqlite3.connect(path)) as connection:
+                self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+                self.assertTrue(connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='index' AND name='paper_pnl_account_id'").fetchone())
+            self.assertEqual(self._pnl_rows(path), rows_before)
+
+    @staticmethod
+    def _pnl_rows(path):
+        with closing(sqlite3.connect(path)) as connection:
+            return connection.execute("SELECT * FROM paper_pnl ORDER BY id").fetchall()
+
     def test_bars_database_gets_only_recording_schema(self):
         with TemporaryDirectory(dir=Path.cwd()) as directory:
             path = Path(directory) / "paper-bars.sqlite3"

@@ -254,26 +254,53 @@ def _session_window(now, lead=PRE_OPEN_MINUTES):
     return None
 
 
-def record_exit(connection, row, price, sold, now):
+def record_exit(connection, row, price, sold, now, review=True):
+    """Book one sale at ``now``, its settlement time. ``review=False`` leaves the stop-out check to the caller."""
     entry = Decimal(row["entry_price"])
     scale = min(row["quantity"], sold) * (100 if row["instrument"] == "option" else 1)
     plan = json.loads(row["exit_plan"])
     stop = plan.get("stop_loss")
     planned_risk = (entry - Decimal(str(stop))) * scale if stop is not None else None
     ref = f"stock:{row['exit_order']}" if row["exit_order"] is not None else f"ticket:{row['exit_ref']}"
+    if position := dict(row).get("id"):
+        ref += f"|{position}"       # several fills of one position are one result for the stop-out breaker
     inserted = connection.execute("INSERT OR IGNORE INTO standing_exit_fills VALUES (?,?,?,?,?,?,?)",
                                   (ref, row["run"], row["entry_strategy"], stamp(now),
                                    str((Decimal(str(price)) - entry) * scale),
                                    str(planned_risk) if planned_risk and planned_risk > 0 else None,
                                    row["exit_reason"])).rowcount
-    bounds = trading_bounds(now)
-    if inserted and bounds and row["entry_strategy"] and row["exit_reason"] == "stop_loss":
-        reasons = connection.execute("""SELECT reason FROM standing_exit_fills WHERE run=? AND strategy=?
-            AND at>=? ORDER BY at DESC,rowid DESC LIMIT 2""",
-            (row["run"], row["entry_strategy"], stamp(bounds[0]))).fetchall()
-        if len(reasons) == 2 and all(reason[0] == "stop_loss" for reason in reasons):
-            connection.execute("INSERT OR IGNORE INTO standing_forced_strategies VALUES (?,?,?,?)",
-                               (row["run"], _day(now), row["entry_strategy"], stamp(now)))
+    if inserted and position:
+        # Lifetime result, kept on the position so the breaker never has to search older fills.
+        [booked] = connection.execute("SELECT json_extract(sizing,'$.exit_realized') FROM automation_positions WHERE id=?",
+                                      (position,)).fetchone() or [None]
+        connection.execute("UPDATE automation_positions SET sizing=json_set(sizing,'$.exit_realized',?) WHERE id=?",
+                           (str(Decimal(booked or 0) + (Decimal(str(price)) - entry) * scale), position))
+    if review and inserted and row["exit_reason"] in STOP_EXITS:
+        review_stops(connection, row["run"], row["entry_strategy"], now)
+
+
+def review_stops(c, run, strategy, now, release=False):
+    """Force a strategy out for today after two stop-outs in a row. ``release`` also lifts that again when a result that
+    arrived late shows there were never two."""
+    if not strategy or not trading_bounds(now):
+        return
+    if strategy_day(c, run, now).get(strategy, {}).get("forced_out"):
+        c.execute("INSERT OR IGNORE INTO standing_forced_strategies VALUES (?,?,?,?)", (run, _day(now), strategy, stamp(now)))
+    elif release:
+        c.execute("DELETE FROM standing_forced_strategies WHERE run=? AND session=? AND strategy=?",
+                  (run, _day(now), strategy))
+
+
+def stop_out_refusal(c, run, strategies, now):
+    """Why none of ``strategies`` may authorize an entry today, or None."""
+    forced = forced_strategies(c, run, now).intersection(strategies)
+    if not forced:
+        return None
+    day = strategy_day(c, run, now)
+    waiting = sum(day.get(strategy, {}).get("unconfirmed", 0) for strategy in forced)
+    text = "The authorizing strategy reached its session stop-out limit."
+    return text if not waiting else (f"{text} The results of {waiting} stopped position(s) are unconfirmed, so they count "
+                                     "as losses until Webull reports their prices.")
 
 
 def forced_strategies(c, run, now):
@@ -282,23 +309,64 @@ def forced_strategies(c, run, now):
     )}
 
 
+STOP_EXITS = ("stop_loss", "hard_stop", "stop", "trailing_stop", "break_even_stop", "breakeven_stop")
+
+
+def _lifetimes(c, positions):
+    """{position: (finished, realized over its whole life or None, closed at)}, read by primary key only. A position is
+    finished once it holds nothing and the result of every sale is known."""
+    return {row["id"]: (row["status"] in ("closed", "cancelled") and not row["waiting"],
+                        None if row["realized"] is None else Decimal(row["realized"]), row["closed_at"])
+            for row in c.execute("""SELECT id, status, closed_at, json_extract(sizing,'$.exit_realized') AS realized,
+                                    coalesce(json_extract(sizing,'$.exit_unpriced'),
+                                             json_extract(sizing,'$.exit_uncertain')) IS NOT NULL AS waiting
+                                    FROM automation_positions WHERE id IN (SELECT value FROM json_each(?))""",
+                                 (json.dumps(sorted(positions)),))}
+
+
 def strategy_day(c, run, now):
+    """Today's result per strategy. A stop-out is a finished position that lost money over its whole life and left by a
+    protective exit, whichever stop fired: an option trail starts above the hard stop, so losing options leave as
+    ``trailing_stop``. A closed position that left by a stop and whose result is still unknown also counts, until its
+    price arrives. Stop-outs count in the order the positions closed."""
     bounds = trading_bounds(now)
     if not bounds:
         return {}
     out = {}
-    rows = c.execute("""SELECT strategy,realized,reason FROM standing_exit_fills
+    results = {}
+    empty = {"exits": 0, "net": 0.0, "stop_streak": 0, "forced_out": False}
+    rows = c.execute("""SELECT ref,strategy,at,realized,reason FROM standing_exit_fills
                         WHERE run=? AND at>=? AND at<=? ORDER BY at,rowid""",
-                     (run, stamp(bounds[0]), stamp(now)))
+                     (run, stamp(bounds[0]), stamp(now))).fetchall()
+    known = _lifetimes(c, {row["ref"].rpartition("|")[2] for row in rows})
     for row in rows:
         if not row["strategy"]:
             continue
-        score = out.setdefault(row["strategy"], {"exits": 0, "net": 0.0, "stop_streak": 0, "forced_out": False})
+        score = out.setdefault(row["strategy"], dict(empty))
         score["exits"] += 1
         score["net"] += float(row["realized"])
-        stop = row["reason"] in ("stop_loss", "hard_stop", "stop")
-        score["stop_streak"] = score["stop_streak"] + 1 if stop else 0
-        score["forced_out"] |= score["stop_streak"] >= 2
+        key = row["ref"].rpartition("|")[2]
+        finished, lifetime, closed = known.get(key, (True, None, None))
+        if finished:
+            # One entry per position: its net result, the reason of its last sale and when it closed.
+            positions = results.setdefault(row["strategy"], {})
+            today = positions.pop(key, (0,))[0] + Decimal(row["realized"])
+            positions[key] = (today, today if lifetime is None else lifetime, row["reason"], closed or row["at"])
+    for row in c.execute(f"""SELECT id, entry_strategy, exit_reason, closed_at FROM automation_positions
+                             WHERE run=? AND closed_at>=? AND closed_at<=? AND status='closed' AND entry_strategy IS NOT NULL
+                             AND coalesce(json_extract(sizing,'$.exit_unpriced'),
+                                          json_extract(sizing,'$.exit_uncertain')) IS NOT NULL
+                             AND exit_reason IN ({",".join("?" * len(STOP_EXITS))}) ORDER BY closed_at,rowid""",
+                         (run, stamp(bounds[0]), stamp(now), *STOP_EXITS)):
+        score = out.setdefault(row["entry_strategy"], dict(empty))
+        score["unconfirmed"] = score.get("unconfirmed", 0) + 1
+        results.setdefault(row["entry_strategy"], {})[row["id"]] = (0, -1, row["exit_reason"], row["closed_at"])
+    for strategy, positions in results.items():
+        streak = longest = 0
+        for _, net, reason, _ in sorted(positions.values(), key=lambda item: item[3]):
+            streak = streak + 1 if net < 0 and reason in STOP_EXITS else 0
+            longest = max(longest, streak)
+        out[strategy].update(stop_streak=streak, forced_out=longest >= 2)
     return out
 
 
@@ -333,7 +401,7 @@ def _prepare(db_path, run, now, bounds):
         inserted = c.execute("INSERT OR IGNORE INTO standing_run_days VALUES (?,?,?,?,?,?,NULL)",
                   (run["id"], session, stamp(bounds[0]), stamp(bounds[1]), stamp(now), version)).rowcount
         if inserted:
-            run_pause._reseed(c, run["id"], run_pause._symbols(c, latest))
+            run_pause._reseed_stale(c, run["id"], run_pause._symbols(c, latest), run["interval"], bounds[0])
             for result, previous in prepared:
                 current = strategy_selection.current(None, run["id"], result["symbol"], connection=c)
                 if (current or {}).get("id") == (previous or {}).get("id"):

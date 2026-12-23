@@ -10,11 +10,11 @@ def test_curated_defaults_prioritize_precious_metals_and_have_no_overlap_collisi
     resolved = universe.resolve_universe({"preset": "curated"})
     assert resolved["preset"] == "curated"
     assert len(resolved["symbols"]) == 24
-    # Precious Metals are first and default to high focus.
+    # Precious Metals are listed first; like every curated ticker they default to normal focus.
     pm = ["GLD", "SLV", "GDX", "NEM", "WPM", "AEM"]
     assert resolved["symbols"][:6] == pm
     for sym in pm:
-        assert resolved["focus"][sym] == "high"
+        assert resolved["focus"][sym] == "normal"
         assert resolved["categories"][sym] == "precious_metals"
     for sym in ("SPY", "QQQ", "AAPL", "NVDA", "TSLA"):
         assert sym in resolved["symbols"]

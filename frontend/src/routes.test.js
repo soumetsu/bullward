@@ -120,7 +120,14 @@ test('routeHref and chartHref build canonical query URLs', () => {
   assert.equal(routeHref('automation', { symbol: 'BAD TICKER', horizon: 'bogus', interval: '99m', riskPct: 2 }), '/?source=automation')
   assert.equal(routeHref('analyzer'), '/?source=analyzer')
   assert.equal(routeHref('analyzer', { symbol: 'nvda' }), '/?source=analyzer&symbol=NVDA')
-  assert.equal(routeHref('analyzer', { symbol: 'BAD TICKER' }), '/?source=analyzer')
+  // An unsupported watchlist symbol is passed on so the Analyzer can say so instead of opening SPY (Z33).
+  assert.equal(routeHref('analyzer', { symbol: 'BRK/B' }), '/?source=analyzer&symbol=BRK%2FB')
+  for (const raw of ['BRK/B', '$SPX']) {
+    const { symbolNotice } = parseRoute(routeHref('analyzer', { symbol: raw }))
+    assert.ok(symbolNotice.includes(raw))
+    assert.doesNotMatch(symbolNotice, /Showing SPY/)
+  }
+  assert.equal(parseRoute(routeHref('analyzer', { symbol: 'BRK.B' })).symbolNotice, '')
   assert.equal(parseRoute('http://127.0.0.1:5175/?source=analyzer&symbol=nvda').symbol, 'NVDA')
   assert.equal(routeHref('voice', { decision: '1111-2222' }), '/?source=voice&decision=1111-2222')
   assert.equal(routeHref('unknown'), '/')

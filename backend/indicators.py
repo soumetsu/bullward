@@ -1244,7 +1244,7 @@ def save_configuration(db_path, config):
         raise ValueError("This indicator uses fixed settings.")
     # The original schema requires a positive window even for fixed settings.
     stored_window = window or default or 1
-    with closing(sqlite3.connect(db_path)) as connection, connection:
+    with closing(sqlite3.connect(db_path, timeout=30.0)) as connection, connection:   # G13: writer timeout
         _prepare_configurations(connection, stored_window)
         try:
             connection.execute(
@@ -1257,7 +1257,7 @@ def save_configuration(db_path, config):
 
 
 def update_indicator_window(db_path, indicator_id, settings):
-    with closing(sqlite3.connect(db_path)) as connection, connection:
+    with closing(sqlite3.connect(db_path, timeout=30.0)) as connection, connection:   # G13: writer timeout
         _prepare_configurations(connection, settings.window)
         row = connection.execute("SELECT type FROM chart_indicators WHERE id = ?", (indicator_id,)).fetchone()
         if row is None:

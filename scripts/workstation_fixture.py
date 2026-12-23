@@ -38,6 +38,7 @@ from scripts.workstation_wave78 import (
     SelectionFixture,
     fixture_news,
     read_strategy_gate_row,
+    regular_session_clock,
     seed_scorecards,
 )
 
@@ -79,7 +80,8 @@ def serve(port, database):
 
     def fixture_lifecycle(run, now=None):
         return lifecycle_state(run, smoke_extra.get("automation_clock") or now)
-    analyzer_fixture = AnalyzerFixture()
+    analyzer_now = regular_session_clock()
+    analyzer_fixture = AnalyzerFixture(clock=lambda: analyzer_now)
     selection_fixture = SelectionFixture()
 
     def tracked_start_automation(db_path, settings):
@@ -262,7 +264,10 @@ def serve(port, database):
         row_id = record_observation(database, {
             "id": LIVE_SYMBOL, "price": price, "time": int(at(market_time).timestamp() * 1000), "day_volume": 1000,
         }, datetime.now(UTC))
-        process_live_account(database)
+        # The browser checks exact ledger arithmetic ($950 cash after 2 x $125), so this one manual fill is taken
+        # without the modeled spread; test_p87_paper_fills covers the friction itself.
+        with patch("backend.costs.fill_friction", return_value=0.0):
+            process_live_account(database)
         return {"row_id": row_id}
 
     @app.post("/api/workstation-smoke/closed-history")

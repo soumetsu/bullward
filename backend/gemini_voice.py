@@ -11,6 +11,7 @@ from urllib.request import Request, urlopen
 
 from websockets.asyncio.client import connect
 
+from . import auth
 from .settings import setting
 from .decisions import STRATEGY
 from .assistant_data import PROMPT, KINDS, lookup
@@ -39,6 +40,7 @@ async def relay(socket, database):
     if not key:
         await socket.close(4403, "Gemini key missing on server.")
         return
+    denied = False
     try:
         context = await asyncio.wait_for(socket.receive_text(), 12)
         if len(context) > 32000:
@@ -47,6 +49,16 @@ async def relay(socket, database):
         session = json.loads(context)
         profile = session.pop("profile_id",None)
         book = session.pop("book",None)
+        try:   # G1: the socket's own session must be allowed to read the profile and book it names
+            token = socket.cookies.get(auth.COOKIE_NAME)
+            if profile:
+                await asyncio.to_thread(auth.require_profile_write, database, str(profile), token)
+            if book:
+                await asyncio.to_thread(auth.require_book_write, database, str(book), token)
+        except auth.AuthError:
+            denied = True   # AC-12: one 4403 close; the provider is never contacted and no second close follows
+            await socket.close(4403, "Sign in to this account first.")
+            return
         instructions = PROMPT + "\nSMA rules: " + str(STRATEGY) + "\nSession-start context: " + json.dumps(session)
         tool = {"name":"read_workstation","description":"Read current app data. For chart supply the user's visual question as query for a fresh image reading. "
                 "For portfolios omit query for the selected book or give an exact name. For market supply a ticker. "
@@ -133,8 +145,9 @@ async def relay(socket, database):
         # Provider exceptions may contain request details. Never forward them.
         pass
     finally:
-        try:
-            await socket.close(1011, "Gemini disconnected. Check access, model and connection.")
-        except (RuntimeError, OSError):
-            pass
+        if not denied:
+            try:
+                await socket.close(1011, "Gemini disconnected. Check access, model and connection.")
+            except (RuntimeError, OSError):
+                pass
 

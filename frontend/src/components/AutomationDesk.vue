@@ -2,7 +2,9 @@
 import { contractLabel } from '../contractLabel'
 import { dayChange } from '../portfolioFormatting'
 import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue'
-import { postJson, requestJson, patchJson } from '../api'
+import { postJson, requestJson, patchJson, responseErrorMessage } from '../api'
+import { backendRevisionProblem } from '../apiRevision'
+import { startTargetChanged } from '../startGuard'
 import PaperAccount from './PaperAccount.vue'
 import StockIcon from './StockIcon.vue'
 import AutomationAdvanced from './AutomationAdvanced.vue'
@@ -46,7 +48,7 @@ const props=defineProps({profile:Object,portfolio:Object,portfolios:Array,sectio
 const shows = name => !props.section || props.section === name
 const POPOUT_SIZES = { setup: { width: 1180, height: 860 }, decisions: { width: 1000, height: 640 }, positions: { width: 1180, height: 820 }, blotter: { width: 1100, height: 820 } }
 function popOut(panel) { openPopoutWindow(routeHref('automation', { panel }), 'automation-' + panel, POPOUT_SIZES[panel]) }
-const emit=defineEmits(['select','changed'])
+const emit=defineEmits(['select','changed','busy'])
 const initialPlan = parseAutomationPlanParams(location.search)
 const urlSymbol = initialPlan.symbol || new URLSearchParams(location.search).get('symbol') || ''
 const planned = Boolean(initialPlan.horizon || initialPlan.interval)
@@ -127,12 +129,21 @@ const effectiveHorizonLabel = computed(() => {
 const selections = computed(() => active.value && runIsAuto.value ? liveSelections.value : preview.value.items)
 const pending = computed(() => active.value ? [] : pendingConfirmations(preview.value.items))
 const pendingSymbols = computed(() => pending.value.map(p => p.symbol).join(', '))
-const previewReady = computed(() => !previewLoading.value && preview.value.items.length === validSymbols.value.length)
+// Prompt 87 (G17): a preview counts as ready only for the exact book and settings it was computed for.
+const previewContext = computed(() => JSON.stringify([props.portfolio.id, horizonMode.value, horizon.value, interval.value,
+  allowOvernight.value, validSymbolsKey.value, focusKey.value]))
+const previewFor = ref('')
+const previewReady = computed(() => !previewLoading.value && previewFor.value === previewContext.value
+  && preview.value.items.length === validSymbols.value.length)
 let previewTimer, previewSeq = 0
 async function loadPreview(useAi = false) {
   clearTimeout(previewTimer)
   const seq = ++previewSeq
-  if (!validSymbols.value.length || active.value) { if (!active.value) preview.value = normalizeSelectionPayload(null); return }
+  const context = previewContext.value
+  if (!validSymbols.value.length || active.value) {
+    if (!active.value) { preview.value = normalizeSelectionPayload(null); previewFor.value = context }
+    return
+  }
   previewLoading.value = true
   if (useAi) checking.value = true
   previewError.value = ''
@@ -156,6 +167,7 @@ async function loadPreview(useAi = false) {
       inPosition: resolvedUniverse.value.heldSet.has(item.symbol),
     }))
     preview.value = normalized
+    previewFor.value = context
     previewAi.value = useAi === true
     confirmProposals.value = false
   } catch (e) { if (seq === previewSeq) previewError.value = 'Strategy preview unavailable. ' + e.message }
@@ -219,7 +231,7 @@ async function refreshRecommendations(targets, { fetchHistory = false } = {}) {
     try { data = await response.json() } catch { data = null }
     if (!recRefreshTracker.isCurrent(controller)) return
     if (!response.ok || !data?.job_id) {
-      recommendationsRefreshError.value = typeof data?.detail === 'string' ? data.detail : `Refresh failed (HTTP ${response.status}).`
+      recommendationsRefreshError.value = responseErrorMessage(data, response.status)
       return
     }
     if (data?.progress) recommendationsRefreshProgress.value = data.progress
@@ -274,7 +286,7 @@ watch([horizonMode, horizon, allowOvernight, validSymbolsKey], () => {
   loadRecommendations()
 }, { immediate: true })
 // The selection preview follows tickers, horizon mode, overnight toggle and focus weights (deterministic, no model call).
-watch([horizonMode, horizon, interval, allowOvernight, validSymbolsKey, focusKey], schedulePreview, { immediate: true })
+watch([() => props.portfolio.id, horizonMode, horizon, interval, allowOvernight, validSymbolsKey, focusKey], schedulePreview, { immediate: true })
 const riskCheck=computed(()=>buildRiskOverrides(riskValues.value,engineOptions.value.riskDefaults))
 const riskInvalid=computed(()=>Object.keys(riskCheck.value.errors).length>0)
 async function loadEngineOptions(){
@@ -292,6 +304,7 @@ async function loadEngineOptions(){
   } catch(e) { optionsError.value='Engine options unavailable. Combined strategies and advanced thresholds are hidden. '+e.message }
 }
 const error=ref(''), busy=ref(false)
+watch(busy, value => emit('busy', value))   // AC-1: the app keeps the portfolio fixed while the desk works
 const active=computed(()=>!!state.value?.run.enabled)
 const phase=computed(()=>runPhase(state.value?.run))
 const paused=computed(()=>phase.value==='paused')
@@ -456,6 +469,10 @@ function startFresh() {
 async function start() {
   busy.value = true
   error.value = ''
+  // AC-1: everything Start submits is fixed now, before any await. If the portfolio, profile or preview inputs
+  // change while the revision check runs (header switch, another tab), nothing is posted.
+  const startBook = props.portfolio.id
+  const startContext = previewContext.value
   try {
     const riskOverrides = riskCheck.value.overrides
     const isAutoHorizon = horizonMode.value === 'auto'
@@ -486,7 +503,15 @@ async function start() {
       smallPortfolioOptionsOverride: Boolean(instrument && isSmallPortfolio.value && smallPortfolioOptionsOverride.value),
       universe: universePayload,
     })
+    const mismatch = await backendRevisionProblem()
+    if (mismatch) { error.value = mismatch; return }
+    if (startTargetChanged({ book: startBook, context: startContext },
+        { disposed, book: props.portfolio.id, context: previewContext.value, ready: previewReady.value })) {
+      if (!disposed) error.value = 'The portfolio or its settings changed while starting. Review the strategy preview and press Start again.'
+      return
+    }
     const result = await postJson(base + 'start', payload)
+    if (disposed || props.portfolio.id !== startBook) { emit('changed'); return }   // started for the book it named
     previous.value = {
       symbols: [...symbols.value],
       universe: universePayload,
@@ -586,7 +611,7 @@ onMounted(async()=>{
   catch(e) { error.value=e.message }
 })
 // Leaving the page does not stop a run: the backend keeps trading until Stop.
-onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracker.abort();disposed=true;stopPolling()})
+onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracker.abort();disposed=true;stopPolling();emit('busy',false)})
 </script>
 <template>
   <div v-if="!section" class="page-heading"><div><span class="eyebrow">Simulation · Regular session</span><h1>Paper Trade automation</h1>
@@ -661,10 +686,10 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
           data-testid="allow-overnight-toggle"
         >
         <span>
-          <strong>Hold stocks &amp; multi-day options overnight</strong>
+          <strong>Hold swing positions overnight</strong>
           <small>
             {{ allowOvernight
-              ? 'On. Swing and intraday positions may hold across sessions (multi-day options target 14–45 DTE on swing and auto-flatten at 15:30 ET one trading day before expiry). 0DTE always flattens at 15:30–15:45 ET.'
+              ? 'On. Only swing positions may hold across sessions; scalp and intraday always close by the session end (swing options target 14–45 DTE and auto-flatten at 15:30 ET one trading day before expiry). 0DTE always flattens at 15:30–15:45 ET.'
               : 'Off. Same-day only — scalp and intraday strategies flatten before the regular close (swing disabled).' }}
           </small>
         </span>
@@ -693,7 +718,7 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
       <PortfolioSwitcher class="setup-portfolio" :portfolios="portfolios" :model-value="portfolio.id" :disabled="busy || savingRisk"
                          @change="switchPortfolio" />
     </fieldset>
-    <p class="selection-note" data-testid="automation-selection-note">Strategies and timeframes are chosen per ticker: open positions take highest priority, followed by High-focus tickers (Precious Metals by default). Python ranks walk-forward scorecards across horizons, an AI check scores fit for the current regime, and an AI pick selects 1–3 passing strategies.</p>
+    <p class="selection-note" data-testid="automation-selection-note">Strategies and timeframes are chosen per ticker: open positions take highest priority, followed by High-focus tickers. Python ranks walk-forward scorecards across horizons, an AI check scores fit for the current regime, and an AI pick selects 1–3 passing strategies.</p>
     <p v-if="restoreNote" class="options-note" data-testid="restore-note">{{ restoreNote }}</p>
     <Recommendations
       :horizon="effectiveHorizonLabel"
@@ -779,18 +804,18 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
     <div v-if="pending.length" class="gate-warning-banner" data-testid="failing-strategy-banner">
       <div id="start-gate-warning" role="alert">
         <div class="gate-warning-head">
-          <strong><span aria-hidden="true">⚠</span> {{ pending.length }} ticker{{ pending.length === 1 ? ' has' : 's have' }} no strategy that passes the validation bar</strong>
+          <strong><span aria-hidden="true">⚠</span> {{ pending.length }} ticker{{ pending.length === 1 ? ' has' : 's have' }} no strategy that passes the full validation bar</strong>
         </div>
         <p>Unconfirmed tickers start watch-only: signals are shown but no entries are made. Confirm to trade the proposed strategy on paper anyway.</p>
         <ul class="gate-failing-checks" aria-label="Proposed strategies needing confirmation">
           <li v-for="item in pending" :key="item.symbol">
-            <span aria-hidden="true">✗</span> <strong>{{ item.untested ? 'Untested' : 'Fail' }}</strong> · {{ item.symbol }} · {{ item.label }}<template v-if="item.failingChecks.length">: {{ item.failingChecks.join(', ') }}</template>
+            <span aria-hidden="true">{{ item.verdict === 'Fail' ? '✗' : '!' }}</span> <strong>{{ item.verdict }}</strong> · {{ item.symbol }} · {{ item.label }}<template v-if="item.reasons.length">: {{ item.reasons.join(item.verdict === 'Fail' ? ', ' : ' ') }}</template>
           </li>
         </ul>
       </div>
       <label class="gate-confirm-label">
         <input type="checkbox" v-model="confirmProposals" :disabled="active || busy" data-testid="gate-acknowledge-checkbox">
-        <span>I understand {{ pendingSymbols }} did not pass (or were never tested against) the validation bar and want to trade the proposed strategies on paper anyway.</span>
+        <span>I understand {{ pendingSymbols }} did not pass (or were never tested against) the full validation bar and want to trade the proposed strategies on paper anyway.</span>
       </label>
     </div>
     <div class="automation-actions">

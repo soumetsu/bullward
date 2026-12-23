@@ -32,7 +32,7 @@ from typing import Any
 import httpx2 as httpx
 import pytest
 
-from backend import ai_router, data_source, database, schwab, settings
+from backend import ai_router, costs, data_source, database, schwab, settings
 
 # Ensure `from backend.tests.conftest import ...` resolves to the exact module pytest loaded,
 # even when `backend` is a namespace package and pytest loads conftest as `tests.conftest`.
@@ -388,6 +388,8 @@ def _guard_real_data(
     monkeypatch.setenv("INVEST_LIVE_FEED", "0")
     # A developer's local .env (INVEST_DATA_SOURCE, SCHWAB_LIVE_ORDERS, keys...) must not leak into tests.
     monkeypatch.setattr(settings, "ENV_FILE", isolated / ".env")
+    # No calibration file means the default cost table, unless a test writes its own.
+    monkeypatch.setattr(costs, "CALIBRATION_PATH", isolated / "spread_calibration.json")
     _reset_singletons()
 
     orig_open = builtins.open

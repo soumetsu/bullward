@@ -6,6 +6,7 @@ from decimal import Decimal, InvalidOperation
 from itertools import groupby
 import sqlite3
 
+from . import costs
 from .candles import load_observed_minutes
 from .database import BUSY_TIMEOUT_MS, migrate_database
 from .observations import SOURCE
@@ -116,7 +117,7 @@ def fill_manual(connection, book, symbol, order, cursor, quote_id):
     quote = _observation(connection, cursor, symbol) if cursor else _last_trade(connection, symbol)
     if not quote or quote["id"] != quote_id or (price := _price(quote["price"])) is None:
         raise ValueError("The displayed trade changed or is unavailable. Check the price and try again.")
-    _fill(connection, account, order, quote, price)
+    _fill(connection, account, order, quote, price, pinned=True)
     return dict(connection.execute("SELECT * FROM paper_orders WHERE id=?", (order["id"],)).fetchone())
 
 
@@ -252,9 +253,32 @@ def _price(value):
     return amount if amount.is_finite() and amount > 0 else None
 
 
-def _pnl(connection, account, event, key, event_time, price_time, price):
+def option_sale(connection, book, code, ref, *, gain, price, held, basis, at):
+    """Add a local option sale's exact gain to the account's realized total, with its own P&L row so the next stock
+    fill reports only its own gain. ``basis`` is the cost of the ``held`` contracts that remain."""
+    account = dict(_account(connection, book), symbol=code, shares=held, cost_basis=str(basis))
+    account["realized"] = str(Decimal(account["realized"]) + gain)
+    connection.execute("UPDATE paper_accounts SET realized=? WHERE id=?", (account["realized"], book))
+    _pnl(connection, account, OPTION_FILL, ref, at, at, price, multiplier=100)
+
+
+def option_sale_gain(connection, book, ref):
+    """The realized gain one local option sale recorded, or None for a sale without a P&L row."""
+    row = connection.execute("SELECT id, realized FROM paper_pnl WHERE account_id=? AND event=? AND event_key=?",
+                             (book, OPTION_FILL, ref)).fetchone()
+    if not row:
+        return None
+    before = connection.execute("SELECT realized FROM paper_pnl WHERE account_id=? AND id<? ORDER BY id DESC LIMIT 1",
+                                (book, row["id"])).fetchone()
+    return str(Decimal(row["realized"]) - Decimal(before[0] if before else 0))
+
+
+OPTION_FILL = "Option fill"
+
+
+def _pnl(connection, account, event, key, event_time, price_time, price, multiplier=1):
     realized = Decimal(account["realized"])
-    unrealized = account["shares"] * price - Decimal(account["cost_basis"])
+    unrealized = account["shares"] * price * multiplier - Decimal(account["cost_basis"])
     for other in holdings(connection, account["id"]):
         if other["symbol"] == account["symbol"]:
             continue
@@ -336,7 +360,19 @@ def _matches(order, price):
     return price <= target if at_or_below else price >= target
 
 
-def _fill(connection, account, order, observation, price):
+def _with_friction(order, price):
+    """The modeled fill for a live local order: buys pay and sells give up the half-spread and slippage the backtest
+    charges (costs.fill_friction). Limit orders fill at the observed price, which already met their limit."""
+    if order["order_type"] == "limit":
+        return price
+    friction = Decimal(str(round(costs.fill_friction(order["symbol"], float(price)), 6)))
+    return max(price + friction if order["side"] == "buy" else price - friction, Decimal("0.0001"))
+
+
+def _fill(connection, account, order, observation, price, *, pinned=False):
+    # Replay keeps its documented fill rules, and a manual order pinned to the displayed trade fills at that trade.
+    if account["cursor_id"] is None and not pinned:
+        price = _with_friction(order, price)        # before the refusals: the cap applies to the price really paid
     job = _linked_job(connection, order["id"])
     if job:
         if job["status"] != "pending":
@@ -364,7 +400,10 @@ def _fill(connection, account, order, observation, price):
             from . import paper_automation as pa
             from . import standing
 
-            cfg = pa._settings(connection, job["run_id"])
+            # The ticker's frozen policy: an Auto-Horizon run's own settings carry no exit profile and no cutoff.
+            cfg = pa._entry_cfg(pa._settings(connection, job["run_id"]),
+                                (pa._snapshot(connection, job["snapshot_id"]) or {}).get("facts"), connection=connection,
+                                run_id=job["run_id"], symbol=job["symbol"], interval=job["interval"])
             reason = (standing.entry_refusal(connection, account["id"], clock, job=job)
                       or pa._entry_time_refusal(cfg, clock)
                       or pa._position_size_refusal(connection, account["id"], price, order["quantity"]))

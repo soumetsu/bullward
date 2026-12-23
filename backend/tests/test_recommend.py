@@ -30,12 +30,15 @@ def make_card(symbol="SPY", strategy="ema_cross", interval="15m", horizon="intra
     for p in pnls:
         equity += p
         equities.append(equity)
-    return build_scorecard(symbol=symbol, horizon=horizon, strategy=strategy, params={"ema_cross": {"short": 9}},
+    card = build_scorecard(symbol=symbol, horizon=horizon, strategy=strategy, params={"ema_cross": {"short": 9}},
                            exit_profile={"horizon": horizon}, interval=interval, interval_minutes=15,
                            oos_trades=trades, oos_equities=equities, starting_equity=10_000.0, total_costs=n * 1.0,
                            fold_net=list(folds), trials=48, period={"start": "2026-01-02T14:30:00Z",
                                                                     "end": "2026-12-01T20:45:00Z"},
                            tax_rate=tax_rate)
+    card["spy_benchmark"] = {"symbol": "SPY", "status": "ok", "beats": True}
+    card["engine_rules"] = sweep.ENGINE_RULES
+    return card
 
 
 def sweep_result(cards, *, generated_at=GENERATED, deflated=None, with_pnls=False):
@@ -43,7 +46,9 @@ def sweep_result(cards, *, generated_at=GENERATED, deflated=None, with_pnls=Fals
     for index, card in enumerate(cards):
         key = sweep.result_key(card["symbol"], card["horizon"], card["interval"], card["strategy"])
         detail = {"key": key, "folds": [{"fold": i + 1, "test_net_pnl": v} for i, v in enumerate([100.0, 50.0, -10.0, 80.0])],
-                  "multiple_testing": {"deflated_t": (deflated or {}).get(index, 1.0), "significant": True}}
+                  "multiple_testing": {"t_stat": (deflated or {}).get(index, 1.0)
+                                       + sweep.expected_max_z(sweep.symbol_trial_count()),
+                                       "deflated_t": (deflated or {}).get(index, 1.0), "clears_hurdle": True}}
         if with_pnls:
             detail["oos_pnls"] = with_pnls[index]
         details[key] = detail

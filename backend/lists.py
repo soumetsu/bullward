@@ -167,7 +167,11 @@ def fills(profile: UUID, request: Request, after: int = -1):
 @router.get("/api/profiles/{profile}/watchlists")
 def lists(profile: UUID, request: Request):
     path = request.app.state.feed.db_path
-    with transaction(path) as db:
+    try:   # G1: a protected profile's watchlists are private
+        auth.require_profile_write(path, str(profile), request.cookies.get(auth.COOKIE_NAME))
+    except auth.AuthError as error:
+        raise HTTPException(error.status, str(error)) from error
+    with _reader(path) as db:   # G13: a pure read never takes the writer lock
         return [dict(id=r["id"], name=r["name"], tag=r["tag"], rows=json.loads(r["items"]))
                 for r in db.execute("SELECT * FROM watchlists WHERE owner=? ORDER BY name", (str(profile),))]
 

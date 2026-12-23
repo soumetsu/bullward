@@ -189,7 +189,7 @@ function templateAction(kind) {
           <option value="scalp">Scalp</option><option value="intraday">Intraday</option><option value="swing">Swing</option>
         </select></label>
         <label v-if="edit.horizon_choice !== 'auto'">Interval <input v-model="edit.interval" required></label>
-        <label><input type="checkbox" v-model="edit.allow_overnight"> Hold overnight / multi-day</label>
+        <label><input type="checkbox" v-model="edit.allow_overnight"> Hold swing positions overnight</label>
         <p v-if="edit.options" class="standing-cutoff-note">Multi-day options always flatten by 15:30 ET one trading day before expiry (0DTE at 15:30 ET).</p>
         <label v-if="edit.options"><input type="checkbox" v-model="edit.small_portfolio_options_override"> Small portfolio (&lt;$6k) 1-contract option override</label>
         <label>Risk <select v-model="edit.risk_level"><option>conservative</option><option>balanced</option><option>aggressive</option></select></label>

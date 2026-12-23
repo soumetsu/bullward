@@ -13,13 +13,22 @@ Skipping or excluding an overlapping candidate prevents redundant NEW entries on
 or exits for an already open position.
 """
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 import math
 
 from . import risk, universe
 
 CORRELATION_OVERLAP_THRESHOLD = 0.90
 MIN_CORRELATION_POINTS = 20
+# Cluster limit (owner decision D6): at most MAX_PER_CLUSTER open positions whose daily returns move together, that is
+# |r| >= CLUSTER_CORRELATION over the last CLUSTER_LOOKBACK_DAYS completed sessions (about one year) with at least
+# MIN_CLUSTER_POINTS shared days. A pair without that history is linked when both sit in the same overlap group or the
+# same curated group known to move together.
+CLUSTER_CORRELATION = 0.70
+CLUSTER_LOOKBACK_DAYS = 252
+MIN_CLUSTER_POINTS = 60
+MAX_PER_CLUSTER = 2
+CORRELATED_CATEGORIES = frozenset({"precious_metals", "broad_market", "mag7"})
 
 # Canonical overlapping exposure clusters: {group_key: (human_label, frozenset(symbols))}.
 OVERLAP_GROUPS: dict[str, tuple[str, frozenset[str]]] = {
@@ -189,6 +198,40 @@ def overlap_with_held(symbol: str, held_symbols, *, return_series=None,
         if best:
             return best
     return None
+
+
+def _moves_together(a, b, return_series) -> bool:
+    corr = return_correlation(return_series.get(a), return_series.get(b), min_points=MIN_CLUSTER_POINTS)
+    if corr is not None:
+        return abs(corr) >= CLUSTER_CORRELATION
+    group = overlap_group(a)[0]
+    category = universe.category_for(a)
+    return bool(group and group == overlap_group(b)[0]) or (
+        category in CORRELATED_CATEGORIES and category == universe.category_for(b))
+
+
+def cluster_refusal(symbol: str, held_symbols, return_series=None) -> dict | None:
+    """{"held", "reason"} when opening ``symbol`` would put more than MAX_PER_CLUSTER positions in one correlated
+    cluster, else None. The cluster is every held symbol reachable from ``symbol`` through linked pairs, so a
+    candidate that ties two separate positions together is counted with both. ``held_symbols`` names the underlying of
+    each held instrument: shares and a call on one underlying are listed (and count) twice."""
+    target, series = str(symbol or "").upper(), return_series or {}
+    held = Counter(str(s).upper() for s in (held_symbols or ()) if s)
+    rest = sorted(set(held) - {target})
+    cluster, frontier = [target] if held[target] else [], [target]
+    while frontier and rest:
+        current = frontier.pop()
+        linked = [other for other in rest if _moves_together(current, other, series)]
+        rest = [other for other in rest if other not in linked]
+        cluster.extend(linked)
+        frontier.extend(linked)
+    count = sum(held[name] for name in cluster)
+    if count < MAX_PER_CLUSTER:
+        return None
+    cluster.sort()
+    names = ", ".join(name if held[name] == 1 else f"{name} ({held[name]})" for name in cluster)
+    return {"held": cluster, "reason": f"Already holding {count} positions correlated with {target} ({names}); "
+                                       f"the limit is {MAX_PER_CLUSTER} per correlated group."}
 
 
 def assess_option_liquidity(snapshot, *, limits: risk.LiquidityLimits = risk.OPTION_LIMITS, now=None) -> dict:

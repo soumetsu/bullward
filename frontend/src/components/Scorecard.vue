@@ -1,6 +1,7 @@
 <script setup>
 import { computed } from 'vue'
 import {
+  formatEvidenceScope,
   formatExitProfile,
   formatFolds,
   formatMoney,
@@ -17,6 +18,7 @@ import {
   intervalLabel,
   metricTone,
   normalizeScorecard,
+  scorecardVerdict,
 } from '../horizons'
 import { formatCostProfile } from '../scorecardCosts'
 import { formatBenchmark } from '../scorecardBenchmark'
@@ -27,6 +29,8 @@ const props = defineProps({
 })
 
 const card = computed(() => normalizeScorecard(props.scorecard))
+const verdict = computed(() => scorecardVerdict(card.value))
+const scopeText = computed(() => formatEvidenceScope(card.value.evidenceScope))
 const horizonInfo = computed(() => getHorizon(card.value.horizon))
 const paramsText = computed(() => formatParams(card.value.params))
 const exitText = computed(() => formatExitProfile(card.value.exitProfile))
@@ -57,15 +61,15 @@ const metricCells = computed(() => {
 <template>
   <article
     class="scorecard"
-    :class="[card.passed ? 'passed' : 'failed', { compact }]"
-    :aria-label="`${card.strategy || 'Strategy'} scorecard: ${card.passed ? 'Passed' : 'Failed'}`"
+    :class="[verdict.key, { compact }]"
+    :aria-label="`${card.strategy || 'Strategy'} scorecard: ${verdict.label.toLowerCase()}`"
     data-testid="strategy-scorecard"
   >
-    <header class="scorecard-header" :class="card.passed ? 'passed' : 'failed'">
+    <header class="scorecard-header" :class="verdict.key">
       <div class="scorecard-title">
-        <span class="scorecard-badge" :class="card.passed ? 'passed' : 'failed'">
-          <span aria-hidden="true">{{ card.passed ? '✓' : '✗' }}</span>
-          {{ card.passed ? 'PASSED' : 'FAILED' }}
+        <span class="scorecard-badge" :class="verdict.key" data-testid="scorecard-verdict">
+          <span aria-hidden="true">{{ verdict.mark }}</span>
+          {{ verdict.label }}
         </span>
         <strong>{{ card.strategy || 'Unnamed strategy' }}</strong>
         <span v-if="card.symbol" class="scorecard-meta">{{ card.symbol }}</span>
@@ -77,6 +81,11 @@ const metricCells = computed(() => {
         <span v-if="periodText">· {{ periodText }}</span>
       </div>
     </header>
+
+    <ul v-if="card.evidenceReasons.length" class="scorecard-evidence" aria-label="Why automatic selection does not use this result"
+        data-testid="scorecard-evidence">
+      <li v-for="reason in card.evidenceReasons" :key="reason">{{ reason }}</li>
+    </ul>
 
     <div v-if="paramsText || exitText" class="scorecard-config">
       <span v-if="paramsText"><strong>Params:</strong> {{ paramsText }}</span>
@@ -104,6 +113,9 @@ const metricCells = computed(() => {
     <p v-if="benchmarkLine" class="scorecard-costs scorecard-benchmark" :class="{ warn: benchmarkLine.warn }"
        data-testid="scorecard-benchmark">{{ benchmarkLine.text }}</p>
 
+    <p v-if="scopeText" class="scorecard-costs scorecard-benchmark" :class="{ warn: card.evidenceWarnings.length }"
+       data-testid="scorecard-scope">{{ scopeText }}</p>
+
     <ul v-if="card.notes.length" class="scorecard-notes" aria-label="Scorecard notes">
       <li v-for="(note, index) in card.notes" :key="index">{{ note }}</li>
     </ul>
@@ -119,6 +131,9 @@ const metricCells = computed(() => {
 }
 .scorecard.passed {
   border-color: #9bd3ad;
+}
+.scorecard.weak {
+  border-color: var(--term-warn-border);
 }
 .scorecard.failed {
   border-color: #e4a1a1;
@@ -136,6 +151,19 @@ const metricCells = computed(() => {
   background: #ecfdf3;
   border-bottom-color: #b7e4c7;
   color: #14532d;
+}
+.scorecard-header.weak {
+  background: var(--term-warn-soft);
+  border-bottom-color: var(--term-warn-border);
+  color: var(--term-text);
+}
+.scorecard-evidence {
+  margin: 0;
+  padding: 8px 14px 8px 30px;
+  font-size: 12px;
+  color: var(--term-text);
+  background: var(--term-warn-soft);
+  border-bottom: 1px solid var(--term-warn-border);
 }
 .scorecard-header.failed {
   background: #fef2f2;
@@ -161,6 +189,10 @@ const metricCells = computed(() => {
 }
 .scorecard-badge.passed {
   background: #15803d;
+  color: #ffffff;
+}
+.scorecard-badge.weak {
+  background: #b45309;
   color: #ffffff;
 }
 .scorecard-badge.failed {

@@ -2,20 +2,25 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { requestJson } from '../api'
 import { chartHref } from '../routes'
-import { TAPE_POLL_MS, TAPE_SECONDS_PER_ITEM, tapeEntry, tapeSource, tapeSymbols } from '../tickerTape'
+import { TAPE_POLL_MS, TAPE_SECONDS_PER_ITEM, staleLabel, tapeEntry, tapeSource, tapeSymbols } from '../tickerTape'
 
 const props = defineProps({ holdings: { type: Array, default: () => [] } })
 
 const items = ref([])
 const failed = ref(false)
+const lastSuccess = ref(0)
+const clock = ref(Date.now())
+const stale = computed(() => failed.value && items.value.length > 0)
 const flashes = ref({})
 const symbols = computed(() => tapeSymbols(props.holdings))
 const entries = computed(() => items.value.map(item => ({ ...tapeEntry(item), flash: flashes.value[item.symbol] || '' })))
-const source = computed(() => failed.value && !items.value.length ? 'Offline' : tapeSource(items.value))
+const source = computed(() => failed.value && !items.value.length ? 'Offline'
+  : stale.value ? staleLabel(lastSuccess.value, clock.value) : tapeSource(items.value))
 const duration = computed(() => `${Math.max(20, entries.value.length * TAPE_SECONDS_PER_ITEM)}s`)
 
 let timer, pending, flashTimer
 async function refresh() {
+  clock.value = Date.now()
   if (document.hidden || pending) return
   const controller = new AbortController()
   pending = controller
@@ -29,6 +34,7 @@ async function refresh() {
     }
     items.value = next.items ?? []
     failed.value = false
+    lastSuccess.value = Date.now()
     if (Object.keys(changed).length) {
       flashes.value = changed
       clearTimeout(flashTimer)
@@ -58,11 +64,11 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="ticker-tape" aria-label="Market ticker tape">
-    <span class="tape-badge" :class="{ offline: source === 'Offline' || source === 'No quotes' }" :title="'Quotes: ' + source">
+    <span class="tape-badge" :class="{ offline: stale || source === 'Offline' || source === 'No quotes' }" :title="'Quotes: ' + source">
       <i aria-hidden="true"></i>{{ source }}
     </span>
     <div class="tape-window">
-      <div v-if="entries.length" class="tape-track" :style="{ animationDuration: duration }">
+      <div v-if="entries.length" class="tape-track" :class="{ 'tape-stale': stale }" :style="{ animationDuration: duration }">
         <ul v-for="copy in 2" :key="copy" class="tape-run" :aria-hidden="copy === 2 ? 'true' : undefined">
           <li v-for="entry in entries" :key="entry.symbol">
             <a :href="chartHref({ symbol: entry.symbol })" :tabindex="copy === 2 ? -1 : undefined"
@@ -147,4 +153,5 @@ onBeforeUnmount(() => {
   .tape-window { overflow-x: auto; }
   .tape-run[aria-hidden="true"] { display: none; }
 }
+.tape-stale { opacity: 0.55; }
 </style>

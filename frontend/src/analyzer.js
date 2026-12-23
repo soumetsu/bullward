@@ -17,6 +17,7 @@ import {
   DEFAULT_HORIZON,
   HORIZONS,
   formatExitProfile,
+  formatTimestamp,
   getHorizon,
   normalizeHorizon,
   normalizeScorecard,
@@ -53,13 +54,14 @@ export const DEFAULT_ANALYSIS_MODE = 'portfolio'
 
 export const ASSESSMENT_CATEGORY_META = Object.freeze({
   actionable: Object.freeze({ category: 'actionable', label: 'Actionable', tone: 'good', icon: '✓' }),
-  setup_wait: Object.freeze({ category: 'setup_wait', label: 'Setup wait', tone: 'warn', icon: '⏸' }),
+  setup_wait: Object.freeze({ category: 'setup_wait', label: 'Setup wait', tone: 'warn', icon: '‖' }),
   setup_avoid: Object.freeze({ category: 'setup_avoid', label: 'Market / contract issue', tone: 'bad', icon: '✕' }),
-  portfolio_constraint: Object.freeze({ category: 'portfolio_constraint', label: 'Portfolio constraint', tone: 'warn', icon: '💼' }),
-  market_closed: Object.freeze({ category: 'market_closed', label: 'Market closed', tone: 'info', icon: '🕒' }),
-  insufficient_data: Object.freeze({ category: 'insufficient_data', label: 'Missing data', tone: 'warn', icon: '◌' }),
-  delayed_data: Object.freeze({ category: 'delayed_data', label: 'Delayed quotes', tone: 'warn', icon: '⚠' }),
-  provider_auth: Object.freeze({ category: 'provider_auth', label: 'Schwab login needed', tone: 'bad', icon: '🔒' }),
+  portfolio_constraint: Object.freeze({ category: 'portfolio_constraint', label: 'Portfolio constraint', tone: 'warn', icon: '▣' }),
+  portfolio_unavailable: Object.freeze({ category: 'portfolio_unavailable', label: 'Portfolio not read', tone: 'info', icon: '◌' }),
+  market_closed: Object.freeze({ category: 'market_closed', label: 'Market closed', tone: 'info', icon: '◷' }),
+  insufficient_data: Object.freeze({ category: 'insufficient_data', label: 'Insufficient data', tone: 'warn', icon: '◌' }),
+  delayed_data: Object.freeze({ category: 'delayed_data', label: 'Delayed quotes', tone: 'warn', icon: '!' }),
+  provider_auth: Object.freeze({ category: 'provider_auth', label: 'Schwab login needed', tone: 'bad', icon: '⊘' }),
   provider_error: Object.freeze({ category: 'provider_error', label: 'Provider issue', tone: 'warn', icon: '↻' }),
   unsupported_symbol: Object.freeze({ category: 'unsupported_symbol', label: 'Unsupported symbol', tone: 'bad', icon: '?' }),
 })
@@ -93,7 +95,7 @@ export const VERDICT_META = Object.freeze({
     verdict: 'wait',
     label: 'WAIT',
     shortLabel: 'Wait',
-    icon: '⏸',
+    icon: '‖',
     tone: 'warn',
     description: 'Hold off until conditions, liquidity, or data freshness improve.',
   }),
@@ -570,6 +572,67 @@ export function presentCategory(category) {
   return ASSESSMENT_CATEGORY_META[key] ?? ASSESSMENT_CATEGORY_META.setup_wait
 }
 
+/** Gate failures that are about the account, not the market. */
+const ACCOUNT_GATE_CODES = new Set(['no_equity', 'size_zero'])
+
+/** True when the gate failed only because something is missing: that is WAIT, never AVOID. */
+function gateDataGap(obj) {
+  const gate = plainObject(obj.gate)
+  const failures = Array.isArray(gate.failures) ? gate.failures : []
+  return typeof gate.passed !== 'boolean'
+    || failures.some(f => f?.code === 'missing_gate')
+    || plainObject(plainObject(obj.assessment).market).data_only === true
+    || (failures.length > 0 && failures.every(f => ACCOUNT_GATE_CODES.has(f?.code)))
+}
+
+/** How to head the gate block: passed, failed (a real market limit), data (incomplete),
+ * portfolio (could not be read) or sizing (does not fit). */
+export function presentGate(result) {
+  const obj = plainObject(result)
+  const gate = normalizeGate(obj.gate)
+  if (gate.passed) return { kind: 'passed', failures: [] }
+  if (gate.failures.every(f => ACCOUNT_GATE_CODES.has(f.code))) {
+    return { kind: gate.failures.some(f => f.code === 'no_equity') ? 'portfolio' : 'sizing', failures: gate.failures }
+  }
+  return { kind: gateDataGap({ ...obj, gate }) ? 'data' : 'failed', failures: gate.failures }
+}
+
+/** A rule's score is a fixed label, not a probability; a model's is its own uncalibrated estimate. */
+export function presentConfidence(result) {
+  const obj = plainObject(result)
+  if (finiteNumber(obj.confidence) === null) return { value: '—', note: 'Not scored: data incomplete' }
+  return (obj.confidence_basis ?? (obj.ai?.used ? 'model' : 'rule')) === 'model'
+    ? { value: formatConfidence(obj.confidence), note: 'AI estimate · not calibrated' }
+    : { value: 'Rule-based', note: 'Fixed rules, not a probability' }
+}
+
+const AI_ERROR_TEXT = Object.freeze({
+  skipped_missing_data: 'AI review skipped (no charge): market data is incomplete',
+  no_api_key: 'Rules only: no AI key is configured',
+  spend_cap: 'Rules only: the daily AI spend cap is reached',
+  timeout: 'Rules only: the AI review timed out',
+  invalid_json: 'Rules only: the AI reply could not be used',
+  invalid_schema: 'Rules only: the AI reply could not be used',
+  missing_result: 'Rules only: the AI reply skipped this target',
+})
+
+export function presentAiStatus(ai) {
+  const obj = plainObject(ai)
+  if (obj.used === true) return 'AI review used'
+  return obj.error ? AI_ERROR_TEXT[obj.error] ?? 'Rules only: the AI review was unavailable' : 'Rules only'
+}
+
+/** How long a verdict stays usable on screen. Option premiums move faster than any horizon. */
+const RESULT_LIFETIME_MS = Object.freeze({ scalp: 60_000, intraday: 5 * 60_000, swing: 60 * 60_000, long_term: 24 * 60 * 60_000 })
+const OPTION_RESULT_LIFETIME_MS = 15 * 60_000
+
+export function resultFreshness({ horizon, hasOption = false, serverAgeMs = 0, receivedAt, now = Date.now() } = {}) {
+  const base = RESULT_LIFETIME_MS[horizon] ?? RESULT_LIFETIME_MS.intraday
+  const limitMs = hasOption ? Math.min(base, OPTION_RESULT_LIFETIME_MS) : base
+  const ageMs = Math.max(0, finiteNumber(serverAgeMs) ?? 0) + Math.max(0, now - (finiteNumber(receivedAt) ?? now))
+  return { ageMs, limitMs, expired: ageMs > limitMs }
+}
+
 /**
  * Presentation-layer verdict guard: never yields green "DO" styling unless
  * gate.passed === true (with no failures), and in portfolio mode suggested quantity > 0.
@@ -588,7 +651,7 @@ export function presentResultVerdict(result) {
   )
   const qty = finiteNumber(obj.risk?.quantity)
   if (rawVerdict === 'do') {
-    if (!gatePassed) return VERDICT_META.avoid
+    if (!gatePassed) return gateDataGap(obj) ? VERDICT_META.wait : VERDICT_META.avoid
     if (!stockOnly && (qty === null || qty <= 0)) return VERDICT_META.wait
     return VERDICT_META.do
   }
@@ -691,6 +754,7 @@ export function formatQuoteAge(ms) {
   if (minutes < 60) return remSeconds ? `${minutes}m ${remSeconds}s` : `${minutes}m`
   const hours = Math.floor(minutes / 60)
   const remMinutes = minutes % 60
+  if (hours >= 48) return `${Math.floor(hours / 24)}d ${hours % 24}h`
   return remMinutes ? `${hours}h ${remMinutes}m` : `${hours}h`
 }
 
@@ -732,7 +796,8 @@ export function formatFactValue(key, value) {
   if (typeof value === 'boolean') return value ? 'Yes' : 'No'
   if (typeof value === 'number') {
     const k = String(key).toLowerCase()
-    if (k.endsWith('_ms') || k.includes('age_ms')) return formatQuoteAge(value)
+    if (k.endsWith('_time_ms') || k.endsWith('ts_ms')) return formatTimestamp(new Date(value).toISOString())
+    if (k.endsWith('_ms')) return formatQuoteAge(value)
     if (k.includes('pct') || k.includes('percent') || k === 'change_pct') {
       return formatPercent(value, { signed: k.includes('change') || k.includes('distance') })
     }
@@ -799,24 +864,30 @@ export function buildDataBanners(dataStatus, stale = false, results = []) {
   const status = dataStatus && typeof dataStatus === 'object' ? dataStatus : normalizeDataStatus(null, stale)
   const banners = []
 
+  const targets = Array.isArray(results) ? results : []
+  // Name the targets a data fault belongs to: the others keep their own verdict.
+  const affected = codes => {
+    const names = targets.filter(r => codes.includes(r?.assessment?.data?.status)).map(r => r.targetLabel)
+    return names.length && names.length < targets.length ? `${names.join(', ')}: ` : ''
+  }
   if (stale) {
     banners.push({
       id: 'stale-data',
       severity: 'warn',
-      icon: '⏱',
-      title: 'Stale market data',
-      detail: 'Analysis used stale market data. Actionable "DO" verdicts are held back to WAIT until fresh quotes arrive.',
+      icon: '!',
+      title: 'Stale or missing quotes',
+      detail: `${affected(['stale', 'unavailable', 'unauthorized', 'unsupported', 'error', 'rate_limited'])}no fresh quote, so the verdict is held to WAIT.`,
     })
   }
 
-  const anyDelayedOption = Array.isArray(results) && results.some(r => r?.facts?.option?.delayed === true)
+  const anyDelayedOption = targets.some(r => r?.facts?.option?.delayed === true)
   if (status.delayed || anyDelayedOption) {
     banners.push({
       id: 'delayed-data',
       severity: 'warn',
-      icon: '⚠',
+      icon: '!',
       title: 'Delayed quotes',
-      detail: `${status.sourceLabel} reported delayed quotes${status.quoteAgeMs !== null ? ` (quote age ${formatQuoteAge(status.quoteAgeMs)})` : ''}. Delayed feeds cannot produce a "DO" verdict.`,
+      detail: `${affected(['delayed'])}${status.sourceLabel} reported delayed quotes${status.quoteAgeMs !== null ? ` (quote age ${formatQuoteAge(status.quoteAgeMs)})` : ''}. Delayed feeds cannot produce a "DO" verdict.`,
     })
   }
 
@@ -824,15 +895,15 @@ export function buildDataBanners(dataStatus, stale = false, results = []) {
     banners.push({
       id: 'unauthorized-data',
       severity: 'bad',
-      icon: '🔒',
+      icon: '⊘',
       title: 'Market data authorization required',
-      detail: `Schwab status is "${status.schwabState}". Re-authorize Schwab in Technical settings for real-time quotes; verdicts are held to WAIT.`,
+      detail: `Schwab status is "${status.schwabState}". Re-authorize Schwab in Technical settings for real-time quotes.`,
     })
   } else if (status.schwabState === 'expiring') {
     banners.push({
       id: 'schwab-expiring',
       severity: 'info',
-      icon: 'ℹ',
+      icon: 'i',
       title: 'Schwab token expiring soon',
       detail: 'Your Schwab OAuth refresh token is nearing expiry. Re-authorize soon to avoid falling back to delayed data.',
     })
@@ -840,7 +911,7 @@ export function buildDataBanners(dataStatus, stale = false, results = []) {
     banners.push({
       id: 'webull-fallback',
       severity: 'info',
-      icon: 'ℹ',
+      icon: 'i',
       title: 'Using Webull market data',
       detail: `Schwab status is "${status.schwabState}"; quotes were served via Webull.`,
     })
@@ -850,13 +921,38 @@ export function buildDataBanners(dataStatus, stale = false, results = []) {
     banners.push({
       id: `status-note-${i}`,
       severity: status.degraded ? 'warn' : 'info',
-      icon: status.degraded ? '⚠' : 'ℹ',
+      icon: status.degraded ? '!' : 'i',
       title: 'Data feed note',
       detail: status.notes[i],
     })
   }
 
   return banners
+}
+
+function normalizeOverride(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  return {
+    enabled: raw.enabled === true,
+    quantity: finiteNumber(raw.quantity) ?? 0,
+    premium: finiteNumber(raw.premium),
+    premium_pct: finiteNumber(raw.premium_pct),
+    loss_at_stop: finiteNumber(raw.loss_at_stop),
+    stop_risk_pct: finiteNumber(raw.stop_risk_pct),
+    reason: text(raw.reason, 240) || null,
+  }
+}
+
+function normalizeHolding(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  return {
+    direction: text(raw.direction, 16).toLowerCase() || null,
+    shares: finiteNumber(raw.shares) ?? 0,
+    contracts: finiteNumber(raw.contracts) ?? 0,
+    value: finiteNumber(raw.value),
+    pct_of_equity: finiteNumber(raw.pct_of_equity),
+    max_pct: finiteNumber(raw.max_pct),
+  }
 }
 
 export function normalizeGate(rawGate) {
@@ -902,11 +998,14 @@ function normalizeRisk(rawRisk) {
     entry: finiteNumber(r.entry),
     stop: finiteNumber(r.stop),
     target: finiteNumber(r.target),
+    loss_at_stop: finiteNumber(r.loss_at_stop),
     max_loss: finiteNumber(r.max_loss),
+    notional: finiteNumber(r.notional),
     break_even: finiteNumber(r.break_even),
+    small_portfolio_override: normalizeOverride(r.small_portfolio_override),
     exit_profile: exitProfile,
     exit_profile_text: exitProfile ? formatExitProfile(exitProfile) : '',
-    note: text(r.note, 400) || null,
+    note: text(r.note, 900) || null,
   }
 }
 
@@ -944,11 +1043,18 @@ function normalizeOptionFacts(rawOption) {
     open_interest: finiteNumber(o.open_interest),
     iv: finiteNumber(o.iv),
     iv_percentile: finiteNumber(o.iv_percentile),
+    iv_recent_rank: finiteNumber(o.iv_recent_rank),
+    iv_samples: finiteNumber(o.iv_samples),
+    iv_history_days: finiteNumber(o.iv_history_days),
     delta: finiteNumber(o.delta),
     gamma: finiteNumber(o.gamma),
     theta: finiteNumber(o.theta),
     vega: finiteNumber(o.vega),
     expected_move: finiteNumber(o.expected_move),
+    expected_move_hold: finiteNumber(o.expected_move_hold),
+    hold_days_used: finiteNumber(o.hold_days_used),
+    theta_hold_pct: finiteNumber(o.theta_hold_pct),
+    leaps: o.leaps === true,
     break_even: finiteNumber(o.break_even),
     max_loss: finiteNumber(o.max_loss),
     quote_age_ms: finiteNumber(o.quote_age_ms),
@@ -975,6 +1081,7 @@ function normalizeFacts(rawFacts) {
     trend: plainObject(f.trend),
     backtest,
     news: plainObject(f.news),
+    earnings: f.earnings && typeof f.earnings === 'object' && !Array.isArray(f.earnings) ? f.earnings : null,
     option: normalizeOptionFacts(f.option),
     longTerm: f.long_term && typeof f.long_term === 'object' && !Array.isArray(f.long_term) ? f.long_term : null,
   }
@@ -1011,21 +1118,22 @@ function normalizePlan(rawPlan, rawRisk) {
     stop: finiteNumber(p.stop),
     target: finiteNumber(p.target),
     break_even: finiteNumber(p.break_even),
+    reward_risk: finiteNumber(p.reward_risk),
     exit_profile: exitProfile,
     exit_profile_text: exitProfile ? formatExitProfile(exitProfile) : '',
-    note: text(p.note, 400) || null,
+    note: text(p.note, 900) || null,
   }
 }
 
-function normalizeAssessment(rawAssessment, { mode, verdict, gate, risk, facts, cached = false }) {
+function normalizeAssessment(rawAssessment, { mode, verdict, gate, risk, facts, cached = false, held = null }) {
   const a = plainObject(rawAssessment)
   const stockOnly = mode === 'stock_only'
-  const categoryKey = text(a.category, 40).toLowerCase() || (
+  const categoryKey = held?.category || text(a.category, 40).toLowerCase() || (
     verdict === 'do' ? 'actionable' : verdict === 'avoid' ? 'setup_avoid' : 'setup_wait'
   )
   const categoryMeta = presentCategory(categoryKey)
   const rawNext = plainObject(a.next_action)
-  const nextAction = {
+  const nextAction = held ? { kind: 'retry', label: 'Run the analysis again.', retry_helps: true, retry_note: '' } : {
     kind: text(rawNext.kind, 40).toLowerCase() || 'review_setup',
     label: text(rawNext.label, 300),
     retry_helps: rawNext.retry_helps === true,
@@ -1043,8 +1151,9 @@ function normalizeAssessment(rawAssessment, { mode, verdict, gate, risk, facts, 
     : gate.failures
   const market = {
     status: text(rawMarket.status, 24).toLowerCase() || (gate.passed ? (verdict === 'do' ? 'pass' : 'caution') : 'fail'),
-    verdict: text(rawMarket.verdict, 16).toLowerCase() || verdict,
+    verdict: held?.market ?? (text(rawMarket.verdict, 16).toLowerCase() || verdict),
     gate_passed: typeof rawMarket.gate_passed === 'boolean' ? rawMarket.gate_passed : gate.passed,
+    data_only: rawMarket.data_only === true,
     failures: marketFailures,
     summary: text(rawMarket.summary, 300),
   }
@@ -1070,6 +1179,9 @@ function normalizeAssessment(rawAssessment, { mode, verdict, gate, risk, facts, 
       portfolio_id: text(rawPort.portfolio_id, 64) || null,
       failures: pFailures,
       exposure: text(rawPort.exposure, 24).toLowerCase() || null,
+      holding: normalizeHolding(rawPort.holding),
+      open_positions: finiteNumber(rawPort.open_positions),
+      max_positions: finiteNumber(rawPort.max_positions),
       summary: text(rawPort.summary, 300),
     }
   }
@@ -1095,13 +1207,17 @@ function normalizeAssessment(rawAssessment, { mode, verdict, gate, risk, facts, 
     verdict,
     category: categoryMeta.category,
     categoryMeta,
-    primary_reason: text(a.primary_reason, 300),
+    primary_reason: held?.reason || text(a.primary_reason, 300),
     next_action: nextAction,
     market,
     portfolio,
     data,
   }
 }
+
+// A target's own data fault, as the backend reported it. Response-level flags describe the worst target, so they only
+// apply to results without an assessment of their own.
+const TARGET_DATA_FAULTS = new Set(['stale', 'delayed', 'unauthorized', 'unavailable', 'unsupported', 'missing_history', 'stale_history', 'error', 'rate_limited'])
 
 export function normalizeAnalyzeResult(raw, { dataStatus = null, stale = false, mode: responseMode = null, cached = false } = {}) {
   const r = plainObject(raw)
@@ -1122,12 +1238,16 @@ export function normalizeAnalyzeResult(raw, { dataStatus = null, stale = false, 
   }
 
   const status = dataStatus || normalizeDataStatus(null, stale)
-  const dataDegraded = Boolean(stale) || status.degraded || facts.option?.delayed === true
+  const ownDataStatus = text(plainObject(plainObject(r.assessment).data).status, 32).toLowerCase()
+  const dataDegraded = facts.option?.delayed === true
+    || (ownDataStatus ? TARGET_DATA_FAULTS.has(ownDataStatus) : Boolean(stale) || status.degraded)
+  const dataGap = dataDegraded || (!gate.passed && gateDataGap({ gate, assessment: r.assessment }))
 
   let verdict = text(r.verdict, 16).toLowerCase()
   if (!['do', 'wait', 'avoid'].includes(verdict)) {
-    verdict = gate.passed ? 'wait' : 'avoid'
+    verdict = gate.passed || dataGap ? 'wait' : 'avoid'
   }
+  let held = null       // set when this guard, not the backend, changed the verdict: the whole card must agree
 
   let reasoningSummary = text(r.reasoning_summary, 1200)
   const extraNotes = []
@@ -1138,21 +1258,24 @@ export function normalizeAnalyzeResult(raw, { dataStatus = null, stale = false, 
 
   // Enforce contract invariants defensively: gate failure never yields "do".
   if (!gate.passed && verdict === 'do') {
-    verdict = dataDegraded ? 'wait' : 'avoid'
+    verdict = dataGap ? 'wait' : 'avoid'
     ai.overridden_by_gate = true
     extraNotes.push('Verdict downgraded because one or more safety gates failed.')
+    held = { category: dataGap ? 'insufficient_data' : 'setup_avoid', market: verdict, reason: gate.failures[0].detail || gate.failures[0].label }
   }
 
   // Stale, delayed, or unauthorized data forces "wait" over "do".
   if (dataDegraded && verdict === 'do') {
     verdict = 'wait'
     extraNotes.push('Verdict held to WAIT because market data is stale, delayed, or unauthorized.')
+    held = { category: 'insufficient_data', market: 'wait', reason: 'The market data for this target is stale, delayed or missing.' }
   }
 
   // In portfolio mode, an actionable "do" requires a positive suggested position size.
   if (!stockOnly && verdict === 'do' && (risk.quantity === null || risk.quantity <= 0)) {
     verdict = 'wait'
     extraNotes.push('Verdict held to WAIT because suggested position size is 0 or unavailable.')
+    held = { category: 'portfolio_constraint', reason: 'The suggested position size is 0 or unavailable.' }
   }
 
   if (extraNotes.length) {
@@ -1161,7 +1284,7 @@ export function normalizeAnalyzeResult(raw, { dataStatus = null, stale = false, 
 
   const rawConfidence = finiteNumber(r.confidence)
   const confidence = rawConfidence !== null ? Math.max(0, Math.min(1, rawConfidence)) : null
-  const assessment = normalizeAssessment(r.assessment, { mode, verdict, gate, risk, facts, cached })
+  const assessment = normalizeAssessment(r.assessment, { mode, verdict, gate, risk, facts, cached, held })
 
   const normalized = {
     target,
@@ -1170,8 +1293,9 @@ export function normalizeAnalyzeResult(raw, { dataStatus = null, stale = false, 
     targetLabel: formatTargetLabel(target),
     verdict,
     verdictMeta: presentVerdict(verdict),
-    confidence,
-    headline: text(r.headline, 300) || `${presentVerdict(verdict).label} on ${formatTargetLabel(target)}`,
+    confidence: held?.category === 'insufficient_data' ? null : confidence,
+    confidence_basis: ['rule', 'model'].includes(r.confidence_basis) ? r.confidence_basis : null,
+    headline: held ? `${presentVerdict(verdict).shortLabel} on ${formatTargetLabel(target)}: ${held.reason}` : text(r.headline, 300) || `${presentVerdict(verdict).label} on ${formatTargetLabel(target)}`,
     gate,
     risk,
     plan,
@@ -1190,6 +1314,7 @@ export function normalizeAnalyzeResponse(raw) {
   const obj = plainObject(raw)
   const stale = obj.stale === true
   const cached = obj.cached === true
+  const ageMs = Math.max(0, finiteNumber(obj.age_ms) ?? 0)
   const rawMode = text(obj.mode ?? DEFAULT_ANALYSIS_MODE, 24).toLowerCase()
   const mode = rawMode === 'stock_only' ? 'stock_only' : 'portfolio'
   const dataStatus = normalizeDataStatus(obj.data_status, stale)
@@ -1202,6 +1327,7 @@ export function normalizeAnalyzeResponse(raw) {
     generatedAt: safeIso(obj.generated_at),
     mode,
     cached,
+    ageMs,
     stale,
     dataStatus,
     banners,
@@ -1307,7 +1433,7 @@ export async function runAnalyze(payload, fetchImpl = globalThis.fetch, { signal
  * - Disabled with a clear explanation for option contracts, short stocks,
  *   invalid symbols, or zero/missing quantity.
  */
-export function canMakePaperPlan(result, { horizon = null } = {}) {
+export function canMakePaperPlan(result, { horizon = null, expired = false } = {}) {
   if (!result || typeof result !== 'object') {
     return { visible: false, enabled: false, reason: 'No analysis result.' }
   }
@@ -1328,6 +1454,10 @@ export function canMakePaperPlan(result, { horizon = null } = {}) {
   const effectiveVerdict = presentResultVerdict(result).verdict
   if (effectiveVerdict === 'avoid') {
     return { visible: false, enabled: false, reason: 'Hidden when safety gates fail.' }
+  }
+
+  if (expired) {
+    return { visible: true, enabled: false, reason: 'This analysis is out of date. Run it again before making a plan.' }
   }
 
   const target = plainObject(result.target)
@@ -1373,8 +1503,8 @@ export function canMakePaperPlan(result, { horizon = null } = {}) {
  * - autoStart: false (never starts automation automatically)
  * - href (canonical Automation route with pre-fill query params)
  */
-export function buildPaperPlanPayload(result, { horizon = DEFAULT_HORIZON } = {}) {
-  const eligibility = canMakePaperPlan(result, { horizon })
+export function buildPaperPlanPayload(result, { horizon = DEFAULT_HORIZON, expired = false } = {}) {
+  const eligibility = canMakePaperPlan(result, { horizon, expired })
   if (!eligibility.enabled) return null
 
   const target = plainObject(result.target)

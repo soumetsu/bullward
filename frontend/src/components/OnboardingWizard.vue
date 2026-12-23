@@ -31,8 +31,13 @@ const horizonChoices = computed(() => draft.value.horizons.length
 const linkable = computed(() => draft.value.brokerages.some(id => id === 'webull' || id === 'schwab'))
 const summary = computed(() => preferenceSummary({ ...draft.value, preferred_tickers: parseTickers(tickerText.value) }))
 
+// Reload the draft only for a different saved record. A refreshed copy of the same record, or the unsaved default a
+// new account reads, arrives whenever the account or workspace is read again; it must not erase choices made here.
+let appliedStamp = props.preferences?.updated_at ?? null
 watch(() => props.preferences, value => {
-  if (!value) return
+  const stamp = value?.updated_at ?? null
+  if (!value || stamp === appliedStamp) return
+  appliedStamp = stamp
   draft.value = initial(value)
   tickerText.value = draft.value.preferred_tickers.join(', ')
 })

@@ -281,12 +281,21 @@ async function signOutAccount() {
   authMode.value = 'signin'
   await Promise.all([refreshAccount(), refreshWorkspace()])
 }
+let storedSelectionPending = false
 function onStorage(event) {
-  if (event.key === AUTH_CHANGED_KEY) { refreshAccount().then(() => refreshWorkspace()); return }
-  if (portfolioLocked.value || !event.newValue) return
-  // Keep profile and portfolio choices consistent across tabs and pop-outs of this workstation.
-  if (event.key === PROFILE_KEY && event.newValue !== profileId.value) selectProfile(event.newValue, { persist: false })
-  else if (event.key === portfolioKey(profileId.value) && event.newValue !== portfolioId.value) selectPortfolio(event.newValue, { persist: false })
+  // AC7-2: a sign-in or sign-out in another tab changes which preferences this tab may read, with the same profile.
+  if (event.key === AUTH_CHANGED_KEY) { refreshAccount().then(() => refreshWorkspace()).then(() => refreshPreferences()); return }
+  if (!event.newValue || (event.key !== PROFILE_KEY && event.key !== portfolioKey(profileId.value))) return
+  // Keep profile and portfolio choices consistent across tabs and pop-outs of this workstation. A busy tab
+  // (order, automation or decision in flight) applies the latest stored choice once it unlocks (Prompt 87, G19).
+  if (portfolioLocked.value) { storedSelectionPending = true; return }
+  applyStoredSelection()
+}
+function applyStoredSelection() {
+  const storedProfile = localStorage.getItem(PROFILE_KEY)
+  if (storedProfile && storedProfile !== profileId.value) { selectProfile(storedProfile, { persist: false }); return }
+  const storedPortfolio = localStorage.getItem(portfolioKey(profileId.value))
+  if (storedPortfolio && storedPortfolio !== portfolioId.value) selectPortfolio(storedPortfolio, { persist: false })
 }
 const portfolios = computed(() => workspace.value?.portfolios.filter(item => item.profile_id === profileId.value) ?? [])
 const portfolio = computed(() => portfolios.value.find(item => item.id === portfolioId.value))
@@ -302,6 +311,9 @@ const chartAutomation = computed(() => {
 })
 const orderBusy = ref(false)
 const portfolioLocked = computed(() => orderBusy.value || (automationActive.value && !desk.value) || automationBusy.value || decisionBusy.value)
+watch(portfolioLocked, locked => {
+  if (!locked && storedSelectionPending) { storedSelectionPending = false; applyStoredSelection() }
+})
 let workspaceRead, workspacePolling
 const intervals = { '1m': '1 minute', '5m': '5 minutes', '15m': '15 minutes', '1h': '1 hour', '1d': 'Daily' }
 const interval = ref(replay.value && restored?.selection?.interval in intervals ? restored.selection.interval : '1m')
@@ -868,7 +880,7 @@ onBeforeUnmount(() => {
     <Watchlists v-if="listsPage && profile" :key="profile.id" :profile="profile" :portfolios="portfolios"/>
     <AutomationDesk v-if="desk && portfolio" :key="profile.id" :profile="profile" :portfolio="portfolio" :portfolios="portfolios" :section="popout || ''"
                     :preferred-horizon="automationHorizon(activePreferences)" :preferred-risk-percent="activePreferences?.completed ? activePreferences.default_risk_percent : null"
-                    @select="selectPortfolio" @changed="refreshWorkspace()"/>
+                    @select="selectPortfolio" @changed="refreshWorkspace()" @busy="automationBusy = $event"/>
     <p v-else-if="desk && !workspaceError" role="status">Loading workspace…</p>
   </main>
   <main v-else-if="dashboard || technical">

@@ -172,6 +172,15 @@ export function historyTurns(messages, limit = 12) {
   ]).slice(-limit)
 }
 
+/** Milliseconds until the soonest open, time-limited provider pause ends (plus a margin), or null if none. */
+export function breakerReopenDelayMs(settings) {
+  const waits = Object.values(settings?.providers ?? {})
+    .map(provider => provider?.breaker)
+    .filter(breaker => breaker?.open && !breaker.needs_balance && Number(breaker.retry_in_s) >= 0)
+    .map(breaker => Number(breaker.retry_in_s))
+  return waits.length ? Math.min(...waits) * 1000 + 500 : null
+}
+
 export function providerChip(settings) {
   const task = settings?.tasks?.find(item => item.task === 'chat_agent')
   if (!task) return null

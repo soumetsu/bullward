@@ -102,7 +102,7 @@ class DelayedQuoteExitTests(Case):
                                   option_quotes=self.quotes(2.1, source="Webull sandbox", delay=15, delayed=True),
                                   submit=self.submit)
         self.assertIn((row["id"], "zero_dte_flatten", "closed"), events)
-        self.assertEqual(self.submitted, [("SELL", 2, Decimal("2.10"))])
+        self.assertEqual(self.submitted, [("SELL", 2, Decimal("1.89"))])   # 10% under the delayed 2.10 bid
 
     def test_time_cutoff_still_honored_on_stale_quote(self):
         self.hold_contracts()
@@ -117,7 +117,7 @@ class DelayedQuoteExitTests(Case):
         row = dict(instrument="option", code=CODE)
         delayed = {CODE: {"bid": 3.1, "time": NOW_MS, "delayed": True}}
         self.assertIsNone(pa._exit_price(self.db, row, delayed, "stop_loss", NOW))
-        self.assertEqual(pa._exit_price(self.db, row, delayed, "zero_dte_flatten", NOW), Decimal("3.10"))
+        self.assertEqual(pa._exit_price(self.db, row, delayed, "zero_dte_flatten", NOW), Decimal("2.79"))   # 10% under
 
 
 # --------------------------------------------------------------------------- HIGH 1 / LOW 9: option_chain

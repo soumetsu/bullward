@@ -15,14 +15,14 @@ import {
 } from './universe.js'
 import { buildStartPayload, normalizeAutomationOptions, normalizeSelection } from './automationOptions.js'
 
-test('curated default universe has 24 tickers with Precious Metals at High focus first', () => {
+test('curated default universe has 24 tickers with Precious Metals listed first at Normal focus', () => {
   const state = createUniverseState({ preset: 'curated' })
   const resolved = resolveUniverseState(state, DEFAULT_UNIVERSE_CATALOG)
   assert.equal(resolved.summary.active, 24)
-  assert.equal(resolved.summary.high, 6)
+  assert.equal(resolved.summary.high, 0)
   assert.deepEqual(resolved.symbols.slice(0, 6), ['GLD', 'SLV', 'GDX', 'NEM', 'WPM', 'AEM'])
   for (const sym of ['GLD', 'SLV', 'GDX', 'NEM', 'WPM', 'AEM']) {
-    assert.equal(resolved.focusMap[sym], 'high')
+    assert.equal(resolved.focusMap[sym], 'normal')
   }
   assert.equal(resolved.focusMap.SPY, 'normal')
 })
@@ -34,7 +34,7 @@ test('SPY & QQQ preset, include/exclude, and focus cycling behave deterministica
 
   state = includeTickers(state, ['GLD', 'fcx'])
   let resolved = resolveUniverseState(state)
-  assert.equal(resolved.symbols[0], 'GLD') // GLD defaults to high focus -> ahead of SPY/QQQ
+  assert.equal(resolved.symbols[0], 'GLD') // Precious Metals are listed first, ahead of SPY/QQQ
   assert.ok(resolved.symbols.includes('FCX'))
 
   state = setTickerFocus(state, 'SPY', 'low')
@@ -112,7 +112,7 @@ test('buildStartPayload and normalizeAutomationOptions carry Auto-Horizon, overn
   assert.equal(payload.option_expiry_cutoff, 'day_before')
   assert.equal(payload.small_portfolio_options_override, true)
   assert.equal(payload.universe.preset, 'curated')
-  assert.equal(payload.universe.focus.GLD, 'high')
+  assert.equal(payload.universe.focus.GLD, 'normal')
 
   const sel = normalizeSelection({ symbol: 'GLD', horizon: 'swing', interval: '1d', focus: 'high', in_position: true, status: 'active', active: [] })
   assert.equal(sel.horizon, 'swing')

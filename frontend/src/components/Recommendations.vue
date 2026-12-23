@@ -7,7 +7,7 @@ import {
   normalizeHorizon,
 } from '../horizons'
 import {
-  aiCallsText, candidateBadge, formatActiveSet, formatSignalParams, selectionProviderText, selectionSourceLabel,
+  aiCallsText, candidateBadge, formatActiveSet, formatSignalParams, proposalVerdict, selectionProviderText, selectionSourceLabel,
   untestedSymbols,
 } from '../automationOptions'
 
@@ -97,10 +97,16 @@ function statusClass(selection) {
 function money(value) {
   return value == null ? '—' : value.toLocaleString('en-US', { style: 'currency', currency: 'USD', signDisplay: 'exceptZero' })
 }
+function proposalText(selection) {
+  const { verdict, reasons } = proposalVerdict(selection)
+  const what = { Untested: 'untested (no scorecard)', Fail: 'FAILED the pass bar' }[verdict] ?? 'passes the base bar only'
+  return reasons.length ? `${what}: ${reasons.join(verdict === 'Fail' ? ', ' : ' ')}` : what
+}
 function confirm(selection) {
   const member = selection.proposal[0]
   if (!member) return
-  const what = member.untested ? 'has no walk-forward scorecard (untested)' : 'did not pass the validation bar'
+  const what = member.untested ? 'has no walk-forward scorecard (untested)'
+    : member.passed ? 'passes the base bar only' : 'did not pass the validation bar'
   if (!window.confirm(`${member.label} on ${selection.symbol} ${what}. Activate it for this paper run anyway?`)) return
   emit('confirm', { symbol: selection.symbol, strategy: member.strategy })
 }
@@ -165,7 +171,7 @@ function confirm(selection) {
             <span v-else class="sel-watch">Watch-only</span>
             <div v-if="s.status === 'awaiting_confirmation' && s.proposal.length" class="sel-proposal" data-testid="selection-proposal">
               <span aria-hidden="true">⚠</span> Proposed {{ s.proposal[0].label }} ·
-              {{ s.proposal[0].untested ? 'untested (no scorecard)' : 'FAILED the pass bar' }}<template v-if="s.proposal[0].failingChecks.length">: {{ s.proposal[0].failingChecks.join(', ') }}</template>
+              {{ proposalText(s) }}
               <button v-if="live && !paused" type="button" class="sel-confirm" :data-testid="`selection-confirm-${s.symbol}`" @click="confirm(s)">Confirm…</button>
             </div>
           </td>
@@ -189,7 +195,8 @@ function confirm(selection) {
                     <td>{{ c.label }}<small v-if="formatSignalParams(c.strategy, c.params)"> · {{ formatSignalParams(c.strategy, c.params) }}</small></td>
                     <td><span v-if="candidateBadge(c, s)" class="sel-badge" :class="badgeClass(candidateBadge(c, s))">{{ candidateBadge(c, s) }}</span>
                       <span v-else-if="c.passed === false" class="sel-badge is-fail">Failed bar</span>
-                      <span v-else-if="c.passed == null" class="sel-badge">Untested</span></td>
+                      <span v-else-if="c.passed == null" class="sel-badge">Untested</span>
+                      <span v-else-if="c.eligible === false" class="sel-badge is-det" :title="(c.scorecard?.evidenceReasons ?? []).join(' ')">Base bar only</span></td>
                     <td class="num">{{ c.fit == null ? '—' : c.fit.toFixed(2) }}</td>
                     <td>{{ c.reason || '—' }}</td>
                     <td class="num">{{ c.scorecard?.trades ?? '—' }}</td>

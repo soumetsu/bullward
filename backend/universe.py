@@ -6,8 +6,9 @@ deterministic instrument ranking, and the Automation Desk UniversePicker UI (via
 Priority invariant (owner decision 2026-12-21):
 1. Tickers with an open / active position ALWAYS receive strictly highest priority (Tier 0), above all flat
    candidates, so exits, stops, and position management never wait behind new-entry evaluation.
-2. Among flat tickers, Precious Metals default to ``high`` focus (Tier 1), followed by user-configured ``high``,
-   then ``normal`` (Tier 2), then ``low`` (Tier 3).
+2. Among flat tickers, owner-configured ``high`` focus comes first (Tier 1), then ``normal`` (Tier 2), then ``low``
+   (Tier 3). Every curated ticker defaults to ``normal``. Precious Metals are only reviewed first inside a tier; they
+   get no ranking bonus or slot priority unless the owner sets their focus to ``high`` (Prompt 87).
 3. Focus weights guide attention, tie-breaking, ranking order, and slot priority; they NEVER loosen or bypass
    Tier-1 deterministic safety gates (liquidity, spread, freshness, overlap, risk caps, or 0DTE/expiry cutoffs).
 """
@@ -33,9 +34,9 @@ CURATED_GROUPS: tuple[dict[str, Any], ...] = (
     {
         "id": "precious_metals",
         "label": "Precious Metals",
-        "badge": "Highest Priority",
-        "description": "Gold, silver, miners, and royalty leaders — prioritized first by default.",
-        "default_focus": "high",
+        "badge": "Reviewed First",
+        "description": "Gold, silver, miners, and royalty leaders. Reviewed first; no ranking bonus.",
+        "default_focus": "normal",
         "priority_rank": 0,
         "tickers": (
             {"symbol": "GLD", "name": "SPDR Gold Trust"},
@@ -339,7 +340,7 @@ def catalog_payload() -> dict[str, Any]:
         ],
         "presets": [
             {"id": "curated", "label": "Curated Universe",
-             "description": "24 high-liquidity stocks & ETFs with Precious Metals prioritized first.",
+             "description": "24 high-liquidity stocks & ETFs with Precious Metals reviewed first.",
              "symbols": list(CURATED_SYMBOLS)},
             {"id": "spy_qqq", "label": "SPY & QQQ Only",
              "description": "Focus strictly on the two core US market benchmarks.",

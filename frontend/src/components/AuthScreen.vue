@@ -57,7 +57,9 @@ async function focusFirst() {
   await nextTick()
   document.querySelector('.auth-form input')?.focus({ preventScroll: true })
 }
-watch(() => [props.mode, props.target?.id], () => { reset(); focusFirst() }, { immediate: true })
+// AC7-1: watch the two values, not a fresh array of them. A workspace refresh (every 5 s on polled views) hands in a
+// new target object with the same id; an array getter changed on each one and wiped the password being typed.
+watch([() => props.mode, () => props.target?.id], () => { reset(); focusFirst() }, { immediate: true })
 onMounted(focusFirst)
 
 function validate() {

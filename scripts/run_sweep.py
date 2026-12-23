@@ -8,7 +8,8 @@ unless --fetch is passed, which fills cache gaps from Schwab (real network calls
 the owner first). Price history is Schwab only; Massive serves news, never prices. No model is
 called. Paper research only.
 
-Costs: --cost-profile default (the declared per-symbol table in backend/costs.py), flat (the earlier
+Costs: --cost-profile measured (the default since Prompt 87), default (the declared per-symbol table in
+backend/costs.py), flat (the earlier
 1.0 bp half-spread + 1.0 bp slippage for every symbol, for before/after comparisons) or measured
 (p75 spreads from scripts/measure_spreads.py; falls back to the table when missing or stale). The
 choice is fixed before any result is computed and recorded in every scorecard.
@@ -58,7 +59,7 @@ def parse_args(argv=None):
     parser.add_argument("--allow-short", action="store_true")
     parser.add_argument("--max-exit-profiles", type=int, default=sweep.MAX_EXIT_PROFILES)
     parser.add_argument("--no-resume", action="store_true", help="Ignore an existing checkpoint")
-    parser.add_argument("--cost-profile", default="default", choices=costs.MODES,
+    parser.add_argument("--cost-profile", default="measured", choices=costs.MODES,
                         help="Per-symbol cost assumptions: default table, flat 1+1 bp, or measured spreads")
     parser.add_argument("--lookback-days", default="",
                         help="Calendar-day window: a number for every interval, or 1d=5500,5m=255")

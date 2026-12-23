@@ -150,7 +150,7 @@ class VenueRaceTests(Case):
         self.race_buys(("SPY261221C00500000", "SPY"), ("SPY261221C00501000", "SPY"), "managed exposure")
 
     def test_two_underlyings_compete_for_fifth_position_slot(self):
-        self.snapshot["position_details"] = [{"symbol": symbol, "shares": 1} for symbol in ("AAPL", "AMZN", "IWM", "DIA")]
+        self.snapshot["position_details"] = [{"symbol": symbol, "shares": 1} for symbol in ("AAPL", "AMZN", "XOM", "JPM")]
         with transaction(self.db) as c:
             venues.save(c, "live", self.snapshot)
         self.race_buys(("SPY261221C00500000", "SPY"), ("QQQ261221C00501000", "QQQ"), "5-position cap")
@@ -297,6 +297,11 @@ class VenueRaceTests(Case):
             self.snapshot["broker_orders"] = [sell, dict(base_order, status="cancelled", filled_qty=3)]
             venues.save(c, "live", self.snapshot)
             self.snapshot["broker_orders"] = [dict(sell, status="cancelled", price=None, filled_qty=None)]
+            venues.save(c, "live", self.snapshot)
+        # More may have filled since the partial report: nothing is settled until the final quantity is stated.
+        self.assertIsNone(pa._settle_exit(self.db, row, CLOCK))
+        with transaction(self.db) as c:
+            self.snapshot["broker_orders"] = [dict(sell, status="cancelled", price=None)]
             venues.save(c, "live", self.snapshot)
         self.assertEqual(pa._settle_exit(self.db, row, CLOCK), "partial")
         self.assertIsNone(pa._settle_exit(self.db, row, CLOCK))

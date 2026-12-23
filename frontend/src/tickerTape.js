@@ -51,3 +51,12 @@ export function tapeSource(items = []) {
   const label = sources.size > 1 ? 'Schwab + Webull' : sources.has('schwab') ? 'Schwab' : 'Webull'
   return items.some(item => item.delayed) ? `${label} · delayed` : label
 }
+
+// Prompt 87 (G19): after a failed refresh the retained rows are labeled stale with their age, never shown as live.
+export function staleLabel(lastSuccessMs, nowMs = Date.now()) {
+  if (!Number.isFinite(lastSuccessMs) || lastSuccessMs <= 0) return 'Stale'
+  const seconds = Math.max(0, Math.round((nowMs - lastSuccessMs) / 1000))
+  if (seconds < 60) return `Stale · ${seconds}s`
+  const minutes = Math.floor(seconds / 60)
+  return minutes < 60 ? `Stale · ${minutes}m` : `Stale · ${Math.floor(minutes / 60)}h ${minutes % 60}m`
+}

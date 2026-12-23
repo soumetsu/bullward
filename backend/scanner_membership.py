@@ -119,22 +119,61 @@ def _book_held_symbols(connection, book, option_underlyings):
     return held
 
 
-def reconcile(connection, profile, scan_id, rows, started, now, eligible, *,
-              return_series=None, option_snapshots=None):
-    """Run under the same serialized transaction that publishes a current regular-session scan."""
+def _fresh_rows(rows, now):
     fresh = {}
     for row in rows:
         symbol = row["symbol"]
         age = now - datetime.fromisoformat(row["bar_time"])
         if SYMBOL.fullmatch(symbol) and timedelta(minutes=5) <= age < timedelta(minutes=15):
             fresh[symbol] = row
+    return fresh
 
-    books = connection.execute(
-        """SELECT p.id, r.id AS run, r.resumed_at, m.*
+
+_OPTED_IN_BOOKS = """SELECT p.id, r.id AS run, r.resumed_at, m.*
            FROM paper_portfolios p JOIN paper_automation_runs r ON r.book=p.id
            JOIN scanner_membership m ON m.run=r.id
-           WHERE p.profile_id=? AND m.enabled_since IS NOT NULL AND r.enabled=1 AND r.paused_at IS NULL""", (profile,),
-    ).fetchall()
+           WHERE p.profile_id=? AND m.enabled_since IS NOT NULL AND r.enabled=1 AND r.paused_at IS NULL"""
+
+
+def _is_options_run(connection, run_id):
+    return bool(connection.execute(
+        """SELECT 1 FROM option_runs WHERE run=?
+           UNION ALL
+           SELECT 1 FROM mixed_runs WHERE run=?
+           LIMIT 1""",
+        (run_id, run_id),
+    ).fetchone())
+
+
+def _rank_key(book, held, members, options_mode):
+    return (str(book), frozenset(held), frozenset(members), bool(options_mode))
+
+
+def precompute_rankings(connection, profile, rows, now, *, return_series=None, option_snapshots=None):
+    """Prompt 87 (AC-8): rank each opted-in book's fresh candidates on a reader BEFORE the writer transaction.
+    ``reconcile`` reuses a ranking only when that book's holdings, members and mode are unchanged under the lock."""
+    fresh = list(_fresh_rows(rows, now).values())
+    rankings = {}
+    if not fresh:
+        return rankings
+    for book_id, run_id in [(row[0], row[1]) for row in connection.execute(_OPTED_IN_BOOKS, (profile,)).fetchall()]:
+        option_underlyings = _option_underlyings(connection, book_id)
+        if option_underlyings is None:
+            continue
+        members = {row[0] for row in connection.execute("SELECT ticker FROM run_symbols WHERE run=?", (run_id,))}
+        held = _book_held_symbols(connection, book_id, option_underlyings)
+        options_mode = _is_options_run(connection, run_id)
+        rankings[_rank_key(book_id, held, members, options_mode)] = ticker_ranking.rank_instruments(
+            fresh, held_symbols=held, active_symbols=members, options_mode=options_mode,
+            option_snapshots=option_snapshots, return_series=return_series, now=now)
+    return rankings
+
+
+def reconcile(connection, profile, scan_id, rows, started, now, eligible, *,
+              return_series=None, option_snapshots=None, precomputed=None):
+    """Run under the same serialized transaction that publishes a current regular-session scan."""
+    fresh = _fresh_rows(rows, now)
+    books = connection.execute(_OPTED_IN_BOOKS, (profile,)).fetchall()
     for book in books:
         run = _eligible_run(connection, profile, book["id"])
         if (not run or datetime.fromisoformat(book["enabled_since"]) > started
@@ -166,23 +205,28 @@ def reconcile(connection, profile, scan_id, rows, started, now, eligible, *,
 
         recent_removals = {item["symbol"] for item in changes if item["action"] == "removed"
                            and now - datetime.fromisoformat(item["at"]) < READMIT_DELAY}
-        is_options_run = bool(connection.execute(
-            """SELECT 1 FROM option_runs WHERE run=?
-               UNION ALL
-               SELECT 1 FROM mixed_runs WHERE run=?
-               LIMIT 1""",
-            (run["id"], run["id"]),
-        ).fetchone())
+        is_options_run = _is_options_run(connection, run["id"])
         held_in_book = _book_held_symbols(connection, book["id"], option_underlyings)
-        ranked = ticker_ranking.rank_instruments(
-            list(fresh.values()),
-            held_symbols=held_in_book,
-            active_symbols=members,
-            options_mode=is_options_run,
-            option_snapshots=option_snapshots,
-            return_series=return_series,
-            now=now,
-        )
+        ranked = (precomputed or {}).get(_rank_key(book["id"], held_in_book, members, is_options_run))
+        if ranked is None and precomputed is not None:
+            # AC-8 follow-up: this book's inputs moved since the precompute (a removal above, a fill). Ranking again
+            # would hold the writer lock, so admissions wait for the next scan, which ranks the new inputs outside it.
+            # Admission streaks and the shown exclusions carry over unchanged, so the wait never resets a count.
+            ranked = []
+            for symbol, entry in previous.items():
+                if symbol == "_exclusions" or (symbol not in members and isinstance(entry, list) and entry
+                                               and entry[0] < 0):
+                    streaks.setdefault(symbol, entry)
+        elif ranked is None:   # no precompute supplied (direct callers): rank here
+            ranked = ticker_ranking.rank_instruments(
+                list(fresh.values()),
+                held_symbols=held_in_book,
+                active_symbols=members,
+                options_mode=is_options_run,
+                option_snapshots=option_snapshots,
+                return_series=return_series,
+                now=now,
+            )
         exclusions = []
         for row in ranked:
             symbol = row["symbol"]

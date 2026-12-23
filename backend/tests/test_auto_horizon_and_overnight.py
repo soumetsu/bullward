@@ -24,6 +24,7 @@ from backend import (
 )
 from backend.observations import SOURCE, record_observation
 from backend.paper import ensure_account, stamp, transaction
+from backend.sweep import ENGINE_RULES
 
 
 def _fresh_db(tmp_path: Path) -> Path:
@@ -62,6 +63,8 @@ def _seed_scorecard(db: Path, *, symbol: str, horizon: str, interval: str, strat
             {"name": "walk_forward_folds", "label": "Walk-forward folds", "ok": passed},
         ],
         "notes": [],
+        "spy_benchmark": {"symbol": "SPY", "status": "ok", "beats": passed},
+        "engine_rules": ENGINE_RULES,
     }
     sweep = {
         "generated_at": "2026-06-15T12:00:00Z",
@@ -69,7 +72,8 @@ def _seed_scorecard(db: Path, *, symbol: str, horizon: str, interval: str, strat
         "scorecards": [card],
         "details": {
             f"{symbol}|{horizon}|{interval}|{strategy}": {
-                "multiple_testing": {"deflated_t": 2.4 if passed else -0.5, "significant": passed},
+                "multiple_testing": {"t_stat": 6.0 if passed else -0.5, "deflated_t": 2.4 if passed else -0.5,
+                                     "clears_hurdle": passed},
                 "folds": [{"test_net_pnl": 100.0 if passed else -50.0}] * 10,
             }
         },

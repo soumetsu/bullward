@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 
-from backend import decisions, main, news, option_chain, paper, paper_automation as pa, risk
+from backend import costs, decisions, main, news, option_chain, paper, paper_automation as pa, risk
 from backend.decisions import SnapshotRequest
 from backend.news import httpx
 from backend.observations import initialize_database, record_observation
@@ -347,14 +347,14 @@ class ClaimCandleTests(Case):
         self.assertEqual(snapshot["facts"]["strategy_signal"]["crossover"], "up")
         self.assertIs(snapshot["facts"]["allow_0dte"], False)
 
-        # The fill activates the position at the actual fill price.
+        # The fill activates the position at the actual fill price: the trade plus the modeled spread and slippage.
         trade(self.db, "AAPL", 103.0, CLOCK + timedelta(seconds=1))
         process_live_account(self.db)
         events = pa.monitor_exits(self.db, now=CLOCK + timedelta(seconds=2))
         self.assertIn((position["id"], "open"), events)
         opened = pa.automation_state(self.db, run_id)["positions"][0]
         self.assertEqual(opened["status"], "open")
-        self.assertEqual(Decimal(opened["entry_price"]), Decimal("103.0"))
+        self.assertAlmostEqual(float(opened["entry_price"]), 103.0 + costs.fill_friction("AAPL", 103.0), places=5)
 
     def test_legacy_sma_run_records_signal_without_changing_orders(self):
         now = CLOCK.replace(second=0, microsecond=0)
@@ -511,7 +511,7 @@ class ExitEngineStockTests(Case):
         closed = pa.automation_state(self.db, run_id)
         self.assertEqual(closed["positions"], [])
         self.assertEqual(closed["exits"][0]["exit_reason"], "stop_loss")
-        self.assertEqual(Decimal(closed["exits"][0]["exit_price"]), Decimal("97.9"))
+        self.assertAlmostEqual(float(closed["exits"][0]["exit_price"]), 97.9 - costs.fill_friction("AAPL", 97.9), places=5)
         self.assertEqual(self.rows("SELECT shares FROM paper_accounts WHERE id='live'")[0]["shares"], 0)
 
     def test_trailing_stop_uses_stored_high_water(self):
@@ -572,8 +572,9 @@ class ExitEngineOptionTests(Case):
                       (ref, book, code, side, qty, str(limit), "filled", NOW.isoformat(), None))
         return "filled", f"{side} {qty} {code} at {limit}"
 
-    def quotes(self, bid, ask=None):
-        return lambda codes: {c: {"bid": bid, "ask": ask or bid + 0.05, "time": NOW_MS, "quote_time_ms": NOW_MS}
+    def quotes(self, bid, ask=None, at=None):
+        ms = int(at.timestamp() * 1000) if at else NOW_MS
+        return lambda codes: {c: {"bid": bid, "ask": ask or bid + 0.05, "time": ms, "quote_time_ms": ms}
                               for c in codes}
 
     def zero_plan(self):
@@ -755,6 +756,7 @@ class ExitEngineOptionTests(Case):
                 c.execute("INSERT INTO tickets VALUES (?,?,?,?,?,?,?,?,?)",
                           (ref, book, code, "SELL", qty, str(limit), "filled", NOW.isoformat(), None))
                 c.execute("UPDATE automation_positions SET exit_ref=? WHERE id=?", (ref, row["id"]))
+                pa.reconcile_exit_fill(c, {"ref": ref, "side": "SELL", "status": "filled", "price": "94.50"})
             self.assertEqual(pa._settle_exit(db, dict(current, status="exiting", exit_ref=ref), NOW), "closed")
             # 2) Late BUY reopens the position (resetting exit_attempts to 0).
             with transaction(db) as c:
@@ -859,7 +861,7 @@ class ExitEngineOptionTests(Case):
         [unconf_after] = self.rows("SELECT * FROM automation_positions WHERE id=?", unconf_pos["id"])
         [prep_ticket] = self.rows("SELECT status FROM tickets WHERE id='wb-prep'")
         [unconf_ticket] = self.rows("SELECT status FROM tickets WHERE id='wb-unconf'")
-        self.assertEqual((prep_after["status"], prep_after["exit_ref"], prep_ticket["status"]), ("open", None, "cancelled"))
+        self.assertEqual((prep_after["status"], prep_after["exit_ref"], prep_ticket["status"]), ("open", None, "rejected"))
         self.assertNotIn("exit_dispatch_ref", json.loads(prep_after["sizing"]))
         self.assertEqual((unconf_after["status"], unconf_after["exit_ref"], unconf_ticket["status"]),
                          ("exiting", "wb-unconf", "unconfirmed"))
@@ -886,12 +888,12 @@ class ExitEngineOptionTests(Case):
         self.assertTrue(state["positions"][0]["exit_plan"]["zero_dte"])
         # 15:29 ET with a healthy quote: hold.
         before = datetime(2026, 12, 18, 15, 29, tzinfo=EASTERN)
-        self.assertEqual(pa.monitor_exits(self.db, now=before, option_quotes=self.quotes(2.1), submit=self.submit), [])
+        self.assertEqual(pa.monitor_exits(self.db, now=before, option_quotes=self.quotes(2.1, at=before), submit=self.submit), [])
         self.assertEqual(self.submitted, [])
         # 15:31 ET: mandatory flatten regardless of price.
         after = datetime(2026, 12, 18, 15, 31, tzinfo=EASTERN)
         self.assertEqual(risk.zero_dte_phase(after), "flatten")
-        events = pa.monitor_exits(self.db, now=after, option_quotes=self.quotes(2.1), submit=self.submit)
+        events = pa.monitor_exits(self.db, now=after, option_quotes=self.quotes(2.1, at=after), submit=self.submit)
         self.assertIn((row["id"], "zero_dte_flatten", "closed"), events)
         self.assertEqual(self.submitted, [("live", self.CODE, True, "SELL", 2, Decimal("2.10"))])
         closed = self.rows("SELECT * FROM automation_positions")[0]

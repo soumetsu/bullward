@@ -32,6 +32,8 @@ import {
   normalizeHorizon,
   normalizeRecommendationsPayload,
   normalizeScorecard,
+  scorecardVerdict,
+  formatEvidenceScope,
   normalizeStrategyGate,
   pollRecommendationJob,
   saveStrategyGate,
@@ -189,6 +191,15 @@ test('scorecard formatting helpers format money, percent, profit factor, R, fold
   assert.equal(formatParams({ short: 5, long: 20, empty: '' }), 'short=5, long=20')
   assert.match(formatExitProfile({ stop_atr: 2, target_atr: 4, breakeven_after_r: 1.5, flatten: 'session_close', signal_reversal: true }),
     /stop 2× ATR · target 4× ATR · BE @ 1\.5R · flat at close · signal reversal/)
+  // Z23: the long-term stop is a volatility-based percentage, not an ATR stop, and scale-outs are kept.
+  const longTerm = formatExitProfile({ kind: 'long_term', stop_atr: 3, stop_pct: 29.4, volatility_pct: 23.5, stop_floor_pct: 20, stop_ceiling_pct: 45, target: null })
+  assert.match(longTerm, /stop 29\.4% from entry/)
+  assert.match(longTerm, /23\.5% yearly volatility/)
+  assert.match(longTerm, /no fixed target/)
+  assert.doesNotMatch(longTerm, /ATR|2,940/)
+  assert.match(formatExitProfile({ stop_atr: 2.5, trail_atr: 3, scale_out: [[2, 0.5]] }), /sell half @ 2R/)
+  assert.match(formatExitProfile({ kind: 'option_premium', stop_pct: 0.5, take_profit_pct: 1, trail_pct: null, zero_dte: false, leaps: true, roll_dte: 120 }),
+    /stop 50% · target 100% · roll by 120 DTE/)
   assert.equal(formatCheckScalar('net_positive_after_tax', 120), '+$120.00')
   assert.equal(formatCheckScalar('walk_forward_folds', 0.75), '75%')
 })
@@ -901,4 +912,43 @@ test('pollRecommendationJob reports live progress and extends deadline while pro
   })
   assert.equal(job.status, 'done')
   assert.deepEqual(seen, [0, 1, 2, 3])
+})
+
+test('the full bar decides the badge, the comparison and the start gate; old payloads keep the base verdict', () => {
+  const reasons = ['It does not beat SPY held at the same risk over the same sessions.']
+  const weakCard = { ...PASSING_SCORECARD, auto_eligible: false, evidence: 'passes base bar only', evidence_reasons: reasons,
+    evidence_warnings: ['The published settings lost $120.00.'],
+    evidence_scope: { scope: 'rolling_rule', instrument: 'stock', interval: '15m', folds: 4, variants: 3,
+      published_variant: { folds: 1, trades: 9, net_pnl: -120 } } }
+  const verdict = raw => scorecardVerdict(normalizeScorecard(raw))
+  assert.equal(verdict(PASSING_SCORECARD).key, 'passed')                       // a payload without the field
+  assert.equal(verdict({ ...PASSING_SCORECARD, auto_eligible: true }).label, 'PASSED')
+  assert.equal(verdict(weakCard).key, 'weak')
+  assert.equal(verdict(weakCard).label, 'PASSES BASE BAR ONLY')
+  assert.equal(verdict({ ...PASSING_SCORECARD, passed: false, auto_eligible: true }).key, 'failed')
+
+  const once = normalizeScorecard(weakCard)
+  assert.equal(once.passed, true)                                                // the base bar stays readable
+  assert.deepEqual(once.evidenceReasons, reasons)
+  assert.deepEqual(normalizeScorecard(once), once)                               // the card component normalizes again
+  const scope = formatEvidenceScope(once.evidenceScope)
+  assert.match(scope, /rolling rule on the stock/)
+  assert.match(scope, /1 of 4/)
+  assert.match(scope, /\$120\.00/)
+  assert.equal(formatEvidenceScope(null), '')
+
+  const payload = normalizeRecommendationsPayload({ ...RECOMMENDATIONS_FIXTURE,
+    items: [{ ...RECOMMENDATIONS_FIXTURE.items[0], scorecard: { ...RECOMMENDATIONS_FIXTURE.items[0].scorecard, ...weakCard } }] })
+  const row = buildComparisonRows([payload], { includeFailing: false })[0]
+  assert.equal(row.verdict.key, 'weak')
+  const start = { recommendations: payload, selectedItem: payload.items[0], combined: 'RSI+EMA+VWAP', interval: '15m', horizon: 'intraday' }
+  const blocked = evaluateStartGate({ ...start, symbol: 'SPY' })
+  assert.deepEqual([blocked.status, blocked.canStart, blocked.requiresAcknowledgement], ['weak', false, true])
+  assert.match(blocked.bannerTitle, /base bar only/)
+  assert.match(blocked.bannerReason, /SPY held at the same risk/)
+  const confirmed = evaluateStartGate({ ...start, symbol: 'SPY', acknowledged: true })
+  assert.deepEqual([confirmed.canStart, confirmed.gateAcknowledgedForPayload], [true, true])
+  const several = evaluateStartGate({ ...start, symbols: ['SPY', 'AAPL'], recommendationsBySymbol: { SPY: payload } })
+  assert.equal(several.canStart, false)
+  assert.ok(several.unpassedSymbols.includes('SPY'))
 })

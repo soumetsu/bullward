@@ -3,6 +3,7 @@ import AutomationBadge from './AutomationBadge.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { postJson, requestJson } from '../api'
 import { dayChange } from '../portfolioFormatting'
+import { dropRetry, keepRetry, orderRefused, savedRetry } from '../orderRetry'
 import { DEFAULT_SYMBOL } from '../routes'
 import { easternDateKey, formatMoney, formatPrice, formatUtcTimestamp } from '../orderTicket'
 import OptionChain from './OptionChain.vue'
@@ -165,6 +166,7 @@ watch(state, current => {
 
 async function submitOrder(spec) {
   if (submitting.value || props.locked || archived.value) return
+  const repeated = Boolean(retry.value)
   const payload = retry.value ?? {
     request_id: crypto.randomUUID(),
     book: props.book,
@@ -177,6 +179,7 @@ async function submitOrder(spec) {
     quantity: ['buy', 'sell'].includes(spec.action) ? spec.quantity : null,
   }
   retry.value = payload
+  if (props.live) keepRetry(sessionStorage, payload)
   submitting.value = true
   emit('busy', true)
   error.value = ''
@@ -184,7 +187,7 @@ async function submitOrder(spec) {
   try {
     const result = await postJson('/api/paper/orders', payload)
     trackedOrder.value = result?.status === 'pending' ? result.id : null
-    retry.value = null
+    clearRetry()
     if (result) {
       emit('ordered')
       const label = result.status === 'pending'
@@ -199,12 +202,17 @@ async function submitOrder(spec) {
     await refresh()
     refreshClosed()
   } catch (cause) {
-    if (cause.status === 409 || cause.status === 422) retry.value = null
+    if (orderRefused(cause.status, repeated)) clearRetry()
     error.value = cause.message
   } finally {
     submitting.value = false
     emit('busy', Boolean(retry.value))
   }
+}
+
+function clearRetry() {
+  if (props.live && retry.value) dropRetry(sessionStorage, retry.value.book, retry.value.symbol)
+  retry.value = null
 }
 
 function retryOrder() {
@@ -314,6 +322,11 @@ watch([selectedBook, closedPeriod, () => summary.value?.cash, () => summary.valu
 
 onMounted(() => {
   if (props.live) polling = setInterval(refresh, 1500)
+  if (props.live && showTicket.value) retry.value = savedRetry(sessionStorage, props.book, props.symbol)
+  if (retry.value) {
+    error.value = 'The last order got no reply before the page reloaded. Retry sends the same request, so it cannot fill twice.'
+    emit('busy', true)
+  }
 })
 
 onBeforeUnmount(() => {

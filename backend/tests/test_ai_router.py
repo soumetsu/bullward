@@ -135,7 +135,8 @@ def test_task_registry_defaults():
     expected = {"scanner_screen": ("deepseek", "openai"), "news_relevance": ("deepseek", "openai"),
                 "chat_agent": ("deepseek", "openai"), "strategy_check": ("deepseek", "openai"),
                 "strategy_pick": ("openai", "deepseek"), "rapid_scan": ("deepseek", "none"),
-                "profit_target": ("openai", "none")}
+                "profit_target": ("openai", "none"), "trade_review": ("openai", "none"),
+                "analyzer": ("openai", "none")}
     assert {name: (spec.provider, spec.fallback) for name, spec in ai_router.TASKS.items()} == expected
 
 
@@ -604,7 +605,8 @@ def test_router_never_creates_or_migrates_a_database(tmp_path, monkeypatch):
     ai_router._record("deepseek", "scanner_screen", usage=ai_router.Usage(1, 1), cost=0.5)
     assert not missing.exists()
     data = ai_router.task_settings()
-    assert data["cap"] == {"daily_usd": 1.0, "spent_usd": 0.5, "reached": False, "estimate": True}
+    assert data["cap"] == {"daily_usd": 1.0, "spent_usd": 0.5, "reached": False, "estimate": True,
+                           "settled_after_restart_usd": 0}
 
 def test_length_truncation_is_a_paid_invalid_reply(providers):
     valid_json = chat_completion('{"proceed":true,"regime":"trend"}').json()
@@ -920,3 +922,18 @@ def test_history_write_failure_keeps_paid_assessment_for_repeated_tool(providers
     reply = asyncio.run(chart_agent.run_chart_agent(providers.db, request, model=model))
     assert reply["tools"]["assess_current_chart"]["status"] == "valid"
     assert calls == [snapshot]
+
+
+def test_retry_after_accepts_seconds_or_an_http_date():
+    """AC2-9: an SDK 429 may carry Retry-After as an HTTP date; the breaker must wait that long, not a generic backoff."""
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+    now = datetime(2026, 12, 22, 15, 0, 0, tzinfo=UTC)
+    assert ai_router.retry_after_seconds("2") == 2.0
+    assert ai_router.retry_after_seconds("Tue, 22 Dec 2026 15:00:42 GMT", now=now) == 42.0
+    assert ai_router.retry_after_seconds("Tue, 22 Dec 2026 14:59:00 GMT", now=now) == 0.0
+    assert ai_router.retry_after_seconds("soon") is None and ai_router.retry_after_seconds("-1") is None
+    future = datetime.now(UTC).timestamp() + 42
+    header = datetime.fromtimestamp(future, UTC).strftime("%a, %d %b %Y %H:%M:%S GMT")
+    error = SimpleNamespace(response=SimpleNamespace(headers={"retry-after": header}))
+    assert 40 <= ai_router._retry_after_seconds(error) <= 42

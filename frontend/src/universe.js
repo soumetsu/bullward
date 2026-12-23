@@ -17,7 +17,7 @@ export const DEFAULT_UNIVERSE_CATALOG = Object.freeze({
     Object.freeze({
       id: 'curated',
       label: 'Curated Universe',
-      description: '24 high-liquidity stocks & ETFs with Precious Metals prioritized first.',
+      description: '24 high-liquidity stocks & ETFs with Precious Metals reviewed first.',
       symbols: Object.freeze([
         'GLD', 'SLV', 'GDX', 'NEM', 'WPM', 'AEM',
         'SPY', 'QQQ', 'IWM',
@@ -36,9 +36,9 @@ export const DEFAULT_UNIVERSE_CATALOG = Object.freeze({
     Object.freeze({
       id: 'precious_metals',
       label: 'Precious Metals',
-      badge: 'Highest Priority',
-      description: 'Gold, silver, miners, and royalty leaders — prioritized first by default.',
-      default_focus: 'high',
+      badge: 'Reviewed First',
+      description: 'Gold, silver, miners, and royalty leaders. Reviewed first; no ranking bonus.',
+      default_focus: 'normal',
       tickers: Object.freeze([
         { symbol: 'GLD', name: 'SPDR Gold Trust' },
         { symbol: 'SLV', name: 'iShares Silver Trust' },

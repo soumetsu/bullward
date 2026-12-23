@@ -266,7 +266,8 @@ def test_delayed_option_data_forces_wait_and_reports_delayed(variant):
     result = body["results"][0]
     assert result["facts"]["option"]["delayed"] is True
     assert {"delayed_data", "delayed_quote"} & set(codes(result))
-    assert result["verdict"] == "wait" and result["ai"]["overridden_by_gate"] is True
+    assert result["verdict"] == "wait" and result["ai"]["error"] == "skipped_missing_data"
+    assert fakes.calls["ask"] == 0          # a forced verdict is not worth a paid call
     assert body["data_status"]["delayed"] is True
 
 

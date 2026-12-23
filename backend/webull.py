@@ -4,16 +4,19 @@ import argparse
 import asyncio
 import atexit
 import base64
-from concurrent.futures import Future
+from collections import deque
+from concurrent.futures import Future, wait
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 import hmac
 from hashlib import sha256
+from itertools import count
 import json
 from math import isfinite
 from pathlib import Path
-from queue import Queue
 import re
-from threading import RLock, Thread
+from threading import Condition, RLock, Thread
 import time
 from typing import Awaitable, Callable, Protocol
 from urllib.parse import quote
@@ -50,8 +53,11 @@ ERRORS = {
 
 
 class WebullError(Exception):
-    def __init__(self, status, http_status=None):
+    """``sent`` is False only when the request provably never left this process."""
+
+    def __init__(self, status, http_status=None, sent=True):
         self.http_status = http_status
+        self.sent = sent
         self.status = status
         suffix = f" (HTTP {http_status})" if http_status else ""
         super().__init__(ERRORS[status] + suffix)
@@ -73,16 +79,78 @@ class StreamTransport(Protocol):
 
 _client: httpx.AsyncClient | None = None
 
+# Queue order within a lane: protective orders and exit quotes first, then other orders, then routine reads.
+PROTECTIVE, ORDER, ROUTINE = 0, 1, 2
+_priority = ContextVar("webull_priority", default=ROUTINE)
+
+
+@contextmanager
+def priority(level):
+    """Queue this context's Webull requests ahead of routine ones."""
+    token = _priority.set(level)
+    try:
+        yield
+    finally:
+        _priority.reset(token)
+
+
+MAX_JUMPS = 3          # a waiting request is overtaken at most this many times in a row
+QUEUE_SECONDS = 20.0   # a trading request that has not started by then is withdrawn unsent
+
+
+class _Queue:
+    """Priority queue with bounded waiting: after MAX_JUMPS overtakes the oldest waiting job goes next."""
+
+    def __init__(self):
+        self._ready, self._levels, self._order, self._jumps = Condition(), {}, count(), 0
+
+    def put(self, level, job):
+        with self._ready:
+            self._levels.setdefault(level, deque()).append((next(self._order), job))
+            self._ready.notify()
+
+    def get(self):
+        with self._ready:
+            self._ready.wait_for(self.qsize)
+            waiting = {level: jobs for level, jobs in self._levels.items() if jobs}
+            best, oldest = min(waiting), min(waiting, key=lambda level: waiting[level][0][0])
+            self._jumps = self._jumps + 1 if best != oldest else 0
+            if self._jumps > MAX_JUMPS:
+                best, self._jumps = oldest, 0
+            return waiting[best].popleft()[1]
+
+    def drain(self):
+        with self._ready:
+            jobs = [job for level in sorted(self._levels) for _, job in self._levels[level]]
+            self._levels.clear()
+            return jobs
+
+    def qsize(self):
+        return sum(map(len, self._levels.values()))
+
 
 class _HttpPool:
     """Own one event loop so sync callers can safely reuse one AsyncClient pool."""
+
+    name = "webull-httpx"
+    queue_seconds = None
+
+    @property
+    def _current(self):
+        return _client
+
+    @_current.setter
+    def _current(self, value):
+        global _client
+        _client = value
 
     def __init__(self):
         self._lock = RLock()
         self._loop = None
         self._thread = None
         self._transport = None
-        self._jobs = Queue()
+        self._jobs = _Queue()
+        self._closing = self._final = False
 
     def _start(self):
         # Create the loop and thread under one lock hold. Publishing the loop from inside the new thread let a
@@ -106,109 +174,139 @@ class _HttpPool:
                             future.set_result(loop.run_until_complete(coroutine))
                         except BaseException as error:
                             future.set_exception(error)
+                    else:
+                        coroutine.close()      # withdrawn before it started: nothing was sent
                 loop.close()
 
-            self._thread = Thread(target=serve, name="webull-httpx", daemon=True)
+            self._thread = Thread(target=serve, name=self.name, daemon=True)
             self._thread.start()
             return loop
 
     async def client(self):
-        global _client
-        if _client is None:
-            _client = httpx.AsyncClient(timeout=HTTP_TIMEOUT, limits=HTTP_LIMITS,
-                                        follow_redirects=False, transport=self._transport,
-                                        trust_env=False)
-        return _client
+        if self._current is None:
+            self._current = httpx.AsyncClient(timeout=HTTP_TIMEOUT, limits=HTTP_LIMITS,
+                                              follow_redirects=False,
+                                              transport=self._transport or _http_pool._transport,
+                                              trust_env=False)
+        return self._current
 
-    def submit(self, coroutine):
-        self._start()
-        future = Future()
-        self._jobs.put((coroutine, future))
+    def submit(self, coroutine, level=None):
+        with self._lock:
+            # A lane that is shutting down takes no work; once its thread has ended, a new request restarts it.
+            if self._final or (self._closing and self._thread and self._thread.is_alive()):
+                coroutine.close()
+                raise WebullError("unavailable", sent=False)
+            self._closing = False
+            self._start()
+            future = Future()
+            self._jobs.put(_priority.get() if level is None else level, (coroutine, future))
         return future
 
-    def run(self, coroutine):
-        return self.submit(coroutine).result()
+    def _withdraw(self, future):
+        """Give up on a request that waited too long. One that already started is left to finish."""
+        if future.cancel():
+            raise WebullError("unavailable", sent=False)
 
-    async def await_result(self, coroutine):
+    def run(self, coroutine, level=None):
+        future = self.submit(coroutine, level)
+        if self.queue_seconds is not None and not wait([future], self.queue_seconds).done:
+            self._withdraw(future)
+        return future.result()
+
+    async def await_result(self, coroutine, level=None):
         if self._loop is not None and asyncio.get_running_loop() is self._loop:
             return await coroutine
-        future = self.submit(coroutine)
+        future, started = self.submit(coroutine, level), time.monotonic()
         while not future.done():
             await asyncio.sleep(0.001)
+            if self.queue_seconds is not None and time.monotonic() - started > self.queue_seconds \
+                    and not future.running():
+                self._withdraw(future)
         return future.result()
 
     def install_transport(self, transport):
         async def replace():
-            global _client
-            if _client is not None:
-                await _client.aclose()
-            _client = None
+            if self._current is not None:
+                await self._current.aclose()
+            self._current = None
             self._transport = transport
 
         self.run(replace())
 
-    def close(self):
-        global _client
-        with self._lock:
-            loop, thread = self._loop, self._thread
-        if loop is None or not thread or not thread.is_alive():
-            _client = None
-            return
-
+    def _stop(self, final):
+        """Refuse new work, fail what is still queued as unsent, and let the running request finish."""
         async def shutdown():
-            global _client
-            if _client is not None:
-                await _client.aclose()
-                _client = None
+            if self._current is not None:
+                await self._current.aclose()
+                self._current = None
 
-        self.run(shutdown())
-        self._jobs.put(None)
-        thread.join(timeout=5)
         with self._lock:
-            self._loop = None
-            self._thread = None
+            self._final = self._final or final
+            thread = self._thread
+            if self._loop is None or not thread or not thread.is_alive():
+                self._current = None
+                return None
+            if not self._closing:
+                self._closing = True
+                for coroutine, future in self._jobs.drain():
+                    coroutine.close()
+                    if future.set_running_or_notify_cancel():
+                        future.set_exception(WebullError("unavailable", sent=False))
+                self._jobs.put(PROTECTIVE, (shutdown(), Future()))
+                self._jobs.put(ROUTINE, None)
+            return thread
+
+    def close(self, final=False):
+        return _join([self._stop(final)], 5)
 
     async def aclose(self):
-        global _client
-        with self._lock:
-            loop, thread = self._loop, self._thread
-        if loop is None or not thread or not thread.is_alive():
-            _client = None
-            return
-
-        async def shutdown():
-            global _client
-            if _client is not None:
-                await _client.aclose()
-                _client = None
-
-        await self.await_result(shutdown())
-        self._jobs.put(None)
-        while thread.is_alive():
+        thread = self._stop(False)
+        while thread and thread.is_alive():
             await asyncio.sleep(0.001)
-        with self._lock:
-            self._loop = None
-            self._thread = None
+
+
+class _OrderPool(_HttpPool):
+    """A separate lane for /trading/* so an order, cancel or fill check never waits behind market data."""
+
+    name = "webull-orders"
+    queue_seconds = QUEUE_SECONDS
+    _current = None
 
 
 _http_pool = _HttpPool()
+_order_pool = _OrderPool()
+
+
+def _join(threads, timeout):
+    """Wait for these lane threads within one shared limit; True when every one has ended."""
+    deadline = time.monotonic() + max(0, timeout)
+    for thread in filter(None, threads):
+        thread.join(max(0, deadline - time.monotonic()))
+    return not any(thread and thread.is_alive() for thread in threads)
+
+
+def _lane(path):
+    return _order_pool if path.startswith("/trading/") else _http_pool
 
 
 def install_http_transport(transport=None):
-    """Test hook: replace the pooled client's transport (e.g. MockTransport)."""
+    """Test hook: replace the pooled clients' transport (e.g. MockTransport)."""
     _http_pool.install_transport(transport)
+    _order_pool.install_transport(transport)
 
 
-def close_http_client():
-    """Close the pooled AsyncClient and its private compatibility loop."""
-    _http_pool.close()
+def close_http_client(final=False, timeout=5):
+    """Close the pooled AsyncClients and their private compatibility loops: queued requests end as unsent and the running
+    ones get ``timeout`` seconds in total. True when both lanes have ended. ``final`` (process exit) keeps them shut."""
+    return _join([_order_pool._stop(final), _http_pool._stop(final)], timeout)
 
 
 async def aclose_http_client():
+    await _order_pool.aclose()
     await _http_pool.aclose()
 
 
-atexit.register(close_http_client)
+atexit.register(close_http_client, final=True)
 
 
 def signed_headers(path, params, key, secret, timestamp, nonce, body=None, *, host=HOST):
@@ -292,13 +390,13 @@ async def _market_request_in_pool(path, params, body=None, *, paper=False):
     host, prefix = (PAPER_HOST, "WEBULL_PAPER_") if paper else (HOST, "WEBULL_")
     key, secret = setting(prefix + "API_KEY"), setting(prefix + "API_SECRET")
     if not key or not secret:
-        raise WebullError("unconfigured")
+        raise WebullError("unconfigured", sent=False)
     headers = signed_headers(path, params, key, secret,
                              datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), uuid4().hex, body, host=host)
     if token := setting(prefix + "ACCESS_TOKEN"):
         headers["x-access-token"] = token
     try:
-        client = await _http_pool.client()
+        client = await _lane(path).client()
         if body is not None:
             headers["Content-Type"] = "application/json"
         response = await client.request("GET" if body is None else "POST", f"https://{host}{path}",
@@ -315,6 +413,8 @@ async def _market_request_in_pool(path, params, body=None, *, paper=False):
         if len(response.content) > 1_000_000:
             raise WebullError("invalid")
         rows = response.json()
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+        raise WebullError("unavailable", sent=False) from None
     except httpx.HTTPError:
         raise WebullError("unavailable") from None
     except (ValueError, UnicodeError):
@@ -323,12 +423,12 @@ async def _market_request_in_pool(path, params, body=None, *, paper=False):
 
 
 async def market_request_async(path, params, body=None, *, paper=False):
-    return await _http_pool.await_result(_market_request_in_pool(path, params, body, paper=paper))
+    return await _lane(path).await_result(_market_request_in_pool(path, params, body, paper=paper))
 
 
 def _market_request(path, params, body=None, *, paper=False):
     """Compatibility wrapper for existing synchronous callers."""
-    return _http_pool.run(_market_request_in_pool(path, params, body, paper=paper))
+    return _lane(path).run(_market_request_in_pool(path, params, body, paper=paper))
 
 
 def _symbols(tickers):

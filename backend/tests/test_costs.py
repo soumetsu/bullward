@@ -204,7 +204,7 @@ class SweepCostTests(unittest.TestCase):
         self.assertNotEqual(run_sweep.checkpoint_path(out, "flat"), run_sweep.checkpoint_path(out, "default"))
         args = run_sweep.parse_args(["--out", "x.json", "--cost-profile", "flat"])
         self.assertEqual(args.cost_profile, "flat")
-        self.assertEqual(run_sweep.parse_args(["--out", "x.json"]).cost_profile, "default")
+        self.assertEqual(run_sweep.parse_args(["--out", "x.json"]).cost_profile, "measured")   # H3 default
 
     def test_recommendations_carry_the_cost_profile(self):
         with TemporaryDirectory() as folder:

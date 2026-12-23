@@ -86,6 +86,9 @@ def build_synthetic_sweep(now: datetime | None = None) -> dict:
     assert passing["passed"] is True, passing
     assert failing["passed"] is False, failing
 
+    # Automatic selection also needs a result above SPY at the same risk and a symbol-wide significant t (Prompt 87).
+    passing["spy_benchmark"] = {"symbol": "SPY", "status": "ok", "beats": True}
+    passing["engine_rules"] = sweep.ENGINE_RULES
     cards = [passing, failing]
     details = {}
     for card, folds_vals, deflated_t, sig in (
@@ -96,7 +99,8 @@ def build_synthetic_sweep(now: datetime | None = None) -> dict:
         details[key] = {
             "key": key,
             "folds": [{"fold": i + 1, "test_net_pnl": v} for i, v in enumerate(folds_vals)],
-            "multiple_testing": {"deflated_t": deflated_t, "significant": sig, "trials": 12},
+            "multiple_testing": {"t_stat": 6.0 if sig else -1.2, "deflated_t": deflated_t, "significant": sig,
+                                 "trials": 12},
         }
 
     return {
@@ -135,6 +139,18 @@ def seed_scorecards(database: Path, *, now: datetime | None = None) -> dict:
     }
 
 
+def regular_session_clock(now: datetime | None = None) -> datetime:
+    """One hour into the latest regular session, so analyzer checks do not depend on when the SmokeTest runs."""
+    now = now or datetime.now(UTC)
+    day = now.astimezone(EASTERN).date()
+    for _ in range(14):
+        bounds = analyzer.session_bounds(day)
+        if bounds and bounds[0] + timedelta(hours=1) <= now:
+            return bounds[0] + timedelta(hours=1)
+        day -= timedelta(days=1)
+    raise RuntimeError("No regular session in the last 14 days: check the exchange calendar's date range.")
+
+
 def _daily_bars(now: datetime, count: int = 260) -> list[dict]:
     """Completed weekday daily bars ending yesterday (rising 30 -> 50, prior high 50.5, vol 2M)."""
     today = now.astimezone(EASTERN).date()
@@ -161,10 +177,10 @@ def _daily_bars(now: datetime, count: int = 260) -> list[dict]:
 
 
 def _intraday_bars(now: datetime, minutes: int, price: float = 50.0) -> list[dict]:
-    """Completed intraday bars with constant 2.0 range ending strictly before ``now``."""
+    """Completed intraday bars with constant 2.0 range ending at ``now``, including today's session."""
     today = now.astimezone(EASTERN).date()
     days = []
-    day = today - timedelta(days=1)
+    day = today
     while len(days) < 3:
         if day.weekday() < 5:
             days.append(day)

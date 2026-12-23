@@ -1,5 +1,6 @@
 """Freeze completed-candle evidence and record model proposals for paper accounts."""
 
+import asyncio
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -16,6 +17,7 @@ from uuid import UUID, uuid4
 
 from pydantic import AwareDatetime, BaseModel, Field
 
+from . import ai_router
 from .candles import load_observed_minutes
 from .chart_capture import MAX_DATA_URL, decode_capture
 from .settings import setting
@@ -533,12 +535,14 @@ def ask_openai(snapshot, questions, image=None, context=None):
     api_key = setting("OPENAI_API_KEY", "OPEN_API_KEY")
     if not api_key or not api_key.strip():
         raise ProviderFailure("provider_unconfigured", "Set OPENAI_API_KEY in the backend environment.")
-    evidence = {"snapshot_id": snapshot["id"], **snapshot["facts"]}
+    # AC-4: the provider sees the frozen facts without book/account/profile identifiers or personal text; the
+    # snapshot id stays because it binds the facts to the capture image (it names no person or account).
+    evidence = {"snapshot_id": snapshot["id"], **ai_router.outbound(snapshot["facts"])}
     if snapshot.get("news"):
         # Only present when news was enabled for this decision. Untrusted text, capped by news.py.
-        evidence["news"] = snapshot["news"]
+        evidence["news"] = ai_router.outbound(snapshot["news"])
     if context:
-        evidence["review"] = context
+        evidence["review"] = ai_router.outbound(context)
     parts = [{"type": "input_json", "data": evidence}]
     if image:
         parts.append({"type": "input_image", "image_url": image})
@@ -547,7 +551,55 @@ def ask_openai(snapshot, questions, image=None, context=None):
         "input": [{"role": "user", "content": parts}],
         "questions": questions,
     }
-    request = Request("https://api.openai.com/v1/decisions", data=json.dumps(payload).encode(),
+    body = json.dumps(payload).encode()
+    # Prompt 87 (H7): reserve and record the call under the shared daily AI spend cap and usage ledger. Image
+    # bytes are bounded as a fixed token allowance, not counted as text. A capped or failed call raises, so the
+    # caller records no decision and no order.
+    text_bytes = len(body) - (len(image) if isinstance(image, str) else 0)
+    failure = []
+
+    async def attempt(_provider, _model, _limit):
+        try:
+            data = await asyncio.to_thread(_post_decision, api_key, body)
+        except ProviderFailure as error:
+            failure.append(error)
+            issue = error.issue or {}
+            kind = ("rate_limit" if issue.get("kind") == "rate_limit" else
+                    "timeout" if error.status == "timeout" else
+                    "invalid_output" if error.status == "malformed_answer" else "unexpected")
+            # The breaker waits as long as OpenAI asked (Retry-After), so the owner's retry after the shown wait
+            # is not refused by a longer fixed backoff.
+            raise ai_router.ProviderError(kind, retry_after=_seconds_until(issue.get("retry_at"))) from None
+        used = data.get("usage") if isinstance(data, dict) else None
+        try:
+            usage = ai_router.Usage(int(used.get("input_tokens") or 0), int(used.get("output_tokens") or 0))
+        except (AttributeError, TypeError, ValueError):
+            usage = None   # unknown usage is recorded at the conservative bound
+        return data, usage
+
+    result = ai_router.run_sync(ai_router.route("trade_review", attempt,
+                                                input_bound=text_bytes + (3000 if image else 0)))
+    if result.output is not None:
+        return result.output
+    if failure:
+        raise failure[-1]
+    if result.error == "daily_cap":
+        raise ProviderFailure("provider_error", "The daily AI spend cap is reached; no AI review, no order.")
+    raise ProviderFailure("provider_error", f"The OpenAI review was unavailable ({result.error}).")
+
+
+def _seconds_until(moment):
+    try:
+        when = datetime.fromisoformat(str(moment).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return max(0.0, (when - datetime.now(UTC)).total_seconds())
+
+
+def _post_decision(api_key, body):
+    request = Request("https://api.openai.com/v1/decisions", data=body,
                       headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
     try:
         with urlopen(request, timeout=20) as response:

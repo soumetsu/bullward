@@ -14,7 +14,7 @@ from .database import migrate_database
 from .live_feed import SYMBOL
 from .overview import latest_mark, market_session
 from .paper import LIVE_BOOK, STARTING_CASH, holdings as open_positions, stamp, transaction
-from .timeframes import EASTERN
+from .timeframes import EASTERN, session_bounds
 
 
 DEFAULT_PROFILE_ID = "00000000-0000-4000-8000-000000000001"
@@ -60,6 +60,33 @@ def initialize_workspace(db_path):
     migrate_database(db_path)
 
 
+def _trading_day_start(now):
+    """ET midnight (as UTC) of the trading date a daily change measures, from the exchange calendar (Prompt 87,
+    R1 G8), never from the reference ticker's last print: a stale SPY mark must not anchor every portfolio to an
+    old date. The overnight session from 20:00 ET rolls to the next date; weekends and holidays use the latest
+    session date."""
+    local = now.astimezone(EASTERN)
+    day = local.date()
+    if local.time() >= time(20) and market_session(now) == "OVN":
+        day += timedelta(days=1)
+    for _ in range(15):
+        if session_bounds(day):
+            break
+        day -= timedelta(days=1)
+    return datetime.combine(day, time.min, EASTERN).astimezone(UTC)
+
+
+def _trading_day_bounds(now):
+    """(activity start, price reference) for the daily change (Prompt 87, AC-11). The price reference is the
+    trading date's ET midnight: the latest regular-session mark before it is the previous close. Activity (fills,
+    imports, contributions) belongs to the trading date from the moment it began, which is 20:00 ET the evening
+    before when an overnight session rolled into it, so the label and the ledger never disagree."""
+    reference = _trading_day_start(now)
+    eve = datetime.combine(reference.astimezone(EASTERN).date() - timedelta(days=1), time(20), EASTERN).astimezone(UTC)
+    start = eve if eve <= now and market_session(eve) == "OVN" else reference
+    return start, reference
+
+
 def _position_details(connection, book, marks):
     """Current equity positions of one local book, marked like the workspace cards.
 
@@ -95,7 +122,7 @@ def _position_details(connection, book, marks):
     return positions, details, opening, value, estimated
 
 
-def _portfolio_balances(connection, portfolio, marks, day_start):
+def _portfolio_balances(connection, portfolio, marks, day_start, price_reference=None):
     positions, details, opening, marked_value, estimated = _position_details(connection, portfolio["id"], marks)
     value = Decimal(portfolio["cash"]) + marked_value
     starting = Decimal(portfolio["starting_cash"])
@@ -111,8 +138,10 @@ def _portfolio_balances(connection, portfolio, marks, day_start):
     if options:
         latest=connection.execute("SELECT max(submitted) FROM tickets WHERE book=? AND status='filled'",(book,)).fetchone()[0]
         if latest:
-            trade_day=datetime.fromisoformat(latest).astimezone(EASTERN).date()
-            start=datetime.combine(trade_day,time.min,EASTERN).astimezone(UTC)
+            # AC2-8: the ticket's own trading date starts where the activity cutoff does (20:00 ET the evening before
+            # after an overnight roll), not at calendar midnight.
+            filled_at = datetime.fromisoformat(latest)
+            start = _trading_day_bounds(filled_at if filled_at.tzinfo else filled_at.replace(tzinfo=UTC))[0]
             day_start=max(day_start or start,start)
         value+=sum(Decimal(r["mark"])*100*r["qty"] for r in connection.execute("SELECT mark,qty FROM contracts WHERE book=?",(book,)))
     change = delta = None
@@ -136,7 +165,7 @@ def _portfolio_balances(connection, portfolio, marks, day_start):
             previous[row["symbol"]] = row["shares"]
         for ticker, quantity in previous.items():
             if quantity:
-                prior = latest_mark(connection, ticker, day_start, regular=True)[0]
+                prior = latest_mark(connection, ticker, price_reference or day_start, regular=True)[0]
                 if prior is None:
                     break
                 baseline += prior * quantity
@@ -199,12 +228,8 @@ def workspace(db_path, *, profile_id=None, account_id=None):
         ).fetchall()
         now = datetime.now(UTC)
         price, observed_at, session, kind = latest_mark(reader, SYMBOL, now)
-        previous_price = previous_at = day_start = None
-        if observed_at:
-            local = (observed_at - (timedelta(minutes=1) if kind == "minute close" else timedelta())).astimezone(EASTERN)
-            day = local.date() + timedelta(days=int(session == "OVN" and local.hour >= 20))
-            day_start = datetime.combine(day, time.min, EASTERN).astimezone(UTC)
-            previous_price, previous_at, _, _ = latest_mark(reader, SYMBOL, day_start, regular=True)
+        day_start, price_reference = _trading_day_bounds(now)
+        previous_price, previous_at, _, _ = latest_mark(reader, SYMBOL, price_reference, regular=True)
         market = dict(symbol=SYMBOL, session=market_session(now), now=now.isoformat(),
                       price=float(price) if price else None, price_session=session, kind=kind,
                       observed_at=observed_at.isoformat() if observed_at else None,
@@ -216,7 +241,7 @@ def workspace(db_path, *, profile_id=None, account_id=None):
                 cache[ticker] = latest_mark(reader, ticker, now)[:2]
             return cache[ticker]
 
-        summaries = [_portfolio_balances(reader, row, marks, day_start) for row in portfolios]
+        summaries = [_portfolio_balances(reader, row, marks, day_start, price_reference) for row in portfolios]
         risks = {}
         if reader.execute("SELECT 1 FROM sqlite_master WHERE name='paper_risk'").fetchone():
             risks = dict(reader.execute("SELECT book,level FROM paper_risk"))
@@ -348,6 +373,18 @@ def delete_portfolio(db_path, profile_id, book):
         if "paper_automation_runs" in tables:
             if db.execute("SELECT 1 FROM paper_automation_runs WHERE book=? AND enabled=1", (book,)).fetchone():
                 raise ValueError("Stop automation before deleting this portfolio.")
+            # A stopped run can still hold broker-side exposure whose stop lives only in automation_positions.
+            # A local book's simulated holdings are deleted with it, so only broker-held exposure blocks.
+            linked_book = "sandbox_book" in tables and db.execute(
+                "SELECT 1 FROM sandbox_book WHERE book=?", (book,)).fetchone()
+            managed = db.execute(
+                """SELECT COUNT(*) FROM automation_positions p JOIN paper_automation_runs r ON r.id=p.run
+                   WHERE r.book=? AND p.status IN ('pending','open','exiting','error')
+                     AND (p.venue='webull' OR ?)""", (book, 1 if linked_book else 0)).fetchone()[0] \
+                if "automation_positions" in tables else 0
+            if managed:
+                raise ValueError(f"This portfolio still has {managed} automation-managed broker position(s). Let "
+                                 "their exits finish, or close them, before deleting, so no position loses its stop.")
             if "scanner_log" in tables:
                 db.execute("DELETE FROM scanner_log WHERE job IN (SELECT id FROM paper_automation_jobs WHERE book=?)", (book,))
             for table, key in (("scanner_runs","id"), ("run_symbols","run"), ("automation_run_settings","run"),

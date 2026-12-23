@@ -45,9 +45,14 @@ import {
   normalizeReasonsCatalog,
   normalizeRiskPctFraction,
   parseAutomationPlanParams,
+  presentAiStatus,
+  presentCategory,
+  presentConfidence,
+  presentGate,
   presentResultVerdict,
   presentVerdict,
   prettyFactKey,
+  resultFreshness,
   runAnalyze,
   validateAnalyzeInput,
   validateExpiryDate,
@@ -1014,3 +1019,184 @@ test('Milestone 1: Stock only mode omits portfolio_id, preserves DO without quan
   assert.match(resultSrc, /v-if="!isStockOnly && risk"/)
 })
 
+
+// ------------------------------------------------------------------- Prompt 87 (R3 findings)
+
+function p87Result(over = {}) {
+  const { data = {}, assessment = {}, ...rest } = over
+  return {
+    target: { kind: 'stock', symbol: 'AAPL', side: 'long' },
+    verdict: 'do',
+    confidence: 0.55,
+    confidence_basis: 'rule',
+    headline: 'Do (paper): AAPL passes the gates.',
+    gate: { passed: true, failures: [] },
+    risk: { equity: 100000, risk_pct: 0.01, risk_dollars: 1000, quantity: 100, entry: 50, stop: 48, target: 53, loss_at_stop: 201, max_loss: null, notional: 5000 },
+    assessment: { verdict: 'do', category: 'actionable', primary_reason: 'Passes.', market: { status: 'pass', verdict: 'do', gate_passed: true, failures: [] }, data: { status: 'ok', ...data }, ...assessment },
+    ...rest,
+  }
+}
+
+const p87Bad = p87Result({
+  target: { kind: 'stock', symbol: 'ZZZZ', side: 'long' },
+  verdict: 'wait',
+  gate: { passed: false, failures: [{ code: 'no_quote', label: 'No quote', detail: '' }] },
+  assessment: { category: 'insufficient_data', market: { verdict: 'wait', gate_passed: false, data_only: true, failures: [{ code: 'no_quote', label: 'No quote' }] } },
+  data: { status: 'unavailable' },
+})
+
+test('Z8: each target keeps its own verdict when another target has no data', () => {
+  const response = normalizeAnalyzeResponse({
+    stale: true,
+    data_status: { source: 'schwab', delayed: false, schwab_state: 'ok', notes: [] },
+    results: [p87Result(), p87Bad],
+  })
+  assert.deepEqual(response.results.map(r => r.verdict), ['do', 'wait'])
+  assert.equal(response.results[0].verdictMeta.tone, 'good')
+  assert.equal(response.results[0].assessment.category, 'actionable')
+  const banner = response.banners.find(b => b.id === 'stale-data')
+  assert.match(banner.detail, /ZZZZ/)
+  assert.doesNotMatch(banner.detail, /AAPL/)
+  // AZ-7: a rate-limited target is named in the same banner.
+  const limited = { ...p87Bad, assessment: { ...p87Bad.assessment, data: { status: 'rate_limited' } } }
+  const other = normalizeAnalyzeResponse({ stale: true, results: [p87Result(), limited] })
+  assert.match(other.banners.find(b => b.id === 'stale-data').detail, /^ZZZZ: /)
+})
+
+test('Z8: a target whose own data is bad never shows DO, and its card tells one story', () => {
+  for (const status of ['stale', 'delayed', 'unauthorized', 'unavailable', 'unsupported', 'missing_history', 'stale_history', 'error', 'rate_limited']) {
+    const held = normalizeAnalyzeResult(p87Result({ data: { status } }))
+    assert.equal(held.verdict, 'wait', status)
+    assert.equal(held.assessment.verdict, 'wait')
+    assert.notEqual(held.assessment.category, 'actionable')
+    assert.equal(held.assessment.market.verdict, 'wait')
+    assert.doesNotMatch(held.headline, /^Do/)
+  }
+  // Without a per-target assessment the response-level flags still protect the verdict.
+  const legacy = p87Result()
+  delete legacy.assessment
+  assert.equal(normalizeAnalyzeResult(legacy, { stale: true }).verdict, 'wait')
+})
+
+test('Z8: a missing gate or a data-only gate failure reads as WAIT, never AVOID', () => {
+  assert.equal(normalizeAnalyzeResult(p87Result({ gate: null })).verdict, 'wait')
+  assert.equal(presentResultVerdict(p87Result({ gate: null })).verdict, 'wait')
+  const dataOnly = p87Result({
+    gate: { passed: false, failures: [{ code: 'no_atr', label: 'No ATR' }] },
+    assessment: { market: { verdict: 'wait', gate_passed: false, data_only: true, failures: [] } },
+  })
+  assert.equal(normalizeAnalyzeResult(dataOnly).verdict, 'wait')
+})
+
+test('Z9, Z10, Z11, Z18, Z27, Z34: new facts survive normalization', () => {
+  const r = normalizeAnalyzeResult(p87Result({
+    target: { kind: 'option', underlying: 'AAPL', expiry: '2026-12-24', strike: 51, right: 'call' },
+    risk: {
+      equity: 4000, risk_pct: 0.01, risk_dollars: 40, quantity: 0, loss_at_stop: 0, max_loss: 0, notional: 0,
+      small_portfolio_override: { enabled: false, quantity: 1, premium: 300, premium_pct: 7.5, loss_at_stop: 107.5, stop_risk_pct: 2.69, reason: null },
+    },
+    plan: { entry: 3, stop: 1.95, target: 4.5, reward_risk: 1.43 },
+    facts: {
+      earnings: { status: 'scheduled', date: '2026-12-22', days_away: 6, inside_hold: true },
+      option: { iv: 0.3, iv_percentile: null, iv_recent_rank: 60, iv_samples: 5, iv_history_days: 0.4, expected_move_hold: 1.2, hold_days_used: 2, theta_hold_pct: 12.5, leaps: false },
+    },
+    assessment: { portfolio: { status: 'concentrated', holding: { direction: 'up', shares: 300, contracts: 0, value: 15000, pct_of_equity: 15, max_pct: 20 }, open_positions: 2, max_positions: 5, summary: 'x' } },
+  }))
+  assert.equal(r.risk.loss_at_stop, 0)
+  assert.equal(r.risk.small_portfolio_override.premium, 300)
+  assert.equal(r.plan.reward_risk, 1.43)
+  assert.equal(r.facts.earnings.date, '2026-12-22')
+  assert.equal(r.facts.option.iv_recent_rank, 60)
+  assert.equal(r.facts.option.iv_history_days, 0.4)
+  assert.equal(r.facts.option.expected_move_hold, 1.2)
+  assert.equal(r.assessment.portfolio.status, 'concentrated')
+  assert.equal(r.assessment.portfolio.holding.pct_of_equity, 15)
+  assert.equal(r.assessment.portfolio.max_positions, 5)
+})
+
+test('Z16: a rule score is not shown as a percentage and a data gap shows none', () => {
+  assert.deepEqual(presentConfidence({ confidence: 0.55, confidence_basis: 'rule' }), { value: 'Rule-based', note: 'Fixed rules, not a probability' })
+  assert.deepEqual(presentConfidence({ confidence: 0.8, confidence_basis: 'model' }), { value: '80%', note: 'AI estimate · not calibrated' })
+  assert.equal(presentConfidence({ confidence: null, confidence_basis: null }).value, '—')
+  const normalized = normalizeAnalyzeResult(p87Result({ confidence: null, confidence_basis: null }))
+  assert.equal(normalized.confidence, null)
+  assert.match(presentAiStatus({ used: false, error: 'skipped_missing_data' }), /skipped.*no charge/i)
+  assert.doesNotMatch(presentAiStatus({ used: false, error: 'model_error:TimeoutError' }), /model_error/)
+})
+
+test('Z22: results age on screen and expire by horizon', () => {
+  const at = 1_000_000
+  const fresh = resultFreshness({ horizon: 'intraday', serverAgeMs: 0, receivedAt: at, now: at + 30_000 })
+  assert.equal(fresh.ageMs, 30_000)
+  assert.equal(fresh.expired, false)
+  assert.equal(resultFreshness({ horizon: 'intraday', serverAgeMs: 0, receivedAt: at, now: at + 2 * 3600_000 }).expired, true)
+  // A cached answer starts with the age the server reported.
+  assert.equal(resultFreshness({ horizon: 'swing', serverAgeMs: 90_000, receivedAt: at, now: at }).ageMs, 90_000)
+  const limits = ['scalp', 'intraday', 'swing', 'long_term'].map(horizon => resultFreshness({ horizon, serverAgeMs: 0, receivedAt: at, now: at }).limitMs)
+  assert.deepEqual([...limits].sort((a, b) => a - b), limits)
+  // Option premiums move faster than the horizon: a long-dated idea still expires within minutes.
+  assert.ok(resultFreshness({ horizon: 'long_term', hasOption: true, serverAgeMs: 0, receivedAt: at, now: at }).limitMs < limits[3])
+  const expired = canMakePaperPlan(normalizeAnalyzeResult(p87Result()), { horizon: 'intraday', expired: true })
+  assert.equal(expired.enabled, false)
+  assert.match(expired.reason, /run it again/i)
+  assert.equal(buildPaperPlanPayload(normalizeAnalyzeResult(p87Result()), { horizon: 'intraday', expired: true }), null)
+  assert.equal(normalizeAnalyzeResponse({ age_ms: 90_000 }).ageMs, 90_000)
+})
+
+test('Z28: quote timestamps are times, not durations', () => {
+  const ms = Date.UTC(2026, 11, 22, 15, 30)
+  for (const key of ['quote_time_ms', 'recv_ts_ms']) {
+    assert.match(formatFactValue(key, ms), /Dec 22/)
+    assert.doesNotMatch(formatFactValue(key, ms), /h \d+m/)
+  }
+  assert.equal(formatFactValue('quote_age_ms', 2400), '2.4 s')
+  assert.equal(formatQuoteAge(3 * 86_400_000 + 4 * 3_600_000), '3d 4h')
+})
+
+test('Z34: data gaps and sizing are not presented as a failed safety gate', () => {
+  const view = (gate, market) => presentGate(normalizeAnalyzeResult(p87Result({ verdict: 'wait', gate, assessment: { category: 'x', market } })))
+  assert.equal(view({ passed: true, failures: [] }, { gate_passed: true, failures: [] }).kind, 'passed')
+  const quote = [{ code: 'no_quote', label: 'No quote' }]
+  assert.equal(view({ passed: false, failures: quote }, { gate_passed: false, data_only: true, failures: quote }).kind, 'data')
+  assert.equal(view({ passed: false, failures: [{ code: 'size_zero', label: 'Size' }] }, { gate_passed: true, failures: [] }).kind, 'sizing')
+  const spread = [{ code: 'spread_pct_too_wide', label: 'Spread too wide' }]
+  assert.equal(view({ passed: false, failures: spread }, { gate_passed: false, data_only: false, failures: spread }).kind, 'failed')
+  assert.equal(presentGate({ gate: null }).kind, 'data')
+  // AZ-10: a portfolio that could not be read is not a size that does not fit.
+  assert.equal(view({ passed: false, failures: [{ code: 'no_equity', label: 'No equity' }] }, { gate_passed: true, failures: [] }).kind, 'portfolio')
+})
+
+test('Z26, Z34: portfolio read failures have their own category and no emoji icons remain', () => {
+  assert.equal(presentCategory('portfolio_unavailable').category, 'portfolio_unavailable')
+  const emoji = /\p{Emoji_Presentation}|[\u23f8\u26a0\u2139\u23f1]/u
+  for (const key of ['actionable', 'setup_wait', 'setup_avoid', 'portfolio_constraint', 'portfolio_unavailable', 'market_closed',
+    'insufficient_data', 'delayed_data', 'provider_auth', 'provider_error', 'unsupported_symbol']) {
+    assert.doesNotMatch(presentCategory(key).icon, emoji, key)
+  }
+  for (const key of ['do', 'wait', 'avoid']) assert.doesNotMatch(presentVerdict(key).icon, emoji)
+})
+
+test('P87: result card and form wiring', async () => {
+  const { readFileSync } = await import('node:fs')
+  const card = readFileSync(new URL('./components/AnalyzerResult.vue', import.meta.url), 'utf8')
+  const form = readFileSync(new URL('./components/Analyzer.vue', import.meta.url), 'utf8')
+  for (const label of ['Loss at stop', 'Max loss (premium)', 'Reward / risk', 'Position value', 'Earnings', 'DATA CHECK INCOMPLETE', 'SIZING']) {
+    assert.ok(card.includes(label), `card must show ${label}`)
+  }
+  assert.match(card, /presentGate\(/)
+  assert.match(card, /presentConfidence\(/)
+  assert.match(card, /small_portfolio_override/)
+  assert.match(card, /data-testid="analyzer-expired"/)
+  assert.match(form, /resultFreshness\(/)
+  assert.match(form, /clearInterval/)
+  // Changing the hold, reasons or thesis invalidates the verdict that was built from them.
+  assert.match(form, /watch\(\[holdDays, selectedReasons, reasoning\]/)
+  assert.match(form, /symbolNotice/)
+  // One paper-only line per page plus the footer line, not three per card.
+  assert.equal((card.match(/Paper trading only/gi) || []).length, 1)
+  // The SmokeTest finds the option card by these two classes.
+  assert.match(card, /analyzer-kind-chip/)
+  assert.match(card, /analyzer-greeks-grid/)
+  assert.match(card, /PORTFOLIO NOT READ/)        // AZ-10
+  assert.doesNotMatch(card, /quotes fresh/)       // AZ-11: a reused verdict says only that
+})

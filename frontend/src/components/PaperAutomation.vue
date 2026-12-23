@@ -142,6 +142,9 @@ watch(active, (value) => {
 watch(busy, (value) => emit('busy', value), { flush: 'sync' })
 watch([() => props.rows, () => props.replayContext], processCompleted, { flush: 'post' })
 onMounted(async () => {
+  // Prompt 87 (G23): only Replay steps runs from the browser. On the live chart this panel is a link to the
+  // server-side Auto trading desk and must never restore, poll or stop a run.
+  if (!props.replay) return
   window.addEventListener('pagehide', stopOnLeave)
   const previous = sessionStorage.getItem(key)
   if (previous) {

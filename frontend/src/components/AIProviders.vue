@@ -90,14 +90,14 @@ onMounted(() => { load(); loadHealth() })
             <tr v-for="task in state.tasks" :key="task.task" :data-task="task.task">
               <th scope="row">{{ task.label }}<small>{{ task.models[task.provider] }}</small></th>
               <td>
-                <select :aria-label="task.label + ' provider'" :value="task.provider" :disabled="Boolean(saving) || task.task === 'rapid_scan'"
+                <select :aria-label="task.label + ' provider'" :value="task.provider" :disabled="Boolean(saving) || task.locked || task.task === 'rapid_scan'"
                         @change="setProvider(task, $event.target.value)">
                   <option value="deepseek">DeepSeek</option>
                   <option value="openai">OpenAI</option>
                 </select>
               </td>
               <td>
-                <select :aria-label="task.label + ' fallback'" :value="task.fallback" :disabled="Boolean(saving) || task.task === 'rapid_scan'"
+                <select :aria-label="task.label + ' fallback'" :value="task.fallback" :disabled="Boolean(saving) || task.locked || task.task === 'rapid_scan'"
                         @change="change({ task: task.task, fallback: $event.target.value }, task.task)">
                   <option v-for="choice in fallbackChoices(task.provider)" :key="choice" :value="choice">{{ providerName(choice) }}</option>
                 </select>
@@ -112,6 +112,8 @@ onMounted(() => { load(); loadHealth() })
         <label>Daily cap (USD) <input v-model="cap" type="number" min="0" max="1000" step="0.5" :disabled="Boolean(saving)"></label>
         <button :disabled="Boolean(saving)">Save cap</button>
         <span class="ai-spend" :data-reached="state.cap.reached ? 'true' : 'false'">{{ spendLine(state.cap) }}</span>
+        <small v-if="state.cap.settled_after_restart_usd > 0" class="ai-settled" data-testid="ai-settled">
+          Includes {{ usd(state.cap.settled_after_restart_usd) }} reserved by calls a restart interrupted (counted at their reserved cost).</small>
       </form>
       <form v-if="scanner" class="ai-cap" data-testid="scanner-settings" @submit.prevent="changeScanner({ minutes: Number(interval) })">
         <label><input type="checkbox" :checked="scanner.enabled" :disabled="Boolean(saving)"
@@ -147,6 +149,7 @@ onMounted(() => { load(); loadHealth() })
 .ai-table select { font: 12px var(--term-mono); padding: 2px 4px; }
 .ai-cap { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 12px 0 6px; font-size: 13px; }
 .ai-cap input { width: 7rem; margin-left: 6px; font-family: var(--term-mono); }
+.ai-settled { flex-basis: 100%; opacity: 0.8; }
 .ai-spend { font: 12.5px var(--term-mono); }
 .ai-spend[data-reached="true"] { color: var(--term-neg); font-weight: 700; }
 .ai-data-note { margin: 0 0 10px; font-size: 12px; line-height: 1.45; color: var(--term-text-muted); }

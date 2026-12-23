@@ -305,6 +305,53 @@ def require_run_write(db_path, run_id: str, token: str | None):
     return require_book_write(db_path, row[0], token) if row else None
 
 
+def _snapshot_origin(connection, snapshot_id):
+    """(book, replay) frozen into a snapshot: its portfolio id and whether it was taken in a Replay session."""
+    row = connection.execute("SELECT json_extract(snapshot_json, '$.facts.account.book'), "
+                             "json_extract(snapshot_json, '$.replay') IS NOT NULL FROM decision_snapshots WHERE id=?",
+                             (str(snapshot_id),)).fetchone()
+    return (row[0], bool(row[1])) if row else (None, False)
+
+
+LEGACY_LEDGERS = frozenset({"live"})   # the built-in paper ledger id (a paper book, not a real-money account)
+
+
+def _require_saved_book(db_path, book, token, *, replay=False):
+    """Saved snapshots, decisions and captures keep their portfolio's ownership. A portfolio row decides it, and the
+    built-in ledger keeps today's behaviour. A Replay snapshot on a Replay ledger also keeps today's behaviour until
+    the Milestone C account registry gives ledgers an owner (AC-3). Anything else was taken from a portfolio that has
+    since been deleted, so its owner can no longer be proven: fail closed rather than expose its private facts. A
+    portfolio can never take a Replay cursor, so a ledger later created under a deleted portfolio's id cannot reopen
+    that portfolio's snapshots (Prompt 87, AC-2 and AC2-1)."""
+    if not book:
+        return None   # bookless records hold no account facts
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        owner = connection.execute("SELECT profile_id FROM paper_portfolios WHERE id=?", (str(book),)).fetchone()
+        ledger = owner is None and replay and connection.execute("SELECT 1 FROM paper_accounts WHERE id=?",
+                                                                 (str(book),)).fetchone() is not None
+    if owner is not None:
+        return require_profile_write(db_path, owner[0], token)
+    if ledger or str(book) in LEGACY_LEDGERS:
+        return None
+    raise AuthError(404, "This saved record belonged to a portfolio that was deleted, so it is no longer available.")
+
+
+def require_snapshot_access(db_path, snapshot_id, token: str | None):
+    """Authorize a decision snapshot read or use through the portfolio frozen into it (stored ownership)."""
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        book, replay = _snapshot_origin(connection, snapshot_id)
+    return _require_saved_book(db_path, book, token, replay=replay)
+
+
+def require_decision_access(db_path, decision_id, token: str | None):
+    """Authorize a decision, its capture, voice summary or chat through the snapshot it was made from."""
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        row = connection.execute("SELECT json_extract(decision_json, '$.snapshot_id') FROM decisions WHERE id=?",
+                                 (str(decision_id),)).fetchone()
+        book, replay = _snapshot_origin(connection, row[0]) if row and row[0] else (None, False)
+    return _require_saved_book(db_path, book, token, replay=replay)
+
+
 def load_preferences(db_path, profile_id: str):
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
         row = connection.execute(

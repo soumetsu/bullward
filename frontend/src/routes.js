@@ -160,7 +160,8 @@ export function parseRoute(input) {
   const symbol = normalizeSymbol(rawSymbol, DEFAULT_SYMBOL)
   // A ticker the app cannot chart (e.g. "/ES", "$SPX", "BRK/B") used to open the default chart without a word.
   const symbolNotice = rawSymbol !== null && rawSymbol.trim() && !isValidSymbol(rawSymbol)
-    ? `“${rawSymbol.trim().slice(0, 24)}” is not a supported US stock or ETF ticker. Showing ${symbol}.`
+    ? `“${rawSymbol.trim().slice(0, 24)}” is not a supported US stock or ETF ticker. ${
+        view === 'analyzer' ? 'Enter another ticker to analyze.' : `Showing ${symbol}.`}`
     : ''
   const session = normalizeSession(params.get('session'), DEFAULT_SESSION)
 
@@ -227,9 +228,9 @@ export function routeHref(view = 'dashboard', options = {}) {
       }
     }
   } else if (normalizedView === 'analyzer') {
-    if (options.symbol && isValidSymbol(options.symbol)) {
-      params.set('symbol', normalizeSymbol(options.symbol))
-    }
+    // An unsupported ticker is passed on as typed: the Analyzer names it instead of silently opening the default.
+    const raw = typeof options.symbol === 'string' ? options.symbol.trim().slice(0, 24) : ''
+    if (raw) params.set('symbol', isValidSymbol(raw) ? normalizeSymbol(raw) : raw)
   } else if (normalizedView === 'replay') {
     if (POPOUTS_BY_VIEW.replay.has(options.panel)) {
       params.set('panel', options.panel)

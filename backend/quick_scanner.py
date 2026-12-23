@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from . import ai_router, indicators, news, risk, ticker_ranking
 from .paper import transaction
-from .scanner_membership import SYMBOL, reconcile
+from .scanner_membership import SYMBOL, precompute_rankings, reconcile
 from .settings import setting
 from .timeframes import trading_bounds
 
@@ -256,6 +256,13 @@ def _claim(db, profile, now, cooldown):
     return row[0]
 
 
+def _close_claim(db, profile, now):
+    with transaction(db) as connection:
+        connection.execute("UPDATE quick_scan_runs SET finished_at=?, status='error' "
+                           "WHERE profile=? AND status='running' AND started_at=?",
+                           (datetime.now(UTC).isoformat(), profile, now.isoformat()))
+
+
 def _recent_returns(connection, symbols, now):
     """Build recent multi-session daily return series per symbol for dynamic correlation overlap checks.
 
@@ -337,15 +344,18 @@ def _cached_labels_if_unchanged(db, profile, candidates, news_by_symbol):
     if not prev or prev[0] != "complete":
         return None
     prior_rows = {row["symbol"]: row for row in json.loads(prev[1] or "[]") if isinstance(row, dict) and row.get("symbol")}
+    # AC-9, AC2-6: the model saw the prior scan's whole candidate set (every scored row, labelled or not); if a ticker
+    # joined or left it, the remaining labels are not reusable.
+    if {symbol for symbol, row in prior_rows.items() if row.get("score")} != {row["symbol"] for row in candidates}:
+        return None
     labels = {}
     for row in candidates:
         old = prior_rows.get(row["symbol"])
         if not old or not old.get("label"):
             return None
-        if (old.get("bar_time") != row.get("bar_time")
-                or old.get("score") != row.get("score")
-                or old.get("breakout") != row.get("breakout")
-                or (old.get("signals") or {}) != (row.get("signals") or {})
+        # G18: every field the model would see (the row minus private keys and the label) must be unchanged,
+        # including quote and spread inputs that can move within one bar, plus the news digest.
+        if (any(old.get(key) != value for key, value in row.items() if not key.startswith("_") and key != "label")
                 or old.get("_news_digest") != news_by_symbol.get(row["symbol"])):
             return None
         labels[row["symbol"]] = old["label"]
@@ -421,31 +431,62 @@ async def fetch_option_snapshots(db, symbols, now) -> dict[str, list[dict]]:
     return out
 
 
+def _rank(rows, held, returns, options_mode, option_snapshots, completed):
+    annotated = ticker_ranking.rank_instruments(
+        [dict(row) for row in rows],
+        held_symbols=held,
+        options_mode=options_mode,
+        option_snapshots=option_snapshots,
+        return_series=returns,
+        now=completed,
+    ) if rows else []
+    ranked = sorted((row for row in annotated if row.get("score")), key=lambda row: (
+        bool(row.get("excluded")),
+        -row["score"],
+        -(row.get("composite_score") or 0),
+        -(row.get("label") or {}).get("attention", 0),
+        row["symbol"],
+    ))
+    return annotated, ranked
+
+
+RANK_ATTEMPTS = 3
+
+
 def _save(db, profile, scan_id, rows, status, started, completed, in_session, *,
           options_mode=False, option_snapshots=None):
+    # G16, AC-8, AC3-2: return series and every ranking are computed on a read-only connection; the writer
+    # transaction never ranks. If holdings move between the two, the transaction is released and the ranking redone.
+    returns = None
+    for attempt in range(RANK_ATTEMPTS):
+        with closing(_connect(db)) as reader:
+            held = _profile_held_symbols(reader, profile)
+            if returns is None:
+                returns = _recent_returns(reader, [row["symbol"] for row in rows], completed)
+            annotated, ranked = _rank(rows, held, returns, options_mode, option_snapshots, completed)
+            memberships = (precompute_rankings(
+                reader, profile, annotated, completed, return_series=returns, option_snapshots=option_snapshots)
+                if in_session and status == "complete" else {})
+        last = attempt == RANK_ATTEMPTS - 1
+        if _publish(db, profile, scan_id, rows, status, started, completed, in_session, held, returns, annotated,
+                    ranked, memberships, option_snapshots, last):
+            return
+
+
+def _publish(db, profile, scan_id, rows, status, started, completed, in_session, held, returns, annotated, ranked,
+             memberships, option_snapshots, last):
+    """Write one scan; False (nothing written) when holdings moved since the ranking and another attempt remains.
+    On the last attempt the scan is published with that ranking and membership admissions wait for the next scan."""
     with transaction(db) as connection:
         current = connection.execute(
             "SELECT id, status FROM quick_scan_runs WHERE profile=? ORDER BY id DESC LIMIT 1", (profile,),
         ).fetchone()
         if current is None or current[0] != scan_id or current[1] != "running":
-            return
-        held = _profile_held_symbols(connection, profile)
-        returns = _recent_returns(connection, [row["symbol"] for row in rows], completed)
-        annotated = ticker_ranking.rank_instruments(
-            rows,
-            held_symbols=held,
-            options_mode=options_mode,
-            option_snapshots=option_snapshots,
-            return_series=returns,
-            now=completed,
-        ) if rows else []
-        ranked = sorted((row for row in annotated if row.get("score")), key=lambda row: (
-            bool(row.get("excluded")),
-            -row["score"],
-            -(row.get("composite_score") or 0),
-            -(row["label"] or {}).get("attention", 0),
-            row["symbol"],
-        ))
+            return True
+        if _profile_held_symbols(connection, profile) != held:
+            if not last:
+                return False
+            memberships = {}   # every book misses its precompute, so reconcile defers admissions
         connection.execute("UPDATE quick_scan_runs SET finished_at=?,status=?,rows_json=? WHERE id=?",
                            (datetime.now(UTC).isoformat(), status, json.dumps(ranked), scan_id))
         connection.executemany(
@@ -458,11 +499,12 @@ def _save(db, profile, scan_id, rows, status, started, completed, in_session, *,
             eligible = set(_universe(connection, profile))
             reconcile(
                 connection, profile, scan_id, annotated, started, completed, eligible,
-                return_series=returns, option_snapshots=option_snapshots,
+                return_series=returns, option_snapshots=option_snapshots, precomputed=memberships,
             )
         connection.execute("DELETE FROM quick_scan_runs WHERE profile=? AND id < COALESCE((SELECT id "
                            "FROM quick_scan_runs WHERE profile=? ORDER BY id DESC LIMIT 1 OFFSET ?),0)",
                            (profile, profile, HISTORY_LIMIT - 1))
+    return True
 
 
 def latest_scan(symbol, *, db=None, profile=None):
@@ -506,7 +548,13 @@ async def scan(db, profile, *, manual=False, now=None):
     if not manual and not in_session:
         raise ScanUnavailable("Regular session is closed.")
     cooldown = MANUAL_SECONDS if manual else config["minutes"] * 60
-    scan_id = await _run_thread(_claim, db, profile, now, cooldown)
+    try:
+        scan_id = await _run_thread(_claim, db, profile, now, cooldown)
+    except asyncio.CancelledError:
+        # G18: the claim can commit just before the cancel lands; close it so it never blocks the next scan.
+        with suppress(Exception):
+            await asyncio.shield(asyncio.to_thread(_close_claim, db, profile, now))
+        raise
     rows = []
     status = "error"
     has_options = False

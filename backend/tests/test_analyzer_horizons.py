@@ -1,8 +1,8 @@
 """Horizon-specific analyzer reasoning: long-term holds and swing ideas do not use scalp-grade gates.
 
 Scalp and intraday keep the strict quote-age, spread and ATR gates. Swing relaxes the spread cap and does not wait on
-an old quote. Long-term judges the multi-year trend, returns and drawdowns; spread, quote age and a missing ATR are
-notes, not gate failures, and timing-strategy scorecards are not consulted. All sources are fakes."""
+an old quote. Long-term judges the multi-year trend, returns and drawdowns; spread and quote age are notes, not
+gate failures, while missing or short daily history is insufficient data, and timing-strategy scorecards are not consulted. All sources are fakes."""
 
 from __future__ import annotations
 
@@ -32,7 +32,8 @@ class ContextFakes(Fakes):
 
     def __init__(self, *, daily=None, **kwargs):
         super().__init__(**kwargs)
-        self.news_contexts, self.daily = [], daily
+        # Five years of daily bars: a long-term verdict needs at least three.
+        self.news_contexts, self.daily = [], daily_bars(count=1300) if daily is None else daily
 
     async def news(self, symbol, context):
         self.news_contexts.append(dict(context))
@@ -84,9 +85,9 @@ def test_long_term_stop_is_thesis_level_and_sizes_about_five_percent():
     assert "thesis" in r["note"] and "paper order ticket" in r["note"]
 
 
-def test_long_term_without_cached_history_is_not_blocked_by_missing_atr():
+def test_long_term_without_cached_history_is_insufficient_data_not_a_missing_atr():
     result = run(long_term(), ContextFakes(daily=[]))["results"][0]
-    assert result["gate"]["passed"] is True
+    assert [f["code"] for f in result["gate"]["failures"]] == ["history_missing"]
     assert result["risk"]["quantity"] > 0
     assert any("No cached daily history" in f["text"] for f in result["flaws"])
     assert result["verdict"] == "wait"
@@ -101,7 +102,7 @@ def test_long_term_uptrend_with_no_concerns_is_do():
 
 
 def test_long_term_downtrend_is_flagged_and_waits():
-    falling = daily_bars(count=600, start=90.0, end=50.0)
+    falling = daily_bars(count=1300, start=90.0, end=50.0)
     result = run(long_term(), ContextFakes(daily=falling))["results"][0]
     assert result["facts"]["long_term"]["trend"] == "down"
     assert any("200-day average" in f["text"] and f["severity"] == "medium" for f in result["flaws"])

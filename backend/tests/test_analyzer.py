@@ -195,10 +195,10 @@ def _fresh_cache():
 
 # --------------------------------------------------------------------------- contract shape
 
-RESULT_KEYS = {"target", "mode", "verdict", "confidence", "headline", "gate", "risk", "plan", "flaws",
+RESULT_KEYS = {"target", "mode", "verdict", "confidence", "confidence_basis", "headline", "gate", "risk", "plan", "flaws",
                "would_change_if", "reasoning_summary", "facts", "ai", "assessment"}
-RISK_KEYS = {"equity", "risk_pct", "risk_dollars", "quantity", "entry", "stop", "target", "max_loss", "break_even",
-             "exit_profile", "note"}
+RISK_KEYS = {"equity", "risk_pct", "risk_dollars", "quantity", "entry", "stop", "target", "loss_at_stop", "max_loss",
+             "notional", "break_even", "exit_profile", "small_portfolio_override", "note"}
 OPTION_FACT_KEYS = {"underlying_price", "strike", "distance_pct", "dte", "bid", "ask", "spread_pct", "volume",
                     "open_interest", "iv", "iv_percentile", "delta", "gamma", "theta", "vega", "expected_move",
                     "break_even", "max_loss", "quote_age_ms", "source", "delayed"}
@@ -214,7 +214,10 @@ def _check_shape(body):
         assert set(result) == RESULT_KEYS
         assert result["mode"] in ("portfolio", "stock_only")
         assert result["verdict"] in ("do", "wait", "avoid")
-        assert 0 <= result["confidence"] <= 1
+        if result["confidence"] is None:        # a data gap has nothing to be confident about
+            assert result["confidence_basis"] is None and result["verdict"] == "wait"
+        else:
+            assert 0 <= result["confidence"] <= 1 and result["confidence_basis"] in ("rule", "model")
         assert set(result["gate"]) == {"passed", "failures"}
         for failure in result["gate"]["failures"]:
             assert set(failure) == {"code", "label", "detail"}
@@ -257,23 +260,34 @@ def test_contract_shape_option():
     assert option["expected_move"] == pytest.approx(50.01 * 0.30 * (8 / 365) ** 0.5, abs=0.01)
     assert option["break_even"] == pytest.approx(52.05)
     assert option["max_loss"] == pytest.approx(105.0)
-    assert option["iv_percentile"] == 60.0     # 3 of 5 samples are at or below 0.30
+    # 3 of 5 samples are at or below 0.30, but their time span is unknown, so it is not called a percentile.
+    assert option["iv_percentile"] is None and option["iv_recent_rank"] == 60.0
 
 
 # --------------------------------------------------------------------------- sizing exactness
 
 def test_stock_sizing_is_exact():
-    result = run(stock_request(), Fakes())["results"][0]
+    account = {"id": "live", "equity": 100_000.0, "cash": 100_000.0, "option_power": 100_000.0,
+               "risk_level": "conservative", "positions": []}
+    result = run(stock_request(), Fakes(account=account))["results"][0]
     r = result["risk"]
     # ATR is exactly 2.0 (constant range bars); scalp stop 1.0 ATR; slippage = half spread 0.01.
     assert result["facts"]["trend"]["atr"] == 2.0
     assert r["entry"] == 50.02 and r["stop"] == pytest.approx(48.02) and r["target"] == pytest.approx(53.02)
-    assert r["risk_pct"] == 0.01 and r["risk_dollars"] == 1000.0 and r["equity"] == 100_000.0
-    assert r["quantity"] == 497                                    # floor(1000 / (2.0 + 0.01) / 1)
-    assert r["max_loss"] == pytest.approx(998.97)                  # (2.0 + 0.01) * 497
-    assert r["quantity"] == risk.position_size(100_000, 0.01, 2.0, 0.01, 1)
+    assert r["risk_pct"] == 0.005 and r["risk_dollars"] == 500.0 and r["equity"] == 100_000.0
+    assert r["quantity"] == 248                                    # floor(500 / (2.0 + 0.01) / 1)
+    assert r["loss_at_stop"] == pytest.approx(498.48)              # (2.0 + 0.01) * 248
+    assert r["max_loss"] is None                                   # a stock can gap through its stop
+    assert r["notional"] == pytest.approx(248 * 50.02)
+    assert r["quantity"] == risk.position_size(100_000, 0.005, 2.0, 0.01, 1)
     assert r["break_even"] == pytest.approx(50.03)
     assert r["exit_profile"]["horizon"] == "scalp" and r["exit_profile"]["stop_atr"] == 1.0
+
+
+def test_stock_size_is_capped_by_the_position_cap():
+    r = run(stock_request(), Fakes())["results"][0]["risk"]
+    assert r["quantity"] == 399                                    # floor(20% of 100,000 / 50.02), not 497 by risk
+    assert r["loss_at_stop"] == pytest.approx(801.99) and "position cap" in r["note"]
 
 
 def test_short_stock_sizing_uses_bid_and_mirrored_levels():
@@ -281,7 +295,7 @@ def test_short_stock_sizing_uses_bid_and_mirrored_levels():
                  Fakes())["results"][0]
     r = result["risk"]
     assert r["entry"] == 50.0 and r["stop"] == pytest.approx(52.0) and r["target"] == pytest.approx(47.0)
-    assert r["quantity"] == 497
+    assert r["quantity"] == 400                                    # floor(20% of 100,000 / 50.00)
     assert "Short stock" in r["note"]
 
 
@@ -297,7 +311,7 @@ def test_option_sizing_is_exact():
     r = result["risk"]
     # stop 35% of the 1.05 premium = 0.3675, slippage = half spread 0.025, multiplier 100.
     assert r["quantity"] == 25                                     # floor(1000 / ((0.3675 + 0.025) * 100))
-    assert r["max_loss"] == pytest.approx(981.25)
+    assert r["loss_at_stop"] == pytest.approx(981.25) and r["max_loss"] == pytest.approx(25 * 105.0)
     assert r["entry"] == 1.05 and r["stop"] == pytest.approx(0.6825) and r["target"] == pytest.approx(1.575)
     assert r["break_even"] == pytest.approx(52.05)
     assert r["exit_profile"] == {"kind": "option_premium", "stop_pct": 0.35, "take_profit_pct": 0.5,
@@ -338,7 +352,7 @@ def test_delayed_data_forces_wait(model_verdict):
     body = run(stock_request(), fakes)
     result = body["results"][0]
     assert result["verdict"] == "wait"
-    assert result["ai"]["overridden_by_gate"] is (model_verdict != "wait")
+    assert fakes.calls["ask"] == 0 and result["ai"]["error"] == "skipped_missing_data"
     assert body["data_status"]["delayed"] is True
     assert any("forced to wait" in note for note in body["notes"])
 
@@ -349,14 +363,14 @@ def test_stale_data_forces_wait():
                   ask=model_reply(("do", 0.9)), model_configured=True)
     body = run(stock_request(), fakes)
     assert body["stale"] is True and body["results"][0]["verdict"] == "wait"
-    assert body["results"][0]["ai"]["overridden_by_gate"] is True
+    assert fakes.calls["ask"] == 0 and body["results"][0]["ai"]["error"] == "skipped_missing_data"
 
 
 def test_missing_quote_with_schwab_logged_out_is_unauthorized_and_waits():
     fakes = Fakes(quotes={}, schwab_state="needs_login", ask=model_reply(("do", 0.9)), model_configured=True)
     body = run(stock_request(), fakes)
     result = body["results"][0]
-    assert result["verdict"] == "wait" and result["ai"]["overridden_by_gate"] is True
+    assert result["verdict"] == "wait" and result["ai"]["error"] == "skipped_missing_data"
     assert "no_quote" in [f["code"] for f in result["gate"]["failures"]]
     assert body["data_status"]["schwab_state"] == "needs_login"
     assert any("Schwab needs a login" in note for note in body["notes"])
@@ -374,7 +388,10 @@ def test_option_failing_liquidity_gates_is_never_do(override, code):
     result = run(option_request(), fakes)["results"][0]
     assert code in [f["code"] for f in result["gate"]["failures"]]
     assert result["verdict"] != "do"
-    assert result["ai"]["overridden_by_gate"] is True
+    if code == "stale_quote":
+        assert result["ai"]["error"] == "skipped_missing_data"       # forced to wait, so no model call
+    else:
+        assert result["ai"]["overridden_by_gate"] is True
 
 
 def test_delayed_option_chain_forces_wait():
@@ -395,7 +412,7 @@ def test_spot_option_desync_fails_gate():
 def test_contract_missing_from_chain_fails_gate():
     fakes = Fakes(chain={"spot": 50.01, "spot_time": NOW_MS - 500, "contracts": [option_row(symbol="AAPL261224C00055000")]})
     result = run(option_request(), fakes)["results"][0]
-    assert "no_option_quote" in [f["code"] for f in result["gate"]["failures"]]
+    assert "contract_not_listed" in [f["code"] for f in result["gate"]["failures"]]
     assert result["facts"]["option"] is None and result["verdict"] == "wait"
 
 
@@ -431,7 +448,7 @@ def test_zero_dte_after_cutoff_is_blocked_with_note():
 
 def test_swing_idea_notes_overnight_refusal():
     result = run(stock_request(horizon="swing"), Fakes())["results"][0]
-    assert "INVEST_ALLOW_OVERNIGHT=1" in result["risk"]["note"]
+    assert "Overnight holds are switched off" in result["risk"]["note"]
     assert result["risk"]["exit_profile"]["horizon"] == "swing"
 
 
@@ -599,9 +616,9 @@ def test_breakout_below_prior_high():
 def test_option_expiring_before_hold_days_is_high():
     option = {"dte": 8, "moneyness": "otm", "distance_pct": 2.0, "strike": 51.0, "underlying_price": 50.0,
               "expected_move": 2.2}
-    flaws = _flaws(CALL, hold_days=10, option=option)
+    flaws = _flaws(CALL, hold_days=10, option=option, horizon="swing")
     assert [f["severity"] for f in flaws] == ["high"]
-    assert _flaws(CALL, hold_days=8, option=option) == []
+    assert _flaws(CALL, hold_days=8, option=option, horizon="swing") == []
 
 
 def test_far_out_of_the_money_strike():
@@ -727,7 +744,8 @@ def test_cache_hit_skips_sources_and_model():
     assert any("cache" in note for note in second["notes"])
     run(stock_request(reasoning="different"), fakes, use_cache=True)
     assert fakes.calls["ask"] == calls["ask"] + 1
-    fakes.now = NOW + timedelta(minutes=1)
+    fakes.now, later = NOW + timedelta(minutes=1), NOW_MS + 59_500
+    fakes.quote_map = {"AAPL": stock_quote(quote_time_ms=later, time=later, recv_ts_ms=later)}
     run(stock_request(), fakes, use_cache=True)
     assert fakes.calls["ask"] == calls["ask"] + 2
 
@@ -885,7 +903,8 @@ def test_default_sources_against_a_migrated_database(temp_db, monkeypatch):
     assert body["data_status"]["schwab_state"] == "unconfigured"
     # The migrated database seeds the live paper book; sizing uses its equity and the balanced 1% default.
     assert result["risk"]["equity"] > 0 and result["risk"]["risk_pct"] == 0.01
-    assert result["risk"]["quantity"] == risk.position_size(result["risk"]["equity"], 0.01, 5.0, 0.01, 1)
+    assert 0 < result["risk"]["quantity"] <= risk.position_size(result["risk"]["equity"], 0.01, 5.0, 0.01, 1)
+    assert result["risk"]["notional"] <= 0.20 * result["risk"]["equity"]
 
 
 def test_trend_facts_compute_regime_and_higher_timeframe():

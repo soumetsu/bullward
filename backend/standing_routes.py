@@ -68,17 +68,54 @@ def _profile_write(request, profile):
         raise HTTPException(error.status, str(error)) from error
 
 
+def _require_fixed_evidence(db, saved, changes):
+    """AS5-1: a fixed-strategy run trades its one strategy on every symbol, so an edit that adds symbols or moves the
+    horizon or interval meets the same evidence check as a start. Added symbols are checked; a new horizon or interval
+    checks them all. Auto runs re-select per ticker after any edit. Bounded scorecard reads, before the write lock.
+    Returns True when it checked, so the caller can refuse the save if the settings moved before the lock (AC8-2)."""
+    if saved.get("selection") or not {"symbols", "universe", "horizon", "interval"} & changes.keys():
+        return False
+    if changes.get("universe") is not None:
+        symbols = universe.resolve_universe(changes["universe"])["symbols"]
+    else:
+        symbols = changes.get("symbols") or saved.get("symbols") or []
+    horizon = changes.get("horizon") or saved.get("horizon")
+    interval = changes.get("interval") or saved.get("interval")
+    moved = horizon != saved.get("horizon") or interval != saved.get("interval")
+    targets = symbols if moved else [t for t in symbols if t not in set(saved.get("symbols") or ())]
+    # AC8-1: older saved settings carry only the run's mode. AC9-1: a fixed run with no readable strategy refuses only
+    # an edit that has something to check, so removals and unchanged full-form saves still go through.
+    strategy = saved.get("strategy") or ("ai" if saved.get("mode") == "openai" else saved.get("mode"))
+    if targets and not strategy:
+        raise ValueError("This automation's strategy could not be read, so new symbols or a new horizon cannot be "
+                         "checked against its evidence. Start a new run instead.")
+    from .recommend import require_acknowledgement
+    for ticker in targets:
+        try:
+            require_acknowledgement(db, ticker, horizon, strategy, interval, None)
+        except ValueError as error:
+            raise ValueError(f"{str(error).split(' Set gate_acknowledged')[0]} Start a new run to acknowledge it, or "
+                             "keep the current settings.") from None
+    return True
+
+
 def update_settings(db, run_id, edit, now=None):
     now = now or datetime.now(UTC)
     changes = edit.model_dump(exclude_unset=True)
     expected = changes.pop("expected_version", None)
     with pa._reader(db) as c:
         book = pa._run(c, run_id)["book"]
+        checked_version, current = standing.settings(c, run_id)
+        current = current or standing.snapshot_settings(c, run_id)
+    checked = _require_fixed_evidence(db, current, changes)
     with venues.entry_dispatch_lock(db, book), transaction(db) as c:
         run = pa._run(c, run_id)
         if not run["enabled"] or run["replay_start"] is not None:
             raise ValueError("Choose an enabled standing paper automation.")
         version, saved = standing.settings(c, run_id)
+        if checked and version != checked_version:
+            # AC8-2: the evidence was checked against settings another save has since replaced.
+            raise ValueError("Automation settings changed. Reload the latest version before saving.")
         if not version:
             saved = standing.snapshot_settings(c, run_id)
             version = standing.record_version(c, run_id, saved, now)

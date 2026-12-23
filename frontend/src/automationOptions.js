@@ -331,6 +331,7 @@ function normalizeCard(raw) {
   if (!raw || typeof raw !== 'object') return null
   return {
     passed: raw.passed === true,
+    evidenceReasons: Array.isArray(raw.evidence_reasons) ? raw.evidence_reasons.map(c => text(c, 300)).filter(Boolean) : [],
     interval: text(raw.interval, 8),
     trades: num(raw.trades),
     netAfterTax: num(raw.net_after_tax),
@@ -398,6 +399,7 @@ export function normalizeSelection(raw, symbol = '') {
       strategy: text(c.strategy, 40), label: text(c.label, 80) || text(c.strategy, 40), kind: text(c.kind, 20),
       params: c.params && typeof c.params === 'object' && !Array.isArray(c.params) ? c.params : null,
       passed: c.passed === true ? true : c.passed === false ? false : null,
+      eligible: typeof c.eligible === 'boolean' ? c.eligible : null,
       fit: num(c.fit), reason: text(c.reason, 200), scorecard: normalizeCard(c.scorecard),
     } : null).filter(c => c && c.strategy),
   }
@@ -439,7 +441,28 @@ export function candidateBadge(candidate, selection) {
 export function pendingConfirmations(selections) {
   return (Array.isArray(selections) ? selections : []).filter(s => s && s.status === 'awaiting_confirmation' && s.proposal.length)
     .map(s => ({ symbol: s.symbol, strategy: s.proposal[0].strategy, label: s.proposal[0].label,
-      untested: s.proposal[0].untested, failingChecks: s.proposal[0].failingChecks }))
+      untested: s.proposal[0].untested, failingChecks: s.proposal[0].failingChecks, ...proposalVerdict(s) }))
+}
+
+/** {verdict, reasons} of a ticker's proposal. A strategy that passes the base bar is never called a failure: its
+ * reasons say what the full bar still misses (a refresh, the search hurdle or the SPY comparison). */
+export function proposalVerdict(selection) {
+  const member = selection.proposal[0]
+  if (member.untested) return { verdict: 'Untested', reasons: [] }
+  if (!member.passed) return { verdict: 'Fail', reasons: member.failingChecks }
+  const card = selection.candidates.find(c => c.strategy === member.strategy)?.scorecard
+  return { verdict: 'Passes base bar only', reasons: card?.evidenceReasons ?? [] }
+}
+
+/** Scorecard dot for one ticker: ready only when a card passes the full bar (``passing`` on an older backend). */
+export function scorecardCoverageBadge(cov) {
+  if (!cov) return null
+  const ready = cov.eligible ?? cov.passing
+  const where = (cov.horizons ?? []).join(', ')
+  if (ready > 0) return { cls: 'is-ready', title: `${ready} walk-forward scorecard(s) pass the full bar across ${where}` }
+  if (cov.passing > 0) return { cls: 'is-scored', title: `${cov.passing} scorecard(s) across ${where} pass the base bar only: refresh, or confirm to trade` }
+  if (cov.scored) return { cls: 'is-scored', title: `Scored across ${where} (none passing current bar)` }
+  return { cls: 'is-unscored', title: 'Not scored yet — run scorecard refresh or confirm to trade' }
 }
 
 /** Tickers with no stored scorecard for any strategy (refresh recommendations to evaluate them). */

@@ -198,8 +198,11 @@ def test_closed_market_distinguished_from_setup_wait_and_preserves_swing_behavio
     assert scalp_r["assessment"]["next_action"]["retry_helps"] is False
     assert scalp_r["facts"]["price"]["available"] is True  # partial price info stays visible
 
-    # Swing on Saturday -> relaxed freshness passes market gate and allows DO.
-    fakes_swing = Fakes(quote=old_quote, now=saturday, ask=model_reply(("do", 0.8)), model_configured=True)
+    # Swing on Saturday -> relaxed freshness passes market gate and allows DO (daily bars run to Friday).
+    class SaturdayFakes(Fakes):
+        async def bars(self, symbol, horizon, interval, *, start, end, db_path):
+            return {"bars": daily_bars(last_day=date(2026, 12, 18)), "interval_minutes": 390}
+    fakes_swing = SaturdayFakes(quote=old_quote, now=saturday, ask=model_reply(("do", 0.8)), model_configured=True)
     swing_r = run(_stock_only_req(horizon="swing"), fakes_swing)["results"][0]
     assert swing_r["gate"]["passed"] is True
     assert swing_r["verdict"] == "do"

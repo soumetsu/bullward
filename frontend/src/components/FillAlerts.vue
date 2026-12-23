@@ -2,6 +2,7 @@
 import { contractLabel } from '../contractLabel'
 import { computed, ref,watch,onMounted,onBeforeUnmount } from 'vue'
 import { requestJson } from '../api'
+import { exitAlertRows } from '../exitAlerts'
 import { claimLease, releaseLease } from '../pollLease'
 import { money } from '../portfolioFormatting'
 const props=defineProps({profile:String,desk:Boolean,portfolios:Array})
@@ -15,7 +16,9 @@ const clock = ref(Date.now())
 const overflow = computed(() => Math.max(0, messages.value.length - visibleLimit))
 const visible = computed(() => expanded.value ? messages.value : messages.value.slice(0, visibleLimit))
 const signedMoney = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', signDisplay: 'exceptZero' })
-let timer, ageTimer, closed=false
+const dismissed = ref(new Set())
+const exitAlerts = computed(() => exitAlertRows(props.portfolios, dismissed.value))
+let timer, ageTimer, closed=false, announced
 const seen=new Map()
 
 function addMessage(id, name, side, trade, realizedPnl, orderTime, sentAt) {
@@ -50,6 +53,12 @@ watch(()=>props.portfolios,books=>{
     seen.set(book.id,new Set(ids))
   }
 },{immediate:true})
+watch(()=>exitAlertRows(props.portfolios),rows=>{
+  if(!props.portfolios)return
+  if(announced&&enabled.value)for(const row of rows)if(!announced.has(row.key))
+    try{new Notification('Exit needs attention',{body:row.name+' · '+contractLabel(row.contract)+' · '+row.message,tag:row.key})}catch{enabled.value=false}
+  announced=new Set(rows.map(row=>row.key))
+},{immediate:true})
 async function enable() {
   enabled.value=window.Notification && await Notification.requestPermission()==='granted'
 }
@@ -83,6 +92,11 @@ onBeforeUnmount(()=>{closed=true;clearTimeout(timer);clearInterval(ageTimer);doc
 </script>
 <template>
   <aside class="alerts" aria-live="polite">
+    <button v-for="a in exitAlerts" :key="a.key" type="button" class="exit-alert" data-testid="exit-alert"
+            @click="dismissed = new Set([...dismissed, a.key])">
+      <strong>Exit needs attention</strong> · {{ a.name }} · {{ contractLabel(a.contract) }} · {{ a.message }}
+      <time :datetime="new Date(a.at).toISOString()"> · {{ age(a.at) }}</time> ×
+    </button>
     <button v-for="m in visible" :key="m.id" type="button" @click="messages=messages.filter(x=>x.id!==m.id)">
       Paper fill · {{ m.name }} · <strong :class="m.side === 'BUY' ? 'buy' : 'sell'">{{ m.side }}</strong> {{ m.trade }}
       <span v-if="m.side === 'SELL'" :class="{ buy: m.realizedPnl > 0, sell: m.realizedPnl < 0 }">
@@ -102,6 +116,8 @@ onBeforeUnmount(()=>{closed=true;clearTimeout(timer);clearInterval(ageTimer);doc
 .alerts { position:fixed; right:18px; bottom:calc(68px + max(22px, env(safe-area-inset-bottom))); z-index:97; display:grid; gap:6px; max-height:50vh; overflow:auto; max-width:90vw; }
 .alerts button { background:#212121; color:#f4f4f4; padding:14px; text-align:left; }
 .alerts .overflow { padding:7px 14px; text-align:center; }
+.alerts .exit-alert { border-left:3px solid #ff737b; }
+.alerts .exit-alert strong { color:#ff737b; }
 .buy { color:#51e391; }
 .sell { color:#ff737b; }
 time { color:#c5c5c5; white-space:nowrap; }

@@ -109,7 +109,9 @@ class EntryEngineTests(unittest.TestCase):
         self.assertEqual(events[0][2], "2026-12-15T15:55:00Z")
         self.assertEqual(len(events), 5)
 
-    def test_duplicate_browser_post_is_idempotent(self):
+    def test_browser_post_to_a_live_run_is_refused_without_side_effects(self):
+        """Prompt 87 (G2/G23, owner-approved): the browser candle route serves Replay only; a stale tab posting
+        to a server-driven live run gets 409 and changes nothing."""
         run_id = self.start()
         self.engine.claim_pass()
         before = self.jobs(run_id)
@@ -118,7 +120,7 @@ class EntryEngineTests(unittest.TestCase):
             status, body = asgi("POST", f"/api/paper/automation/{run_id}/candles", {
                 "symbol": "AAPL", "timestamp": "2026-12-15T15:58:00Z", "interval": "1m", "book": "live",
                 "short": 2, "long": 3})
-        self.assertEqual((status, body), (200, {"status": "already_handled"}))
+        self.assertEqual(status, 409, body)
         self.assertEqual(self.jobs(run_id), before)
         with closing(sqlite3.connect(self.db)) as c:
             self.assertEqual(c.execute("SELECT COUNT(*) FROM decision_snapshots").fetchone()[0], 3)

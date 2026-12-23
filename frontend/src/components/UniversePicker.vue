@@ -14,6 +14,7 @@ import {
   setTickerFocus,
   toggleExclude,
 } from '../universe'
+import { scorecardCoverageBadge } from '../automationOptions'
 
 const props = defineProps({
   modelValue: { type: Object, required: true },
@@ -138,11 +139,7 @@ function restoreAllExcluded() {
 }
 
 function coverageBadge(sym) {
-  const cov = props.scorecardCoverage?.[sym]
-  if (!cov) return null
-  if (cov.passing > 0) return { cls: 'is-ready', title: `${cov.passing} passing walk-forward scorecard(s) across ${cov.horizons.join(', ')}` }
-  if (cov.scored) return { cls: 'is-scored', title: `Scored across ${cov.horizons.join(', ')} (none passing current bar)` }
-  return { cls: 'is-unscored', title: 'Not scored yet — run scorecard refresh or confirm to trade' }
+  return scorecardCoverageBadge(props.scorecardCoverage?.[sym])
 }
 
 function onSearchInput() {

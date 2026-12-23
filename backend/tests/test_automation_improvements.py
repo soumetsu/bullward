@@ -66,13 +66,13 @@ class RiskPolicyAndAutoDecisionTests(Case):
         self.assertEqual(blocked_bal["skip_category"], "opposing_active_state")
         self.assertEqual(blocked_bal["opposing"], ["macd"])
 
-        # Aggressive allows complementary fresh edge unless same-bar crossover conflict exists.
-        allowed_agg = pa.auto_decision(
+        # Aggressive risks more per entry but checks opposition like the other levels.
+        blocked_agg = pa.auto_decision(
             {"ema": "up", "macd": None}, ["ema", "macd"],
             states={"ema": 1, "macd": -1}, regimes={"ema": "trend", "macd": "trend"},
             risk_level="aggressive",
         )
-        self.assertEqual(allowed_agg["direction"], "up")
+        self.assertEqual((blocked_agg["direction"], blocked_agg["opposing"]), (None, ["macd"]))
 
         # Conservative blocks secondary-only trigger when multiple distinct groups are active.
         blocked_secondary = pa.auto_decision(
@@ -369,9 +369,12 @@ class BoundedTargetAdjustmentAndPositionSafetyTests(Case):
             }),))
         events3 = pa.monitor_exits(self.db, now=CLOCK + timedelta(seconds=45), submit=ambiguous_submit)
         self.assertIn((row["id"], "partial"), events3)
-        # Remaining 2 shares STAY OPEN and PROTECTED!
+        # The stop still stands, so the remaining 2 shares are routed at once: exactly 2, under a new order ID.
         rem = self.rows("SELECT * FROM automation_positions WHERE id=?", row["id"])[0]
-        self.assertEqual((rem["status"], rem["quantity"]), ("open", 2))
+        self.assertEqual((rem["status"], rem["quantity"]), ("exiting", 2))
+        self.assertEqual([call[:2] for call in submit_calls], [("SELL", 4), ("SELL", 2)])
+        self.assertEqual(rem["exit_ref"], submit_calls[1][2])
+        self.assertNotEqual(submit_calls[0][2], submit_calls[1][2])
         self.assertAlmostEqual(json.loads(rem["exit_plan"])["stop_loss"], 98.5)
 
     def test_zero_dte_mandatory_flatten_never_postponed_by_target_adjustment(self):

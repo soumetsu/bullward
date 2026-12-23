@@ -11,6 +11,7 @@ import {
   formatActiveSet,
   normalizeSelection,
   normalizeSelectionPayload,
+  scorecardCoverageBadge,
   pendingConfirmations,
   selectionProviderText,
   selectionSourceLabel,
@@ -411,4 +412,33 @@ test('Recommendations toggles pass a set name, not an auto-unwrapped ref, from t
   assert.match(template, /@click="toggle\('candidates', s\.symbol\)"/)
   assert.match(template, /@click="toggle\('cards', item\.id\)"/)
   assert.doesNotMatch(template, /toggle\((openCandidates|expandedCards)\b/)
+})
+
+test('a proposal that passes the base bar only is never called a failure and shows why', () => {
+  const reason = 'Run a refresh: this result was stored without the search or SPY comparison.'
+  const weak = normalizeSelection({ symbol: 'SPY', status: 'awaiting_confirmation',
+    proposal: [{ strategy: 'ema', label: 'EMA', passed: true, evidence: 'passes base bar only', failing_checks: [] }],
+    candidates: [{ strategy: 'ema', passed: true, eligible: false, evidence: 'passes base bar only',
+      scorecard: { passed: true, auto_eligible: false, evidence_reasons: [reason] } }] })
+  const failed = normalizeSelection({ symbol: 'TSLA', status: 'awaiting_confirmation',
+    proposal: [{ strategy: 'rsi', label: 'RSI', passed: false, failing_checks: ['Profit factor'] }],
+    candidates: [{ strategy: 'rsi', passed: false }] })
+  const untested = normalizeSelection({ symbol: 'XYZ', status: 'awaiting_confirmation', proposal: [{ strategy: 'ema', passed: null }] })
+  const pending = pendingConfirmations([weak, failed, untested])
+  assert.deepEqual(pending.map(p => p.verdict), ['Passes base bar only', 'Fail', 'Untested'])
+  assert.deepEqual(pending.map(p => p.reasons), [[reason], ['Profit factor'], []])
+  assert.equal(weak.candidates[0].eligible, false)
+  assert.equal(failed.candidates[0].eligible, null)
+})
+
+test('the coverage dot is ready only when a scorecard passes the full bar', () => {
+  const cov = extra => ({ horizons: ['swing'], total: 5, scored: true, ...extra })
+  assert.equal(scorecardCoverageBadge(cov({ passing: 2, eligible: 1 })).cls, 'is-ready')
+  const weak = scorecardCoverageBadge(cov({ passing: 2, eligible: 0 }))
+  assert.equal(weak.cls, 'is-scored')
+  assert.match(weak.title, /base bar only/)
+  assert.equal(scorecardCoverageBadge(cov({ passing: 1 })).cls, 'is-ready')      // an older backend without the count
+  assert.equal(scorecardCoverageBadge(cov({ passing: 0, eligible: 0 })).cls, 'is-scored')
+  assert.equal(scorecardCoverageBadge({ horizons: [], passing: 0, total: 0, scored: false }).cls, 'is-unscored')
+  assert.equal(scorecardCoverageBadge(null), null)
 })

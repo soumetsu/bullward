@@ -40,7 +40,7 @@ from typing import Callable, Sequence
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from . import automation_engine, decisions, exits, option_chain, paper, paper_automation, risk, venues
+from . import automation_engine, costs, decisions, exits, option_chain, paper, paper_automation, risk, venues
 from . import recommend  # noqa: F401  (imported so the simulated clock also patches its datetime)
 from .observations import SOURCE, initialize_database, record_observation
 from .timeframes import trading_bounds
@@ -552,11 +552,11 @@ def option_delayed_quotes_day(seed: int, symbol: str = "AAPL", horizon: str = "s
 
 def multi_day_swing_sequence(seed: int, symbol: str = "AAPL", horizon: str = "swing") -> ReplayScenario:
     """Five recorded daily sessions (falling closes, sparse prints), then live days with the overnight opt-in:
-    a close-of-day entry fills on the closing print, carries overnight, and day 2 either gaps down through the
+    the day-1 signal enters at the day-2 open, carries overnight, and day 3 either gaps down through the
     stop (even seeds) or the opt-in is removed at a restart, so the carried position must be flattened."""
     days = []
     probe = TRADING_DAY - timedelta(days=12)
-    while len(days) < 8:
+    while len(days) < 9:
         if trading_bounds(datetime.combine(probe, dtime(15, 0), UTC), "RTH"):
             days.append(probe)
         probe += timedelta(days=1)
@@ -572,23 +572,21 @@ def multi_day_swing_sequence(seed: int, symbol: str = "AAPL", horizon: str = "sw
     a, b = path.bars[-6].close, path.bars[-1].close           # previous two daily closes
     path.sparse(_et(first, 15, 30), 30, vol_bp=15.0)
     path.toward(b + 2 * (a - b) + b * 0.01, 29, 4.0, prints="oc")
-    # The closing-cross print (with its Level 1 quote) right after 16:00 ET: the daily entry is decided on a fresh
-    # quote. Without it the only quote at the claim is 65 s old and the stock entry gate (STOCK_LIMITS) blocks it.
-    closing_cross = Tick(_et(first, 16, 0) + timedelta(seconds=1), path.price, "closing_cross")
-    path.jump(_et(first, 16, 0)).bar(path.price, prints="single", wick=0).bar(path.price, prints="single", wick=0)
     gap_day = seed % 2 == 0
-    second = live[1]
+    entry_day, second = live[1], live[2]
+    path.jump(_et(entry_day, 9, 30)).walk(6, 2.0, 6.0).sparse(_et(entry_day, 15, 50), 30, vol_bp=15.0)
+    path.walk(10, 2.0, 4.0, prints="oc")
     path.jump(_et(second, 9, 30))
     if gap_day:
         path.gap(-0.08)
     path.walk(6, 0.0, 6.0).sparse(_et(second, 15, 50), 30, vol_bp=20.0).walk(10, 0.0, 6.0, prints="oc")
-    third = live[2]
+    third = live[3]
     path.jump(_et(third, 9, 30)).walk(6, 2.0, 6.0).sparse(_et(third, 15, 55), 45).walk(5, 0.0, 4.0, prints="oc")
     drop = None if gap_day else _et(second, 9, 30) - timedelta(seconds=30)
     return ReplayScenario("multi_day_swing", seed, symbol, "swing", tuple(path.bars), start,
-                          _et(third, 16, 5), extra_ticks=(closing_cross,), overnight=True, drop_overnight_at=drop,
-                          notes=("gap down through the stop on day 2" if gap_day else
-                                 "overnight opt-in removed at a restart before day 2",),
+                          _et(third, 16, 5), overnight=True, drop_overnight_at=drop,
+                          notes=("gap down through the stop on day 3" if gap_day else
+                                 "overnight opt-in removed at a restart before day 3",),
                           expect=("entry", "carry", "gap_stop" if gap_day else "carry_flatten"))
 
 
@@ -732,7 +730,9 @@ class InvariantChecker:
 
     def _next_print(self, order: dict) -> tuple[int, Decimal] | None:
         """Independent restatement of the venue rule: the first print received after submission whose market
-        time is not before the submission (a market order never fills on an older trade)."""
+        time is not before the submission (a market order never fills on an older trade), moved against the order by
+        the modeled half-spread and slippage (costs.fill_friction). A limit or stop order skips prints that do not meet
+        its trigger; a limit order (the daily next-open entry) then fills at the observed print, which met its limit."""
         submitted = datetime.fromisoformat(order["submitted_at"])
         with closing(sqlite3.connect(self.db_path)) as connection:
             for row_id, source_ms, price in connection.execute(
@@ -741,7 +741,18 @@ class InvariantChecker:
                     (SOURCE, order["symbol"], order["after_id"], order["submitted_at"])):
                 if source_ms < int(submitted.timestamp() * 1000):
                     continue
-                return row_id, Decimal(str(price))
+                market = Decimal(str(price))
+                order_type = order.get("order_type") or "market"
+                if order_type != "market":
+                    # AC2-7: a resting limit or stop fills on the first print that meets its trigger, not the first print.
+                    target = Decimal(str(order["trigger_price"]))
+                    at_or_below = (order["side"] == "buy") == (order_type == "limit")
+                    if not (market <= target if at_or_below else market >= target):
+                        continue
+                if order_type == "limit":
+                    return row_id, market
+                friction = Decimal(str(round(costs.fill_friction(order["symbol"], float(market)), 6)))
+                return row_id, market + friction if order["side"] == "buy" else market - friction
         return None
 
     # -- the check
@@ -974,7 +985,7 @@ class InvariantChecker:
                     trigger.kind == "open" and trigger.price < stop - 0.005 and \
                     timedelta(0) <= submitted - trigger.received_at <= timedelta(seconds=1):
                 self.stats["gap_stops"] += 1
-                if price != Decimal(str(trigger.price)) or price >= Decimal(str(stop)):
+                if price > Decimal(str(trigger.price)) or price >= Decimal(str(stop)):
                     gap_problems.append(f"gap through stop {stop}: open {trigger.price}, filled at {price}")
         self._result("fill_at_next_print", fill_problems, step)
         self._result("gap_stop_at_open", gap_problems, step)

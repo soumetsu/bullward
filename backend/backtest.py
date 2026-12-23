@@ -40,7 +40,7 @@ from pydantic import AwareDatetime, BaseModel, Field, field_validator
 
 from .indicators import SmaPair, Window, evaluate_signal, list_signals, list_strategies
 from .observations import DEFAULT_DB_PATH
-from .risk import position_size as risk_position_size
+from .risk import check_spread, position_size as risk_position_size, reentry_ready, stock_limits_for
 from .paper import STARTING_CASH, _price, stamp, trade_balances
 from .timeframes import EASTERN, session_bounds
 
@@ -383,11 +383,17 @@ def regime_series(bars, period=14, threshold=22):
             for point in evaluate_signal("adx", bars, {"period": period, "threshold": threshold})]
 
 
-def atr_series(bars, period):
-    """Causal Wilder ATR per bar (None while warming up)."""
+def atr_series(bars, period, *, live_rules=False):
+    """Causal Wilder ATR per bar (None while warming up). ``live_rules`` (every sweep) matches risk.average_true_range:
+    a true range needs the previous close, so the first bar has none and the ATR is ready on bar ``period + 1``. The
+    default counts the first bar's high - low and is ready one bar earlier, which keeps earlier results reproducible."""
     values, previous, average, seed = [], None, None, []
     for bar in bars:
         high, low = bar["high"], bar["low"]
+        if previous is None and live_rules:
+            previous = bar["close"]
+            values.append(None)
+            continue
         true_range = high - low if previous is None else max(high - low, abs(high - previous), abs(low - previous))
         previous = bar["close"]
         if average is None:
@@ -574,7 +580,7 @@ class _Costs:
 
     def half_spread(self, price, quote_bar):
         bid, ask = (quote_bar or {}).get("bid"), (quote_bar or {}).get("ask")
-        if bid is not None and ask is not None and 0 < bid < ask:
+        if bid is not None and ask is not None and 0 < bid <= ask:       # locked (bid = ask) is a measured zero spread
             return (ask - bid) / 2, "recorded"
         return max(self.r.min_half_spread, price * self.r.half_spread_bps / 10_000), "assumed"
 
@@ -668,7 +674,8 @@ def simulate_bars(bars, request, plan=None):
             canonical, settings, votes = signal_series(name, bars, supplied, short=request.short, long=request.long)
         series[name], resolved[name] = votes, {"strategy": canonical, "settings": settings}
     regimes = regime_series(bars) if schedule else ["unknown"] * len(bars)
-    atrs = list(plan["atrs"]) if plan.get("atrs") is not None else atr_series(bars, request.atr_period)
+    atrs = (list(plan["atrs"]) if plan.get("atrs") is not None
+            else atr_series(bars, request.atr_period, live_rules=bool(plan.get("live_rules"))))
     if len(atrs) != len(bars):
         raise ValueError("Precomputed ATR values must match the bars.")
     # Bars before trade_from only warm indicators up: no decisions, fills or equity points there.
@@ -695,6 +702,13 @@ def simulate_bars(bars, request, plan=None):
     if costs.delay_ms:
         totals["delay_cost"] = 0.0
     quote_counts = {"recorded": 0, "assumed": 0}
+    entry_quotes = {"recorded": 0, "assumed": 0, "refused": 0}
+    # Horizon runs (the scorecard path) refuse the stock quotes the live entry gate refuses.
+    quote_limits = stock_limits_for(request.horizon) if request.horizon and multiplier == 1 else None
+    # plan["live_rules"] (the sweep): re-entry cooldown, trailing on the entry ATR and the position cap checked on the
+    # price really paid, as the live engine does.
+    live_rules = bool(plan.get("live_rules"))
+    exited_at = None  # last exit time, for the cooldown
 
     def book(fill):
         for key in totals:
@@ -711,11 +725,26 @@ def simulate_bars(bars, request, plan=None):
             return
         stop_distance = (profile.stop_atr if profile is not None else risk["stop_atr"]) * atr
         equity = cash
+        signal_bar = bars[signal_index]
+        paid = reference
+        if live_rules:
+            paid += costs.half_spread(reference, signal_bar)[0] + costs.slippage(reference) + costs.delay(signal_bar)
         quantity = position_size(equity, risk["risk_pct"], stop_distance, costs.slippage(reference), multiplier,
-                                 reference, cash * request.max_position_pct)
+                                 paid, cash * request.max_position_pct)
         if quantity < 1:
             skipped.append({"time": bar["timestamp"], "reason": "Risk sizing rounds below one unit."})
             return
+        # No quote at all: the assumed spread is charged. A supplied quote must pass the live gate, so a crossed or
+        # one-sided one refuses the entry instead of counting as absent.
+        if quote_limits is not None and (signal_bar.get("bid") is not None or signal_bar.get("ask") is not None):
+            rejects, metrics = check_spread(signal_bar, quote_limits)
+            if rejects:
+                pct = metrics.get("spread_pct")
+                entry_quotes["refused"] += 1
+                skipped.append({"time": bar["timestamp"], "reason": "Entry quote refused: " + (
+                    rejects[0].message if pct is None else f"measured spread {pct * 10_000:.1f} bp is wider than the "
+                    f"{request.horizon} entry cap of {quote_limits.max_spread_pct * 10_000:g} bp.")})
+                return
         state = None
         if profile is not None:
             try:
@@ -723,7 +752,8 @@ def simulate_bars(bars, request, plan=None):
             except ValueError as error:
                 skipped.append({"time": bar["timestamp"], "reason": f"Exit profile rejected the entry: {error}"})
                 return
-        fill = _fill(costs, "buy" if direction > 0 else "sell", reference, quantity, bars[signal_index])
+        fill = _fill(costs, "buy" if direction > 0 else "sell", reference, quantity, signal_bar)
+        entry_quotes[fill["quote"]] += 1
         book(fill)
         cash -= direction * fill["price"] * quantity * multiplier + fill["commission"] + fill["fees"]
         if state is not None:
@@ -735,10 +765,10 @@ def simulate_bars(bars, request, plan=None):
                     "index": index, "stop": stop, "target": target,
                     "risk": stop_distance * quantity * multiplier, "time": bar["timestamp"],
                     "strategy": active_name(signal_index), "regime": regimes[signal_index], "exit_state": state,
-                    "closed_legs": []}
+                    "atr": atr, "closed_legs": []}
 
     def close_position(index, reference, reason, *, limit=False, quote_bar=None, units=None):
-        nonlocal cash, position
+        nonlocal cash, position, exited_at
         direction = position["direction"]
         quantity = position["quantity"] if units is None else min(units, position["quantity"])
         # Entry costs are charged pro rata when a partial (scale-out) closes part of the position.
@@ -780,6 +810,8 @@ def simulate_bars(bars, request, plan=None):
             trade["r_multiple"] = round(trade["net_pnl"] / trade["risk"], 6) if trade["risk"] > 0 else None
             trades.append(trade)
             position = None
+            # A time exit is known only at this bar's close, so the live order fills inside the next bar.
+            exited_at = times[index] + bar_minutes + timedelta(seconds=1 if quote_bar is not None else 0)
         else:
             position["closed_legs"].append(leg)
             position["quantity"] -= quantity
@@ -796,7 +828,7 @@ def simulate_bars(bars, request, plan=None):
         entry = position["entry"]
         per_unit = 2 * abs(entry["price"] - entry["reference"]) + 2 * (
             entry["commission"] + entry["fees"]) / max(position["original_quantity"], 1) / multiplier
-        ctx = {"now": closes_at, "atr": atrs[index], "signal_flipped": vote == -direction,
+        ctx = {"now": closes_at, "atr": position["atr"] if live_rules else atrs[index], "signal_flipped": vote == -direction,
                "regime_ok": None if regime == "unknown" else regime == "trend",
                "session_close": bounds[1] if bounds and flatten_eod else None,
                "cost_allowance_per_unit": per_unit}
@@ -909,11 +941,13 @@ def simulate_bars(bars, request, plan=None):
                            "signal_index": index, "reason": "signal_exit"}
             elif name == "flat":
                 pending = {"action": "exit", "direction": 0, "signal_index": index, "reason": "regime_flat"}
+        elif live_rules and not reentry_ready(exited_at, moment, moment + bar_minutes):
+            pass
         elif vote > 0 or (vote < 0 and request.allow_short):
             pending = {"action": "enter", "direction": vote, "signal_index": index, "reason": "signal"}
 
     return {"trades": trades, "curve": curve, "skipped": skipped, "totals": totals,
-            "quote_counts": quote_counts, "ending_equity": cash, "resolved": resolved,
+            "quote_counts": quote_counts, "entry_quotes": entry_quotes, "ending_equity": cash, "resolved": resolved,
             "regimes": regimes, "risk": risk, "schedule": schedule}
 
 

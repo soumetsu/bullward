@@ -1,10 +1,12 @@
 import asyncio
 import csv
 from .lists import router as lists_router
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing, suppress
 import sqlite3
 from datetime import UTC, datetime
 import re
+from functools import partial
 import logging
 import os
 from pathlib import Path
@@ -33,14 +35,15 @@ from .market_bars import Session, merge_minutes
 from .overview import coverage, market_session
 from .webull import check_paper
 from .paper import cancel_manual, closed_positions, fill_paused_order
-from .observations import DEFAULT_DB_PATH
+from .observations import DEFAULT_DB_PATH, SOURCE as OBSERVATION_SOURCE
 from .paper import watched_symbols, LIVE_BOOK, advance_replay_account, execute_action, paper_state, process_live_account, replay_account_cursor
 from .automation_engine import EntryEngine, automation_symbols
 from .paper_automation import (
-    AutomationAnalysis, AutomationStart, active_run, analyze_candle, automation_state, claim_candle, run_exit_engine,
+    AutomationAnalysis, AutomationStart, active_run, analyze_candle, automation_state, claim_candle, finish_exit_work,
+    run_exit_engine,
     start_automation, stop_automation, stop_previous_runs, strategy_options,
 )
-from . import data_source, feed_compare, horizons, news, presence, recommend, schwab
+from . import data_source, feed_compare, horizons, news, presence, recommend, schwab, webull
 from .replay import recorded_symbols, replay_step
 from .timeframes import aggregate_candles
 from .voice import VoiceConnectionError, VoiceRequest, decision_voice_summary, exchange_voice_offer
@@ -134,6 +137,7 @@ async def lifespan(app):
     await asyncio.to_thread(migrate_database, database)
     await asyncio.to_thread(migrate_database, paper_database, BARS)
     ai_router.configure(database)  # provider settings and the usage ledger live in the primary database
+    await asyncio.to_thread(ai_router.settle_orphan_reservations)   # G22: a previous run's reservations
     tasks = []
     enabled = os.environ.get("INVEST_LIVE_FEED", "1") != "0"
     # Quote stream: Webull only when INVEST_WEBULL_STREAM=1 (opt-in, wins). Otherwise the Schwab stream is on by
@@ -190,19 +194,73 @@ async def lifespan(app):
     try:
         yield
     finally:
-        data_source.get_resolver().bind_loop(None)
-        schwab_stop.set()
-        with suppress(Exception):
-            await recommend.REFRESH.shutdown()
+        await _shutdown(tasks, schwab_stop)
+
+
+SHUTDOWN_DRAIN_SECONDS = 15.0
+
+
+async def _shutdown(tasks, schwab_stop):
+    """Prompt 87 (H11, R1 G10): stop new work, collect every task's result (one failure never skips the rest),
+    let in-flight worker threads (exit checks, broker reconciliation, ledger polls) finish within a bound while the
+    resolver and clients they use still exist, then close every client unconditionally."""
+    log = logging.getLogger(__name__)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + SHUTDOWN_DRAIN_SECONDS   # AC-6: one budget for every phase below, not one per phase
+
+    def remaining():
+        return max(0.0, deadline - loop.time())
+
+    schwab_stop.set()
+    try:
+        # AC2-4: wait_for would wait out the refresh's own cancellation; a timed wait keeps it inside the budget.
+        refresh = asyncio.ensure_future(recommend.REFRESH.shutdown())
+        if not (await asyncio.wait({refresh}, timeout=remaining()))[0]:
+            log.warning("The recommendation refresh was still stopping when the shutdown budget ran out.")
+        tasks = [*tasks, refresh]
         for task in tasks:
             task.cancel()
-        for task in tasks:
-            with suppress(asyncio.CancelledError):
-                await task
-        with suppress(Exception):
-            await news.aclose()
-        with suppress(Exception):
-            await schwab.get_client().aclose()
+        # A cancelled task may itself wait on its worker thread (the standing supervisor, the scanner): bound it.
+        done, pending = await asyncio.wait(tasks, timeout=remaining()) if tasks else (set(), set())
+        for task in done:
+            if not task.cancelled() and task.exception() is not None:
+                log.error("A background task had failed before shutdown (%s).", type(task.exception()).__name__)
+        if pending:
+            log.warning("%d background task(s) were still stopping when the shutdown budget ran out.", len(pending))
+        # Cancelling a task cannot stop a thread it was awaiting; wait for those threads (some use the Webull lanes)
+        # within what is left, keeping a reserve for the exit work and the lanes below.
+        reserve = min(4.0, remaining() / 3)
+        try:
+            await loop.shutdown_default_executor(max(0.01, remaining() - reserve))
+        except Exception as error:   # noqa: BLE001 - shutdown must still close the clients below
+            log.warning("Worker threads did not drain cleanly (%s).", type(error).__name__)
+        # AE-12: exit orders already under way finish, then the Webull lanes close (queued requests end unsent, a
+        # running one may finish). The default executor is shut, so both blocking waits run on a one-off thread.
+        closer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="shutdown")
+        try:
+            with suppress(Exception):
+                lanes = min(2.0, remaining() / 2)
+                if not await loop.run_in_executor(closer, finish_exit_work, max(0.0, remaining() - lanes)):
+                    log.warning("Exit work was still running when the shutdown budget ran out.")
+            with suppress(Exception):
+                if not await loop.run_in_executor(closer, partial(webull.close_http_client, timeout=remaining())):
+                    log.warning("A Webull request was still running when the shutdown budget ran out.")
+        finally:
+            closer.shutdown(wait=False)
+    finally:
+        data_source.get_resolver().bind_loop(None)
+        # AE3-2: every closer shares what is left of the budget. A lane that outlived the bounded close above is
+        # already refused new work; waiting on it again here (aclose polls until its thread ends) would overrun.
+        closers = [asyncio.ensure_future(close()) for close in (news.aclose, schwab.get_client().aclose,
+                                                                webull.aclose_http_client)]
+        done, pending = await asyncio.wait(closers, timeout=max(0.01, remaining()))
+        for closer_task in pending:
+            closer_task.cancel()
+        for closer_task in done:
+            if not closer_task.cancelled() and closer_task.exception() is not None:
+                log.warning("A client did not close cleanly (%s).", type(closer_task.exception()).__name__)
+        if pending:
+            log.warning("%d client(s) were still closing when the shutdown budget ran out.", len(pending))
 
 
 def schwab_stream_wanted():
@@ -232,9 +290,14 @@ app.include_router(demo_router)
 from . import standing_routes  # noqa: E402
 app.include_router(standing_routes.router)
 
+# Prompt 87 (G20): bump when the browser/backend contract changes, together with frontend/src/apiRevision.js, so a
+# page served by a newer or older Vite build than the running backend says so instead of failing confusingly.
+API_REVISION = 87
+
+
 @app.get("/api/health")
-async def health() -> dict[str, str]:
-    return {"status": "ok"}
+async def health() -> dict:
+    return {"status": "ok", "api_revision": API_REVISION}
 
 
 _feed_compare_lock = asyncio.Lock()
@@ -315,9 +378,55 @@ def market_history(db_path, symbol, interval, session="RTH"):
     return aggregate_candles(minutes, interval, as_of), source_time
 
 
+def _chart_fingerprint(reader, symbol):
+    """Indexed probes of one chart's own inputs (Prompt 87, R1 G15): its newest observation and its stored-bar
+    count and latest acquisition. A write that changes neither skips the full rebuild; a new minute still rebuilds."""
+    try:
+        observed = reader.execute("SELECT id FROM observations WHERE ticker=? ORDER BY source_time_ms DESC, id DESC "
+                                  "LIMIT 1", (symbol,)).fetchone()
+        # AC-7: a late or revised event has an older source time but is the newest receipt (indexed probe).
+        received = reader.execute("SELECT id FROM observations WHERE source=? AND ticker=? "
+                                  "ORDER BY received_at_utc DESC, id DESC LIMIT 1", (OBSERVATION_SOURCE, symbol)).fetchone()
+        bar = reader.execute("SELECT count(*), max(acquired) FROM webull_bars WHERE symbol=?",   # backfills too
+                             (symbol,)).fetchone()
+    except sqlite3.Error:
+        return None   # unknown: rebuild on every write, as before
+    return (observed, received, bar)
+
+
+def _inserted_since(reader, symbol, since):
+    """(newest observation id, whether this symbol gained a row after ``since``). SQLite has one writer, so row ids
+    follow commit order: a receipt committed late, with older source and receipt times than the newest, still has a
+    higher id (AC2-5). The rowid range covers only rows written since the last check (``+ticker`` keeps the planner on
+    it rather than scanning the symbol's whole history)."""
+    try:
+        high = reader.execute("SELECT max(id) FROM observations").fetchone()[0] or 0
+        inserted = since is not None and high > since and reader.execute(
+            "SELECT 1 FROM observations WHERE id > ? AND +ticker = ? LIMIT 1", (since, symbol)).fetchone() is not None
+    except sqlite3.Error:
+        return None, True
+    return high, inserted
+
+
+def _chart_revision(reader, symbol, revision):
+    """((data_version, minute, fingerprint, newest id), rebuild?) for one chart socket. Any write or a new minute is
+    checked, but only a new minute, a change in this chart's own inputs or a new row for its symbol rebuilds (an
+    unknown fingerprint always does)."""
+    data_version = reader.execute("PRAGMA data_version").fetchone()[0]
+    minute = int(datetime.now(UTC).timestamp()) // 60
+    if revision is not None and revision[:2] == (data_version, minute):
+        return revision, False
+    fingerprint = _chart_fingerprint(reader, symbol)
+    high, inserted = _inserted_since(reader, symbol, revision[3] if revision is not None else None)
+    stale = (revision is None or minute != revision[1] or fingerprint is None or fingerprint != revision[2]
+             or inserted)
+    return (data_version, minute, fingerprint, high), stale
+
+
 def _open_data_version_reader(db_path):
     uri = db_path.resolve().as_uri() + "?mode=ro"
-    connection = sqlite3.connect(uri, uri=True)
+    # Used by one socket at a time from a worker thread (AC-7: the revision probes stay off the event loop).
+    connection = sqlite3.connect(uri, uri=True, check_same_thread=False)
     try:
         connection.execute("PRAGMA query_only = ON")
     except BaseException:
@@ -386,6 +495,8 @@ def replay(
     step: Literal["receipt", "minute", "current"] = "receipt",
 ):
     database = app.state.feed.db_path
+    if book is not None:
+        _authorize_book_write(request, book)   # G2: an owned book's replay cursor and fills are private
     try:
         symbol = symbol.upper()
         advance = request.method == "POST"
@@ -542,6 +653,20 @@ def _authorize_run_write(request: Request, run_id):
         _auth_error(error)
 
 
+def _authorize_snapshot(request: Request, snapshot_id):
+    try:
+        return auth.require_snapshot_access(app.state.feed.db_path, snapshot_id, request.cookies.get(auth.COOKIE_NAME))
+    except auth.AuthError as error:
+        _auth_error(error)
+
+
+def _authorize_decision(request: Request, decision_id):
+    try:
+        return auth.require_decision_access(app.state.feed.db_path, decision_id, request.cookies.get(auth.COOKIE_NAME))
+    except auth.AuthError as error:
+        _auth_error(error)
+
+
 @app.post("/api/auth/sign-up", status_code=201)
 def sign_up_account(settings: auth.SignUp, response: Response):
     try:
@@ -581,7 +706,8 @@ def current_account(request: Request):
 
 
 @app.get("/api/profiles/{profile_id}/preferences")
-def account_preferences(profile_id: UUID):
+def account_preferences(profile_id: UUID, request: Request):
+    _authorize_profile_write(request, str(profile_id))
     return auth.load_preferences(app.state.feed.db_path, str(profile_id))
 
 
@@ -782,7 +908,9 @@ def service_status():
 
 
 @app.post("/api/decision-snapshots", status_code=201)
-def freeze_decision_snapshot(selection: SnapshotRequest):
+def freeze_decision_snapshot(selection: SnapshotRequest, request: Request):
+    _authorize_book_write(request, selection.replay.book if selection.replay and selection.replay.book
+                          else selection.book)
     try:
         return create_snapshot(app.state.feed.db_path, selection, app.state.source_label)
     except ValueError as error:
@@ -918,8 +1046,18 @@ def stop_paper_automation(run_id: UUID, request: Request):
         raise HTTPException(status_code=404, detail=str(error)) from error
 
 
+def _replay_run_only(request: Request, run_id):
+    """Prompt 87 (G2/G23): the browser-stepped candle routes serve Replay only; live runs are server-driven."""
+    _authorize_run_write(request, run_id)
+    with closing(sqlite3.connect(app.state.feed.db_path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        row = connection.execute("SELECT replay_start FROM paper_automation_runs WHERE id=?", (str(run_id),)).fetchone()
+    if row is not None and row[0] is None:
+        raise HTTPException(409, "Live automation runs are driven by the server engine; this route serves Replay only.")
+
+
 @app.post("/api/paper/automation/{run_id}/candles")
-def prepare_paper_candle(run_id: UUID, selection: SnapshotRequest):
+def prepare_paper_candle(run_id: UUID, selection: SnapshotRequest, http: Request):
+    _replay_run_only(http, run_id)
     try:
         return claim_candle(app.state.feed.db_path, str(run_id), selection, app.state.source_label)
     except ValueError as error:
@@ -927,7 +1065,8 @@ def prepare_paper_candle(run_id: UUID, selection: SnapshotRequest):
 
 
 @app.post("/api/paper/automation/{run_id}/jobs/{job_id}/analyze")
-def analyze_paper_candle(run_id: UUID, job_id: UUID, request: AutomationAnalysis):
+def analyze_paper_candle(run_id: UUID, job_id: UUID, request: AutomationAnalysis, http: Request):
+    _replay_run_only(http, run_id)
     try:
         return analyze_candle(app.state.feed.db_path, str(run_id), str(job_id), request, request_decision)
     except ValueError as error:
@@ -935,7 +1074,8 @@ def analyze_paper_candle(run_id: UUID, job_id: UUID, request: AutomationAnalysis
 
 
 @app.get("/api/decision-snapshots/{snapshot_id}")
-def read_decision_snapshot(snapshot_id: UUID):
+def read_decision_snapshot(snapshot_id: UUID, request: Request):
+    _authorize_snapshot(request, snapshot_id)
     snapshot = get_snapshot(app.state.feed.db_path, str(snapshot_id))
     if snapshot is None:
         raise HTTPException(status_code=404, detail="Decision snapshot not found.")
@@ -943,13 +1083,16 @@ def read_decision_snapshot(snapshot_id: UUID):
 
 
 @app.post("/api/decisions", status_code=201)
-def decide(request: DecisionRequest | None = None):
+def decide(http: Request, request: DecisionRequest | None = None):
     snapshot_id = str(request.snapshot_id) if request and request.snapshot_id else None
+    if snapshot_id:
+        _authorize_snapshot(http, snapshot_id)
     return request_decision(app.state.feed.db_path, snapshot_id, image_url=request.image_url if request else None)
 
 
 @app.get("/api/decisions/{decision_id}")
-def read_decision(decision_id: UUID):
+def read_decision(decision_id: UUID, request: Request):
+    _authorize_decision(request, decision_id)
     decision = get_decision(app.state.feed.db_path, str(decision_id))
     if decision is None:
         raise HTTPException(status_code=404, detail="Decision not found.")
@@ -957,7 +1100,8 @@ def read_decision(decision_id: UUID):
 
 
 @app.get("/api/decisions/{decision_id}/capture")
-def read_decision_capture(decision_id: UUID):
+def read_decision_capture(decision_id: UUID, request: Request):
+    _authorize_decision(request, decision_id)
     png = get_capture(app.state.feed.db_path, str(decision_id))
     if png is None:
         raise HTTPException(status_code=404, detail="Chart capture not found.")
@@ -965,7 +1109,8 @@ def read_decision_capture(decision_id: UUID):
 
 
 @app.get("/api/decisions/{decision_id}/voice-summary")
-def read_voice_summary(decision_id: UUID):
+def read_voice_summary(decision_id: UUID, request: Request):
+    _authorize_decision(request, decision_id)
     summary = decision_voice_summary(app.state.feed.db_path, str(decision_id))
     if summary is None:
         raise HTTPException(status_code=404, detail="Decision not found.")
@@ -1059,7 +1204,7 @@ def discuss(decision_id: UUID, question: Question, request: Request, response: R
     require_local_dashboard(request)
     response.headers["Cache-Control"] = "no-store"
     try:
-        return ask_chat(read_voice_summary(decision_id), question)
+        return ask_chat(read_voice_summary(decision_id, request), question)
     except ChatError as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
 
@@ -1067,7 +1212,7 @@ def discuss(decision_id: UUID, question: Question, request: Request, response: R
 @app.post("/api/voice/sessions", status_code=201)
 def start_voice_session(offer: VoiceRequest, request: Request, response: Response):
     require_local_dashboard(request)
-    summary = read_voice_summary(offer.decision_id)
+    summary = read_voice_summary(offer.decision_id, request)
     try:
         result = exchange_voice_offer(summary, offer.sdp)
     except VoiceConnectionError as error:
@@ -1100,15 +1245,13 @@ async def live_candles(socket: WebSocket, symbol: Symbol = SYMBOL, interval: Int
         revision_reader = _open_data_version_reader(feed.db_path)
         while True:
             # Rebuild only on writes or a minute boundary. A session can contain thousands of bars.
-            data_version = revision_reader.execute("PRAGMA data_version").fetchone()[0]
-            version = (data_version, int(datetime.now(UTC).timestamp()) // 60)
-            if version != revision:
+            revision, stale = await asyncio.to_thread(_chart_revision, revision_reader, symbol, revision)
+            if stale:
                 minutes, source_time, as_of = await asyncio.to_thread(chart_minutes, feed.db_path, symbol, session)
                 latest_minute = minutes[-1]["candle"]["timestamp"] if minutes else None
                 scheduled = market_session(as_of)
                 rows = await asyncio.to_thread(aggregate_candles, minutes, interval, as_of)
                 current = {row["candle"]["timestamp"]: row for row in rows}
-                revision = version
             else:
                 current = previous
             metadata = (feed.status, source_time, tuple(feed.bars.items()), latest_minute, scheduled)

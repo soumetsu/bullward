@@ -45,6 +45,7 @@ import json
 import math
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 
 MODES = ("default", "flat", "measured")
@@ -191,6 +192,22 @@ def profile_for(symbol: str, mode: str = "default", *, calibration: dict | None 
     if calibration is None:
         calibration = load_calibration(calibration_path)
     return measured_profile(symbol, calibration, now)
+
+
+@lru_cache(maxsize=4)
+def _calibration_at(path: Path, modified_ns: int) -> dict | None:
+    return load_calibration(path)
+
+
+def fill_friction(symbol: str, price: float, now: datetime | None = None) -> float:
+    """Dollars per share one side of a stock market order gives up in the model the sweeps charge: half the measured
+    spread (default table when there is no fresh calibration, never below the penny floor) plus slippage."""
+    try:
+        calibration = _calibration_at(CALIBRATION_PATH, CALIBRATION_PATH.stat().st_mtime_ns)
+    except OSError:
+        calibration = None
+    profile = measured_profile(symbol, calibration, now)
+    return max(profile.min_half_spread, price * profile.half_spread_bps / 10_000) + price * profile.slippage_bps / 10_000
 
 
 def apply_overrides(profile: CostProfile, overrides: dict | None) -> CostProfile:

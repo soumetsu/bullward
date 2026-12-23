@@ -22,6 +22,12 @@ source and measurement time; None for scorecards stored before cost profiles exi
 Benchmark: entries carry the scorecard's ``benchmark`` (buy-and-hold over the same OOS period; information only,
 never part of ``passed`` or the ranking). Its after-tax fields are recomputed with the current tax rate on read;
 older scorecards have ``benchmark`` None.
+Evidence: ``passed`` is the owner's base pass bar only. ``auto_eligible`` (the full bar: what automatic selection may
+activate and what a fixed-strategy run may start without an acknowledgement) also needs a positive deflated t over
+every configuration ever searched for the symbol (symbol_trials), a net result above risk-matched SPY
+(``spy_benchmark``) and a test under the current simulation rules (``engine_rules``, sweep.ENGINE_RULES). The deflation compares t with the best expected from that many random configurations; it is not
+significance at a stated error rate. A card that only passes the base bar is labeled WEAK: it stays listed and the owner
+can still confirm or acknowledge it. Cards stored before these fields need a new refresh.
 """
 
 from __future__ import annotations
@@ -34,6 +40,7 @@ import re
 import sqlite3
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -52,6 +59,7 @@ MAX_REFRESH_SYMBOLS = 30
 MAX_JOBS = 20
 SYMBOL_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9.\-]{0,15}$")
 FAIL_NOTE_PREFIX = "Did not pass the bar:"
+ELIGIBLE, WEAK, FAILS = "passes", "passes base bar only", "fails"
 # Strategy names used by automation runs -> sweep family names used in scorecards.
 STRATEGY_ALIASES = {"sma": "sma_cross", "ema": "ema_cross"}
 
@@ -280,9 +288,10 @@ def _rows_for(result: dict, sweep_id: str, generated_at: str) -> list[tuple]:
         if len(pnls) > MAX_STORED_PNLS:
             pnls = []          # too many to keep: the exact net in the metrics is used for tax instead
         mt = detail.get("multiple_testing") or {}
-        compact = {k: detail[k] for k in ("series_trials", "bars", "fingerprint", "per_fold_tax_sum") if k in detail}
-        compact["multiple_testing"] = {k: mt.get(k) for k in ("t_stat", "expected_max_t", "deflated_t",
-                                                                "p_bonferroni", "significant", "trials")}
+        compact = {k: detail[k] for k in ("series_trials", "searched", "bars", "fingerprint", "per_fold_tax_sum")
+                   if k in detail}
+        compact["multiple_testing"] = {k: mt.get(k) for k in ("method", "t_stat", "expected_max_t", "deflated_t",
+                                                                "p_bonferroni", "clears_hurdle", "trials")}
         rows.append((card["symbol"], card["horizon"], card["interval"], card["strategy"], sweep_id, generated_at,
                      int(bool(card["passed"])), ranked.get(key), _expectancy(card), _fold_fraction(card),
                      _finite(mt.get("deflated_t")), json.dumps(card, default=str), json.dumps(pnls),
@@ -290,20 +299,81 @@ def _rows_for(result: dict, sweep_id: str, generated_at: str) -> list[tuple]:
     return rows
 
 
+_SEARCH_COLUMNS = """symbol, horizon, interval, strategy, json_extract(detail, '$.searched') AS searched,
+    COALESCE(json_extract(detail, '$.horizon_trials'), json_extract(detail, '$.multiple_testing.trials')) AS total"""
+
+
+def _keep_search_counts(connection, rows: list[tuple]) -> list[tuple]:
+    """``rows`` with each card's largest search so far carried into its detail, so replacing a card with one from a
+    smaller sweep never lowers the symbol's search count. Call inside the write transaction that stores them."""
+    previous = {}
+    for symbol in {row[0] for row in rows}:
+        for old in connection.execute(f"SELECT {_SEARCH_COLUMNS} FROM strategy_scorecards WHERE symbol = ?", (symbol,)):
+            previous[tuple(old)[:4]] = (int(old["searched"] or 0), int(old["total"] or 0))
+    out = []
+    for row in rows:
+        detail = json.loads(row[-1])
+        searched, total = previous.get(row[:4], (0, 0))
+        searched = max(searched, int(detail.get("searched") or 0))
+        if searched:
+            detail["searched"] = searched
+        detail["horizon_trials"] = max(total, int(detail["multiple_testing"].get("trials") or 0))
+        out.append((*row[:-1], json.dumps(detail, default=str)))
+    return out
+
+
+def symbol_trials(connection, symbol: str | None = None) -> dict[str, int]:
+    """{symbol: configurations ever searched for it} over the stored cards (one small read per card; with ``symbol``
+    only that symbol's cards). Symbols without cards are left out: use sweep.symbol_trial_count() for them."""
+    from .sweep import symbol_trial_counts
+    where, args = (" WHERE symbol = ?", (symbol,)) if symbol else ("", ())
+    return symbol_trial_counts(connection.execute(f"SELECT {_SEARCH_COLUMNS} FROM strategy_scorecards{where}", args))
+
+
+def settle_summary(connection, sweep_result: dict) -> dict:
+    """The sweep's summary with every verdict on the largest search per symbol, stored or in this sweep. That is the
+    count its cards get once saved, so a small refresh after a large search never reports a pass the card refuses."""
+    from .sweep import searches, summarize, symbol_trial_counts
+    summary, cards = sweep_result.get("summary") or {}, sweep_result.get("scorecards") or []
+    if not cards:
+        return summary
+    details = sweep_result.get("details") or {}
+    rows = searches(cards, details)
+    for symbol in {card["symbol"] for card in cards}:
+        rows += connection.execute(f"SELECT {_SEARCH_COLUMNS} FROM strategy_scorecards WHERE symbol = ?",
+                                   (symbol,)).fetchall()
+    return {**summary, **summarize(cards, details, float(sweep_result.get("tax_rate", DEFAULT_TAX_RATE)),
+                                   symbol_trial_counts(rows))}
+
+
+def settle_stored(db_path, sweep_result: dict) -> None:
+    """settle_summary for a sweep that is not saved (read only; without a database or its tables nothing changes)."""
+    if not Path(db_path).exists():
+        return
+    try:
+        with _connect(db_path) as connection:
+            sweep_result["summary"] = settle_summary(connection, sweep_result)
+    except sqlite3.OperationalError as error:
+        if not _missing_table(error):
+            raise
+
+
 def save_sweep(db_path, sweep_result: dict, *, fetch: bool = False, now: datetime | None = None,
                sweep_id: str | None = None) -> str:
     """Persist one sweep.run_sweep result; each scorecard replaces the previous one for its
-    (symbol, horizon, interval, strategy). Returns the sweep id."""
+    (symbol, horizon, interval, strategy). Returns the sweep id. ``sweep_result["summary"]`` is replaced by the stored
+    one (settle_summary), so the caller reports the same verdict as the cards."""
     sweep_id = sweep_id or uuid4().hex
     generated_at = sweep_result.get("generated_at") or _iso(_now(now))
     config = sweep_result.get("config") or {}
-    summary = {k: v for k, v in (sweep_result.get("summary") or {}).items() if k != "ranked"}
-    if sweep_result.get("cost_mode"):
-        summary["cost_mode"] = sweep_result["cost_mode"]
     rows = _rows_for(sweep_result, sweep_id, generated_at)
     horizons = config.get("horizons") or sorted({row[1] for row in rows})
     symbols = config.get("symbols") or sorted({row[0] for row in rows})
     with _connect(db_path, write=True) as connection:
+        settled = settle_summary(connection, sweep_result)
+        summary = {k: v for k, v in settled.items() if k != "ranked"}
+        if sweep_result.get("cost_mode"):
+            summary["cost_mode"] = sweep_result["cost_mode"]
         connection.execute(
             """INSERT INTO strategy_sweeps (id, generated_at, finished_at, horizons, symbols, config_hash, fetch,
                pass_bar, tax_rate, summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -323,7 +393,9 @@ def save_sweep(db_path, sweep_result: dict, *, fetch: bool = False, now: datetim
                generated_at = excluded.generated_at, passed = excluded.passed, rank = excluded.rank,
                expectancy_after_tax = excluded.expectancy_after_tax, fold_fraction = excluded.fold_fraction,
                deflated_t = excluded.deflated_t, scorecard = excluded.scorecard, oos_pnls = excluded.oos_pnls,
-               fold_net = excluded.fold_net, detail = excluded.detail""", rows)
+               fold_net = excluded.fold_net, detail = excluded.detail""", _keep_search_counts(connection, rows))
+    if "summary" in sweep_result:
+        sweep_result["summary"] = settled
     return sweep_id
 
 
@@ -356,7 +428,7 @@ def _save_unit_scorecards(db_path, sweep_id: str, job: dict, unit_results: list[
                generated_at = excluded.generated_at, passed = excluded.passed, rank = excluded.rank,
                expectancy_after_tax = excluded.expectancy_after_tax, fold_fraction = excluded.fold_fraction,
                deflated_t = excluded.deflated_t, scorecard = excluded.scorecard, oos_pnls = excluded.oos_pnls,
-               fold_net = excluded.fold_net, detail = excluded.detail""", rows)
+               fold_net = excluded.fold_net, detail = excluded.detail""", _keep_search_counts(connection, rows))
 
 
 # --------------------------------------------------------------------------- loading
@@ -376,16 +448,68 @@ def _read_rows(db_path, horizon: str, symbol: str | None) -> list[sqlite3.Row]:
         raise
 
 
-def _entry(row: sqlite3.Row, gate: GateConfig, tax_rate: float) -> dict:
+def evidence_of(card: dict, detail: dict, trials: int | None = None) -> dict:
+    """The full-bar verdict for a re-scored card, computed on read; missing fields are never a pass:
+    {"auto_eligible", "evidence", "evidence_reasons", "evidence_warnings", "symbol_trials", "search_hurdle_t",
+    "deflated_t", "clears_search_hurdle"}. ``trials`` is the symbol's search count (symbol_trials).
+
+    ``evidence_warnings`` never change the verdict: they say where the tested rule and the published settings differ."""
+    from .sweep import ENGINE_RULES, expected_max_z, symbol_trial_count
+    trials = trials or symbol_trial_count()
+    hurdle = expected_max_z(trials)
+    t_stat = _finite((detail.get("multiple_testing") or {}).get("t_stat"))
+    deflated = None if t_stat is None else round(t_stat - hurdle, 4)
+    spy = card.get("spy_benchmark")
+    tested = card["engine_rules"] if type(card.get("engine_rules")) is int else None
+    reasons, warnings = [], []
+    if deflated is None or not isinstance(spy, dict):
+        reasons.append("Run a refresh: this result was stored without the search or SPY comparison.")
+    elif tested is None or tested < ENGINE_RULES:
+        reasons.append("Run a refresh: this result was tested under older simulation rules "
+                       f"({'not recorded' if tested is None else f'version {tested}'}, now {ENGINE_RULES}).")
+    elif tested != ENGINE_RULES:   # AS4-3: a newer revision (after a rollback) is not the rules this app runs either
+        reasons.append(f"Run a refresh: this result was tested under newer simulation rules (version {tested}) than "
+                       f"this app runs (version {ENGINE_RULES}).")
+    if deflated is not None and deflated <= 0:
+        reasons.append(f"Its t of {t_stat:.2f} is not above {hurdle:.2f}, the best expected from {trials} random "
+                       "configurations (the number searched for this symbol).")
+    if isinstance(spy, dict) and not (spy.get("status") == "ok" and spy.get("beats") is True):
+        reasons.append("It does not beat SPY held at the same risk over the same sessions." if spy.get("status") == "ok"
+                       else f"The SPY comparison is unavailable. {spy.get('reason') or ''}".strip())
+    scope = card.get("evidence_scope") or {}
+    latest = scope.get("published_variant") or {}
+    if _finite(latest.get("net_pnl")) is not None and latest["net_pnl"] < 0:
+        warnings.append(f"The published settings lost ${-latest['net_pnl']:,.2f} in the {latest.get('folds')} of "
+                        f"{scope.get('folds')} out-of-sample folds that used them; the pass comes from the whole rolling "
+                        "rule, which re-picks its settings each fold.")
+    passed = bool(card.get("passed"))
+    return {"auto_eligible": passed and not reasons, "evidence": FAILS if not passed else WEAK if reasons else ELIGIBLE,
+            "evidence_reasons": reasons, "evidence_warnings": warnings, "symbol_trials": trials,
+            "search_hurdle_t": round(hurdle, 4), "deflated_t": deflated,
+            "clears_search_hurdle": deflated is not None and deflated > 0}
+
+
+def _entry(row: sqlite3.Row, gate: GateConfig, tax_rate: float, trials: int | None = None) -> dict:
     card = rescore(json.loads(row["scorecard"]), gate, tax_rate, oos_pnls=json.loads(row["oos_pnls"]))
-    detail = json.loads(row["detail"])
-    mt = detail.get("multiple_testing") or {}
+    verdict = evidence_of(card, json.loads(row["detail"]), trials)
+    # The card is shown on its own (Scorecard.vue), so it carries the same verdict.
+    card.update({key: verdict[key] for key in ("auto_eligible", "evidence", "evidence_reasons", "evidence_warnings")})
     return {"symbol": card["symbol"], "horizon": card["horizon"], "strategy": card["strategy"],
             "params": card.get("params") or {}, "exit_profile": card.get("exit_profile"),
             "interval": card["interval"], "scorecard": card, "generated_at": row["generated_at"],
             "cost_profile": card.get("cost_profile"), "data_depth": card.get("data_depth"),
-            "benchmark": card.get("benchmark"),
-            "deflated_t": _finite(row["deflated_t"]), "significant_after_trials": bool(mt.get("significant"))}
+            "benchmark": card.get("benchmark"), "spy_benchmark": card.get("spy_benchmark"),
+            **verdict}
+
+
+def stored_entries(db_path, horizon: str, symbol: str | None, gate: GateConfig, tax_rate: float) -> list[dict]:
+    """Every stored card of the horizon (or one symbol's), re-scored with its full-bar verdict."""
+    rows = _read_rows(db_path, horizon, symbol)
+    if not rows:
+        return []
+    with _connect(db_path) as connection:
+        trials = symbol_trials(connection, symbol)
+    return [_entry(row, gate, tax_rate, trials.get(row["symbol"])) for row in rows]
 
 
 def normalize_symbol(symbol: str | None) -> str | None:
@@ -402,8 +526,8 @@ def load_recommendations(db_path, horizon: str, symbol: str | None = None, gate:
                          max_age: timedelta = DEFAULT_MAX_AGE) -> dict:
     """The GET /api/recommendations payload, re-scored against ``gate`` and ``tax_rate``.
 
-    items   passing scorecards ranked by after-tax OOS expectancy per trade, then positive-fold fraction,
-            then the deflated t-statistic.
+    items   passing scorecards, those eligible for automatic selection first, each group ranked by after-tax OOS
+            expectancy per trade, then positive-fold fraction, then the deflated t-statistic.
     failing the best failing candidates (at most MAX_FAILING), for display only."""
     spec = horizon_mod.get_horizon(horizon)
     symbol = normalize_symbol(symbol)
@@ -412,24 +536,29 @@ def load_recommendations(db_path, horizon: str, symbol: str | None = None, gate:
         gate = gate or stored_gate
         tax_rate = stored_tax if tax_rate is None else tax_rate
     tax_rate = validate_rate(tax_rate)
-    rows = _read_rows(db_path, spec.name, symbol)
-    entries = [_entry(row, gate, tax_rate) for row in rows]
-    passing = sorted((e for e in entries if e["scorecard"]["passed"]), key=_rank_key)
+    entries = stored_entries(db_path, spec.name, symbol, gate, tax_rate)
+    passing = sorted((e for e in entries if e["scorecard"]["passed"]),
+                     key=lambda e: (not e["auto_eligible"], *_rank_key(e)))
     failing = sorted((e for e in entries if not e["scorecard"]["passed"]), key=_failing_key)[:MAX_FAILING]
     for position, entry in enumerate(passing, 1):
         entry["rank"] = position
-    newest = max((t for t in (_parse_time(row["generated_at"]) for row in rows) if t), default=None)
+    newest = max((t for t in (_parse_time(entry["generated_at"]) for entry in entries) if t), default=None)
     current = _now(now)
     stale = newest is None or current - newest > max_age
     notes = []
-    if not rows:
+    if not entries:
         notes.append(f"No {spec.label.lower()} results yet{' for ' + symbol if symbol else ''}. "
                      "Run a refresh to evaluate strategies on cached history.")
     elif stale:
         notes.append(f"These results are older than {max_age.days} days; run a refresh.")
-    if rows and not passing:
+    if entries and not passing:
         notes.append(f"None of the {len(entries)} {spec.label.lower()} strategy results pass the current bar after "
                      f"costs and {tax_rate:.0%} tax. Do not trade these strategies on this evidence.")
+    weak = sum(not entry["auto_eligible"] for entry in passing)
+    if weak:
+        notes.append(f"{weak} of {len(passing)} results pass the base bar only: their t is not above the best expected "
+                     "from that many random configurations, they do not beat SPY at the same risk, or they need a refresh. "
+                     "Automatic selection never activates them, and a fixed-strategy run needs your acknowledgement.")
     return {"horizon": spec.name, "symbol": symbol, "generated_at": _iso(newest) if newest else None,
             "stale": stale, "pass_bar": gate.to_dict(), "tax_rate": tax_rate, "none_pass": not passing,
             "items": passing, "failing": failing, "total": len(entries), "notes": notes}
@@ -438,9 +567,10 @@ def load_recommendations(db_path, horizon: str, symbol: str | None = None, gate:
 # --------------------------------------------------------------------------- gate acknowledgement
 
 def gate_evidence(db_path, symbol: str, horizon: str, strategy: str | None, interval: str | None = None) -> dict:
-    """Stored-scorecard verdict for starting a run, under the CURRENT pass bar and tax rate.
+    """Stored-scorecard verdict for starting a run, under the CURRENT full bar and tax rate.
 
-    Returns {"status": "none" | "passed" | "failed", "failing_checks": [labels], "scorecard": card | None}.
+    Returns {"status": "none" | "passed" | "weak" | "failed", "failing_checks": [labels], "scorecard": card | None}.
+    "weak" passes the base bar only; its ``failing_checks`` are the evidence reasons.
     The scorecard for the run's interval is used when one exists; otherwise any interval of the horizon counts
     and one passing interval is enough."""
     key = strategy_key(strategy)
@@ -451,6 +581,7 @@ def gate_evidence(db_path, symbol: str, horizon: str, strategy: str | None, inte
             rows = connection.execute(
                 "SELECT * FROM strategy_scorecards WHERE horizon = ? AND symbol = ? AND strategy = ?",
                 (horizon, str(symbol).upper(), key)).fetchall()
+            trials = symbol_trials(connection, str(symbol).upper()).get(str(symbol).upper())
     except sqlite3.OperationalError as error:
         if _missing_table(error):
             return {"status": "none", "failing_checks": [], "scorecard": None}
@@ -458,30 +589,35 @@ def gate_evidence(db_path, symbol: str, horizon: str, strategy: str | None, inte
     if not rows:
         return {"status": "none", "failing_checks": [], "scorecard": None}
     gate, tax_rate = get_gate(db_path)
-    cards = [rescore(json.loads(r["scorecard"]), gate, tax_rate, oos_pnls=json.loads(r["oos_pnls"])) for r in rows]
+    cards = [_entry(row, gate, tax_rate, trials)["scorecard"] for row in rows]
     exact = [card for card in cards if card["interval"] == interval]
     pool = exact or cards
-    winner = next((card for card in pool if card["passed"]), None)
-    if winner:
-        return {"status": "passed", "failing_checks": [], "scorecard": winner}
+    for status, winner in (("passed", next((card for card in pool if card["auto_eligible"]), None)),
+                           ("weak", next((card for card in pool if card["passed"]), None))):
+        if winner:
+            return {"status": status, "failing_checks": list(winner["evidence_reasons"]), "scorecard": winner}
     card = pool[0]
     return {"status": "failed", "failing_checks": [c["label"] for c in card["checks"] if not c["ok"]],
             "scorecard": card}
 
 
 def scorecard_coverage(db_path, symbols: list[str] | tuple[str, ...]) -> dict[str, dict]:
-    """Bounded read of stored scorecard coverage per symbol across all horizons (re-scored against current gate)."""
+    """Bounded read of stored scorecard coverage per symbol across all horizons (re-scored against current gate).
+    ``passing`` counts the base bar, ``eligible`` the full bar."""
     clean = [str(s).upper() for s in symbols if s]
-    out = {sym: {"horizons": [], "passing": 0, "total": 0, "scored": False} for sym in clean}
+    out = {sym: {"horizons": [], "passing": 0, "eligible": 0, "total": 0, "scored": False} for sym in clean}
     if not clean:
         return out
     placeholders = ",".join("?" for _ in clean)
     try:
         with _connect(db_path) as connection:
             rows = connection.execute(
-                f"SELECT symbol, horizon, scorecard, oos_pnls FROM strategy_scorecards WHERE symbol IN ({placeholders})",
+                f"SELECT * FROM strategy_scorecards WHERE symbol IN ({placeholders})",
                 clean,
             ).fetchall()
+            trials = {}
+            for sym in {row["symbol"] for row in rows}:
+                trials.update(symbol_trials(connection, sym))
     except sqlite3.OperationalError as error:
         if _missing_table(error):
             return out
@@ -492,7 +628,8 @@ def scorecard_coverage(db_path, symbols: list[str] | tuple[str, ...]) -> dict[st
         sym = str(row["symbol"]).upper()
         if sym not in out:
             continue
-        card = rescore(json.loads(row["scorecard"]), gate, tax_rate, oos_pnls=json.loads(row["oos_pnls"]))
+        card = _entry(row, gate, tax_rate, trials.get(row["symbol"]))["scorecard"]
+        out[sym]["eligible"] += card["auto_eligible"]
         out[sym]["total"] += 1
         out[sym]["scored"] = True
         horizons_by_sym[sym].add(row["horizon"])
@@ -511,15 +648,16 @@ def unscored_symbols(db_path, symbols: list[str] | tuple[str, ...]) -> list[str]
 
 def require_acknowledgement(db_path, symbol: str, horizon: str | None, strategy: str | None,
                             interval: str | None, acknowledged: bool | None) -> None:
-    """Raise ValueError (HTTP 409) when stored evidence fails the current bar and the start was not acknowledged."""
+    """Raise ValueError (HTTP 409) when stored evidence fails the current full bar and the start was not acknowledged."""
     if not horizon or acknowledged is True:
         return
     evidence = gate_evidence(db_path, symbol, horizon, strategy, interval)
-    if evidence["status"] != "failed":
+    if evidence["status"] not in ("failed", "weak"):
         return
     card = evidence["scorecard"]
+    verdict = "did not pass the strategy gate" if evidence["status"] == "failed" else "passes the base bar only"
     raise ValueError(
-        f"{card['strategy']} on {card['symbol']} ({horizon}, {card['interval']}) did not pass the strategy gate: "
+        f"{card['strategy']} on {card['symbol']} ({horizon}, {card['interval']}) {verdict}: "
         + " ".join(evidence["failing_checks"])
         + " Set gate_acknowledged to true to start it anyway as a paper run.")
 
@@ -639,7 +777,8 @@ class RefreshRegistry:
             runner = self.runner
             if runner is None:
                 from .sweep import run_sweep_async
-                runner = run_sweep_async
+                # Measured spreads where a fresh calibration exists, the default table otherwise (backend/costs.py).
+                runner = partial(run_sweep_async, cost_mode="measured")
             result = await runner(job["symbols"], job["horizons"], db_path=db_path, fetch=job["fetch"], gate=gate,
                                   tax_rate=tax_rate, progress=progress)
             job["sweep_id"] = await asyncio.to_thread(

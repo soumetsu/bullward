@@ -11,6 +11,7 @@ Writes are guarded like the other automation writes (local dashboard origin plus
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import closing
 import sqlite3
 from typing import Annotated, Literal
@@ -87,13 +88,18 @@ async def selection_preview(body: PreviewRequest, request: Request):
     _local(request)
     db_path = _db(request)
     book = str(body.book)
-    try:
+
+    def owned_book_exists():   # G13: SQLite authorization reads stay off the event-loop thread
         auth.require_book_write(db_path, book, request.cookies.get(auth.COOKIE_NAME))
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
+            return reader.execute("SELECT 1 FROM paper_portfolios WHERE id=?", (book,)).fetchone() is not None
+
+    try:
+        exists = await asyncio.to_thread(owned_book_exists)
     except auth.AuthError as error:
         raise HTTPException(status_code=error.status, detail=str(error)) from error
-    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
-        if not reader.execute("SELECT 1 FROM paper_portfolios WHERE id=?", (book,)).fetchone():
-            raise HTTPException(status_code=404, detail="Paper portfolio not found.")
+    if not exists:
+        raise HTTPException(status_code=404, detail="Paper portfolio not found.")
     try:
         return await strategy_selection.preview(
             db_path, list(dict.fromkeys(body.symbols)), book=book,

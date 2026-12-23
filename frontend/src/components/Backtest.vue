@@ -322,9 +322,9 @@ async function run() {
           <tbody>
             <tr v-for="row in comparisonRows" :key="row.id" :class="{ selected: inspectedIds.has(row.id) }">
               <td>
-                <span class="cmp-badge" :class="row.passed ? 'passed' : 'failed'">
-                  <span aria-hidden="true">{{ row.passed ? '✓' : '✗' }}</span>
-                  {{ row.passed ? 'PASS' : 'FAIL' }}
+                <span class="cmp-badge" :class="row.verdict.key">
+                  <span aria-hidden="true">{{ row.verdict.mark }}</span>
+                  {{ row.verdict.short }}
                 </span>
               </td>
               <td><strong>{{ row.symbol }}</strong></td>
@@ -385,6 +385,7 @@ input[type=number] { width: 7rem; }
 .comparison-table th:nth-child(-n+4), .comparison-table td:nth-child(-n+4) { text-align: left; }
 .cmp-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 700; letter-spacing: 0.4px; }
 .cmp-badge.passed { background: #ecfdf3; border: 1px solid #86efac; color: #14532d; }
+.cmp-badge.weak { background: var(--term-warn-soft); border: 1px solid var(--term-warn-border); color: var(--term-warn); }
 .cmp-badge.failed { background: #fef2f2; border: 1px solid #fca5a5; color: #991b1b; }
 .comparison-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; margin-top: 14px; }
 :global([data-theme=dark] #app .ai-plan) { background: #17130a; border-color: #5c4a1a; border-left-color: #d4a72c; }

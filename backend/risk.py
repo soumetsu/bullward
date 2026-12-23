@@ -14,8 +14,8 @@ POLICIES = {
     "balanced": "Risk 1% of portfolio equity per entry (max 20% per position, up to 5 open positions). "
                 "Skips entries that oppose an active peer strategy; uses standard exit profile protection.",
     "aggressive": "Risk 1.5% of portfolio equity per entry (max 20% per position, up to 5 open positions). "
-                  "Allows complementary entries unless directly conflicted while preserving baseline hard stop, "
-                  "break-even, trailing and time limits.",
+                  "Same entry checks and exits as balanced (entries that oppose an active peer strategy are "
+                  "skipped); only the risk per entry is larger. Positions are never added to.",
 }
 
 
@@ -30,9 +30,7 @@ class RiskProfile:
     max_position_pct_cap: float
     max_positions_cap: int
     require_no_opposition: bool
-    require_favorable_regime: bool
     require_multi_confirm: bool
-    allow_pyramiding: bool
     breakeven_r_scale: float = 1.0
     trail_atr_scale: float = 1.0
     target_atr_scale: float = 1.0
@@ -48,9 +46,7 @@ RISK_PROFILES = {
         max_position_pct_cap=0.15,
         max_positions_cap=3,
         require_no_opposition=True,
-        require_favorable_regime=False,
         require_multi_confirm=True,
-        allow_pyramiding=False,
         breakeven_r_scale=0.85,
         trail_atr_scale=0.90,
         target_atr_scale=0.90,
@@ -61,9 +57,7 @@ RISK_PROFILES = {
         max_position_pct_cap=0.20,
         max_positions_cap=5,
         require_no_opposition=True,
-        require_favorable_regime=False,
         require_multi_confirm=False,
-        allow_pyramiding=False,
         breakeven_r_scale=1.0,
         trail_atr_scale=1.0,
         target_atr_scale=1.0,
@@ -73,10 +67,8 @@ RISK_PROFILES = {
         risk_pct=0.015,
         max_position_pct_cap=0.20,
         max_positions_cap=5,
-        require_no_opposition=False,
-        require_favorable_regime=False,
+        require_no_opposition=True,
         require_multi_confirm=False,
-        allow_pyramiding=True,
         breakeven_r_scale=1.0,
         trail_atr_scale=1.0,
         target_atr_scale=1.0,
@@ -173,6 +165,16 @@ def stock_limits_for(horizon):
     """Stock entry gate for a horizon. The spread cap is a price-scaled basis-point limit (STOCK_SPREAD_BPS); scalp
     and unknown horizons use the strictest (STOCK_LIMITS)."""
     return _STOCK_LIMITS_BY_HORIZON.get(horizon, STOCK_LIMITS)
+
+
+# Wait after an exit before the same ticker may enter again: one full bar of the entry timeframe that starts after the
+# exit, and at least this long. The live engine and the walk-forward sweep both use reentry_ready.
+REENTRY_COOLDOWN = timedelta(minutes=5)
+
+
+def reentry_ready(exited_at, signal_start, signal_end):
+    """True when a completed signal bar may re-enter a ticker that was exited at ``exited_at`` (None: never exited)."""
+    return exited_at is None or (signal_start >= exited_at and signal_end - exited_at >= REENTRY_COOLDOWN)
 
 
 @dataclass(frozen=True)

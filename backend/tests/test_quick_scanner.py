@@ -235,3 +235,215 @@ def test_concurrent_publication_and_opt_out_are_fenced(temp_db, monkeypatch):
     ], "complete", at, at, True)
     with transaction(temp_db) as db:
         assert scanner_membership.portfolio_state(db, DEFAULT_PROFILE_ID, "live")["managed_symbols"] == []
+
+
+def test_ranking_runs_outside_the_writer_lock(temp_db, monkeypatch):
+    """Prompt 87 G16: another writer can commit while the scan ranks; the writer lock covers only the writes."""
+    import sqlite3
+    probes = []
+    real_rank = quick_scanner.ticker_ranking.rank_instruments
+
+    def rank(rows, **kwargs):
+        writer = sqlite3.connect(temp_db, timeout=0.2)
+        try:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.rollback()
+            probes.append("writer_ok")
+        except sqlite3.OperationalError:
+            probes.append("writer_blocked")
+        finally:
+            writer.close()
+        return real_rank(rows, **kwargs)
+
+    async def label(task, **args):
+        return ai_router.AIResult(None, "none", None, False, "unconfigured", 0)
+
+    monkeypatch.setattr(quick_scanner.ticker_ranking, "rank_instruments", rank)
+    monkeypatch.setattr(ai_router, "ask_json", label)
+    now = seeded_market(temp_db)
+    run = asyncio.run(quick_scanner.scan(temp_db, DEFAULT_PROFILE_ID, now=now))
+    assert run["rows"] and probes and set(probes) == {"writer_ok"}
+
+
+def test_label_reuse_requires_every_model_input_unchanged(temp_db):
+    """Prompt 87 G18: a changed quote input within the same bar invalidates the cached label."""
+    prior = {"symbol": "NVDA", "bar_time": "t1", "score": 3, "breakout": True, "signals": {"rsi": "ok"},
+             "last": 101.0, "spread_pct": 0.02, "label": {"attention": 0.7}, "_news_digest": "n1",
+             "composite_score": 9.5}
+    with transaction(temp_db) as connection:
+        connection.execute("INSERT INTO quick_scan_runs(profile, started_at, finished_at, status, rows_json) "
+                           "VALUES (?, 't', 't', 'complete', ?)", (DEFAULT_PROFILE_ID, json.dumps([prior])))
+    fresh = {key: value for key, value in prior.items() if key not in ("label", "composite_score")}
+    news_map = {"NVDA": "n1"}
+    assert quick_scanner._cached_labels_if_unchanged(temp_db, DEFAULT_PROFILE_ID, [dict(fresh)], news_map) == {
+        "NVDA": {"attention": 0.7}}
+    moved = dict(fresh, last=101.4)
+    assert quick_scanner._cached_labels_if_unchanged(temp_db, DEFAULT_PROFILE_ID, [moved], news_map) is None
+    assert quick_scanner._cached_labels_if_unchanged(temp_db, DEFAULT_PROFILE_ID, [dict(fresh)], {"NVDA": "n2"}) is None
+
+
+def test_claim_committed_before_a_cancel_is_closed(temp_db):
+    """Prompt 87 G18: a running claim left by a cancelled scan is closed, so the next scan is not blocked."""
+    now = datetime(2026, 12, 18, 16, 0, tzinfo=UTC)
+    quick_scanner._claim(temp_db, DEFAULT_PROFILE_ID, now, 0)
+    quick_scanner._close_claim(temp_db, DEFAULT_PROFILE_ID, now)
+    with transaction(temp_db) as connection:
+        assert connection.execute("SELECT status FROM quick_scan_runs WHERE profile=?",
+                                  (DEFAULT_PROFILE_ID,)).fetchone()[0] == "error"
+    quick_scanner._claim(temp_db, DEFAULT_PROFILE_ID, now + timedelta(seconds=1), 0)   # not blocked
+
+
+def test_membership_ranking_for_opted_in_books_runs_outside_the_writer_lock(temp_db, monkeypatch):
+    """AC-8: a complete regular-session scan with an opted-in book ranks its membership before the writer lock."""
+    import sqlite3
+
+    from backend import paper_automation, scanner_membership, ticker_ranking
+
+    now = seeded_market(temp_db)
+    run = paper_automation.start_automation(temp_db, paper_automation.AutomationStart(
+        book="live", symbol="SPY", symbols=["SPY", "MSFT"], scanner=True))["run"]["id"]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now - timedelta(seconds=1)
+
+    monkeypatch.setattr(scanner_membership, "datetime", Clock)
+    assert scanner_membership.update(temp_db, DEFAULT_PROFILE_ID, "live", run, True)["enabled"]
+
+    def statistics(db, profile, time):
+        return [dict(symbol=symbol, bar_time=(time - timedelta(minutes=5)).isoformat(), score=score, rsi=52,
+                     label=None, signals={}) for symbol, score in {"NVDA": 5, "SPY": 0, "MSFT": 0}.items()]
+
+    async def label(task, **args):
+        output = quick_scanner.Labels(tickers=[quick_scanner.Label(
+            symbol="NVDA", attention=0.9, regime="trend", catalyst=False, reason="Trend and volume align.",
+            strategy="sma")])
+        return ai_router.AIResult(output, "deepseek", "fixture", False, None, 0)
+
+    probes, real_rank = [], ticker_ranking.rank_instruments
+
+    def rank(rows, **kwargs):
+        writer = sqlite3.connect(temp_db, timeout=0.2)
+        try:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.rollback()
+            probes.append("writer_ok")
+        except sqlite3.OperationalError:
+            probes.append("writer_blocked")
+        finally:
+            writer.close()
+        return real_rank(rows, **kwargs)
+
+    monkeypatch.setattr(quick_scanner, "_statistics_for_profile", statistics)
+    monkeypatch.setattr(ai_router, "ask_json", label)
+    monkeypatch.setattr(ticker_ranking, "rank_instruments", rank)
+    asyncio.run(quick_scanner.scan(temp_db, DEFAULT_PROFILE_ID, now=now))
+    assert len(probes) >= 2 and set(probes) == {"writer_ok"}, probes   # profile ranking and membership ranking
+
+
+def test_label_reuse_requires_the_same_batch(temp_db):
+    """AC-9: a ticker leaving the batch changes what the model saw, so the remaining labels are not reused."""
+    rows = [{"symbol": symbol, "bar_time": "t1", "score": 3, "label": {"attention": 0.7}, "_news_digest": "n"}
+            for symbol in ("NVDA", "AMD")]
+    with transaction(temp_db) as connection:
+        connection.execute("INSERT INTO quick_scan_runs(profile, started_at, finished_at, status, rows_json) "
+                           "VALUES (?, 't', 't', 'complete', ?)", (DEFAULT_PROFILE_ID, json.dumps(rows)))
+    same = [{"symbol": row["symbol"], "bar_time": "t1", "score": 3} for row in rows]
+    news_map = {"NVDA": "n", "AMD": "n"}
+    assert quick_scanner._cached_labels_if_unchanged(temp_db, DEFAULT_PROFILE_ID, same, news_map) is not None
+    assert quick_scanner._cached_labels_if_unchanged(temp_db, DEFAULT_PROFILE_ID, same[:1], news_map) is None
+
+
+def test_label_reuse_counts_an_unlabelled_candidate_in_the_batch(temp_db):
+    """AC2-6: the model saw NVDA and QQQ but labelled only NVDA; once QQQ leaves, NVDA's label is not reused."""
+    rows = [{"symbol": "NVDA", "bar_time": "t1", "score": 3, "label": {"attention": 0.7}, "_news_digest": "n"},
+            {"symbol": "QQQ", "bar_time": "t1", "score": 2, "label": None, "_news_digest": "n"},
+            {"symbol": "SPY", "bar_time": "t1", "score": 0, "label": None}]          # unscored: never a candidate
+    with transaction(temp_db) as connection:
+        connection.execute("INSERT INTO quick_scan_runs(profile, started_at, finished_at, status, rows_json) "
+                           "VALUES (?, 't', 't', 'complete', ?)", (DEFAULT_PROFILE_ID, json.dumps(rows)))
+    nvda = [{"symbol": "NVDA", "bar_time": "t1", "score": 3}]
+    assert quick_scanner._cached_labels_if_unchanged(temp_db, DEFAULT_PROFILE_ID, nvda, {"NVDA": "n"}) is None
+
+
+def test_a_precompute_miss_defers_admission_instead_of_ranking_under_the_lock(temp_db, monkeypatch):
+    """AC-8 follow-up: when a book's inputs moved after the precompute (a removal in this pass, a fill), the writer
+    transaction must not rank again; admissions wait one scan and admission streaks carry over unchanged."""
+    from backend import paper_automation, scanner_membership, ticker_ranking
+
+    now = seeded_market(temp_db)
+    run = paper_automation.start_automation(temp_db, paper_automation.AutomationStart(
+        book="live", symbol="SPY", symbols=["SPY", "MSFT"], scanner=True))["run"]["id"]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now - timedelta(seconds=1)
+
+    monkeypatch.setattr(scanner_membership, "datetime", Clock)
+    assert scanner_membership.update(temp_db, DEFAULT_PROFILE_ID, "live", run, True)["enabled"]
+    bar = (now - timedelta(minutes=5)).isoformat()
+    carried = {"NVDA": [-1, (now - timedelta(minutes=10)).isoformat()]}
+    with transaction(temp_db) as connection:
+        connection.execute("UPDATE scanner_membership SET streaks_json=? WHERE run=?", (json.dumps(carried), run))
+
+    def never(*_args, **_kwargs):
+        raise AssertionError("ranked inside the writer transaction")
+
+    monkeypatch.setattr(ticker_ranking, "rank_instruments", never)
+    rows = [dict(symbol="NVDA", bar_time=bar, score=5, rsi=52, signals={},
+                 label={"attention": 0.9, "regime": "trend", "catalyst": False, "reason": "r", "strategy": "sma"})]
+    with transaction(temp_db) as connection:
+        scanner_membership.reconcile(connection, DEFAULT_PROFILE_ID, 1, rows, now - timedelta(minutes=1), now,
+                                     {"NVDA", "SPY", "MSFT"}, precomputed={})
+        members = {row[0] for row in connection.execute("SELECT ticker FROM run_symbols WHERE run=?", (run,))}
+        streaks = json.loads(connection.execute("SELECT streaks_json FROM scanner_membership WHERE run=?",
+                                                (run,)).fetchone()[0])
+    assert "NVDA" not in members and streaks["NVDA"] == carried["NVDA"]
+
+
+def test_a_holdings_change_reranks_outside_the_writer_lock(temp_db, monkeypatch):
+    """AC3-2: holdings that move between the ranking and the write release the transaction and rank again on a
+    reader; no ranking ever runs while the scan holds the writer lock."""
+    import sqlite3
+
+    from backend import ticker_ranking
+
+    now = seeded_market(temp_db)
+
+    def statistics(db, profile, time):
+        return [dict(symbol=symbol, bar_time=(time - timedelta(minutes=5)).isoformat(), score=score, rsi=52,
+                     label=None, signals={}) for symbol, score in {"NVDA": 5, "SPY": 0}.items()]
+
+    async def label(task, **args):
+        return ai_router.AIResult(quick_scanner.Labels(tickers=[]), "deepseek", "fixture", False, None, 0)
+
+    calls = []
+    real_held = quick_scanner._profile_held_symbols
+
+    def held(connection, profile):
+        calls.append(1)
+        return set() if len(calls) == 1 else real_held(connection, profile) | {"NVDA"}   # a fill lands mid-scan
+
+    probes, real_rank = [], ticker_ranking.rank_instruments
+
+    def rank(rows, **kwargs):
+        writer = sqlite3.connect(temp_db, timeout=0.2)
+        try:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.rollback()
+            probes.append("writer_ok")
+        except sqlite3.OperationalError:
+            probes.append("writer_blocked")
+        finally:
+            writer.close()
+        return real_rank(rows, **kwargs)
+
+    monkeypatch.setattr(quick_scanner, "_statistics_for_profile", statistics)
+    monkeypatch.setattr(quick_scanner, "_profile_held_symbols", held)
+    monkeypatch.setattr(ai_router, "ask_json", label)
+    monkeypatch.setattr(ticker_ranking, "rank_instruments", rank)
+    result = asyncio.run(quick_scanner.scan(temp_db, DEFAULT_PROFILE_ID, now=now))
+    assert len(calls) >= 4 and len(probes) >= 2 and set(probes) == {"writer_ok"}, (calls, probes)
+    assert result["status"] in ("complete", "deterministic")

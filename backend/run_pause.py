@@ -45,6 +45,25 @@ def recovery_blocks_entries(db_path, run_id):
     return (path, None) in _RECOVERY_BLOCKED or (path, run_id) in _RECOVERY_BLOCKED
 
 
+_RECOVERY_STATE = {}
+
+
+def note_recovery(db_path, failures, error):
+    """The startup downtime check failed: shown in the run state until a retry passes."""
+    since = _RECOVERY_STATE.get(db_path.resolve(), {}).get("since") or stamp(_now())
+    _RECOVERY_STATE[db_path.resolve()] = {"status": "recovering", "failures": failures, "since": since,
+                                          "error": type(error).__name__}
+
+
+def clear_recovery(db_path):
+    _RECOVERY_STATE.pop(db_path.resolve(), None)
+    _RECOVERY_BLOCKED.discard((db_path.resolve(), None))
+
+
+def recovery_state(db_path):
+    return _RECOVERY_STATE.get(db_path.resolve())
+
+
 def recovery_blocks_order(db_path, connection, order_id):
     if not _RECOVERY_BLOCKED:
         return False
@@ -176,6 +195,18 @@ def next_open(now, limit=15):
     return None
 
 
+def previous_sessions(moment, count=1, limit=20):
+    """The last ``count`` regular sessions (open, close) that opened before ``moment``'s ET day, newest first."""
+    day, out = moment.astimezone(EASTERN).date(), []
+    for _ in range(limit):
+        day -= timedelta(days=1)
+        if bounds := session_bounds(day):
+            out.append(bounds)
+            if len(out) == count:
+                break
+    return out
+
+
 def _et(moment, fmt="%a %b %d %H:%M"):
     return moment.astimezone(EASTERN).strftime(fmt) + " ET"
 
@@ -210,8 +241,14 @@ def beat(db_path, now=None):
     with _reader(db_path) as connection:
         if not _has(connection, "engine_heartbeat"):
             return
-        snapshots = [(r["id"], now, json.dumps(_context(connection, r))) for r in connection.execute(
-            "SELECT * FROM paper_automation_runs WHERE enabled=1 AND paused_at IS NULL AND replay_start IS NULL")]
+        snapshots = []
+        for r in connection.execute(
+                "SELECT * FROM paper_automation_runs WHERE enabled=1 AND paused_at IS NULL AND replay_start IS NULL"):
+            context, earlier = _context(connection, r), _recovery_context(connection, r["id"], _parse(now))
+            if earlier and "webull" in earlier:
+                # The destination this run was started with. A heartbeat must not approve a changed paper link.
+                context["webull"] = earlier["webull"]
+            snapshots.append((r["id"], now, json.dumps(context)))
     with transaction(db_path) as connection:
         connection.execute("INSERT INTO engine_heartbeat VALUES ('entry', ?) ON CONFLICT(name) DO UPDATE SET "
                            "at=excluded.at", (now,))
@@ -295,7 +332,8 @@ def _pause_context(connection, run_id):
 
 
 def _recovery_context(connection, run_id, at):
-    row = connection.execute("SELECT context_json FROM automation_recovery_context WHERE run=? AND at=?",
+    """The run's last recorded portfolio context at or before ``at``."""
+    row = connection.execute("SELECT context_json FROM automation_recovery_context WHERE run=? AND at<=?",
                              (run_id, stamp(at))).fetchone()
     return json.loads(row[0]) if row else None
 
@@ -365,7 +403,7 @@ def feasibility(db_path, run_id, *, now=None, since=None):
         base = max(since, _parse(pa.run_floor(run))) if since else _parse(run["paused_at"] if pa.paused(run) else None)
         if base is None:
             raise ValueError("The run is not paused.")
-        context = _pause_context(reader, run_id) if since is None else _recovery_context(reader, run_id, since)
+        context = _pause_context(reader, run_id) if since is None else _recovery_context(reader, run_id, now)
         positions = _positions(reader, run_id)
         contracts = _contracts(reader, run["book"])
         contracts.update(p["code"] for p in positions if p["instrument"] == "option"
@@ -699,7 +737,7 @@ def _reselect(db_path, run_id, cfg, symbols, now):
                 db_path, symbol, allow_overnight=allow_overnight, fallback_interval=cfg["interval"]
             )
             candidates = strategy_selection.build_candidates(db_path, symbol, horizon, interval)
-            if (not any(c["passed"] for c in candidates)
+            if (not any(c["eligible"] for c in candidates)
                     and current
                     and current.get("horizon") in allowed
                     and current.get("interval")
@@ -707,7 +745,7 @@ def _reselect(db_path, run_id, cfg, symbols, now):
                 cur_candidates = strategy_selection.build_candidates(
                     db_path, symbol, current["horizon"], current["interval"]
                 )
-                if (any(c["passed"] for c in cur_candidates)
+                if (any(c["eligible"] for c in cur_candidates)
                         or (current.get("source") == "owner" and current.get("status") == "active")
                         or (current.get("status") == "active" and not strategy_selection.is_expired(current, now))):
                     horizon, interval, candidates = current["horizon"], current["interval"], cur_candidates
@@ -733,6 +771,30 @@ def _reseed(connection, run_id, symbols):
         if not updated:
             connection.execute("INSERT INTO automation_signals VALUES (?, ?, '', 0, ?)",
                                (run_id, symbol, json.dumps({"strategy": None, "signal": 0, "reseed": True})))
+
+
+RESEED_GRACE = timedelta(minutes=10)
+
+
+def _reseed_stale(connection, run_id, symbols, interval, opened):
+    """Pre-open: re-seed only the states that miss the end of the previous session. A state recorded on its last
+    candle is current, so the first candle of the new session can still signal a transition. A 1d state is recorded
+    after the next open, so its previous one is two sessions back."""
+    sessions = previous_sessions(opened, 2)
+    stale = []
+    for symbol in symbols:
+        row = connection.execute("SELECT candle, signal_json FROM automation_signals WHERE run=? AND symbol=?",
+                                 (run_id, symbol)).fetchone()
+        candle = _parse(row["candle"]) if row and row["candle"] else None
+        used = (json.loads(row["signal_json"]).get("interval") if row else None) or interval
+        minutes = INTERVAL_MINUTES.get(used, 1)
+        if used == "1d":
+            oldest = sessions[1][0] if len(sessions) > 1 else None
+        else:
+            oldest = sessions[0][1] - max(timedelta(minutes=2 * minutes), RESEED_GRACE) if sessions else None
+        if candle is None or oldest is None or candle < oldest:
+            stale.append(symbol)
+    _reseed(connection, run_id, stale)
 
 
 def _apply(db_path, run_id, result, *, now, actor, kind, require_paused):
@@ -830,7 +892,7 @@ def recover_downtime(db_path, *, since, now=None):
     from .automation_engine import active_runs
     now = _now(now)
     down = duration((now - since).total_seconds())
-    out = []
+    out, unsaved = [], []
     for run in active_runs(db_path):
         run_id = run["id"]
         try:
@@ -849,7 +911,12 @@ def recover_downtime(db_path, *, since, now=None):
                       reason="Backend downtime recovery could not reconcile this run. Review it before resuming.")
             except Exception:
                 log.exception("Could not write recovery pause for automation run %s", run_id)
+                unsaved.append(run_id)
             out.append((run_id, "not_feasible"))
+    if unsaved:
+        # Nothing on disk stops these runs yet. The caller keeps the old heartbeat, so a retry, or a restart, checks the
+        # same gap again before any entry.
+        raise RuntimeError(f"The recovery outcome of {len(unsaved)} automation run(s) could not be saved.")
     return out
 
 
