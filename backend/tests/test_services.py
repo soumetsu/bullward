@@ -15,6 +15,17 @@ def test_health_checks_identify_bullward_not_just_an_open_port():
         assert services._frontend_healthy(5185)
 
 
+def test_the_current_health_body_with_its_api_revision_is_healthy():
+    """Prompt 87 added `api_revision` to /api/health; the launcher timed out on it during the Merge A restart."""
+    from backend.main import API_REVISION
+    current = json.dumps({"status": "ok", "api_revision": API_REVISION}).encode()
+    with patch.object(services, "_read_url", return_value=(200, current)):
+        assert services._backend_healthy(8011)
+    for foreign in (b'{"status":"ok","service":"other"}', b'["ok"]', b'"ok"', b'{"api_revision":3}'):
+        with patch.object(services, "_read_url", return_value=(200, foreign)):
+            assert not services._backend_healthy(8011), foreign
+
+
 def test_start_preflights_both_ports_before_spawning():
     states = {"backend": "closed", "frontend": "foreign"}
     with patch.object(services, "_classify", side_effect=lambda name, port: states[name]), \

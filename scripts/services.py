@@ -66,9 +66,11 @@ def _backend_healthy(port: int) -> bool:
     if status != 200:
         return False
     try:
-        return json.loads(body) == {"status": "ok"}
+        payload = json.loads(body)
     except (UnicodeDecodeError, json.JSONDecodeError):
         return False
+    # Prompt 87: the body also names the API revision so a stale browser tab can tell; nothing else is a Bullward body.
+    return isinstance(payload, dict) and payload.get("status") == "ok" and set(payload) <= {"status", "api_revision"}
 
 
 def _frontend_healthy(port: int) -> bool:
