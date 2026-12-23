@@ -12,6 +12,11 @@ def setting(*names: str) -> str:
     for name in names:
         if name in os.environ:
             return os.environ[name].strip()
+    return file_setting(*names)
+
+
+def file_setting(*names: str) -> str:
+    """From the .env file alone: a process variable neither sets nor hides the value."""
     try:
         lines = ENV_FILE.read_text(encoding="utf-8-sig").splitlines()
     except FileNotFoundError:

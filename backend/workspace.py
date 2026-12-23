@@ -13,7 +13,7 @@ from . import venues
 from .database import migrate_database
 from .live_feed import SYMBOL
 from .overview import latest_mark, market_session
-from .paper import LIVE_BOOK, STARTING_CASH, holdings as open_positions, stamp, transaction
+from .paper import LIVE_BOOK, STARTING_CASH, holdings as open_positions, imported_value, stamp, transaction
 from .timeframes import EASTERN, session_bounds
 
 
@@ -87,6 +87,42 @@ def _trading_day_bounds(now):
     return start, reference
 
 
+def import_anchors(connection, book, opening=()):
+    """{symbol: price, value, at, last_order} of the CSV price that values each holding. It values the holding until
+    a newer market price exists; paper.imported_value replays the fills after ``last_order``. Only a holding imported at
+    creation has the exact ``value`` of the file. A cost-only change keeps the holding's value. An import that moved
+    shares at another price, above all one that removed the holding, ends the anchor: a later buy starts at its fill."""
+    anchors = {r["symbol"]: dict(price=Decimal(r["value"]) / r["shares"], value=Decimal(r["value"]), at=r["imported"],
+                                 last_order=0) for r in opening}
+    for r in connection.execute("""SELECT symbol, quantity, price, source, applied_at, last_order
+                                   FROM portfolio_adjustments WHERE book=? ORDER BY applied_at, id""", (book,)):
+        if r["source"] == "csv" or (r["source"] == "basis" and not r["quantity"]):
+            anchors[r["symbol"]] = dict(price=Decimal(r["price"]), value=None, at=r["applied_at"],
+                                        last_order=r["last_order"])
+        elif r["quantity"]:
+            anchors.pop(r["symbol"], None)
+    return anchors
+
+
+def _references(opening, imports, cutoff):
+    """{symbol: (price, from, last_order)} of the import that last moved shares before ``cutoff``. The next days' change
+    starts at that price (paper.imported_value) unless a regular-session mark from ``from`` or later exists. A file
+    price stands until a newer mark; an import at a market mark only until its own trading date has a regular mark."""
+    found = {r["symbol"]: (Decimal(r["value"]) / r["shares"], datetime.fromisoformat(r["imported"]), 0)
+             for r in opening}
+    for r in imports:
+        if r["applied_at"] < cutoff and r["quantity"]:
+            at = datetime.fromisoformat(r["applied_at"])
+            since = at if r["source"] == "csv" else _trading_day_bounds(at)[1]
+            found[r["symbol"]] = Decimal(r["price"]), since, r["last_order"]
+    return found
+
+
+def market_price(anchor, mark, when):
+    """The stored mark, or None when there is none or an import price is newer."""
+    return None if mark is None or (anchor and when < datetime.fromisoformat(anchor["at"])) else mark
+
+
 def _position_details(connection, book, marks):
     """Current equity positions of one local book, marked like the workspace cards.
 
@@ -98,23 +134,26 @@ def _position_details(connection, book, marks):
     estimated = False
     opening = {r["symbol"]: r for r in connection.execute(
         "SELECT * FROM opening_positions WHERE book=?", (book,))}
+    anchors = import_anchors(connection, book, opening.values())
     details = []
     for item in positions:
         mark, when = marks(item["symbol"])
-        original = opening.get(item["symbol"])
+        anchor = anchors.get(item["symbol"])
         source = "recorded" if mark is not None else "unpriced"
-        if original and (not when or when < datetime.fromisoformat(original["imported"])):
+        if anchor and market_price(anchor, mark, when) is None:
             source = "import"
-            mark = Decimal(original["value"]) / original["shares"]
+            mark = anchor["price"]
             estimated = True
         basis = Decimal(item["cost_basis"])
         marked = mark * item["shares"] if mark is not None else None
-        if original and item["shares"] == original["shares"] and (
-                not when or when < datetime.fromisoformat(original["imported"])):
-            marked = Decimal(original["value"])
+        if source == "import":
+            marked = imported_value(connection, book, item["symbol"], item["shares"], mark, anchor["last_order"])
+            if anchor["value"] is not None and abs(marked - anchor["value"]) < Decimal("1E-8"):
+                marked = anchor["value"]        # the file's exact amount, without the rounding of value / shares
+            mark = marked / item["shares"]
         details.append(dict(symbol=item["symbol"], shares=item["shares"], basis=str(basis),
                             price=str(mark) if mark is not None else None, source=source,
-                            observed_at=original["imported"] if source == "import" else when.isoformat() if when else None,
+                            observed_at=anchor["at"] if source == "import" else when.isoformat() if when else None,
                             value=str(marked) if marked is not None else None,
                             gain=str(marked - basis) if marked is not None else None))
         estimated |= marked is None
@@ -132,7 +171,12 @@ def _portfolio_balances(connection, portfolio, marks, day_start, price_reference
     ).fetchall()
     added = sum((Decimal(row["amount"]) for row in contributions), Decimal(0))
     imported_basis = sum((Decimal(r["basis"]) for r in opening.values()), Decimal(0))
-    total_funded = starting + added + imported_basis
+    # CSV imports after creation move holdings in or out in kind, at the value they were displayed at.
+    imports = connection.execute("""SELECT symbol, quantity, price, value, source, applied_at, last_order
+                                    FROM portfolio_adjustments WHERE book=? ORDER BY applied_at, id""",
+                                 (portfolio["id"],)).fetchall()
+    imported_flow = sum((Decimal(row["value"]) for row in imports), Decimal(0))
+    total_funded = starting + added + imported_basis + imported_flow
     book=portfolio["id"]
     options=venues.exists(connection,"contracts") and not venues.linked(connection,book)
     if options:
@@ -148,30 +192,46 @@ def _portfolio_balances(connection, portfolio, marks, day_start, price_reference
     since_import = bool(opening and (not day_start or any(r["imported"] >= stamp(day_start) for r in opening.values())))
     if since_import:
         baseline = starting + sum(Decimal(r["value"]) for r in opening.values())
-        delta = value - baseline - added
+        delta = value - baseline - added - imported_flow
         change = delta / baseline * 100 if baseline else None
     elif day_start:
         cutoff = stamp(day_start)
         funding = sum(Decimal(row["amount"]) for row in contributions if row["added_at"] >= cutoff)
+        flow = sum(Decimal(row["value"]) for row in imports if row["applied_at"] >= cutoff)
         prior_options=venues.option_baseline(connection,book,cutoff) if options else 0
         baseline = starting + added - funding + (prior_options or 0)
-        previous = {s: r["shares"] for s, r in opening.items()}
+        previous, filled = {s: r["shares"] for s, r in opening.items()}, {}
         for row in connection.execute("""
-            SELECT o.symbol, p.shares, f.price, o.side, o.quantity FROM paper_orders o
+            SELECT o.id, o.symbol, p.shares, f.price, o.side, o.quantity FROM paper_orders o
             JOIN paper_fills f ON f.order_id=o.id
             JOIN paper_pnl p ON p.account_id=o.account_id AND p.event='Fill' AND p.event_key=CAST(o.id AS TEXT)
-            WHERE o.account_id=? AND f.executed_at<? ORDER BY f.executed_at, o.id""", (portfolio["id"], cutoff)):
+            WHERE o.account_id=? AND f.executed_at<? ORDER BY +p.id""", (portfolio["id"], cutoff)):
             baseline += Decimal(row["price"]) * row["quantity"] * (1 if row["side"] == "sell" else -1)
-            previous[row["symbol"]] = row["shares"]
+            # In the order the fills were recorded: the clock can step back.
+            previous[row["symbol"]], filled[row["symbol"]] = row["shares"], row["id"]
+        today = set()
+        for row in imports:
+            if row["applied_at"] >= cutoff:
+                today.add(row["symbol"])
+            elif row["last_order"] >= filled.get(row["symbol"], 0):     # a later fill already counts the import
+                previous[row["symbol"]] = previous.get(row["symbol"], 0) + row["quantity"]
+        # A holding that came entirely from today's imports needs no market price: its flow has the same value.
+        today = {ticker for ticker in today if not previous.get(ticker)}
+        unknown = any(d["source"] != "recorded" and d["symbol"] not in today for d in details)
+        references = _references(opening.values(), imports, cutoff)
         for ticker, quantity in previous.items():
             if quantity:
-                prior = latest_mark(connection, ticker, price_reference or day_start, regular=True)[0]
-                if prior is None:
+                prior, when = latest_mark(connection, ticker, price_reference or day_start, regular=True)[:2]
+                if ticker in references and (prior is None or when < references[ticker][1]):
+                    price, _, last_order = references[ticker]
+                    baseline += imported_value(connection, book, ticker, quantity, price, last_order, cutoff)
+                elif prior is None:
                     break
-                baseline += prior * quantity
+                else:
+                    baseline += prior * quantity
         else:
-            if not estimated and prior_options is not None:
-                delta = value - baseline - funding
+            if not unknown and prior_options is not None:
+                delta = value - baseline - funding - flow
                 change = delta / baseline * 100 if baseline else None
     elif not positions and not (options and connection.execute("SELECT 1 FROM tickets WHERE book=?",(book,)).fetchone()):
         change = delta = Decimal(0)
@@ -182,7 +242,7 @@ def _portfolio_balances(connection, portfolio, marks, day_start, price_reference
     result["opening_basis"] = str(imported_basis)
     result["opening_gain"] = str(sum((Decimal(r["value"]) - Decimal(r["basis"]) for r in opening.values()), Decimal(0)))
     result["estimated"] = estimated
-    return {**result, "value": str(value), "extra_funds": str(added),
+    return {**result, "value": str(value), "extra_funds": str(added), "import_flow": str(imported_flow),
             "total_contributed": str(total_funded), "gain_loss": str(value - total_funded),
             "since_import": since_import, "day_change": str(delta) if delta is not None else None,
             "day_change_percent": float(round(change, 4)) if change is not None else None}
@@ -414,6 +474,7 @@ def delete_portfolio(db_path, profile_id, book):
 
 
 def add_contribution(db_path, profile_id, book, contribution):
+    from .imports import flow_time
     with transaction(db_path) as connection:
         if venues.linked(connection,book):
             raise ValueError("Webull manages sandbox funding.")
@@ -433,7 +494,7 @@ def add_contribution(db_path, profile_id, book, contribution):
                 raise ValueError("This funding request was already used for a different amount.")
             return
         connection.execute("INSERT INTO portfolio_contributions VALUES (?, ?, ?, ?)",
-                           (book, request_id, str(contribution.amount), stamp(datetime.now(UTC))))
+                           (book, request_id, str(contribution.amount), stamp(flow_time(connection, book))))
         cash = Decimal(portfolio["cash"]) + contribution.amount
         connection.execute("UPDATE paper_accounts SET cash = ? WHERE id = ?", (str(cash), book))
 

@@ -41,6 +41,9 @@ from uuid import uuid4
 import httpx2 as httpx  # declared in requirements.txt; same API as httpx
 from pydantic import BaseModel, ValidationError
 
+from .brokers.redaction import (  # noqa: F401 - shared with the brokerage adapters; the unused names stay importable here
+    _CREDENTIAL, _EMAIL, _LABELED_ID, _UUID, SECRET_SETTINGS, _secret_values, redact_known, redact_number, redact_personal,
+)
 from .settings import setting
 
 log = logging.getLogger(__name__)
@@ -84,13 +87,6 @@ HEALTH_TTL = 60.0
 HEALTH_TIMEOUT = httpx.Timeout(6.0, connect=3.0)
 GLOBAL_ROW = "*"
 
-SECRET_SETTINGS = (
-    "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "OPEN_API_KEY", "GEMINI_API_KEY", "MASSIVE_API_KEY",
-    "WEBULL_API_KEY", "WEBULL_API_SECRET", "WEBULL_ACCOUNT_ID", "SCHWAB_CLIENT_ID", "SCHWAB_CLIENT_SECRET",
-    "SCHWAB_ACCOUNT_HASH",
-)
-
-
 def _decision_model() -> str:
     from .decisions import MODEL
     return MODEL
@@ -133,6 +129,8 @@ TASKS: dict[str, TaskSpec] = {
                                "gpt-4.1-mini"),
     "news_relevance": TaskSpec("news_relevance", "News relevance check", DEEPSEEK, OPENAI, 15.0, 150, "fast",
                                _decision_model),
+    "held_news": TaskSpec("held_news", "Held-position news watch", DEEPSEEK, OPENAI, 15.0, 150, "fast",
+                          _decision_model),
     "chat_agent": TaskSpec("chat_agent", "Chat agent (typed)", DEEPSEEK, OPENAI, 25.0, 450, "fast",
                            "gpt-4.1-mini"),
     "strategy_check": TaskSpec("strategy_check", "Strategy check", DEEPSEEK, OPENAI, 30.0, 1800, "fast",
@@ -201,52 +199,10 @@ _SENSITIVE_SUFFIX = ("accountid", "accountnumber", "accounthash", "profileid", "
 # Generic names that hold an identifier when their value is a scalar ({"book": "<uuid>"}); a nested object under
 # them ({"account": {"shares": 3}}) is kept and scrubbed, minus its own "id".
 _ID_HOLDERS = {"account", "profile", "book", "portfolio", "user", "broker"}
-_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_UUID = re.compile(r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b")
 _OPAQUE = re.compile(
     r"\b(?:(?:sk|pk|api|token|acct|acc|session|bearer)[_-][a-z0-9_-]{4,}|"
     r"(?=[\w-]{8,}\b)[\w-]*\d[\w-]*|[A-Za-z0-9+/]{28,}={1,2})\b", re.IGNORECASE
 )
-_LABELED_ID = re.compile(
-    r"(?i)\b(?:account|broker|profile|portfolio|book|run|decision|snapshot|api)[ _-]*(?:id|number|key|token|hash)"
-    r"\s*(?:[:=]\s*|\s+)[^\s,;]+"
-)
-
-_LABEL_TAIL = r"(?:\\?[\"'])?\s*[:=]\s*"     # an optional closing quote of a JSON key (maybe escaped), then : or =
-_QUOTED_VALUE = (
-    r"\"(?:[^\"\\]|\\.)*\""                                 # "value", where \" and \\ are content
-    r"|'(?:[^'\\]|\\.)*'"
-    # \"value\" inside an encoded JSON string: an inner quote is \\\", a backslash \\\\, another escape \\n
-    r"|\\\"(?:[^\"\\]|\\\\\\\"|\\\\\\\\|\\\\[^\"\\]|\\[^\"\\])*\\\""
-    r"|\\'(?:[^'\\]|\\\\\\'|\\\\\\\\|\\\\[^'\\]|\\[^'\\])*\\'"
-    # AC5-1: an opening quote that never closes (pasted or shortened text) masks the rest of its line.
-    r"|\\?[\"'][^\r\n]*"
-)
-
-# AC2-3: credentials in recognizable formats, even when they are not this install's configured secrets (pasted into a
-# thesis or a headline). Each needs a provider prefix or a label, so tickers, option codes and timestamps survive.
-_CREDENTIAL = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"
-    r"|\b(?:sk|rk|pk)-(?:proj-|ant-|or-|live-|test-|svcacct-)?[A-Za-z0-9_-]{16,}"
-    r"|\bAIza[0-9A-Za-z_-]{30,}"
-    r"|\b(?:gh[opusr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})"
-    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
-    r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"
-    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
-    r"|(?i:\bbearer\s+[A-Za-z0-9._~+/-]{16,}=*)"
-    # AC3-1: a value after a credential label, also as a quoted JSON key. A quoted value is taken whole up to its real
-    # closing quote, escaped quotes included (AC4-1), plain or inside an encoded JSON string.
-    r"|(?i:\b(?:password|passwd|pwd|client[ _-]?secret|app[ _-]?secret|api[ _-]?secret|access[ _-]?token"
-    r"|refresh[ _-]?token|auth[ _-]?token|id[ _-]?token|api[ _-]?key|private[ _-]?key)" + _LABEL_TAIL
-    + r"(?:" + _QUOTED_VALUE + r"|[^\s,;}\]]+))"
-    # AC4-3: a bare "token" or "secret" label is also market prose ("Token: SOL gained 5%"). A quoted value is still
-    # taken whole; an unquoted one must look like a credential: twelve or more characters with a digit, or 24 or more.
-    r"|(?i:\b(?:token|secret)" + _LABEL_TAIL + r"(?:" + _QUOTED_VALUE
-    + r"|(?=[^\s\"',;}\]\\]*\d)[^\s\"',;}\]\\]{12,}|[^\s\"',;}\]\\]{24,}))",
-    re.DOTALL,
-)
-
-
 def _flat(key) -> str:
     return re.sub(r"[^a-z0-9]", "", str(key).lower())
 
@@ -260,24 +216,11 @@ def _sensitive_key(key, value=None, parent: str = "") -> bool:
     return flat in ("id", "ids") or flat.endswith(("runid", "portfolioid", "decisionid", "snapshotid"))
 
 
-def _secret_values() -> list[str]:
-    values = {setting(name) for name in SECRET_SETTINGS}
-    return sorted((value for value in values if len(value) >= 6), key=len, reverse=True)
-
-
 def scrub_text(text: str, secrets: list[str] | None = None) -> str:
     for secret in secrets if secrets is not None else _secret_values():
         text = text.replace(secret, "[redacted]")
+    text = redact_known(text)
     return _OPAQUE.sub("[redacted]", _LABELED_ID.sub("[redacted]", _UUID.sub("[redacted]", _EMAIL.sub("[email]", text))))
-
-
-def redact_personal(text: str, secrets: list[str] | None = None) -> str:
-    """Emails, UUIDs, labeled account/profile/book identifiers, configured secrets and recognizable credential formats,
-    keeping timestamps, tickers, option codes and figures intact (``scrub_text`` also masks any long token containing a digit, which breaks timestamps)."""
-    for secret in secrets if secrets is not None else _secret_values():
-        text = text.replace(secret, "[redacted]")
-    text = _CREDENTIAL.sub("[redacted]", text)
-    return _LABELED_ID.sub("[redacted]", _UUID.sub("[redacted]", _EMAIL.sub("[email]", text)))
 
 
 def outbound(value, secrets: list[str] | None = None, _parent: str = ""):
@@ -286,31 +229,34 @@ def outbound(value, secrets: list[str] | None = None, _parent: str = ""):
     numbers and times but loses emails, UUIDs and labeled identifiers."""
     secrets = _secret_values() if secrets is None else secrets
     if isinstance(value, dict):
-        return {key: outbound(item, secrets, _flat(key)) for key, item in value.items()
+        return {redact_known(key) if isinstance(key, str) else redact_number(key): outbound(item, secrets, _flat(key))
+                for key, item in value.items()
                 if not _sensitive_key(key, item, _parent)}
     if isinstance(value, (list, tuple)):
         return [outbound(item, secrets, _parent) for item in value]
     if isinstance(value, str):
         return redact_personal(value, secrets)
-    return value
+    return redact_number(value)
 
 
 def scrub(value, secrets: list[str] | None = None, _parent: str = ""):
     """Copy of a JSON-like payload without account/profile/book IDs, emails or secrets."""
     secrets = _secret_values() if secrets is None else secrets
     if isinstance(value, dict):
-        return {key: scrub(item, secrets, _flat(key)) for key, item in value.items()
+        return {redact_known(key) if isinstance(key, str) else redact_number(key): scrub(item, secrets, _flat(key))
+                for key, item in value.items()
                 if not _sensitive_key(key, item, _parent)}
     if isinstance(value, (list, tuple)):
         return [scrub(item, secrets, _parent) for item in value]
     if isinstance(value, str):
         return scrub_text(value, secrets)
-    return value
+    return redact_number(value)
 
 
 _DEEPSEEK_FIELDS = {
     "scanner_screen": {"symbol", "interval", "close", "signals", "risk_level", "position_shares", "news"},
     "news_relevance": {"symbol", "interval", "signal", "position", "headlines"},
+    "held_news": {"symbol", "side", "horizon", "interval", "headlines"},
     "strategy_check": {"symbol", "interval", "horizon", "as_of", "features", "candidates", "pass_bar",
                        "tax_rate", "news", "scanner", "owner_focus", "category", "in_position"},
     "strategy_pick": {"symbol", "interval", "horizon", "regime", "catalyst", "max_strategies", "current_active",
@@ -1038,8 +984,15 @@ class ChatMeter:
             raise ProviderError("accounting_unavailable")
 
 
-async def route(task: str, attempt, *, timeout: float | None = None, input_bound=4096, meter=None) -> AIResult:
-    """Route one supervised request with a single deadline per provider attempt."""
+ENVIRONMENTS = ("paper", "live")
+
+
+async def route(task: str, attempt, *, timeout: float | None = None, input_bound=4096, meter=None,
+                environment: str = "paper") -> AIResult:
+    """Route one supervised request with a single deadline per provider attempt. A `live` request never reaches
+    DeepSeek, as primary or fallback, whatever the provider settings say (Prompt 87: live data stays off DeepSeek)."""
+    if environment not in ENVIRONMENTS:
+        raise ValueError("environment must be paper or live.")
     spec = _spec(task)
     limit = float(timeout) if timeout is not None else spec.timeout
     try:
@@ -1047,6 +1000,10 @@ async def route(task: str, attempt, *, timeout: float | None = None, input_bound
     except sqlite3.Error:
         return AIResult(None, NONE, None, False, "accounting_unavailable", 0.0)
     order = [primary] + ([fallback] if fallback not in (NONE, primary) else [])
+    if environment == "live":
+        order = [name for name in order if name != DEEPSEEK]
+        if not order:
+            return AIResult(None, NONE, None, False, "live_needs_openai", 0.0)
     reasons = []
     total_cost = 0.0
     total_input = total_output = 0
@@ -1133,7 +1090,7 @@ async def route(task: str, attempt, *, timeout: float | None = None, input_bound
 
 
 async def ask_json(task: str, *, instructions: str, payload: dict, schema: type[BaseModel],
-                   timeout: float | None = None) -> AIResult:
+                   timeout: float | None = None, environment: str = "paper") -> AIResult:
     """One structured Tier-2 request on the task's route; see the module docstring."""
     spec = _spec(task)
     if not (isinstance(schema, type) and issubclass(schema, BaseModel)):
@@ -1144,7 +1101,7 @@ async def ask_json(task: str, *, instructions: str, payload: dict, schema: type[
     clean = scrub(payload, secrets)
     text = scrub_text(instructions, secrets)
     input_bound = 1024 + len(_json_instructions(text, schema).encode()) + len(json.dumps(clean, default=str).encode())
-    if task == "news_relevance":
+    if task in ("news_relevance", "held_news"):
         input_bound += 4096  # envelope and choice labels on the Decisions API adapter
 
     async def attempt(provider, model, limit):
@@ -1159,7 +1116,7 @@ async def ask_json(task: str, *, instructions: str, payload: dict, schema: type[
         call = _ask_deepseek if provider == DEEPSEEK else _ask_openai
         return await call(spec, model, text, outbound, schema, limit)
 
-    return await route(task, attempt, timeout=timeout, input_bound=input_bound)
+    return await route(task, attempt, timeout=timeout, input_bound=input_bound, environment=environment)
 
 
 # --------------------------------------------------------------------------- sync bridge

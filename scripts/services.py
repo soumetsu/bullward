@@ -212,7 +212,9 @@ _systemd_runner: str | None | bool = False  # False = not probed yet.
 # Environment passed into a systemd service (it does not inherit the caller's environment). Only configuration:
 # API keys stay in the git-ignored .env that the backend reads itself, never in unit properties.
 PASS_ENV_PREFIXES = ("INVEST_", "BULLWARD_", "VITE_", "WEBULL_OPENAPI_")
-PASS_ENV_NAMES = ("PATH", "PYTHONPATH", "LANG", "LC_ALL", "TZ", "NODE_OPTIONS")
+PASS_ENV_NAMES = ("PATH", "PYTHONPATH", "LANG", "LC_ALL", "TZ", "NODE_OPTIONS", "SCHWAB_KILL_SWITCH")
+# LIVE execution is switched on in .env only; the backend ignores a process variable as well. A kill switch does pass.
+NEVER_PASS_ENV = ("BULLWARD_LIVE_EXECUTION",)
 
 
 def _systemd() -> str | None:
@@ -278,7 +280,7 @@ class _Unit:
 
 def _service_env(env: dict[str, str]) -> list[str]:
     return [f"--setenv={key}={value}" for key, value in sorted(env.items())
-            if key in PASS_ENV_NAMES or key.startswith(PASS_ENV_PREFIXES)]
+            if key not in NEVER_PASS_ENV and (key in PASS_ENV_NAMES or key.startswith(PASS_ENV_PREFIXES))]
 
 
 def _spawn_unit(runner: str, name: str, command: list[str], env: dict[str, str], port: int, tokens: list[str],
@@ -375,7 +377,7 @@ def _which(program: str) -> str | None:
 
 
 def _base_env(live: bool, backend_port: int) -> dict[str, str]:
-    env = dict(os.environ)
+    env = {name: value for name, value in os.environ.items() if name not in NEVER_PASS_ENV}
     packages = ROOT / ".bullward-local" / "python"
     existing = env.get("PYTHONPATH")
     env["PYTHONPATH"] = str(packages) + (os.pathsep + existing if existing else "")

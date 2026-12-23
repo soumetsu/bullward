@@ -1,21 +1,30 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { AUTH_CHANGED_KEY, fetchCurrentAccount } from '../accounts.js'
+import { IS_LIVE } from '../environment.js'
+import { routeHref } from '../routes'
 import {
   authorizeSchwab,
+  checkSchwabSignIn,
   fetchSchwabStatus,
   summarizeSchwabStatus,
   unavailableSchwabStatus,
 } from '../schwabStatus'
 
 const props = defineProps({
-  mode: { type: String, default: 'panel' }, // 'panel' (Technical) | 'compact' (Dashboard / Automation)
+  signInAgain: Boolean,  // signed in, but not by this profile: offer the sign-in all the same
+  mode: { type: String, default: 'panel' }, // 'panel' (Technical) | 'compact' (Dashboard / Automation / LIVE accounts)
 })
+const emit = defineEmits(['status'])
 
 const loading = ref(true)
 const checking = ref(false)
 const submitting = ref(false)
 const expanded = ref(false)
 const status = ref(unavailableSchwabStatus())
+watch(status, value => emit('status', value))
+const opening = ref(false), blocked = ref(false), loginProblem = ref(null)
+let waitingForLogin = false
 const redirectUrl = ref('')
 const feedback = ref('')
 const error = ref('')
@@ -40,10 +49,14 @@ const eastern = new Intl.DateTimeFormat('en-US', {
 })
 const formatTime = value => value ? eastern.format(new Date(value)) : 'Unavailable'
 
+const signInHref = routeHref('signin')
+// On LIVE's Accounts page "Connect" already means linking accounts, so the same button says what it does there.
+const signInLabel = IS_LIVE ? 'Sign in to Schwab ↗' : 'Connect Schwab ↗'
 let pending = null
 
 async function refresh() {
   pending?.abort()
+  blocked.value = false
   const controller = new AbortController()
   pending = controller
   checking.value = true
@@ -76,6 +89,7 @@ async function authorize() {
       return
     }
     status.value = result.status
+    waitingForLogin = false
     redirectUrl.value = ''
     feedback.value = 'Schwab authorization updated.'
     if (props.mode === 'compact' && result.status.state === 'ok') {
@@ -86,8 +100,31 @@ async function authorize() {
   }
 }
 
-onMounted(() => { refresh() })
-onBeforeUnmount(() => { pending?.abort() })
+/** The login is a page of its own, so check the session first: signed out, it would only show an error. */
+async function openLogin() {
+  if (opening.value) return
+  opening.value = true
+  blocked.value = false
+  loginProblem.value = null
+  const check = await checkSchwabSignIn(fetchCurrentAccount)
+  opening.value = false
+  if (!check.ok) { loginProblem.value = check; return }
+  waitingForLogin = true
+  const tab = window.open(status.value.authUrl, '_blank')
+  if (tab) tab.opener = null
+  else blocked.value = true
+}
+// Schwab usually returns to the workstation by itself, so look again when the owner comes back to this window.
+function onFocus() { if (waitingForLogin) refresh() }
+// Someone signed in or out in another tab: the link that was offered may now only show an error.
+function onAuthChange(event) {
+  if (event.key !== AUTH_CHANGED_KEY) return
+  blocked.value = false
+  loginProblem.value = null
+}
+
+onMounted(() => { refresh(); window.addEventListener('focus', onFocus); window.addEventListener('storage', onAuthChange) })
+onBeforeUnmount(() => { pending?.abort(); window.removeEventListener('focus', onFocus); window.removeEventListener('storage', onAuthChange) })
 </script>
 
 <template>
@@ -115,15 +152,16 @@ onBeforeUnmount(() => { pending?.abort() })
         <dt>Access token (30-min)</dt>
         <dd>{{ status.accessExpiresAt ? 'Expires ' + formatTime(status.accessExpiresAt) : 'Not active' }}</dd>
       </div>
-      <div><dt>Order routing</dt><dd>{{ summary.liveLabel }}</dd></div>
+      <div><dt>Orders</dt><dd>None from PAPER pages. LIVE · Accounts shows the order locks.</dd></div>
     </dl>
     <div v-if="showAuthControls" class="schwab-auth">
       <div class="schwab-actions">
-        <a v-if="status.authUrl" :href="status.authUrl" target="_blank" rel="noopener noreferrer"
-           class="schwab-connect" data-testid="schwab-connect-link">Connect Schwab ↗</a>
+        <button v-if="status.authUrl" type="button" :disabled="opening" class="schwab-connect" data-testid="schwab-connect-link" @click="openLogin">{{ signInLabel }}</button>
         <small v-if="status.authUrl">Sign in at Schwab, approve access, then copy the full redirect URL from your browser address bar and paste it below.</small>
         <small v-else>Complete login with your configured Schwab callback URL and paste the full redirect URL below.</small>
       </div>
+      <p v-if="loginProblem" class="schwab-error" role="alert">{{ loginProblem.message }} <a v-if="loginProblem.reason === 'signed_out'" :href="signInHref">Sign in or set a password</a></p>
+      <p v-if="blocked" class="schwab-error">The browser blocked the new tab. <a :href="status.authUrl" target="_blank" rel="noopener noreferrer">Open the Schwab sign-in</a></p>
       <form class="schwab-form" @submit.prevent="authorize">
         <label>
           <span>Redirect URL</span>
@@ -146,17 +184,17 @@ onBeforeUnmount(() => { pending?.abort() })
       <span class="schwab-chip" :class="summary.tone" data-testid="schwab-status-chip">{{ summary.badge }}</span>
       <span class="schwab-compact-text">{{ summary.detail }}</span>
       <div class="schwab-compact-actions">
-        <a v-if="status.authUrl && summary.needsAction" :href="status.authUrl" target="_blank" rel="noopener noreferrer"
-           class="schwab-connect" data-testid="schwab-connect-link">Connect Schwab ↗</a>
+        <button v-if="status.authUrl && (summary.needsAction || signInAgain)" type="button" :disabled="opening" class="schwab-connect" data-testid="schwab-connect-link" @click="openLogin">{{ signInLabel }}</button>
         <button v-if="showAuthControls" type="button" class="quiet" :aria-expanded="expanded" @click="expanded = !expanded">
           {{ expanded ? 'Hide login' : (summary.needsAction ? 'Paste redirect URL' : 'Manage Schwab') }}
         </button>
       </div>
     </div>
+    <p v-if="loginProblem" class="schwab-error" role="alert">{{ loginProblem.message }} <a v-if="loginProblem.reason === 'signed_out'" :href="signInHref">Sign in or set a password</a></p>
+    <p v-if="blocked" class="schwab-error">The browser blocked the new tab. <a :href="status.authUrl" target="_blank" rel="noopener noreferrer">Open the Schwab sign-in</a></p>
     <div v-if="expanded && showAuthControls" class="schwab-auth">
-      <div v-if="status.authUrl && !summary.needsAction" class="schwab-actions">
-        <a :href="status.authUrl" target="_blank" rel="noopener noreferrer"
-           class="schwab-connect" data-testid="schwab-connect-link">Connect Schwab ↗</a>
+      <div v-if="status.authUrl && !summary.needsAction && !signInAgain" class="schwab-actions">
+        <button type="button" :disabled="opening" class="schwab-connect" data-testid="schwab-connect-link" @click="openLogin">{{ signInLabel }}</button>
         <small>Open Schwab login and paste the final redirect URL below to renew.</small>
       </div>
       <form class="schwab-form" @submit.prevent="authorize">
@@ -205,5 +243,6 @@ onBeforeUnmount(() => { pending?.abort() })
 .schwab-compact.bad { border-color: #f3b0b0; background: #fef2f2; }
 .schwab-compact-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 14px; }
 .schwab-compact-text { flex: 1 1 220px; font-size: 13px; color: #465b50; }
+.schwab-compact > .schwab-error { margin-top: 8px; }
 .schwab-compact-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-left: auto; }
 </style>

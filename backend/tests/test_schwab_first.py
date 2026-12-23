@@ -373,21 +373,21 @@ class PreviewOrderTests(SchwabFirstCase):
                                                                            "quantity": 1, "price": "1"}).status_code, 422)
         self.assertEqual(self.http.post("/api/schwab/preview-order", json={**self.BODIES[0], "quantity": 0}).status_code, 422)
 
-    def test_no_send_even_with_live_orders_enabled(self):
+    def test_no_send_whatever_the_old_flags_say(self):
         async def never(*args, **kwargs):
             raise AssertionError("an order send path was reached")
 
         for flags in ({"SCHWAB_LIVE_ORDERS": "", "SCHWAB_KILL_SWITCH": ""},
                       {"SCHWAB_LIVE_ORDERS": "1", "SCHWAB_KILL_SWITCH": "", "SCHWAB_ACCOUNT_HASH": "ABCDEF123456"}):
             with self.subTest(flags=flags), patch.dict(os.environ, flags), \
-                    patch.object(schwab, "place_order", never), patch.object(schwab.SchwabClient, "request", never):
+                    patch.object(schwab.SchwabClient, "request", never):
                 for result in self.preview_all():
                     self.assertFalse(result["acknowledgement"]["sent"])
         self.assertEqual(self.handler.requests, [])
 
     def test_no_route_module_can_reach_an_order_send(self):
-        """Static guard: only schwab.py defines place_order / the orders path; nothing else references them,
-        so no FastAPI route (main.py, option_routes.py, lists.py, ...) can send a Schwab order."""
+        """Static guard: no module next to the routes names place_order or an account path. The one gateway to the write
+        transports is live_execution.py (see test_live_execution.py)."""
         backend = Path(schwab.__file__).parent
         offenders = []
         for path in backend.glob("*.py"):
@@ -397,11 +397,6 @@ class PreviewOrderTests(SchwabFirstCase):
             if re.search(r"\bplace_order\b|\bORDERS_PATH\b|/trader/v1/accounts/", text):
                 offenders.append(path.name)
         self.assertEqual(offenders, [])
-        from backend import main
-        for route in main.app.routes:
-            endpoint = getattr(route, "endpoint", None)
-            if endpoint is not None:
-                self.assertNotIn("place_order", getattr(endpoint, "__code__", type("C", (), {"co_names": ()})).co_names)
 
 
 # --------------------------------------------------------------------------- live feed

@@ -3018,7 +3018,7 @@ def _build_assessment(item: dict, verdict: str, headline: str, flaws: list[dict]
             next_action = {"kind": "open_plan",
                            "label": ("Open the manual paper order ticket if this matches your plan."
                                      if horizon == "long_term"
-                                     else "Make a paper plan or review levels on the Live chart."),
+                                     else "Make a paper plan or review levels on the Chart."),
                            "retry_helps": False, "retry_note": ""}
     elif model_item is None and horizon != "long_term" and bt_status in ("none", "not_applicable", "stale"):
         category = "insufficient_data"

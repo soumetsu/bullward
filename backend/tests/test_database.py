@@ -24,10 +24,12 @@ def _mark(name):
 
 
 class DatabaseMigrationTests(unittest.TestCase):
-    def test_fresh_and_v9_or_v12_upgrade_have_same_v13_schema(self):
+    def test_fresh_and_older_upgrades_have_same_current_schema(self):
         with TemporaryDirectory(dir=Path.cwd()) as directory:
             root = Path(directory)
-            for kind, version in ((database.PRIMARY, 9), (database.PRIMARY, 12), (BARS, 9), (BARS, 12)):
+            for kind, version in ((database.PRIMARY, 9), (database.PRIMARY, 12), (database.PRIMARY, 13),
+                                  (database.PRIMARY, 14), (database.PRIMARY, 15), (BARS, 9), (BARS, 12), (BARS, 13),
+                                  (BARS, 14), (BARS, 15)):
                 with self.subTest(kind=kind, version=version):
                     fresh = root / f"{kind}-{version}-fresh.sqlite3"
                     upgrade = root / f"{kind}-{version}-upgrade.sqlite3"
@@ -40,8 +42,8 @@ class DatabaseMigrationTests(unittest.TestCase):
                             connection.execute("UPDATE paper_accounts SET cash='3210' WHERE id='live'")
                     migrate_database(upgrade, kind)
                     with closing(sqlite3.connect(fresh)) as expected, closing(sqlite3.connect(upgrade)) as actual:
-                        self.assertEqual(actual.execute("PRAGMA user_version").fetchone(), (13,))
-                        self.assertEqual(actual.execute("SELECT version FROM schema_metadata").fetchone(), (13,))
+                        self.assertEqual(actual.execute("PRAGMA user_version").fetchone(), (SCHEMA_VERSION,))
+                        self.assertEqual(actual.execute("SELECT version FROM schema_metadata").fetchone(), (SCHEMA_VERSION,))
                         self.assertEqual(actual.execute("PRAGMA quick_check").fetchone(), ("ok",))
                         self.assertFalse(actual.execute("PRAGMA foreign_key_check").fetchall())
                         schema = "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
@@ -52,7 +54,8 @@ class DatabaseMigrationTests(unittest.TestCase):
                             tables = {row[0] for row in actual.execute("SELECT name FROM sqlite_master")}
                             self.assertTrue({"ai_provider_settings", "scanner_exit_targets", "strategy_selections",
                                              "automation_run_events", "automation_recovery_context", "standing_run_days",
-                                             "standing_versions", "standing_exit_fills"} <= tables)
+                                             "standing_versions", "standing_exit_fills", "import_batches",
+                                             "portfolio_adjustments", "paper_orders_account_id"} <= tables)
 
     def test_primary_migration_uses_wal_seeds_and_foreign_keys(self):
         with TemporaryDirectory(dir=Path.cwd()) as directory:
@@ -82,6 +85,14 @@ class DatabaseMigrationTests(unittest.TestCase):
                 )}
                 self.assertEqual(triggers, {
                     "save_mark_INSERT", "save_mark_UPDATE", "scanner_stock_fill", "scanner_option_fill",
+                    "paper_accounts_not_live_insert", "paper_accounts_not_live_update",
+                    "paper_portfolios_not_live_insert", "paper_portfolios_not_live_update",
+                    "live_accounts_not_paper_insert", "live_accounts_not_paper_update",
+                    "profile_keeps_live_accounts_delete", "profile_keeps_live_accounts_update",
+                    "live_intent_starts_prepared", "live_intent_sent_once", "live_intent_final", "live_intent_terms",
+                    "live_intent_bound_once", "live_intent_kept", "live_event_kept", "live_event_fixed",
+                    "live_activation_needs_taxable_insert", "live_activation_needs_taxable_update",
+                    "live_activation_ends_with_execution", "live_activation_keeps_its_account", "live_intent_fills_only_grow",
                 })
                 indexes = {row[0] for row in connection.execute(
                     "SELECT name FROM sqlite_master WHERE type='index'"
@@ -113,6 +124,19 @@ class DatabaseMigrationTests(unittest.TestCase):
                 self.assertTrue(connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='index' AND name='paper_pnl_account_id'").fetchone())
             self.assertEqual(self._pnl_rows(path), rows_before)
+
+    def test_early_v13_database_regains_the_pnl_index_while_upgrading(self):
+        """The v14 step must not skip the stamped v13 repair until the following start."""
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            path = Path(directory) / "early-v13-upgrade.sqlite3"
+            with patch.object(database, "SCHEMA_VERSION", 13):
+                migrate_database(path)
+            with closing(sqlite3.connect(path)) as connection, connection:
+                connection.execute("DROP INDEX paper_pnl_account_id")
+            migrate_database(path)
+            with closing(sqlite3.connect(path)) as connection:
+                self.assertTrue(connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='index' AND name='paper_pnl_account_id'").fetchone())
 
     @staticmethod
     def _pnl_rows(path):

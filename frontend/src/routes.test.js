@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   DEFAULT_SESSION,
   DEFAULT_SYMBOL,
+  LIVE_NAV_ITEMS,
   PRIMARY_NAV_ITEMS,
   SETTINGS_NAV_ITEMS,
   chartHref,
@@ -16,12 +17,15 @@ import {
   routeHref,
   withSymbolHref,
   readPopoutSnapshot,
+  switchHref,
+  viewEnvironment,
 } from './routes.js'
 
 test('parseRoute resolves root and every supported workstation view', () => {
   const home = parseRoute('http://127.0.0.1:5175/')
   assert.deepEqual(home, {
     view: 'dashboard',
+    env: 'paper',
     rawSource: null,
     sandbox: false,
     symbol: DEFAULT_SYMBOL,
@@ -50,6 +54,7 @@ test('parseRoute preserves live feed, session, symbol, voice decision, and valid
   const livePaper = parseRoute('http://127.0.0.1:5175/?source=live&feed=paper&session=rth&symbol=msft&panel=chart')
   assert.deepEqual(livePaper, {
     view: 'live',
+    env: 'paper',
     rawSource: 'live',
     sandbox: true,
     symbol: 'MSFT',
@@ -141,7 +146,7 @@ test('routeHref and chartHref build canonical query URLs', () => {
     PRIMARY_NAV_ITEMS.map((item) => [item.label, item.href]),
     [
       ['Dashboard', '/'],
-      ['Live chart', '/?source=live'],
+      ['Chart', '/?source=live'],
       ['Paper Trade automation', '/?source=automation'],
       ['Watchlists', '/?source=watchlists'],
       ['Analyzer', '/?source=analyzer'],
@@ -260,4 +265,73 @@ test('readPopoutSnapshot prefers the opener, then local storage, and survives ba
   assert.deepEqual(readPopoutSnapshot({ opener: null, sessionStorage: storage('{not json') }), {})
   assert.deepEqual(readPopoutSnapshot({ opener: null, sessionStorage: storage('[1,2]') }), {})
   assert.deepEqual(readPopoutSnapshot(null), {})
+})
+
+test('each environment keeps its own pop-out snapshot', () => {
+  const saved = { 'invest-popout': '{"range":"paper"}', 'invest-popout-live': '{"range":"live"}' }
+  const win = { opener: { sessionStorage: { getItem: key => saved[key] ?? null } }, sessionStorage: null }
+  assert.deepEqual(readPopoutSnapshot(win), { range: 'paper' })
+  assert.deepEqual(readPopoutSnapshot(win, 'live'), { range: 'live' })
+  delete saved['invest-popout-live']
+  assert.deepEqual(readPopoutSnapshot(win, 'live'), {})
+})
+
+test('LIVE links carry the environment and paper links do not', () => {
+  assert.equal(routeHref('accounts', { env: 'live' }), '/?source=accounts&env=live')
+  assert.equal(routeHref('dashboard', { env: 'live' }), '/?env=live')
+  assert.equal(chartHref({ symbol: 'aapl', env: 'live' }), '/?source=live&symbol=AAPL&env=live')
+  assert.equal(chartHref({ symbol: 'aapl', env: 'live', paperFeed: true }), '/?source=live&symbol=AAPL&env=live')
+  assert.equal(chartHref({ symbol: 'aapl' }), '/?source=live&symbol=AAPL')
+  assert.deepEqual(LIVE_NAV_ITEMS.map(item => [item.label, item.href]), [
+    ['Accounts', '/?source=accounts&env=live'],
+    ['Chart', '/?source=live&env=live'],
+    ['Watchlists', '/?source=watchlists&env=live'],
+    ['Analyzer', '/?source=analyzer&env=live'],
+  ])
+})
+
+test('LIVE opens on Accounts and never on a paper feed or the paper order ticket', () => {
+  assert.equal(parseRoute('/?env=live').view, 'accounts')
+  assert.equal(parseRoute('/?source=dashboard&env=live').view, 'accounts')
+  assert.equal(parseRoute('/?source=accounts&env=live').env, 'live')
+  const unknown = parseRoute('/?source=bogus&env=live')
+  assert.equal(unknown.view, 'accounts')
+  assert.match(unknown.invalidReason, /Showing Accounts/)
+  assert.equal(parseRoute('/?source=live&feed=paper&env=live').sandbox, false)
+  assert.equal(parseRoute('/?source=live&panel=order&env=live').popout, null)
+  assert.equal(parseRoute('/?source=live&panel=chart&env=live').popout, 'chart')
+  assert.equal(parseRoute('/?source=automation&panel=blotter&env=live').popout, null)
+})
+
+test('each page knows the environment it belongs to', () => {
+  for (const view of ['dashboard', 'automation', 'replay', 'backtest', 'paper', 'technical', 'voice']) assert.equal(viewEnvironment(view), 'paper')
+  assert.equal(viewEnvironment('accounts'), 'live')
+  for (const view of ['live', 'watchlists', 'analyzer', 'profile', 'signin', 'signup', 'onboarding']) assert.equal(viewEnvironment(view), null)
+})
+
+test('switching keeps shared pages and otherwise opens the home of the environment', () => {
+  assert.equal(switchHref('http://h/?source=live&symbol=NVDA&session=RTH&feed=paper', 'live'), '/?source=live&symbol=NVDA&session=RTH&env=live')
+  assert.equal(switchHref('http://h/?source=live&symbol=NVDA&env=live', 'paper'), '/?source=live&symbol=NVDA')
+  assert.equal(switchHref('http://h/?source=analyzer&symbol=NVDA', 'live'), '/?source=analyzer&symbol=NVDA&env=live')
+  assert.equal(switchHref('http://h/?source=watchlists', 'live'), '/?source=watchlists&env=live')
+  assert.equal(switchHref('http://h/', 'live'), '/?source=accounts&env=live')
+  assert.equal(switchHref('http://h/?source=automation&symbol=SPY', 'live'), '/?source=accounts&env=live')
+  assert.equal(switchHref('http://h/?source=accounts&env=live', 'paper'), '/')
+  // The "Paper only" note opens the same page in PAPER.
+  assert.equal(switchHref('http://h/?source=automation&env=live', 'paper'), '/?source=automation')
+})
+
+test('the paper order pop-out has no LIVE address', () => {
+  assert.equal(popoutHref('http://h/?source=live&env=live', { panel: 'order', symbol: 'SPY' }), null)
+  assert.equal(parseRoute('http://h/?source=live&panel=order&env=live').popout, null)
+  assert.doesNotMatch(routeHref('live', { panel: 'order', env: 'live' }), /panel/)
+  assert.equal(parseRoute(popoutHref('http://h/?source=live', { panel: 'order', symbol: 'SPY' })).popout, 'order')
+})
+
+test('pop-outs carry the environment in their URL', () => {
+  const live = popoutHref('http://h/?source=live&env=live', { panel: 'chart', symbol: 'SPY', session: 'ALL' })
+  assert.equal(parseRoute(live).env, 'live')
+  assert.equal(parseRoute(live).popout, 'chart')
+  assert.equal(parseRoute(popoutHref('http://h/?source=live', { panel: 'chart' })).env, 'paper')
+  assert.equal(parseRoute(withSymbolHref('http://h/?source=live&env=live', 'NVDA')).env, 'live')
 })

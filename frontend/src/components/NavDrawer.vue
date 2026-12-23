@@ -93,7 +93,7 @@ function trapFocus(event) {
           </ul>
         </details>
         <a class="drawer-link" :href="profileHref" :aria-current="view === 'profile' ? 'page' : undefined">Profile &amp; accounts</a>
-        <a class="drawer-link" :href="paperHref" :aria-current="view === 'paper' ? 'page' : undefined">Paper portfolios</a>
+        <a v-if="paperHref" class="drawer-link" :href="paperHref" :aria-current="view === 'paper' ? 'page' : undefined">Paper portfolios</a>
       </section>
 
       <nav class="drawer-section" aria-label="Pages">
@@ -101,7 +101,7 @@ function trapFocus(event) {
         <a v-for="item in navItems" :key="item.view" class="drawer-link" :href="item.href" :aria-current="current(item)">{{ item.label }}</a>
       </nav>
 
-      <nav class="drawer-section" aria-label="Settings and tools">
+      <nav v-if="settingsItems.length" class="drawer-section" aria-label="Settings and tools">
         <h2>Settings &amp; tools</h2>
         <a v-for="item in settingsItems" :key="item.view" class="drawer-link" :href="item.href" :aria-current="current(item)">{{ item.label }}</a>
         <button type="button" class="drawer-switch" @click="emit('open-demo')">Enter Demo mode</button>

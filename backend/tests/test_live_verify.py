@@ -16,7 +16,7 @@ import sqlite3
 import pytest
 
 from backend import live_verify as lv
-from backend import paper, paper_automation, replay_soak, risk, schwab, venues
+from backend import paper, paper_automation, replay_soak, risk, schwab, settings, venues
 from backend.observations import initialize_database, record_observation
 
 
@@ -264,13 +264,21 @@ def test_allow_closed_rehearsal_report_schema(tmp_path, monkeypatch):
     assert list((tmp_path / "scratch").iterdir()) == []                     # temporary ledger removed
 
 
-def test_refuses_to_start_when_live_orders_flag_is_set(tmp_path, monkeypatch, capsys):
-    monkeypatch.setenv("SCHWAB_LIVE_ORDERS", "1")
+@pytest.mark.parametrize("name, place", [("SCHWAB_LIVE_ORDERS", "process"), ("BULLWARD_LIVE_EXECUTION", "process"),
+                                         ("BULLWARD_LIVE_EXECUTION", "file"), ("BULLWARD_LIVE_EXECUTION", "hidden file")])
+def test_refuses_to_start_when_a_live_orders_flag_is_set(tmp_path, monkeypatch, capsys, name, place):
+    """The isolated .env of the tests. An empty process value does not hide what the file says."""
+    if place == "process":
+        monkeypatch.setenv(name, "1")
+    else:
+        monkeypatch.setattr(settings, "ENV_FILE", tmp_path / "flags.env")
+        settings.ENV_FILE.write_text(f"{name}=1\n", encoding="utf-8")
+        monkeypatch.setenv(name, "") if place == "hidden file" else monkeypatch.delenv(name, raising=False)
     fixture = _fixture(tmp_path / "fixture.json", age_ms=0, seconds=1)
     out = tmp_path / "report.json"
     code = lv.main(["--allow-closed", "--fixture", str(fixture), "--out", str(out), "--minutes", "0.05"])
     assert code == lv.EXIT_USAGE == 2
-    assert "SCHWAB_LIVE_ORDERS" in capsys.readouterr().out
+    assert f"{name} is set" in capsys.readouterr().out
     assert not out.exists()
 
 

@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing
 from .decisions import authorizing_signal, get_snapshot, request_decision
 from .scanner import reducing_actions, screen
-from . import chart_render, costs, exits, venues, option_chain, option_strategy, run_handoff, scanner_exit, scanner_membership, signal_params, ticker_ranking, universe
+from . import chart_render, costs, exits, news_watch, venues, option_chain, option_strategy, run_handoff, scanner_exit, scanner_membership, signal_params, ticker_ranking, universe
 from .risk import risk_level
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -3976,7 +3976,12 @@ def _profile_context(reader, row, data, now):
         flipped = after_entry and record.get("signal") == -1
         regime = record.get("regime") if after_entry else None
     regime_ok = False if regime == "range" else True if regime == "trend" else None
-    event = exits.event_state(now, row["symbol"], _event_calendar(), bool(record.get("news_material")))
+    # Tier 2 wrote the verdict to memory (news_watch.py). It acts for a limited time and only on a position opened
+    # before its headlines came out; a run with news off or a replay never uses it.
+    side = (data.get("state") or {}).get("side") or "long"
+    news_material = bool(record.get("news_material")) or (
+        news_watch.material(row["symbol"], now, side, row["opened_at"]) and news_watch.covers(reader, row["run"]))
+    event = exits.event_state(now, row["symbol"], _event_calendar(), news_material)
     return {"atr": data.get("atr"), "signal_flipped": flipped, "regime_ok": regime_ok, "event": event,
             "cost_allowance_per_unit": data.get("cost_allowance") or 0.0}
 
@@ -4612,6 +4617,47 @@ def _news_note(policy, mode, latest):
             "reason": "Checked automatically at the next AI decision."}
 
 
+def _held_news_note(run, policy, ticker, positions):
+    """Held-position news watch status (news_watch.py) for a symbol this run holds, else None. Memory only."""
+    held = [p for p in positions if p["symbol"] == ticker and p["status"] in ("open", "exiting")]
+    if not held or run["replay_start"] is not None:
+        return None
+    note = {"symbol": ticker, "material": False, "reason": "", "checked_at": None}
+    if policy["news_mode"] == "off":
+        return dict(note, reason="News is off for this run (Advanced settings).")
+    if not news_watch.enabled():
+        return dict(note, reason="The held-position news watch is turned off on the backend.")
+    if not news_watch.news.configured():
+        return dict(note, reason="News is not configured on the backend.")
+    found = []
+    for position in held:
+        verdict = news_watch.status(ticker, _position_direction(position), position["opened_at"])
+        if verdict:
+            profile = (position["exit_profile"] or {}).get("profile") if position["instrument"] == "stock" else None
+            reacts = bool(profile) and profile.get("event_exit") in ("tighten", "flatten")
+            found.append((verdict, profile["event_tighten_atr"] if reacts else None))
+    if not found:
+        return dict(note, reason="No news verdict yet. Only headlines published after this position opened are checked.")
+    order = ("quiet", "favorable", "expired", "upcoming", "active")
+    verdict, atr = max(found, key=lambda f: (f[1] is not None, order.index(f[0]["state"]), f[1] or 0))
+    note.update(checked_at=verdict["checked_at"], material=verdict["material"])
+    if verdict["state"] == "quiet":
+        return dict(note, reason="Recent news was judged not material to this position.")
+    if verdict["state"] == "favorable":
+        return dict(note, reason="Material good news: it does not change the stop.")
+    kind = "Material bad news" if verdict["effect"] == "adverse" else "Material news"
+    if atr is None:
+        return dict(note, reason=f"{kind}, but this position's exit rule does not react to news.")
+    until, today = risk_rules.to_eastern(verdict["until"]), risk_rules.to_eastern(datetime.now(UTC)).date()
+    until = until.strftime("%H:%M ET" if until.date() == today else "%H:%M ET on %b %d")
+    if verdict["state"] == "expired":
+        return dict(note, reason=f"{kind} acted on the stop until {until}. The stop does not move back and the normal "
+                                 "exit rules continue.")
+    start = "from the open " if verdict["state"] == "upcoming" else ""
+    return dict(note, reason=f"{kind}: {start}until {until} the stop is kept within {atr:g} ATR of the last 1-minute "
+                             "close.")
+
+
 def _wave2_state(connection, run, latest_news=None):
     """Per-symbol signals, sizing and news use, managed positions with exit plans and the run's AI/risk policy."""
     from . import news
@@ -4676,7 +4722,8 @@ def _wave2_state(connection, run, latest_news=None):
                 "in_position": ticker in held_symbols,
                 "signal": signals.get(ticker),
                 "sizing": record.get("option_sizing") or record.get("sizing"),
-                "news": _news_note(policy, mode, latest_news.get(ticker))}
+                "news": _news_note(policy, mode, latest_news.get(ticker)),
+                "held_news": _held_news_note(run, policy, ticker, positions)}
         if auto:
             item["selection"] = strategy_selection.public(strategy_selection.current(None, run_id, ticker,
                                                                                      connection=connection))

@@ -6,7 +6,7 @@
  *   POST /api/schwab/authorize  body: { "redirect_url": "<full callback URL>" }
  *   Response shape:
  *     { configured, authorized, state, access_expires_at, refresh_expires_at,
- *       refresh_days_left, live_orders_enabled, auth_url }
+ *       refresh_days_left, auth_url } (order locks: GET /api/live/execution)
  *
  * Consumed defensively: missing endpoints (HTTP 404/501) or malformed payloads
  * degrade cleanly to an "unavailable" status and never throw uncaught errors.
@@ -14,6 +14,7 @@
 
 export const SCHWAB_STATUS_URL = '/api/schwab/status'
 export const SCHWAB_AUTHORIZE_URL = '/api/schwab/authorize'
+export const SCHWAB_LOGIN_URL = '/api/schwab/login'
 export const SCHWAB_STATES = Object.freeze(['ok', 'expiring', 'expired', 'needs_login', 'unconfigured'])
 
 function safeIso(value) {
@@ -28,11 +29,12 @@ function safeDays(value) {
   return Number.isFinite(num) ? num : null
 }
 
-/** Allow only https:// URLs for the external Schwab OAuth login link. */
+/** Allow only the backend's own login page (it redirects to Schwab) or an https:// URL. */
 export function safeAuthUrl(value) {
   if (typeof value !== 'string') return null
   const trimmed = value.trim()
   if (!trimmed) return null
+  if (trimmed === SCHWAB_LOGIN_URL) return trimmed
   try {
     const parsed = new URL(trimmed)
     return parsed.protocol === 'https:' ? parsed.toString() : null
@@ -50,7 +52,6 @@ export function unavailableSchwabStatus(reason = 'Schwab status endpoint is not 
     accessExpiresAt: null,
     refreshExpiresAt: null,
     refreshDaysLeft: null,
-    liveOrdersEnabled: false,
     authUrl: null,
     unavailableReason: reason,
   }
@@ -77,7 +78,6 @@ export function normalizeSchwabStatus(data) {
     accessExpiresAt: safeIso(data.access_expires_at),
     refreshExpiresAt: safeIso(data.refresh_expires_at),
     refreshDaysLeft: safeDays(data.refresh_days_left),
-    liveOrdersEnabled: data.live_orders_enabled === true,
     authUrl: safeAuthUrl(data.auth_url),
     unavailableReason: '',
   }
@@ -96,7 +96,6 @@ export function formatDaysLeft(days) {
 export function summarizeSchwabStatus(status) {
   const s = status && typeof status === 'object' ? status : unavailableSchwabStatus()
   const daysText = formatDaysLeft(s.refreshDaysLeft)
-  const liveLabel = s.liveOrdersEnabled ? 'Live orders enabled' : 'Paper simulation only'
   switch (s.state) {
     case 'ok':
       return {
@@ -110,7 +109,6 @@ export function summarizeSchwabStatus(status) {
         daysText,
         canConnect: Boolean(s.authUrl),
         needsAction: false,
-        liveLabel,
       }
     case 'expiring':
       return {
@@ -124,7 +122,6 @@ export function summarizeSchwabStatus(status) {
         daysText,
         canConnect: Boolean(s.authUrl),
         needsAction: true,
-        liveLabel,
       }
     case 'expired':
       return {
@@ -132,11 +129,10 @@ export function summarizeSchwabStatus(status) {
         tone: 'bad',
         badge: 'Schwab · Expired',
         label: 'Expired',
-        detail: 'Schwab refresh token has expired. Connect Schwab and paste the callback redirect URL to re-authorize.',
+        detail: 'Schwab refresh token has expired. Sign in to Schwab again.',
         daysText: 'Expired',
         canConnect: Boolean(s.authUrl),
         needsAction: true,
-        liveLabel,
       }
     case 'needs_login':
       return {
@@ -144,11 +140,10 @@ export function summarizeSchwabStatus(status) {
         tone: 'warn',
         badge: 'Schwab · Needs login',
         label: 'Login required',
-        detail: 'Schwab credentials are configured. Open Connect Schwab, approve access, and paste the full redirect URL below.',
+        detail: 'Schwab credentials are configured. Sign in to Schwab and approve access. If this page does not notice by itself, paste the full redirect URL.',
         daysText: '',
         canConnect: Boolean(s.authUrl),
         needsAction: true,
-        liveLabel,
       }
     case 'unconfigured':
       return {
@@ -160,7 +155,6 @@ export function summarizeSchwabStatus(status) {
         daysText: '',
         canConnect: false,
         needsAction: false,
-        liveLabel,
       }
     default:
       return {
@@ -172,8 +166,18 @@ export function summarizeSchwabStatus(status) {
         daysText: '',
         canConnect: false,
         needsAction: false,
-        liveLabel,
       }
+  }
+}
+
+/** The login page answers a signed-out browser with a bare 401, so ask who is signed in before opening it. */
+export async function checkSchwabSignIn(fetchAccount) {
+  try {
+    const { account } = await fetchAccount()
+    if (account?.login) return { ok: true, reason: '', message: '' }
+    return { ok: false, reason: 'signed_out', message: 'Connecting Schwab needs a signed-in profile with a password.' }
+  } catch (error) {
+    return { ok: false, reason: 'unreachable', message: error.message }
   }
 }
 

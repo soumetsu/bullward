@@ -4,6 +4,7 @@ import { computed, nextTick, onMounted, ref, useId, watch } from 'vue'
 import {
   authErrorField, broadcastAuthChange, normalizeLogin, passwordStrength, signIn, signUp, validateSignIn, validateSignUp,
 } from '../accounts.js'
+import { IS_LIVE } from '../environment'
 import { routeHref } from '../routes'
 
 const props = defineProps({
@@ -184,7 +185,7 @@ const described = (name, extra = '') => [errors.value[name] ? id(name + '-error'
           <p v-if="mode === 'signin'" class="auth-help">Forgot your password? Reset is not available yet on local accounts.</p>
         </form>
 
-        <button v-if="mode === 'signin' || mode === 'signup'" type="button" class="auth-demo"
+        <button v-if="!IS_LIVE && (mode === 'signin' || mode === 'signup')" type="button" class="auth-demo"
                 :disabled="busy" @click="emit('open-demo')">Enter Demo mode</button>
 
         <div v-if="localProfiles.length || account" class="auth-alt">

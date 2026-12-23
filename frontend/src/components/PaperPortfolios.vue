@@ -8,14 +8,16 @@ import PortfolioSwitcher from './PortfolioSwitcher.vue'
 import { contractLabel } from '../contractLabel'
 import PaperAccount from './PaperAccount.vue'
 import { openPopoutWindow, routeHref } from '../routes'
+import CsvImport from './CsvImport.vue'
 import HoldingsImport from './HoldingsImport.vue'
+import ShowMore from './ShowMore.vue'
 
 const props = defineProps({
   profile: { type: Object, required: true },
   portfolios: { type: Array, required: true },
   portfolio: { type: Object, required: true },
 })
-const emit = defineEmits(['changed', 'select', 'ordered'])
+const emit = defineEmits(['changed', 'select', 'ordered', 'session-lost'])
 
 const symbols = { '●': 'Circle', '◆': 'Diamond', '★': 'Star', '▲': 'Triangle', '◈': 'Gem', '⚡': 'Bolt', '🌱': 'Seedling' }
 const csv = ref('')
@@ -34,7 +36,8 @@ const fundingNotice = ref('')
 let fundingRequest
 const saving = ref(false)
 const error = ref('')
-const locked = computed(() => saving.value)
+const importing = ref(false)
+const locked = computed(() => saving.value || importing.value)
 const confirming = ref(false)
 
 watch([() => props.portfolio.id, editingNew], () => { confirming.value = false })
@@ -121,7 +124,7 @@ async function fund() {
   }
 }
 
-watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
+watch(() => props.portfolio.id, () => { importing.value = false; resetForm() }, { immediate: true })
 </script>
 
 <template>
@@ -183,6 +186,7 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
           <div v-if="Number(portfolio.opening_basis)"><dt>Imported cost</dt><dd>{{ money(portfolio.opening_basis) }}</dd></div>
           <div v-if="Number(portfolio.opening_basis)"><dt>P&amp;L at import</dt><dd>{{ money(portfolio.opening_gain) }}</dd></div>
           <div><dt>Funds added later</dt><dd>{{ money(portfolio.extra_funds) }}</dd></div>
+          <div v-if="Number(portfolio.import_flow)"><dt>Moved by CSV imports</dt><dd>{{ money(portfolio.import_flow) }}</dd></div>
           <div><dt>Total contributed</dt><dd>{{ money(portfolio.total_contributed) }}</dd></div>
           <div>
             <dt>Total gain or loss</dt>
@@ -234,6 +238,11 @@ watch(() => props.portfolio.id, () => resetForm(), { immediate: true })
             </tbody>
           </table>
         </div>
+        <ShowMore storage-key="paper-import" label="Import from a CSV">
+          <p v-if="portfolio.webull">Webull manages the holdings of this portfolio, so a CSV cannot change them.</p>
+          <CsvImport v-else :key="portfolio.id" kind="portfolio" :base="'/api/portfolios/' + portfolio.id + '/import'" :name="portfolio.name"
+                     @applied="emit('ordered')" @busy="importing = $event" @session-lost="emit('session-lost')" />
+        </ShowMore>
       </section>
 
       <section v-if="editingNew || !portfolio.webull" class="term-portfolio-section">

@@ -15,6 +15,8 @@ import builtins
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+import functools
+import http.client
 import inspect
 import io
 import ipaddress
@@ -28,11 +30,14 @@ import sys
 import _thread
 import threading
 from typing import Any
+from urllib.parse import unquote, urlsplit
+import urllib.request
 
 import httpx2 as httpx
 import pytest
 
 from backend import ai_router, costs, data_source, database, schwab, settings
+from backend.brokers import redaction as broker_redaction, service as broker_service
 
 # Ensure `from backend.tests.conftest import ...` resolves to the exact module pytest loaded,
 # even when `backend` is a namespace package and pytest loads conftest as `tests.conftest`.
@@ -348,6 +353,129 @@ def _guard_network(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPat
     yield
 
 
+# ---------------------------------------------------------------------------
+# Production trading trap
+# ---------------------------------------------------------------------------
+
+# Written out here on purpose, not imported from the code under test: adding a route there must fail until this list is
+# reviewed as well. No order, preview, cancel, replace or token path belongs in it.
+WEBULL_PRODUCTION_ALLOWED = frozenset({
+    ("GET", "/market-data/stocks/snapshots/list"), ("POST", "/market-data/stocks/bars/list"),
+    ("GET", "/market-data/options/snapshots/list"), ("GET", "/market-data/crypto/snapshots/list"),
+    ("GET", "/trading/accounts/list"), ("GET", "/trading/assets/balances/get"),
+    ("GET", "/trading/assets/positions/list"), ("GET", "/trading/orders/open-orders/list"),
+    ("GET", "/trading/orders/historical-orders/list"), ("GET", "/trading/orders/get"),
+})
+SCHWAB_WRITE_ALLOWED = frozenset({("POST", "/v1/oauth/token")})
+WEBULL_SANDBOX_HOSTS = frozenset({"sandbox.webull.com", "api.sandbox.webull.com"})
+VIOLATIONS: list[str] = []      # reported and emptied after each test, whoever swallowed the exception
+
+
+class ProductionTradingError(RuntimeError):
+    """Raised when a test builds or sends a request that could change something at a production broker."""
+
+
+def production_violation(method: str, url: str) -> str | None:
+    """Why a test may not build or send this request, or None. Only the exact sandbox hosts are not production. Allowed
+    paths are compared exactly after decoding, so one with dot segments never matches."""
+    parts = urlsplit(url)
+    host, path, method = (parts.hostname or "").rstrip(".").lower(), unquote(parts.path), method.upper()
+    if host == "schwabapi.com" or host.endswith(".schwabapi.com"):
+        blocked = method != "GET" and (method, path) not in SCHWAB_WRITE_ALLOWED
+    elif (host == "webull.com" or host.endswith(".webull.com")) and host not in WEBULL_SANDBOX_HOSTS:
+        blocked = (method, path) not in WEBULL_PRODUCTION_ALLOWED
+    else:
+        return None
+    return f"Test made a production broker request that is not read-only: {method} {host}{path}" if blocked else None
+
+
+def _check_production(method: str, url: str) -> None:
+    if problem := production_violation(method, url):
+        VIOLATIONS.append(problem)
+        raise ProductionTradingError(problem)
+
+
+def _check_httpx(request: httpx.Request) -> None:
+    url = request.url       # as it goes on the wire: the encoded host and path
+    _check_production(str(request.method), f"{url.scheme}://{url.raw_host.decode()}{url.raw_path.decode()}")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _production_trap_installed():
+    """Checks every request when it is built and again when it is sent, because it can be changed in between: at the
+    HTTP client, at its transports (mocked or not), in urllib and in ``http.client`` (also under requests and urllib3).
+    For the whole session, live tests and wider fixtures included."""
+    patch = pytest.MonkeyPatch()
+    orig_request, orig_urllib = httpx.Request.__init__, urllib.request.Request.__init__
+    orig_open, orig_putrequest = urllib.request.OpenerDirector.open, http.client.HTTPConnection.putrequest
+
+    def guarded_request(self, method, url, *args, **kwargs):
+        _check_production(str(method), str(url))
+        orig_request(self, method, url, *args, **kwargs)
+
+    def guarded_urllib(self, url, data=None, *args, **kwargs):
+        orig_urllib(self, url, data, *args, **kwargs)
+        _check_production(self.get_method(), self.full_url)
+
+    def guarded_open(self, fullurl, data=None, *args, **kwargs):
+        if isinstance(fullurl, str):
+            _check_production("GET" if data is None else "POST", fullurl)
+        else:
+            method = fullurl.get_method()
+            _check_production("POST" if data is not None and method == "GET" else method, fullurl.full_url)
+        return orig_open(self, fullurl, data, *args, **kwargs)
+
+    def guarded_putrequest(self, method, url, *args, **kwargs):
+        # The connection decides who receives this. A request line may name another host (absolute form), and then the
+        # connection may also be a proxy that forwards it there, so both are checked.
+        absolute = re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", url)
+        if absolute:
+            _check_production(method, url)
+        path = urlsplit(url).path if absolute else url
+        for host in {self.host, self._tunnel_host or self.host}:
+            _check_production(method, f"https://{host}/{path.lstrip('/')}")
+        return orig_putrequest(self, method, url, *args, **kwargs)
+
+    def guard_send(owner, name):
+        original = getattr(owner, name)
+
+        @functools.wraps(original)
+        def guarded(self, request, *args, **kwargs):    # also fine for a coroutine function: its coroutine is returned
+            _check_httpx(request)
+            return original(self, request, *args, **kwargs)
+        patch.setattr(owner, name, guarded)
+
+    patch.setattr(httpx.Request, "__init__", guarded_request)
+    patch.setattr(urllib.request.Request, "__init__", guarded_urllib)
+    patch.setattr(urllib.request.OpenerDirector, "open", guarded_open)
+    patch.setattr(http.client.HTTPConnection, "putrequest", guarded_putrequest)
+    for client in (httpx.Client, httpx.AsyncClient):
+        guard_send(client, "send")
+        guard_send(client, "_send_single_request")      # after event hooks, auth and redirects, for any transport
+    guard_send(httpx.HTTPTransport, "handle_request")
+    guard_send(httpx.AsyncHTTPTransport, "handle_async_request")
+    guard_send(httpx.MockTransport, "handle_request")
+    guard_send(httpx.MockTransport, "handle_async_request")
+    yield
+    patch.undo()
+    _report_violations()
+
+
+def _report_violations() -> None:
+    if VIOLATIONS:
+        found = "; ".join(dict.fromkeys(VIOLATIONS))
+        VIOLATIONS.clear()
+        pytest.fail(found, pytrace=False)
+
+
+@pytest.fixture(autouse=True)
+def production_trap(_production_trap_installed):
+    """Fails the test that made a production request which is not read-only, even when the code under test swallowed the
+    exception. Yields the list of violations; only the trap's own tests may clear it."""
+    yield VIOLATIONS
+    _report_violations()
+
+
 def _check_not_real_data(target: Any, op: str) -> None:
     if isinstance(target, int) or target is None:
         return
@@ -457,6 +585,8 @@ def _reset_singletons() -> None:
     ai_router.reset_state()
     ai_router.install_transport(None)
     ai_router.configure(None, memory=True)
+    broker_service.set_service(None)
+    broker_redaction.clear()
 
 
 # ---------------------------------------------------------------------------

@@ -1,3 +1,4 @@
+import asyncio
 from datetime import date
 from decimal import Decimal
 from uuid import uuid4
@@ -7,7 +8,7 @@ from fastapi import APIRouter, Request, HTTPException, Query
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
-from . import auth, data_source, option_chain, schwab, venues, webull
+from . import auth, data_source, live_accounts, option_chain, schwab, schwab_login, venues, webull
 
 router=APIRouter(prefix="/api")
 
@@ -71,7 +72,8 @@ async def schwab_checked(awaitable):
     try:
         return await awaitable
     except schwab.SchwabError as e:
-        raise HTTPException(e.status if e.status in (400,403,404,429) else 503,
+        ours=isinstance(e,schwab_login.Refused)      # otherwise a 401 is Schwab's, not this app's session
+        raise HTTPException(e.status if ours or e.status in (400,403,404,429) else 503,
                             schwab.get_client().redact(str(e))) from None
     except ValueError as e:
         raise HTTPException(400,str(e)) from None
@@ -84,19 +86,32 @@ def schwab_status():
     return schwab.get_client().status()
 
 
+def _schwab_owner(request:Request):
+    """A Schwab sign-in needs a signed-in, password-protected profile: starting one can end the current login, and the new
+    login is what the linked LIVE accounts are read with. So it is also refused while another profile has Schwab connected."""
+    from .main import require_local_dashboard
+    require_local_dashboard(request)
+    path,session=request.app.state.feed.db_path,request.cookies.get(auth.COOKIE_NAME)
+    try:
+        account=auth.require_live_session(path,session)
+    except auth.AuthError as error:
+        raise HTTPException(error.status,"Sign in with a password-protected account to connect Schwab.") from error
+    live_accounts.require_free(path,account["id"],"schwab")
+    return schwab_login.Caller(path,account["id"],session)
+
+
 @router.get("/schwab/login")
-async def schwab_login(request:Request):
+async def open_schwab_login(request:Request):
     """Redirect to Schwab's login page; keeps the client id out of JSON responses.
 
     Also opens a one-shot loopback listener so the redirect is caught automatically (the browser shows a
     one-time certificate warning for 127.0.0.1). The paste endpoint remains as a fallback."""
-    from .main import require_local_dashboard
     from . import schwab_callback
-    require_local_dashboard(request)
+    caller=await asyncio.to_thread(_schwab_owner,request)
     try:
         client=schwab.get_client()
-        url=client.authorize_url()
-        schwab_callback.start(client,schwab.callback_url())
+        url=schwab_login.begin(client,caller)
+        schwab_callback.start(schwab_login.Listener(client),schwab.callback_url())
         return RedirectResponse(url,status_code=307)
     except schwab.SchwabError as e:
         raise HTTPException(503,str(e)) from None
@@ -108,9 +123,8 @@ class SchwabRedirect(BaseModel):
 
 @router.post("/schwab/authorize")
 async def schwab_authorize(body:SchwabRedirect,request:Request):
-    from .main import require_local_dashboard
-    require_local_dashboard(request)
-    result=await schwab_checked(schwab.get_client().authorize(body.redirect_url))
+    caller=await asyncio.to_thread(_schwab_owner,request)
+    result=await schwab_checked(schwab_login.finish(schwab.get_client(),body.redirect_url,caller))
     wake_quote_feeds(request.app)
     return result
 
@@ -179,7 +193,7 @@ def build_preview_order(body:SchwabPreview):
 @router.post("/schwab/preview-order")
 def schwab_preview_order(body:SchwabPreview,request:Request):
     """Preview only: returns the Schwab payload, risk meta and a simulated acknowledgement. Never touches the
-    network and never sends, whatever SCHWAB_LIVE_ORDERS says (this route has no send path)."""
+    network and never sends (this route has no send path)."""
     from .main import require_local_dashboard
     require_local_dashboard(request)
     try:
@@ -187,7 +201,6 @@ def schwab_preview_order(body:SchwabPreview,request:Request):
     except ValueError as e:
         raise HTTPException(400,str(e)) from None
     preview=schwab.preview(order)
-    preview["warnings"]=[w for w in preview["warnings"] if "placing will only simulate" not in w]
     preview["warnings"].append("Preview only: Bullward does not send Schwab orders.")
     preview["acknowledgement"]={"status":"SIMULATED","mode":"preview","sent":False,
                                 "order_id":f"preview-{uuid4().hex[:12]}",
@@ -221,16 +234,16 @@ class Confirmation(BaseModel):
 
 
 @router.get("/paper/{book}/ai-close")
-def preview_close(book:str,request:Request):
+def preview_close(book:UUID|Literal["live"],request:Request):
     from . import liquidation
     _book_write(request, book)
-    return checked(liquidation.preview,request.app.state.feed.db_path,book)
+    return checked(liquidation.preview,request.app.state.feed.db_path,str(book))
 
 
 @router.post("/paper/{book}/ai-close")
-def confirm_close(book:str,body:Confirmation,request:Request):
+def confirm_close(book:UUID|Literal["live"],body:Confirmation,request:Request):
     from .main import require_local_dashboard
     from . import liquidation
     require_local_dashboard(request)
     _book_write(request,book)
-    return checked(liquidation.close,request.app.state.feed.db_path,book,body.orders)
+    return checked(liquidation.close,request.app.state.feed.db_path,str(book),body.orders)

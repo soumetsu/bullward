@@ -53,11 +53,13 @@ Already portable:
    - `backend/data/market-observations.sqlite3` and its `*.paper-bars.sqlite3` companion (use `sqlite3 <db> ".backup <copy>"` or copy while stopped);
    - `backend/data/schwab-token.json` and `spread_calibration.json`;
    - the Webull OpenAPI token folder `.bullward-local/webull-openapi/`;
+   - once LIVE accounts exist (Prompt 87): `backend/data/broker-fingerprint.key` (losing it changes every account fingerprint, so linked LIVE accounts no longer match), `backend/data/broker-rejections.json` (the Webull rejected-sign-in hold) and `backend/data/webull-live-token.json` if present;
    - `.env`.
 3. Copy them to the VM over Tailscale (`scp`), outside Git, and `chmod 600` the secret files.
 4. Start the app on the VM, then check:
    - `/api/health` returns OK;
    - Schwab status is valid (the refresh token lasts 7 days; re-authorize if it is close to expiry);
+   - LIVE: Schwab sign-in now needs a signed-in, password-protected profile, and the profile that completes it becomes the Schwab token owner (only it can connect Schwab LIVE accounts). Sign in to Schwab once from the owner profile on the server;
    - Webull paper is linked (a first OpenAPI token may need approval on your phone);
    - the AI provider health panel looks right.
 5. Run the SmokeTest on the VM, then open the app from a phone and a laptop over the tailnet.

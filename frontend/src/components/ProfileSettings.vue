@@ -4,6 +4,7 @@ import { automationCounts } from '../accounts.js'
 import { computed, ref, watch } from 'vue'
 import { patchJson, postJson } from '../api'
 import { preferenceSummary, profileKindLabel } from '../accounts.js'
+import { IS_LIVE } from '../environment'
 import { routeHref } from '../routes'
 import AIProviders from './AIProviders.vue'
 
@@ -21,6 +22,7 @@ const onboardingHref = routeHref('onboarding')
 const claimHref = routeHref('signup') + '&claim=1'
 const signUpHref = routeHref('signup')
 const signInHref = routeHref('signin')
+const paperHref = routeHref('paper')
 const stamp = value => value ? new Date(value).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' }) : '—'
 const avatars = {
   '👤': 'Person', '🙂': 'Smile', '🦉': 'Owl', '🦊': 'Fox', '🐻': 'Bear',
@@ -110,12 +112,19 @@ watch(() => props.profile.id, () => resetForm(), { immediate: true })
       <p v-else class="account-note">Not set up yet. Answer a few questions to preselect your horizon, seed a watchlist and pick dashboard markets.</p>
     </div>
   </section>
-  <div class="panel tool-panel portfolio-shortcut">
+  <div v-if="IS_LIVE" class="panel tool-panel portfolio-shortcut">
+    <div>
+      <h2>Accounts</h2>
+      <p>Open your real accounts.</p>
+    </div>
+    <a class="primary-link" :href="routeHref('accounts')">Open Accounts</a>
+  </div>
+  <div v-else class="panel tool-panel portfolio-shortcut">
     <div>
       <h2>Paper portfolios <AutomationBadge :counts="automationCounts(portfolios)" /></h2>
       <p>Open your portfolios to manage simulated balances, positions and orders.</p>
     </div>
-    <a class="primary-link" href="/?source=paper">Manage paper portfolios</a>
+    <a class="primary-link" :href="paperHref">Manage paper portfolios</a>
   </div>
   <section class="panel tool-panel profile-settings" aria-labelledby="profile-form-heading">
     <div class="account-tools">

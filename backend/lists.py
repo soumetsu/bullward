@@ -8,6 +8,7 @@ import re
 import sqlite3
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from typing import Literal
 from uuid import uuid4, UUID
 
 from fastapi import APIRouter, HTTPException, Request
@@ -34,7 +35,10 @@ def number(value):
         raise ValueError("Invalid numeric field.") from None
 
 
-def parse_csv(data, portfolio=False):
+def parse_csv(data, portfolio=False, rejected=None, *, preserve_basis=False):
+    """Rows and cash of a holdings or symbols CSV. The first invalid row raises, unless ``rejected`` is a list: it then
+    collects ``{row, symbol, reason}`` for every invalid row and each returned row carries its own ``row`` number.
+    ``preserve_basis`` keeps a cost the file states instead of deriving it from the value and the gain."""
     reader = csv.reader(io.StringIO(data.lstrip("\ufeff")), strict=True)
     header = [v.strip().lower() for v in next(reader, [])]
     if "symbol" not in header or len(set(header)) != len(header):
@@ -47,7 +51,11 @@ def parse_csv(data, portfolio=False):
         if len(fields) == len(header)-1 and "bofa rating" in header and "product class" in header:
             fields.insert(header.index("bofa rating"), "")
         if len(fields) != len(header):
-            raise ValueError(f"Row {line} has an unexpected column count.")
+            if rejected is None:
+                raise ValueError(f"Row {line} has an unexpected column count.")
+            symbol = fields[header.index("symbol")].strip().upper()[:16] if len(fields) > header.index("symbol") else ""
+            rejected.append(dict(row=line, symbol=symbol, reason="Unexpected column count."))
+            continue
         row = dict(zip(header, fields))
         symbol = row["symbol"].strip().upper()
         if not symbol and not row.get("quantity", "").strip():
@@ -64,6 +72,9 @@ def parse_csv(data, portfolio=False):
             qty, price = number(row.get("quantity")), number(row.get("price"))
             gain, basis = number(row.get("gain/loss $")), number(row.get("cost basis"))
             unit = number(row.get("unit cost"))
+            if preserve_basis and basis is None and qty and unit is not None:
+                basis = qty * unit
+            stated = preserve_basis and basis is not None
             if value is None and qty and price is not None:
                 value = qty * price
             if basis is None and value is not None and gain is not None:
@@ -72,18 +83,32 @@ def parse_csv(data, portfolio=False):
                 basis = qty * unit
             if gain is None and value is not None and basis is not None:
                 gain = value - basis
+            # Imports into an existing portfolio only: a file that creates one keeps its rule (value not negative).
+            if (portfolio and rejected is not None and qty and qty > 0 and qty == int(qty)
+                    and any(amount is not None and amount <= 0 for amount in (
+                        price, value, value and (value / qty).quantize(Decimal("1E-8"))))):
+                raise ValueError("Price must be above zero")
             if portfolio and (not qty or qty <= 0 or qty != int(qty) or value is None or value < 0
                               or basis is None or basis < 0):
                 raise ValueError("Portfolio imports need positive whole shares, value and cost or gain/loss.")
             # Broker columns can refresh at different times. Preserve the displayed P/L.
-            if value is not None and gain is not None:
+            if value is not None and gain is not None and not stated:
                 basis = value - gain
                 if portfolio and basis < 0:
                     raise ValueError("Reported gain exceeds value.")
             positions[symbol] = dict(symbol=symbol, shares=qty, price=price, value=value, basis=basis, gain=gain)
+            if rejected is not None:
+                positions[symbol]["row"] = line
         except ValueError as exc:
-            raise ValueError(f"Row {line}: {exc}") from None
-    if not positions or len(positions) > 500:
+            if rejected is None:
+                raise ValueError(f"Row {line}: {exc}") from None
+            rejected.append(dict(row=line, symbol=symbol[:16], reason=str(exc)))
+    # No row of a repeated ticker can be trusted, so the valid one is refused too.
+    for symbol in positions.keys() & {row["symbol"] for row in rejected or ()}:
+        rejected.append(dict(row=positions.pop(symbol)["row"], symbol=symbol, reason="Invalid or duplicate ticker."))
+    if rejected:
+        rejected.sort(key=lambda row: row["row"])
+    if not positions and not rejected or len(positions) + len(rejected or ()) > 500:
         raise ValueError("Include 1 to 500 distinct stocks.")
     return dict(rows=list(positions.values()), cash=cash)
 
@@ -122,7 +147,7 @@ def preview(upload: Upload):
 
 class ListEdit(BaseModel):
     name: Name
-    tag: str | None = None
+    tag: UUID | Literal["live"] | None = None
     symbols: list[str] = Field(max_length=500)
     data: str = Field(default="", max_length=2_000_000)
     id: UUID | None = None
@@ -188,7 +213,7 @@ def save(profile: UUID, item: ListEdit, request: Request):
         if not db.execute("SELECT 1 FROM workstation_profiles WHERE id=?", (owner,)).fetchone():
             raise HTTPException(404, "Unknown profile.")
         if item.tag and not db.execute("SELECT 1 FROM paper_portfolios WHERE id=? AND profile_id=?",
-                                       (item.tag, owner)).fetchone():
+                                       (str(item.tag), owner)).fetchone():
             raise HTTPException(409, "Choose a portfolio belonging to this profile.")
         previous = db.execute("SELECT items FROM watchlists WHERE id=? AND owner=?", (key, owner)).fetchone()
         if item.id and not previous:
@@ -202,7 +227,7 @@ def save(profile: UUID, item: ListEdit, request: Request):
             raise HTTPException(422, "Enter 1 to 500 valid tickers.")
         db.execute("INSERT INTO watchlists VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
                    "name=excluded.name,tag=excluded.tag,items=excluded.items",
-                   (key, owner, item.name, item.tag, json.dumps(list(rows.values()), default=str)))
+                   (key, owner, item.name, item.tag and str(item.tag), json.dumps(list(rows.values()), default=str)))
     return {"id": key}
 
 

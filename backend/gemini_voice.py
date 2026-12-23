@@ -7,6 +7,7 @@ notifications for alerts and events, owner request 2026-12-18).
 import asyncio
 import base64
 import json
+from uuid import UUID
 from urllib.request import Request, urlopen
 
 from websockets.asyncio.client import connect
@@ -34,6 +35,15 @@ def inspect_chart(key, image, question):
     return " ".join(p["text"] for p in parts if p.get("text") and not p.get("thought"))
 
 
+def paper_id(value, *, ledger=False):
+    """A profile id, or with ``ledger`` a paper portfolio id. Raises ValueError for anything else, a LIVE id included."""
+    if not value or (ledger and value == "live"):
+        return value or None
+    if not isinstance(value, str):
+        raise ValueError("Unknown id.")
+    return str(UUID(value))
+
+
 async def relay(socket, database):
     await socket.accept()
     key = setting("GEMINI_API_KEY")
@@ -47,8 +57,13 @@ async def relay(socket, database):
             raise ValueError()
         model = setting("GEMINI_LIVE_MODEL") or "gemini-3.1-flash-live-preview"
         session = json.loads(context)
-        profile = session.pop("profile_id",None)
-        book = session.pop("book",None)
+        try:
+            profile = paper_id(session.pop("profile_id",None))
+            book = paper_id(session.pop("book",None),ledger=True)
+        except ValueError:
+            denied = True
+            await socket.close(4400, "Choose a paper portfolio.")
+            return
         try:   # G1: the socket's own session must be allowed to read the profile and book it names
             token = socket.cookies.get(auth.COOKIE_NAME)
             if profile:

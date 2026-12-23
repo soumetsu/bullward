@@ -180,7 +180,7 @@ function inlineVNodes(nodes, options) {
       case 'ticker':
         return h('a', {
           class: 'md-ticker', href: routeHref('live', { symbol: node.symbol }), 'data-ticker': node.symbol,
-          title: `Open ${node.symbol} on the live chart`,
+          title: `Open ${node.symbol} on the chart`,
           onClick: options.onTicker ? (event) => options.onTicker(node.symbol, event) : undefined,
         }, node.text)
       default: return ''

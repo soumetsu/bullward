@@ -485,6 +485,11 @@ tr.selected { background: #edf6f0; }
   --term-warn: #b45309;
   --term-warn-soft: #fffbeb;
   --term-warn-border: #d97706;
+  /* LIVE only: never use these for anything else, and never use another token to mean LIVE. */
+  --env-live: #a21caf;
+  --env-live-text: #ffffff;
+  --env-live-ink: #86198f;
+  --env-live-soft: #fdf4ff;
   --term-radius: 3px;
   --term-mono: ui-monospace, 'SFMono-Regular', 'Cascadia Mono', 'Segoe UI Mono', Menlo, Consolas, monospace;
 }
@@ -513,6 +518,10 @@ tr.selected { background: #edf6f0; }
   --term-warn: #fbbf24;
   --term-warn-soft: #2a1f05;
   --term-warn-border: #854d0e;
+  --env-live: #a21caf;
+  --env-live-text: #ffffff;
+  --env-live-ink: #f0abfc;
+  --env-live-soft: #2b0a30;
 }
 
 .term-shell {

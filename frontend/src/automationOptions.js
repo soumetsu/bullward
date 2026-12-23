@@ -694,6 +694,7 @@ export function collectRunInsights(state, symbols = []) {
       sizing: normalizeSizing(entry.sizing),
       gates: normalizeGates(entry.gates),
       news: normalizeNews(entry.news),
+      heldNews: text(entry.held_news?.reason, 200),
       flattenAt: text(entry.flatten_at, 40) || held.find(p => p.flattenAt)?.flattenAt || null,
       positions: held,
     }

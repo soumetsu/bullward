@@ -9,7 +9,7 @@ import math
 from statistics import pstdev
 
 from . import run_pause, venues
-from .paper import stamp, transaction
+from .paper import _last_trade, holdings, imported_mark, imported_value, stamp, transaction
 from .timeframes import EASTERN, trading_bounds
 
 log = logging.getLogger(__name__)
@@ -89,6 +89,23 @@ def record_version(c, run, data, now):
     return version
 
 
+def holding_value(c, book, symbol, shares, basis):
+    """(value in portfolio_equity, value for the loss limit) of one local holding. portfolio_equity uses the last trade,
+    or the cost of a holding that never traded. Until a trade follows a CSV import, the loss limit uses the price the
+    import was recorded at, so the first later print cannot turn the difference into a gain or a loss. Shares filled
+    after the import count at their fill price (paper.imported_value)."""
+    trade = _last_trade(c, symbol)
+    engine = Decimal(str(trade["price"])) * shares if trade and trade["price"] is not None else Decimal(str(basis))
+    imported = imported_mark(c, book, symbol)
+    if not imported or (trade and trade["source_time_ms"] > datetime.fromisoformat(imported[1]).timestamp() * 1000):
+        return engine, engine
+    return engine, imported_value(c, book, symbol, shares, imported["price"], imported["last_order"])
+
+
+def _last_import(c, book):
+    return c.execute("SELECT max(applied_at) FROM portfolio_adjustments WHERE book=?", (book,)).fetchone()[0]
+
+
 def _equity(c, book, now):
     from . import paper_automation as pa
     link = venues.linked(c, book)
@@ -100,6 +117,10 @@ def _equity(c, book, now):
         value = remote.get("value")
     else:
         value = (pa.portfolio_equity(c, book) or {}).get("equity")
+        if value is not None and _last_import(c, book):
+            marks = [holding_value(c, book, row["symbol"], row["shares"], row["cost_basis"])
+                     for row in holdings(c, book)]
+            value = Decimal(value) + sum((ours - engine for engine, ours in marks), Decimal(0))
     return pa.risk_rules._dec(value)
 
 
@@ -108,8 +129,14 @@ def _net_equity(c, book, now, row):
     if equity is None:
         return None
     if not venues.linked(c, book):
-        flows = c.execute("""SELECT amount FROM portfolio_contributions WHERE portfolio_id=?
-                             AND added_at>? AND added_at<=?""", (book, row["started_at"], stamp(now)))
+        # Equity already includes every committed deposit and import, so none is skipped for being newer than ``now``:
+        # a pass that read its clock before one of them would see a false gain or loss.
+        flows = c.execute("SELECT amount FROM portfolio_contributions WHERE portfolio_id=? AND added_at>?",
+                          (book, row["started_at"]))
+        equity -= sum((Decimal(flow[0]) for flow in flows), Decimal(0))
+        # Imported holdings are contributions in kind.
+        flows = c.execute("SELECT equity_value FROM portfolio_adjustments WHERE book=? AND applied_at>?",
+                          (book, row["started_at"]))
         equity -= sum((Decimal(flow[0]) for flow in flows), Decimal(0))
     return equity
 
@@ -135,9 +162,12 @@ def _ensure_day(c, book, now):
     equity = _equity(c, book, now)
     if equity is None or equity <= 0:
         return False
+    # The baseline already holds deposits and imports committed before this transaction, even if ``now`` is earlier.
+    [deposited] = c.execute("SELECT max(added_at) FROM portfolio_contributions WHERE portfolio_id=?", (book,)).fetchone()
+    started = max(stamp(now), _last_import(c, book) or "", deposited or "")
     c.execute("""INSERT INTO standing_portfolio_days
         (book,session,started_at,baseline,equity,peak) VALUES (?,?,?,?,?,?)""",
-              (book, session, stamp(now), str(equity), str(equity), str(equity)))
+              (book, session, started, str(equity), str(equity), str(equity)))
     return True
 
 

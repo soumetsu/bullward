@@ -219,6 +219,16 @@ test('collectRunInsights reads per-symbol signal, gates, sizing and exit plans',
   assert.deepEqual(qqq.positions, [])
 })
 
+test('collectRunInsights passes the held-position news line through', () => {
+  const reason = 'Material good news on a held position: the stop is unchanged.'
+  const { rows } = collectRunInsights({ symbols: [
+    { symbol: 'SPY', held_news: { symbol: 'SPY', material: true, reason, checked_at: '2026-12-15T16:00:00+00:00' } },
+    { symbol: 'QQQ', held_news: null },
+    { symbol: 'IWM', held_news: { reason: 7 } },
+  ] })
+  assert.deepEqual(rows.map(r => r.heldNews), [reason, '', ''])
+})
+
 test('collectRunInsights tolerates the pre-Wave-2 state shape', () => {
   const insights = collectRunInsights({ run: { id: 'r', strategy: 'sma-2-3', symbols: ['SPY'] }, account: {}, jobs: [] })
   assert.equal(insights.hasEngineDetail, false)

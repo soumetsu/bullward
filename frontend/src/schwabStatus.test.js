@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  checkSchwabSignIn,
   SCHWAB_AUTHORIZE_URL,
   SCHWAB_STATUS_URL,
   authorizeSchwab,
@@ -26,7 +27,9 @@ test('normalizeSchwabStatus parses every contract state and rejects unsafe auth 
   assert.equal(ok.available, true)
   assert.equal(ok.state, 'ok')
   assert.equal(ok.refreshDaysLeft, 6.2)
-  assert.equal(ok.liveOrdersEnabled, false)
+  // The order locks come from GET /api/live/execution, so nothing here may claim to know them.
+  assert.equal('liveOrdersEnabled' in ok, false)
+  assert.equal('liveLabel' in summarizeSchwabStatus(ok), false)
   assert.equal(ok.authUrl, 'https://api.schwabapi.com/v1/oauth/authorize?client_id=abc')
 
   assert.equal(safeAuthUrl('javascript:alert(1)'), null)
@@ -126,4 +129,23 @@ test('authorizeSchwab posts redirect_url and normalizes the returned status', as
   }))
   assert.equal(notFound.ok, false)
   assert.match(notFound.error, /not enabled/i)
+})
+
+test('the backend login page is the only accepted path without https', () => {
+  // The backend answers with this path since Prompt 87; it used to be dropped, which hid the Connect link.
+  assert.equal(safeAuthUrl('/api/schwab/login'), '/api/schwab/login')
+  for (const path of ['/api/schwab/login/../logout', '/api/schwab/login?next=//evil', '//evil.test/api/schwab/login', '/api/other']) {
+    assert.equal(safeAuthUrl(path), null, path)
+  }
+  assert.equal(normalizeSchwabStatus({ configured: true, state: 'needs_login', auth_url: '/api/schwab/login' }).authUrl, '/api/schwab/login')
+})
+
+test('the Schwab sign-in opens only for a password-protected session', async () => {
+  assert.deepEqual(await checkSchwabSignIn(async () => ({ account: { id: 'p1', login: 'owner' } })), { ok: true, reason: '', message: '' })
+  const out = await checkSchwabSignIn(async () => ({ account: null }))
+  assert.equal(out.ok, false)
+  assert.equal(out.reason, 'signed_out')
+  assert.match(out.message, /password/)
+  const down = await checkSchwabSignIn(async () => { throw new Error('Backend unavailable.') })
+  assert.deepEqual(down, { ok: false, reason: 'unreachable', message: 'Backend unavailable.' })
 })

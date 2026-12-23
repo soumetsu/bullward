@@ -225,7 +225,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
             <div><dt><a :href="feedChartHref">{{ feedSymbol }} chart</a></dt><dd>{{ total.toLocaleString() }} saved Webull minutes
               <small v-if="market?.observed_at">Latest price as of {{ time(market.observed_at) }}</small></dd></div>
           </dl>
-          <p>These are the backend’s latest polling results. Saved candles remain available during an outage. Use Refresh Webull on the live chart to request new data.</p>
+          <p>These are the backend’s latest polling results. Saved candles remain available during an outage. Use Refresh Webull on the chart to request new data.</p>
         </section>
         <section class="panel">
           <div class="line"><h2>Webull PaperTrade</h2>
@@ -282,7 +282,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
       <NewsPanel :symbol="symbol || ranked[0]?.symbol || ''" :choices="[symbol, ...ranked.map(h => h.symbol)].filter(Boolean)" />
       <section class="panel holdings" aria-labelledby="holdings-heading">
         <div class="line"><h2 id="holdings-heading">Holdings across all paper portfolios <AutomationBadge :counts="automationCounts(portfolios)" /></h2>
-          <a :href="liveHref">Open live chart →</a></div>
+          <a :href="liveHref">Open chart →</a></div>
         <p v-if="!holdings">Loading holdings…</p>
         <p v-else-if="!holdings.length">No open positions.</p>
         <div v-if="ranked.length" class="table-scroll">

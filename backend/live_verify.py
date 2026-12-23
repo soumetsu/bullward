@@ -21,8 +21,8 @@ What it does
     candle-to-decision latency, and writes a JSON report plus a Markdown summary.
 
 Safety
-  * Paper only: refuses to start when ``SCHWAB_LIVE_ORDERS`` is set; every Schwab or Webull order/account
-    endpoint, the Webull sandbox venue, model calls and news calls are patched to record and raise. Any recorded
+  * Paper only: refuses to start when ``BULLWARD_LIVE_EXECUTION`` or ``SCHWAB_LIVE_ORDERS`` is set; every Schwab or
+    Webull order/account endpoint, the Webull sandbox venue, model calls and news calls are patched to record and raise. Any recorded
     attempt fails the run. The owner's real SQLite database is never opened (guarded).
   * Tier 1 only: zero LLM calls; network use is limited to Schwab market data (stream, quotes, minute history),
     the app's normal token refresh and, only when Schwab cannot serve, the app's Webull snapshot fallback.
@@ -81,7 +81,7 @@ from . import ai_router, automation_engine, decisions, exits, live_feed, news, o
 from . import schwab, venues, webull
 from .observations import DEFAULT_DB_PATH, SOURCE, initialize_database
 from .replay_soak import FRESH_MS, InvariantChecker, PassContext
-from .settings import setting
+from .settings import file_setting, setting
 from .timeframes import INTERVAL_MINUTES, trading_bounds
 
 log = logging.getLogger("bullward.live_verify")
@@ -434,6 +434,9 @@ def plan_start(config: VerifyConfig, now: datetime) -> tuple[datetime, bool]:
 
 def preflight(config: VerifyConfig) -> None:
     """Environment refusals (exit 2). Never reads or prints a token value."""
+    # Live execution reads its flag from .env alone, so an empty process value must not hide it here.
+    if os.environ.get("BULLWARD_LIVE_EXECUTION", "").strip() or file_setting("BULLWARD_LIVE_EXECUTION"):
+        raise EnvironmentProblem("BULLWARD_LIVE_EXECUTION is set. Live verification is paper only; unset it and retry.")
     if os.environ.get("SCHWAB_LIVE_ORDERS", "").strip() or setting("SCHWAB_LIVE_ORDERS"):
         raise EnvironmentProblem("SCHWAB_LIVE_ORDERS is set. Live verification is paper only; unset it and retry.")
     if config.fixture is not None:

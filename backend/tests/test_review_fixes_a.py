@@ -476,9 +476,8 @@ class DelayedFlagAndStaleTests(unittest.TestCase):
 
 class AuthorizeWakesFeedsTests(unittest.TestCase):
     def test_schwab_login_wakes_feed_backoff(self):
-        class Client:
-            async def authorize(self, url):
-                return {"state": "ok"}
+        async def finished(client, url, caller):
+            return {"state": "ok"}
 
         async def scenario():
             events = [asyncio.Event() for _ in range(3)]
@@ -494,7 +493,8 @@ class AuthorizeWakesFeedsTests(unittest.TestCase):
         saved = {name: getattr(state, name, missing) for name in ("feed", "quote_feeds", "chart_feeds")}
         state.feed, state.quote_feeds, state.chart_feeds = feed, {"MSFT": quote}, {("NVDA", False): (chart, None)}
         try:
-            with patch.object(option_routes.schwab, "get_client", lambda: Client()):
+            with patch.object(option_routes.schwab_login, "finish", finished), \
+                    patch.object(option_routes, "_schwab_owner"):
                 status, _ = asgi("POST", "/api/schwab/authorize", {"redirect_url": "https://127.0.0.1:8182/?code=x"})
         finally:
             for name, value in saved.items():

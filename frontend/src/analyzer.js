@@ -51,6 +51,8 @@ export const VALID_SIDES = Object.freeze(['long', 'short'])
 export const VALID_RIGHTS = Object.freeze(['call', 'put'])
 export const VALID_MODES = Object.freeze(['portfolio', 'stock_only'])
 export const DEFAULT_ANALYSIS_MODE = 'portfolio'
+/** LIVE never sizes against a paper portfolio: without a portfolio id the server would take the default paper one. */
+export const allowedMode = (mode, live) => live ? 'stock_only' : mode
 
 export const ASSESSMENT_CATEGORY_META = Object.freeze({
   actionable: Object.freeze({ category: 'actionable', label: 'Actionable', tone: 'good', icon: '✓' }),

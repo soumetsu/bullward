@@ -15,9 +15,8 @@ Credentials come only from the environment or the git-ignored .env via settings.
 They never appear in status payloads, errors, logs or repr output.
 
 Orders
-  Builders are pure functions producing Schwab Trader API JSON. place_order() only simulates: real
-  submission is fenced in code (LIVE_SUBMISSION_FENCED) until the locked Prompt 87 live gateway replaces
-  it, so SCHWAB_LIVE_ORDERS=1 and confirm=True are no longer enough. Schwab has no paper sandbox.
+  Builders are pure functions producing Schwab Trader API JSON for the local preview. This module sends no order:
+  its client allows GET on a short list of paths only, and live orders belong to backend/live_execution.py.
 """
 
 from __future__ import annotations
@@ -33,7 +32,6 @@ import secrets
 import tempfile
 import threading
 import time
-import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time as dtime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -60,8 +58,10 @@ PRICE_HISTORY_PATH = "/marketdata/v1/pricehistory"
 # a startDate earlier than the depth is silently clamped. The newest candle may still be forming.
 PRICE_HISTORY_MINUTES = (1, 5, 10, 15, 30)
 PRICE_HISTORY_FREQUENCY_TYPES = ("minute", "daily", "weekly", "monthly")
-ORDERS_PATH = "/trader/v1/accounts/{account}/orders"
 USER_PREFERENCE_PATH = "/trader/v1/userPreference"
+# Every path SchwabClient.request may read. Nothing else is ever asked with it, and nothing is ever written with it.
+READ_PATHS = re.compile(r"/marketdata/v1/(?:chains|expirationchain|quotes|pricehistory)|/trader/v1/userPreference"
+                        r"|/trader/v1/accounts/(?:accountNumbers|(?:[A-Za-z0-9_=-]|%3D)+(?:/orders)?)")
 STREAMER_KEYS = ("streamerSocketUrl", "schwabClientCustomerId", "schwabClientCorrelId",
                  "schwabClientChannel", "schwabClientFunctionId")
 L1_KEYS = ("symbol", "bid", "ask", "bid_size", "ask_size", "last", "quote_time_ms", "recv_ts_ms")
@@ -92,11 +92,6 @@ class SchwabError(Exception):
         self.status = status
 
 
-class LiveOrderBlocked(SchwabError):
-    def __init__(self, message: str):
-        super().__init__(message, 403)
-
-
 # --------------------------------------------------------------------------- configuration
 
 def client_id() -> str:
@@ -124,31 +119,6 @@ def token_path() -> Path:
     raw = setting("SCHWAB_TOKEN_PATH") or DEFAULT_TOKEN_PATH
     path = Path(raw)
     return path if path.is_absolute() else ENV_FILE.parent / path
-
-
-def _truthy(name: str) -> bool:
-    return setting(name).lower() in ("1", "true", "yes", "on")
-
-
-def kill_switch() -> bool:
-    return _truthy("SCHWAB_KILL_SWITCH")
-
-
-# Prompt 87 fence: this module never submits a real order. Live submission moves to the single locked
-# live gateway (backend/live_execution.py, Milestone E); until then the environment flag alone is inert.
-LIVE_SUBMISSION_FENCED = True
-
-
-def live_orders_enabled() -> bool:
-    """Always False while the fence holds; otherwise SCHWAB_LIVE_ORDERS=1 and no kill switch."""
-    return not LIVE_SUBMISSION_FENCED and setting("SCHWAB_LIVE_ORDERS") == "1" and not kill_switch()
-
-
-def max_live_contracts() -> int:
-    try:
-        return max(1, min(MAX_QUANTITY, int(setting("SCHWAB_MAX_CONTRACTS") or 10)))
-    except ValueError:
-        return 10
 
 
 def _iso(epoch: float | None) -> str | None:
@@ -241,6 +211,7 @@ class SchwabClient:
         self._token: dict | None = None
         self._loaded = False
         self._invalid = False  # refresh token rejected by Schwab
+        self._version = 0  # changes with every saved or reloaded token
         self._inflight: tuple[asyncio.AbstractEventLoop, asyncio.Future] | None = None
         self._pending_states: dict[str, float] = {}
         self._http: httpx.AsyncClient | None = None
@@ -281,11 +252,13 @@ class SchwabClient:
         with self._lock:
             self._loaded = False
             self._invalid = False
+            self._version += 1
 
     def _save(self, token: dict) -> None:
         write_token_file(self.path, token)
         with self._lock:
             self._token, self._loaded, self._invalid = token, True, False
+            self._version += 1
 
     def state(self) -> str:
         if not configured():
@@ -311,7 +284,7 @@ class SchwabClient:
             "access_expires_at": _iso(access_at),
             "refresh_expires_at": _iso(refresh_at),
             "refresh_days_left": round(max(0.0, refresh_at - self.clock()) / 86400, 2) if refresh_at else None,
-            "live_orders_enabled": live_orders_enabled(),
+            "live_orders_enabled": False,       # orders are not this module's business; see /api/live/execution
             # A local redirect endpoint, so the client id never appears in JSON responses.
             "auth_url": "/api/schwab/login" if state != "unconfigured" else None,
         }
@@ -372,7 +345,18 @@ class SchwabClient:
         return body
 
     async def authorize(self, redirect_url: str) -> dict:
-        """Exchange the code from the pasted browser redirect URL. Codes expire within about 30 seconds."""
+        """Exchange the code from the browser redirect URL and save the login."""
+        return self.complete(await self.exchange(redirect_url))
+
+    def complete(self, record: dict) -> dict:
+        """Save the login that ``exchange`` returned."""
+        self._save(record)
+        log.info("Schwab login completed; refresh token valid for 7 days.")
+        return self.status()
+
+    async def exchange(self, redirect_url: str) -> dict:
+        """The token record for the code in the pasted browser redirect URL, not saved yet. Codes expire within about 30
+        seconds. The URL must carry the state of a login started here, which works once."""
         if not configured():
             raise SchwabError("Schwab is not configured. Set SCHWAB_CLIENT_ID and SCHWAB_CLIENT_SECRET in .env.")
         parts = urlsplit((redirect_url or "").strip())
@@ -386,19 +370,16 @@ class SchwabClient:
         if (parts.scheme, parts.hostname) != (expected.scheme, expected.hostname):
             raise SchwabError("The redirect URL does not match the registered Schwab callback.", 400)
         returned_state = (query.get("state") or [""])[0]
-        if returned_state:
-            with self._lock:
-                known = self._pending_states.pop(returned_state, None)
-            if known is None:
-                raise SchwabError("Login state did not match. Start the Schwab login again.", 400)
+        with self._lock:
+            known = self._pending_states.pop(returned_state, None)
+        if known is None or self.clock() - known > 900:
+            raise SchwabError("Login state did not match. Start the Schwab login again.", 400)
         body = await self._token_request({"grant_type": "authorization_code", "code": code,
                                           "redirect_uri": callback_url()})
         if not body.get("refresh_token"):
             raise SchwabError("Schwab returned no refresh token.", 502)
         now = self.clock()
-        self._save(self._token_record(body, now, refresh_issued=now))
-        log.info("Schwab login completed; refresh token valid for 7 days.")
-        return self.status()
+        return self._token_record(body, now, refresh_issued=now)
 
     def _token_record(self, body: dict, now: float, refresh_issued: float) -> dict:
         return {
@@ -414,18 +395,22 @@ class SchwabClient:
         }
 
     async def _refresh(self) -> str:
-        token = self._load() or {}
+        version, token = self._version, self._load() or {}
         refresh_token = token.get("refresh_token")
         if not refresh_token:
             raise SchwabError("Schwab login required.", 401)
         try:
             body = await self._token_request({"grant_type": "refresh_token", "refresh_token": refresh_token})
         except SchwabError as exc:
-            if exc.status == 401:
+            if exc.status == 401 and self._version == version:
                 with self._lock:
                     self._invalid = True
                 log.warning("Schwab refresh token was rejected; a new browser login is required.")
             raise
+        if self._version != version:    # a new login, perhaps another person's, was saved meanwhile: it stays
+            if newer := (self._load() or {}).get("access_token"):
+                return newer
+            raise SchwabError("Schwab login required.", 401)
         now = self.clock()
         rotated = body.get("refresh_token") and body["refresh_token"] != refresh_token
         issued = now if rotated else float(token.get("refresh_issued_at") or now)
@@ -490,8 +475,8 @@ class SchwabClient:
     # ----- authenticated requests
 
     async def request(self, method: str, path: str, *, params=None, json_body=None) -> httpx.Response:
-        if LIVE_SUBMISSION_FENCED and method.upper() != "GET":
-            raise SchwabError("Schwab write requests are fenced until the locked live gateway is built.", 403)
+        if method != "GET" or json_body is not None or not READ_PATHS.fullmatch(path):
+            raise SchwabError("This Schwab client is read-only.", 403)
         token = await self.access_token()
         await self.limiter.acquire()
         try:
@@ -502,7 +487,7 @@ class SchwabClient:
             raise SchwabError(f"Schwab request failed ({type(exc).__name__}).") from None
         if response.status_code == 401:
             with self._lock:
-                if self._token:
+                if self._token and self._token.get("access_token") == token:    # not a login saved in the meantime
                     self._token["access_expires_at"] = 0
             raise SchwabError("Schwab rejected the access token; it will refresh on the next request.", 503)
         if response.status_code == 429:
@@ -951,50 +936,13 @@ def build_vertical(long_symbol: str, short_symbol: str, quantity: int, price, *,
                                     max_gain=float(max_gain) if opening else None))
 
 
-def order_contracts(payload: dict) -> int:
-    """Largest leg quantity anywhere in the order tree (for live risk limits)."""
-    legs = [leg.get("quantity", 0) for leg in payload.get("orderLegCollection", [])]
-    kids = [order_contracts(c) for c in payload.get("childOrderStrategies", [])]
-    return max(legs + kids + [0])
-
-
 def preview(order: BuiltOrder) -> dict:
     """Local preview. No network."""
     warnings = []
     if order.meta.get("zero_dte"):
         warnings.append(f"0DTE: flatten by {order.meta['flatten_by']} (15:30 ET).")
-    if not live_orders_enabled():
-        warnings.append("Live Schwab orders are disabled; placing will only simulate.")
-    return {"mode": "preview", "payload": order.payload, "meta": order.meta,
-            "live_orders_enabled": live_orders_enabled(), "max_live_contracts": max_live_contracts(),
+    return {"mode": "preview", "payload": order.payload, "meta": order.meta, "live_orders_enabled": False,
             "warnings": warnings}
-
-
-def check_live(order: BuiltOrder, confirm: bool) -> None:
-    """Raise LiveOrderBlocked unless every live gate passes."""
-    if kill_switch():
-        raise LiveOrderBlocked("Schwab kill switch is on (SCHWAB_KILL_SWITCH).")
-    if setting("SCHWAB_LIVE_ORDERS") != "1":
-        raise LiveOrderBlocked("Live Schwab orders are disabled; this build only simulates them.")
-    if confirm is not True:
-        raise LiveOrderBlocked("Live Schwab orders need an explicit confirm.")
-    if order_contracts(order.payload) > max_live_contracts():
-        raise LiveOrderBlocked(f"Order exceeds the live limit of {max_live_contracts()} contracts.")
-    if LIVE_SUBMISSION_FENCED:
-        raise LiveOrderBlocked("Live Schwab submission is fenced until the locked live gateway is built.")
-
-
-async def place_order(order: BuiltOrder, *, confirm: bool = False, account_hash: str | None = None,
-                      client: SchwabClient | None = None) -> dict:
-    """Simulate only. No code path here sends to Schwab; check_live supplies the blocking reason."""
-    del account_hash, client  # kept for call compatibility; never used to reach the network
-    try:
-        check_live(order, confirm)
-        reason = "Live Schwab submission is fenced until the locked live gateway is built."
-    except LiveOrderBlocked as exc:
-        reason = str(exc)
-    return {"status": "SIMULATED", "mode": "simulation", "order_id": f"sim-{uuid.uuid4().hex[:12]}",
-            "reason": reason, "payload": order.payload, "meta": order.meta}
 
 
 # --------------------------------------------------------------------------- singleton

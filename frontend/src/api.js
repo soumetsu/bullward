@@ -1,3 +1,5 @@
+import { environmentRequest } from './environment.js'
+
 export function responseErrorMessage(data, status) {
   if (typeof data?.detail === 'string') return data.detail
   if (Array.isArray(data?.detail)) {
@@ -6,13 +8,16 @@ export function responseErrorMessage(data, status) {
       : '').filter(Boolean)
     if (messages.length) return [...new Set(messages)].join(' · ')
   }
+  if (typeof data?.detail?.message === 'string') return data.detail.message
   return `Request failed (HTTP ${status}).`
 }
 
+// Every page request goes through here, so this is the one place that names the environment (see environment.js).
 export async function requestJson(url, options) {
+  const request = environmentRequest(url, options)
   let response
   try {
-    response = await fetch(url, { cache: 'no-store', ...options })
+    response = await fetch(url, { cache: 'no-store', ...request })
   } catch (cause) {
     if (cause?.name === 'AbortError') throw cause
     const error = new Error('Backend unavailable (restarting or stopped). Try again shortly.')
@@ -20,6 +25,7 @@ export async function requestJson(url, options) {
     error.cause = cause
     throw error
   }
+  if (response.status === 204) return null
   let data
   try { data = await response.json() }
   catch (cause) {
@@ -37,6 +43,7 @@ export async function requestJson(url, options) {
   if (!response.ok) {
     const error = new Error(responseErrorMessage(data, response.status))
     error.status = response.status
+    error.detail = data?.detail
     throw error
   }
   return data

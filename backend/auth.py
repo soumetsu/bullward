@@ -261,7 +261,8 @@ def account_for_token(db_path, token: str | None, *, at: datetime | None = None)
                WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>?""",
             (_token_digest(token), moment),
         ).fetchone()
-        return dict(_account_row(connection, row["profile_id"])) if row else None
+        account = _account_row(connection, row["profile_id"]) if row else None
+        return dict(account) if account else None  # a session whose profile has no credentials is no account
 
 
 def sign_out(db_path, token: str | None):
@@ -287,6 +288,18 @@ def require_profile_write(db_path, profile_id: str, token: str | None):
         raise AuthError(401, "Sign in to change this account.")
     if account["id"] != profile_id:
         raise AuthError(403, "Switch to this account before changing it.")
+    return account
+
+
+def require_live_session(db_path, token: str | None, profile_id: str | None = None):
+    """LIVE (Prompt 87): every live read and write needs a signed-in session on a password-protected profile. Unlike
+    require_profile_write, a passwordless profile never passes, so nothing on the network reaches live accounts
+    without the owner's password."""
+    account = account_for_token(db_path, token)
+    if account is None or not profile_has_credentials(db_path, account["id"]):
+        raise AuthError(401, "Sign in with a password-protected account to use LIVE.")
+    if profile_id is not None and account["id"] != str(profile_id):
+        raise AuthError(403, "Switch to this account before using its LIVE accounts.")
     return account
 
 

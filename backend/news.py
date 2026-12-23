@@ -720,7 +720,7 @@ def _relevance_questions() -> list[dict]:
     ]
 
 
-def _relevance_body(payload: dict, model: str | None = None) -> dict:
+def _relevance_body(payload: dict, model: str | None = None, extra=()) -> dict:
     if model is None:
         from .decisions import MODEL
         model = MODEL
@@ -728,11 +728,12 @@ def _relevance_body(payload: dict, model: str | None = None) -> dict:
     return {
         "model": model,
         "input": [{"role": "user", "content": [{"type": "input_json", "data": evidence}]}],
-        "questions": _relevance_questions(),
+        "questions": [*_relevance_questions(), *extra],
     }
 
 
-def _parse_openai_verdict(response) -> dict:
+def _parse_openai_verdict(response, extra=()) -> dict:
+    """The validated verdict. ``extra`` questions add their raw choice (None when absent) for the caller to check."""
     if response.status_code != 200:
         raise ValueError(f"http_{response.status_code}")
     try:
@@ -740,6 +741,12 @@ def _parse_openai_verdict(response) -> dict:
     except ValueError:
         raise ValueError("malformed") from None
     rows = body.get("answers") if isinstance(body, dict) else None
+    added = {question["name"]: None for question in extra}
+    if added and isinstance(rows, list):
+        for row in rows:
+            if isinstance(row, dict) and row.get("name") in added:
+                added[row["name"]] = row.get("choice")
+        rows = [row for row in rows if not (isinstance(row, dict) and row.get("name") in added)]
     questions = _relevance_questions()
     if (not isinstance(rows, list) or len(rows) != len(questions)
             or any(not isinstance(row, dict) for row in rows)):
@@ -755,10 +762,10 @@ def _parse_openai_verdict(response) -> dict:
             raise ValueError("malformed")
         answers[name] = choice
     material, reason, horizon = _verdict(answers)
-    return {"material": material, "reason": reason, "horizon": horizon}
+    return {"material": material, "reason": reason, "horizon": horizon, **added}
 
 
-async def openai_judge_async(payload: dict, *, model: str | None = None, accounting=False):
+async def openai_judge_async(payload: dict, *, model: str | None = None, accounting=False, extra=()):
     """Pooled async httpx2 OpenAI Decisions API relevance judge (the router's OpenAI route). No key leaks."""
     api_key = _openai_api_key()
     if not api_key:
@@ -767,7 +774,7 @@ async def openai_judge_async(payload: dict, *, model: str | None = None, account
     try:
         response = await client.post(
             OPENAI_DECISIONS_PATH,
-            json=_relevance_body(payload, model=model),
+            json=_relevance_body(payload, model=model, extra=extra),
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
         )
     except httpx.TimeoutException:
@@ -775,7 +782,7 @@ async def openai_judge_async(payload: dict, *, model: str | None = None, account
     except httpx.HTTPError:
         raise ValueError("network") from None
     if not accounting or response.status_code != 200:
-        return _parse_openai_verdict(response)
+        return _parse_openai_verdict(response, extra)
     usage = None
     try:
         used = response.json().get("usage") or {}
@@ -784,7 +791,7 @@ async def openai_judge_async(payload: dict, *, model: str | None = None, account
     except (ValueError, TypeError, AttributeError):
         pass
     try:
-        return _parse_openai_verdict(response), usage
+        return _parse_openai_verdict(response, extra), usage
     except ValueError:
         raise ai_router.ProviderError("invalid_output", usage) from None
 
@@ -832,10 +839,10 @@ _JUDGE_FAILURES = {"timeout": "timeout", "network": "network", "malformed": "inv
                    "missing_key": "unconfigured"}
 
 
-async def _openai_route(*, instructions, payload, schema, model, timeout):
+async def _openai_route(*, instructions, payload, schema, model, timeout, extra=()):
     """ai_router adapter: keep the existing OpenAI Decisions API judge as this task's OpenAI route."""
     try:
-        return await openai_judge_async(payload, model=model, accounting=True)
+        return await openai_judge_async(payload, model=model, accounting=True, extra=extra)
     except ValueError as error:
         code = str(error)
         if code.startswith("http_"):

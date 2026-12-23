@@ -3,11 +3,13 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import HorizonPicker from './HorizonPicker.vue'
 import AnalyzerResult from './AnalyzerResult.vue'
 import SymbolSuggestInput from './SymbolSuggestInput.vue'
+import { IS_LIVE } from '../environment'
 import { DEFAULT_SYMBOL, isValidSymbol, normalizeSymbol, parseRoute } from '../routes'
 import { ANALYZER_HORIZON_LIST, DEFAULT_HORIZON, formatTimestamp } from '../horizons'
 import PortfolioSwitcher from './PortfolioSwitcher.vue'
 import {
   DEFAULT_ANALYSIS_MODE,
+  allowedMode,
   FALLBACK_REASONS,
   holdDaysMax,
   HOLD_DAYS_MIN,
@@ -48,7 +50,8 @@ function resolveInitialSymbol(value) {
   return DEFAULT_SYMBOL
 }
 
-const analysisMode = ref(DEFAULT_ANALYSIS_MODE)
+// LIVE never sizes against a paper portfolio, and sizing against a LIVE account is not built yet.
+const analysisMode = ref(allowedMode(DEFAULT_ANALYSIS_MODE, IS_LIVE))
 const targets = ref([{ ...createEmptyTarget('stock'), symbol: resolveInitialSymbol(props.initialSymbol) }])
 watch(() => props.initialSymbol, value => {
   if (!value || !isValidSymbol(value) || running.value) return
@@ -135,7 +138,7 @@ function invalidateResults({ clearStatus = true } = {}) {
 }
 
 function setAnalysisMode(nextMode) {
-  if (nextMode !== 'portfolio' && nextMode !== 'stock_only') return
+  if (IS_LIVE || (nextMode !== 'portfolio' && nextMode !== 'stock_only')) return
   if (analysisMode.value === nextMode) return
   analysisMode.value = nextMode
   // Never emit 'select': switching mode leaves the globally selected portfolio untouched.
@@ -198,6 +201,7 @@ function toggleReason(id) {
 }
 
 function buildCurrentInput({ refreshHistory = false } = {}) {
+  const mode = allowedMode(analysisMode.value, IS_LIVE)
   return {
     targets: targets.value,
     horizon: horizon.value,
@@ -205,8 +209,8 @@ function buildCurrentInput({ refreshHistory = false } = {}) {
     reasons: selectedReasons.value,
     reasoning: reasoning.value,
     side: hasOptionTarget.value ? 'long' : side.value,
-    mode: analysisMode.value,
-    ...(analysisMode.value === 'portfolio' ? { portfolio_id: props.portfolio?.id || undefined } : {}),
+    mode,
+    ...(mode === 'portfolio' ? { portfolio_id: props.portfolio?.id || undefined } : {}),
     ...(refreshHistory ? { refresh_history: true } : {}),
   }
 }
@@ -242,7 +246,7 @@ async function submitAnalysis({ refreshHistory = false } = {}) {
     : `Analyzing ${checked.payload.targets.length} ${checked.payload.targets.length === 1 ? 'target' : 'targets'}…`
 
   const requestedHorizon = checked.payload.horizon
-  const requestedMode = analysisMode.value
+  const requestedMode = checked.payload.mode
   const requestedPortfolioName = requestedMode === 'portfolio' ? (props.portfolio?.name || '') : ''
   try {
     const outcome = await runAnalyze(checked.payload, globalThis.fetch, { signal: controller.signal })
@@ -276,6 +280,7 @@ async function submitAnalysis({ refreshHistory = false } = {}) {
 }
 
 function handleSwitchMode(nextMode) {
+  if (IS_LIVE || analysisMode.value === nextMode) return
   setAnalysisMode(nextMode)
   submitAnalysis()
 }
@@ -298,7 +303,7 @@ function cancelAnalysis() {
 function resetForm() {
   invalidateResults()
   symbolNotice.value = ''
-  analysisMode.value = DEFAULT_ANALYSIS_MODE
+  analysisMode.value = allowedMode(DEFAULT_ANALYSIS_MODE, IS_LIVE)
   targets.value = [{ ...createEmptyTarget('stock'), symbol: DEFAULT_SYMBOL }]
   horizon.value = props.preferredHorizon || DEFAULT_HORIZON
   horizonTouched = false
@@ -337,11 +342,11 @@ onBeforeUnmount(() => {
 <template>
   <div class="page-heading">
     <div>
-      <p class="eyebrow">DECISION SUPPORT · PAPER TRADING ONLY</p>
+      <p class="eyebrow">DECISION SUPPORT · {{ IS_LIVE ? 'NO ORDERS' : 'PAPER TRADING ONLY' }}</p>
       <h1>Trade Analyzer</h1>
       <p class="intro">
         Evaluate up to {{ MAX_TARGETS }} stock or option ideas against Bullward's liquidity, freshness, and risk gates.
-        Decision support only, paper trading only — no orders are ever placed from this page.
+        Decision support only{{ IS_LIVE ? '' : ', paper trading only' }} — no orders are ever placed from this page.
       </p>
     </div>
     <PortfolioSwitcher v-if="!isStockOnly && portfolios.length && portfolio" class="book-picker portfolio-picker" label="Sizing paper portfolio"
@@ -356,7 +361,8 @@ onBeforeUnmount(() => {
     <h2 id="analyzer-form-heading">Configure trade idea</h2>
     <p v-if="symbolNotice" class="field-error" role="status" data-testid="analyzer-symbol-notice">{{ symbolNotice }}</p>
     <form class="analyzer-form" novalidate @submit.prevent="submitAnalysis()">
-      <fieldset class="analyzer-fieldset analyzer-mode-fieldset">
+      <p v-if="IS_LIVE" class="muted">Sizing against a LIVE account is not available yet, so ideas are checked without an account.</p>
+      <fieldset v-else class="analyzer-fieldset analyzer-mode-fieldset">
         <legend>Analysis scope</legend>
         <div class="analyzer-mode-toggle" role="group" aria-label="Analysis mode" data-testid="analyzer-mode-toggle">
           <button

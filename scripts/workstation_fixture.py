@@ -512,6 +512,7 @@ def check(database, calls, state=None):
     print("SQLite PASS: profile edits and portfolio ownership persisted; one live portfolio owns its 2-share fill.", flush=True)
     check_wave78_sqlite(database, state=state)
     check_accounts_sqlite(database)
+    check_csv_imports_sqlite(database)
 
 
 def check_accounts_sqlite(database):
@@ -533,6 +534,26 @@ def check_accounts_sqlite(database):
             "SELECT count(*) FROM profile_credentials WHERE profile_id='00000000-0000-4000-8000-000000000001'").fetchone()[0]
         assert default_profile == 0
     print("SQLite PASS: one scrypt credential (no plaintext), revoked sessions, versioned preferences; default profile stays passwordless.", flush=True)
+
+
+def check_csv_imports_sqlite(database):
+    """Prompt 87 B-ui: the paper CSV update and the watchlist append are stored as previewed, as flows, with no order."""
+    with closing(read_database(database)) as connection:
+        book, = connection.execute("SELECT id FROM paper_portfolios WHERE name='CSV import desk'").fetchone()
+        held = connection.execute(
+            "SELECT symbol, shares, cost_basis FROM paper_positions WHERE account_id=? AND shares>0 ORDER BY symbol", (book,)).fetchall()
+        assert [(symbol, shares, Decimal(basis)) for symbol, shares, basis in held] == [("ZZZA", 5, 240), ("ZZZB", 3, 60)], held
+        moved = connection.execute(
+            "SELECT symbol, quantity, value, source FROM portfolio_adjustments WHERE book=? ORDER BY symbol", (book,)).fetchall()
+        assert [(symbol, quantity, Decimal(value), source) for symbol, quantity, value, source in moved] == [
+            ("ZZZA", 3, 150, "csv"), ("ZZZB", 3, 60, "csv")], moved
+        assert connection.execute("SELECT count(*) FROM paper_orders WHERE account_id=?", (book,)).fetchone() == (0,)
+        key, items = connection.execute("SELECT id, items FROM watchlists WHERE name='CSV import list'").fetchone()
+        assert [item["symbol"] for item in json.loads(items)] == ["ZZZA", "ZZZC"], items
+        batches = connection.execute("""SELECT mode, added, modified, removed, unchanged, rejected FROM import_batches
+                                        WHERE book=? OR watchlist=? ORDER BY rowid""", (book, key)).fetchall()
+        assert batches == [("update", 1, 1, 0, 0, 0), ("append", 1, 0, 0, 0, 1)], batches
+    print("SQLite PASS: the CSV update and append are stored as previewed, as flows, with no order.", flush=True)
 
 
 if __name__ == "__main__":

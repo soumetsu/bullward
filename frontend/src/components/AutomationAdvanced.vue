@@ -38,7 +38,7 @@ function reset() {
 
 <template>
   <details class="advanced-settings" data-testid="automation-advanced">
-    <summary><strong>Advanced settings</strong>
+    <summary><strong>{{ $attrs.open ? 'Hide advanced' : 'Show advanced' }} · Risk and evidence</strong>
       <small>{{ changed ? changed + ' changed from defaults' : 'Backend defaults' }}</small></summary>
     <p v-if="!loaded">Risk thresholds are unavailable until the backend publishes automation options.</p>
     <template v-else>

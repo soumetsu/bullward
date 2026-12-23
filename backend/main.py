@@ -27,6 +27,7 @@ from .chat import ChatError, Question, ask as ask_chat
 from .decisions import (
     DecisionRequest, SnapshotRequest, create_snapshot, get_capture, get_decision, get_snapshot, request_decision,
 )
+from .brokers import routes as broker_routes, service as broker_service
 from .database import BARS, migrate_database
 from .demo import router as demo_router
 from .indicators import IndicatorRequest, calculate_indicators
@@ -43,7 +44,7 @@ from .paper_automation import (
     run_exit_engine,
     start_automation, stop_automation, stop_previous_runs, strategy_options,
 )
-from . import data_source, feed_compare, horizons, news, presence, recommend, schwab, webull
+from . import data_source, feed_compare, horizons, news, news_watch, presence, recommend, schwab, webull
 from .replay import recorded_symbols, replay_step
 from .timeframes import aggregate_candles
 from .voice import VoiceConnectionError, VoiceRequest, decision_voice_summary, exchange_voice_offer
@@ -138,6 +139,10 @@ async def lifespan(app):
     await asyncio.to_thread(migrate_database, paper_database, BARS)
     ai_router.configure(database)  # provider settings and the usage ledger live in the primary database
     await asyncio.to_thread(ai_router.settle_orphan_reservations)   # G22: a previous run's reservations
+    try:
+        await asyncio.to_thread(live_execution.recover, database)
+    except Exception:       # LIVE orders stay refused until this has run; paper trading does not depend on it
+        logging.getLogger(__name__).exception("LIVE order recovery failed; LIVE orders stay blocked.")
     tasks = []
     enabled = os.environ.get("INVEST_LIVE_FEED", "1") != "0"
     # Quote stream: Webull only when INVEST_WEBULL_STREAM=1 (opt-in, wins). Otherwise the Schwab stream is on by
@@ -187,6 +192,7 @@ async def lifespan(app):
             asyncio.create_task(app.state.paper_feed.run_bars(paper=True)),
             asyncio.create_task(quick_scanner.run(database)),
             asyncio.create_task(standing.supervise(database)),
+            asyncio.create_task(news_watch.run(database)),
         ])
         if stream_venue == "schwab" or os.environ.get("INVEST_SCHWAB_STREAM") == "1":
             # Keep the 30-minute Schwab access token ahead of expiry while streaming (no-op until authorized).
@@ -251,8 +257,8 @@ async def _shutdown(tasks, schwab_stop):
         data_source.get_resolver().bind_loop(None)
         # AE3-2: every closer shares what is left of the budget. A lane that outlived the bounded close above is
         # already refused new work; waiting on it again here (aclose polls until its thread ends) would overrun.
-        closers = [asyncio.ensure_future(close()) for close in (news.aclose, schwab.get_client().aclose,
-                                                                webull.aclose_http_client)]
+        closers = [asyncio.ensure_future(close()) for close in (broker_service.get_service().aclose, news.aclose,
+                                                                schwab.get_client().aclose, webull.aclose_http_client)]
         done, pending = await asyncio.wait(closers, timeout=max(0.01, remaining()))
         for closer_task in pending:
             closer_task.cancel()
@@ -287,12 +293,19 @@ app.include_router(selection_routes.router)
 from . import pause_routes  # noqa: E402  Prompt 79 E2 pause and resume routes
 app.include_router(pause_routes.router)
 app.include_router(demo_router)
-from . import standing_routes  # noqa: E402
+from . import imports, standing_routes  # noqa: E402
 app.include_router(standing_routes.router)
+app.include_router(imports.router)
+from . import live_execution, live_order_routes, live_routes  # noqa: E402  Prompt 87 C-be and E-be: LIVE accounts, locked orders
+app.include_router(live_routes.router)
+app.include_router(live_order_routes.router)
+app.include_router(broker_routes.router)
+app.dependency_overrides[broker_routes.get_live_scope] = live_routes.live_scope
+app.add_middleware(live_routes.EnvironmentGuard)
 
 # Prompt 87 (G20): bump when the browser/backend contract changes, together with frontend/src/apiRevision.js, so a
 # page served by a newer or older Vite build than the running backend says so instead of failing confusingly.
-API_REVISION = 87
+API_REVISION = 89
 
 
 @app.get("/api/health")
@@ -1014,11 +1027,11 @@ def start_paper_automation(settings: AutomationStart, request: Request):
 
 
 @app.get("/api/paper/automation/settings/{book}")
-def previous_settings(book: str, request: Request):
+def previous_settings(book: UUID | Literal["live"], request: Request):
     from . import paper_automation, run_handoff
     _authorize_book_write(request, book)
     with paper_automation._reader(app.state.feed.db_path) as reader:
-        return run_handoff.settings(reader,book)
+        return run_handoff.settings(reader, str(book))
 
 
 @app.get("/api/paper/automation/active/{book}")

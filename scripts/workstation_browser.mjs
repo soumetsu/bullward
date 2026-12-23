@@ -10,9 +10,16 @@ let id = 0
 let sessionId
 const demoRequests = []
 let trackDemo = false
+// Page API reads still running (Fetch/XHR), so a check can wait for the app's startup reads to settle.
+const apiInFlight = new Map()
 
 socket.addEventListener('message', ({ data }) => {
   const reply = JSON.parse(data)
+  if (reply.sessionId === sessionId) {
+    const { requestId, type, request } = reply.params ?? {}
+    if (reply.method === 'Network.requestWillBeSent' && ['Fetch', 'XHR'].includes(type)) apiInFlight.set(requestId, request.url)
+    else if (['Network.loadingFinished', 'Network.loadingFailed'].includes(reply.method)) apiInFlight.delete(requestId)
+  }
   if (trackDemo && reply.sessionId === sessionId) {
     const url = reply.params?.request?.url ?? reply.params?.url
     if (url && ['Network.requestWillBeSent', 'Network.webSocketCreated'].includes(reply.method)) {
@@ -108,6 +115,16 @@ async function text(selector, expected, exact = false) {
     if (!element?.getClientRects().length) return false
     return exact ? element.innerText.trim() === value : element.innerText.includes(value)
   }, selector, expected, exact)
+}
+
+// Sets the details element that is, or contains-nearest, the selector. Waits for it to exist.
+async function openDisclosure(selector) {
+  await wait('open ' + selector, query => {
+    const details = document.querySelector(query)?.closest('details')
+    if (!details) return false
+    details.open = true
+    return true
+  }, selector)
 }
 
 async function step(time) {
@@ -215,6 +232,7 @@ async function counts(orders, fills) {
 }
 
 async function job(time, action, status, detail = '') {
+  await openDisclosure('[data-testid="paper-replay-history-disclosure"]')
   return wait('automation ' + time + ' ' + action + ' ' + status + ' ' + detail, (time, action, status, detail) => {
     const row = [...document.querySelectorAll('[aria-label="Paper automation history"] tbody tr')]
       .find((item) => item.cells[0].innerText.includes(time))
@@ -408,7 +426,7 @@ async function checkProfilesAndPortfolios() {
   await labeledField('Paper portfolio', createdPortfolio)
   await text('[data-testid="paper-cash"]', '$1,200.00', true)
   assert.equal(await evaluate(() => Boolean(document.querySelector('[aria-labelledby="paper-heading"] form'))), false)
-  await link('Live chart')
+  await link('Chart')
   await field('[aria-labelledby="paper-heading"] input[type="number"]', '2')
   await submitManualOrder('Buy')
   await text('[aria-labelledby="paper-heading"] [role="status"]', 'pending')
@@ -456,7 +474,7 @@ async function checkProfilesAndPortfolios() {
   await button('Save user account')
   await wait('renamed active profile in header', () =>
     document.querySelector('header [aria-label="User accounts"]')?.title === 'Smoke profile edited')
-  await link('Live chart')
+  await link('Chart')
   const other = await labeledField('Paper portfolio')
   assert.notEqual(other.value, 'live')
   assert.equal(other.options.length, 1)
@@ -471,7 +489,7 @@ async function checkProfilesAndPortfolios() {
   await link('Paper portfolios')
   await labeledField('Paper portfolio', createdPortfolio)
   await text('[aria-label="Positions"] tbody tr td', '2 shares', true)
-  await link('Live chart')
+  await link('Chart')
   assert.equal((await labeledField('Paper portfolio')).value, createdPortfolio)
   await send('Page.reload')
   assert.equal((await labeledField('Paper portfolio')).value, createdPortfolio)
@@ -784,6 +802,78 @@ async function checkWorkstation() {
   await checkAccountsAndOnboarding()
   await checkStandingAutomation()
   await checkFillAlerts()
+  await checkCsvImports()
+}
+
+// Prompt 87 B-ui: Update on a paper portfolio and Append on a watchlist through the preview. Both targets are new, and no
+// price is stored for their tickers, so every figure comes from the files. `check()` in workstation_fixture.py reads
+// SQLite after the browser ends.
+async function checkCsvImports() {
+  const importer = '[data-testid="csv-import"]'
+  const profile = await evaluate(() => localStorage.getItem('invest-workspace-profile'))
+  const target = await evaluate(async owner => {
+    const post = async (path, body) => {
+      const response = await fetch('/api/profiles/' + owner + path, { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      if (!response.ok) throw new Error(path + ' returned ' + response.status)
+      return response.json()
+    }
+    const portfolio = await post('/portfolios', { name: 'CSV import desk', symbol: '◆', starting_cash: '500',
+      holdings_csv: 'Symbol,Quantity,Price,Cost Basis\nZZZA,2,50,90' })
+    const list = await post('/watchlists', { name: 'CSV import list', tag: null, symbols: ['ZZZA'], data: '' })
+    localStorage.setItem('invest-workspace-profile', owner)
+    localStorage.setItem('invest-workspace-portfolio-' + owner, portfolio.id)
+    return { portfolio: portfolio.id, list: list.id }
+  }, profile)
+  const upload = data => evaluate((query, rows) => {
+    const transfer = new DataTransfer()
+    transfer.items.add(new File([rows], 'import.csv'))
+    const input = document.querySelector(query + ' input[type=file]')
+    input.files = transfer.files
+    input.dispatchEvent(new Event('change', { bubbles: true }))
+  }, importer, data)
+  const portfolio = async () => (await workspace()).portfolios.find(item => item.id === target.portfolio)
+  const holdings = item => item.position_details.map(row => [row.symbol, row.shares, Number(row.basis)]).sort()
+  const { orders, fills } = await fixture('state')
+
+  await send('Page.navigate', { url: new URL('/?source=paper', base).href })
+  await text('#portfolio-details', 'CSV import desk')
+  const before = await portfolio()
+  assert.deepEqual(holdings(before), [['ZZZA', 2, 90]])
+  await openDisclosure(importer)
+  await text(importer, 'recorded as money moved in or out, not as a gain or loss')
+  await button('Update')
+  await upload('Symbol,Quantity,Price,Cost Basis\nZZZA,5,50,240\nZZZB,3,20,60')
+  await text(importer, 'Stock value $100.00 → $310.00 · $210.00 moves in')
+  await text(importer + ' [data-group="modified"]', '2 → 5')
+  await text(importer + ' [data-group="added"]', '+$60.00')
+  assert.deepEqual(holdings(await portfolio()), holdings(before), 'a preview must change nothing')
+  await button('Apply import')
+  await text(importer, 'Import applied: 1 added, 1 changed. $210.00 moved in.')
+  await text('[aria-label="Positions"]', 'ZZZB')
+  await text('[aria-labelledby="portfolio-funding"]', '$210.00')
+  const after = await portfolio()
+  assert.deepEqual(holdings(after), [['ZZZA', 5, 240], ['ZZZB', 3, 60]])
+  assert.deepEqual([Number(after.import_flow), Number(after.gain_loss) - Number(before.gain_loss)], [210, 0])
+  await counts(orders, fills)
+
+  await send('Page.navigate', { url: new URL('/?source=watchlists', base).href })
+  await wait('the imported watchlist tab', () => {
+    const tab = [...document.querySelectorAll('.wl-tab')].find(item => item.innerText.includes('CSV import list'))
+    if (tab && tab.getAttribute('aria-selected') !== 'true') tab.click()
+    return document.querySelector('.wl-main-panel h2')?.innerText.trim() === 'CSV import list'
+  })
+  await openDisclosure(importer)
+  await button('Add new only')
+  await upload('Symbol\nZZZA\nZZZC')
+  await text(importer, 'Tickers 1 → 2')
+  await text(importer + ' [data-group="rejected"]', 'ZZZA')
+  await button('Apply import')
+  await text(importer, 'Import applied: 1 added, 1 skipped.')
+  await text('[data-testid="watchlist-table"]', 'ZZZC')
+  const lists = await evaluate(async owner => (await fetch('/api/profiles/' + owner + '/watchlists')).json(), profile)
+  assert.deepEqual(lists.find(list => list.id === target.list).rows.map(row => row.symbol), ['ZZZA', 'ZZZC'])
+  console.log('Browser PASS: CSV Update on a paper portfolio and Append on a watchlist preview first, then apply as shown; no order, fill or gain.')
 }
 
 async function checkFillAlerts() {
@@ -842,12 +932,11 @@ async function checkStandingAutomation() {
     profile, setup.books[0])
   await send('Page.navigate', { url: new URL('/?source=automation', base).href })
   await wait('active standing run on the selected paper portfolio', () => {
-    const details = document.querySelector('.standing-automation > details')
-    if (!details?.querySelector('summary span')) return false
-    details.open = true
-    return true
+    return Boolean(document.querySelector('.standing-heading > span'))
   })
+  await openDisclosure('[data-testid="standing-history-disclosure"]')
   await text('.standing-days summary', '$12.00')
+  await openDisclosure('[data-testid="standing-settings-disclosure"]')
   await labeledField('Daily loss %', '1.5')
   await button('Save automation settings')
   await text('.standing-form h3', 'Settings · v2')
@@ -1044,9 +1133,11 @@ async function checkListsAndDesk() {
   await labeledField('Closed positions range','daily')
   await text('.paper-balances','Since import')
   // Prompt 78 E + Auto-Horizon UniversePicker: no Strategy dropdown or Short/Long inputs; curated universe defaults on.
+  await openDisclosure('[data-testid="automation-selection-note"]')
   await text('[data-testid="automation-selection-note"]','Strategies and timeframes are chosen per ticker')
   assert.equal(await evaluate(()=>Boolean(document.querySelector('[data-testid="automation-strategy"]'))),false)
   assert.equal(await evaluate(()=>/OpenAI \+ SMA|Uses OpenAI|⭐/.test(document.querySelector('main').innerText)),false)
+  await openDisclosure('[data-testid="automation-review-disclosure"]')
   await wait('AI trade review and overnight holds default on with curated 24-ticker universe', () =>
     document.querySelector('[data-testid="automation-ai-review"]')?.checked === true &&
     document.querySelector('[data-testid="allow-overnight-toggle"]')?.checked === true &&
@@ -1056,6 +1147,7 @@ async function checkListsAndDesk() {
     /normal/i.test(document.querySelector('[data-testid="focus-toggle-GLD"]')?.textContent || '') &&
     Boolean(document.querySelector('[data-testid="universe-ticker-SPY"] [data-testid="in-position-badge"]')))
   await labeledField('Trade instrument','true')
+  await openDisclosure('[data-testid="automation-option-notes"]')
   await text('main','Long options only')
   await wait('small portfolio (< $6,000) shows options warning and override checkbox', () =>
     Boolean(document.querySelector('[data-testid="small-portfolio-options-warning"]')) &&
@@ -1122,7 +1214,7 @@ async function checkListsAndDesk() {
   await button('Stop automation')
   await text('main [role=status]','Stopped')
   await evaluate(() => document.querySelector('[data-testid="automation-ai-review"]').click())
-  await link('Live chart')
+  await link('Chart')
   await text('.auto-label','(AUTO TRADING) · Off')
   await text('.chart-positions .viewer-row', 'SPY')
   await text('.viewer-price', '+1.01%')
@@ -1150,7 +1242,7 @@ async function checkListsAndDesk() {
   })
   await text('.stock-summary', 'SPY')
   await button('Holdings')
-  console.log('Browser PASS: Live chart holdings, position P&L, watchlist quote and chart selection.')
+  console.log('Browser PASS: Chart holdings, position P&L, watchlist quote and chart selection.')
   await field('#manual-order input[maxlength="16"]','SPY')
   await button('Show in chart')
   await text('#manual-order','You own 2 shares')
@@ -1677,9 +1769,8 @@ async function checkStrategyGateSettings() {
 
 async function checkHorizonPicker() {
   // Expand the collapsed Advanced single-horizon override and pin to verify scalp/intraday/swing synchronization.
+  await openDisclosure('[data-testid="advanced-horizon-override"]')
   await evaluate(() => {
-    const details = document.querySelector('[data-testid="advanced-horizon-override"]')
-    if (details && !details.open) details.open = true
     document.querySelector('[data-testid="horizon-mode-pinned"]')?.click()
   })
   for (const [horizon, expectedInterval] of [['scalp', '1m'], ['intraday', '15m'], ['swing', '1d'], ['intraday', '15m']]) {
@@ -1708,15 +1799,20 @@ async function checkRecommendationsAndGate() {
   await evaluate(() => document.querySelector('[data-testid="exclude-toggle-QQQ"]').click())
   await text('[data-testid="universe-count"]', '1 / 30')
 
+  await openDisclosure('[data-testid="advanced-horizon-override"]')
+
   // Empty horizon (swing) shows the calm none-pass message.
   await evaluate(() => document.querySelector('[data-testid="horizon-picker"] button[data-horizon="swing"]').click())
   await text('[data-testid="recommendations-none-pass"]', 'No strategy passes the bar for this horizon')
   assert.equal(await evaluate(() => document.querySelectorAll('[data-testid="recommendation-item"]').length), 0)
   assert.equal(await evaluate(() => Boolean(document.querySelector('[data-testid="recommendations-failing"]'))), false)
 
-  // Seeded intraday horizon shows passing green PASSED card and collapsed Failing candidates section.
+  // Seeded intraday horizon shows passing PASSED card and collapsed Failing candidates section.
+  // Drop any remembered choice before the panel mounts, so the check below sees the real default.
+  await evaluate(() => localStorage.removeItem('bullward-disclosure:recommendations-failing'))
   await evaluate(() => document.querySelector('[data-testid="horizon-picker"] button[data-horizon="intraday"]').click())
-  const recState = await wait('passing green scorecard and collapsed failing section', () => {
+  await openDisclosure('[data-testid="recommendations-scorecards-disclosure"]')
+  const recState = await wait('passing scorecard and collapsed failing section', () => {
     const passItem = document.querySelector('[data-testid="recommendation-item"]')
     const badge = passItem?.querySelector('[data-testid="strategy-scorecard"].passed .scorecard-badge.passed')
     const failingDetails = document.querySelector('[data-testid="recommendations-failing"]')
@@ -1726,16 +1822,24 @@ async function checkRecommendationsAndGate() {
       text: passItem.innerText,
       badgeText: badge.innerText.trim(),
       badgeBg: getComputedStyle(badge).backgroundColor,
+      accentSoft: (() => {
+        const probe = badge.parentElement.appendChild(document.createElement('i'))
+        probe.style.backgroundColor = 'var(--term-accent-soft)'
+        const color = getComputedStyle(probe).backgroundColor
+        probe.remove()
+        return color
+      })(),
       failingOpen: failingDetails.open,
       failingSummary: summary.innerText,
     }
   })
   assert.match(recState.badgeText, /PASSED/)
-  assert.equal(recState.badgeBg, 'rgb(21, 128, 61)')
+  assert.notEqual(recState.accentSoft, 'rgba(0, 0, 0, 0)')
+  assert.equal(recState.badgeBg, recState.accentSoft)
   assert.ok(recState.text.includes('ema_cross') && recState.text.includes('SPY'), recState.text)
   assert.equal(recState.failingOpen, false)
   assert.ok(recState.failingSummary.includes('Failing candidates (not recommended)'), recState.failingSummary)
-  console.log('Browser PASS: seeded recommendations show green PASSED scorecard, collapsed Failing candidates section, and calm none-pass message on empty horizon.')
+  console.log('Browser PASS: seeded recommendations show PASSED scorecard, collapsed Failing candidates section, and calm none-pass message on empty horizon.')
   await text('[data-testid="recommendation-badge-0"]', 'Active')
 
   // Prompt 78 E: SPY passes (ema_cross active), MSFT is untested. Python preview first, then the explicit paid AI preview.
@@ -1761,6 +1865,13 @@ async function checkRecommendationsAndGate() {
   }, selSrc)
   assert.equal(pythonPreview.rows.MSFT.confirm, false, 'Confirm… is only offered on a live run')
   assert.equal((await fixture('state')).selection_calls.length, before.selection_calls.length, 'Preview must not call a model')
+  // The rationale and candidate checks sit behind the row's own toggle.
+  await wait('SPY selection detail open', () => {
+    const toggle = document.querySelector('[data-testid="selection-row"][data-symbol="SPY"] .sel-expand')
+    if (!toggle) return false
+    if (toggle.getAttribute('aria-expanded') !== 'true') toggle.click()
+    return true
+  })
   await wait('Check with AI enabled', () => {
     const btn = document.querySelector('[data-testid="selection-preview-ai"]')
     if (!btn || btn.disabled) return false
@@ -1775,7 +1886,6 @@ async function checkRecommendationsAndGate() {
   const aiCalls = (await fixture('state')).selection_calls.slice(before.selection_calls.length)
   assert.deepEqual(aiCalls.filter(call => call.symbol === 'SPY').map(call => call.task), ['strategy_check', 'strategy_pick'])
   assert.ok(aiCalls.every(call => ['SPY', 'MSFT'].includes(call.symbol)), JSON.stringify(aiCalls))
-  await evaluate(() => document.querySelector('[data-testid="selection-row"][data-symbol="SPY"] .sel-expand').click())
   await text('[aria-label="Candidate checks for SPY"]', 'Fixture fit.')
 
   // Failing/untested gate: MSFT proposal needs the confirm checkbox (keyboard Space); Start is never blocked.
@@ -1833,6 +1943,7 @@ async function checkRecommendationsAndGate() {
   await text(card, 'SPY')
   await text(card, 'MSFT')
   await text('[data-testid="automation-feasibility"]', 'Feasible')
+  await openDisclosure('[data-testid="automation-decisions-disclosure"]')
   await text('[aria-label="Automation run history"]', 'Paused by you')
   const theme = await evaluate(() => document.documentElement.dataset.theme)
   for (const [width, height, landscape] of [[1440, 900, true], [390, 844, false]]) {
@@ -1863,6 +1974,7 @@ async function checkRecommendationsAndGate() {
     return true
   })
   await standingEnabledBadge()
+  await openDisclosure('[data-testid="automation-decisions-disclosure"]')
   await text('[aria-label="Automation run history"]', 'Resumed by you')
   assert.equal((await fixture('state')).automation_starts.length, before.automation_starts.length + 1)
   console.log('Browser PASS: pause, reload, review feasibility at desktop and portrait widths in both themes, and resume the same run.')
@@ -1977,6 +2089,7 @@ async function checkAnalyzerFlow() {
   })
   const startsBeforePlan = (await fixture('state')).automation_starts.length
   await evaluate(() => document.querySelector('[data-testid="make-paper-plan-btn"]').click())
+  await openDisclosure('[data-testid="advanced-horizon-override"]')
   await wait('Make a paper plan navigates to Automation with AAPL and swing pre-filled and stopped', () =>
     document.querySelector('h1')?.innerText.trim() === 'Paper Trade automation' &&
     Boolean(document.querySelector('[data-testid="universe-ticker-AAPL"]')) &&
@@ -2273,6 +2386,106 @@ async function checkAccountAutomations(profile) {
   console.log('Browser PASS: two authorized portfolios switch while enabled, Dashboard and switchers match SQLite, and the account list updates from running to waiting while the other stays paused in both themes and viewport sizes.')
 }
 
+/** LIVE with the signed-in, password-protected profile: a manual account from creation to archive. Starts and ends on User accounts. */
+async function checkLiveEnvironment() {
+  const paperPage = async () => {
+    await link('Paper portfolios')
+    await wait('paper portfolio page', () => document.querySelector('#portfolio-details')?.getClientRects().length > 0)
+    return {
+      choices: (await labeledField('Paper portfolio')).options,
+      books: (await workspace()).portfolios.map(({ id, name, cash, positions }) => ({ id, name, cash, positions })),
+    }
+  }
+  const before = await paperPage()
+  assert.ok(before.books.length)
+  assert.equal(await evaluate(() => !!document.querySelector('[data-testid="live-bar"]')), false, 'PAPER must not show the LIVE bar')
+
+  await button('LIVE')
+  await text('[data-testid="live-bar"]', 'LIVE · real accounts')
+  await text('[data-testid="live-bar"]', 'Bullward reads balances and positions only')
+  assert.equal(await evaluate(() => new URLSearchParams(location.search).get('env')), 'live')
+  await wait('LIVE navigation without paper pages', () => {
+    const labels = [...document.querySelectorAll('nav[aria-label="Workspace"] a')].map(item => item.innerText.trim())
+    return labels.includes('Accounts') && !labels.includes('Dashboard') && !labels.includes('Paper Trade automation')
+  })
+  // The order locks are shown as the backend reports them, and the first of them is closed in the code.
+  await text('[data-testid="live-execution"]', 'Orders locked')
+  // Nothing is connected here, so no claim can succeed. The old body is refused, and the page's own body passes validation.
+  const claim = body => evaluate(async data => (await fetch('/api/live/brokers/schwab/accounts', { method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Bullward-Environment': 'live' }, body: JSON.stringify(data) })).status, body)
+  const fingerprint = '0'.repeat(64)
+  assert.equal(await claim({ fingerprints: [fingerprint] }), 422)
+  assert.equal(await claim({ accounts: [{ fingerprint, account_class: 'retirement' }] }), 409)
+  await button('Add manual account')
+  await labeledField('Account name', 'Smoke manual')
+  await labeledField('Cash (USD, optional)', '250.50')
+  await button('Create account')
+  await text('#live-manual-title', 'Smoke manual', true)
+  await button('Add a holding')
+  await labeledField('Ticker symbol', 'ZZZZ')
+  await labeledField('Shares', '3')
+  await labeledField('Total cost (USD, optional)', '30')
+  await button('Add holding')
+  // No stored price exists for this ticker, so the holding is valued, and labeled, at cost.
+  await text('[data-testid="live-holdings"] [data-instrument="ZZZZ"]', 'At cost')
+  await text('[data-testid="live-total"]', '$280.50')
+  const accounts = () => evaluate(async () => (await (await fetch('/api/live/accounts', { headers: { 'X-Bullward-Environment': 'live' } })).json()).accounts)
+  const created = (await accounts()).find(item => item.name === 'Smoke manual')
+  assert.match(created.id, /^lv_[0-9a-f]{32}$/)
+  assert.deepEqual([created.kind, created.status], ['manual', 'active'])
+  // A manual account has no broker behind it: no ticket, no orders and no emergency controls, and the backend refuses it too.
+  for (const part of ['live-trade', 'live-ticket', 'live-orders', 'live-emergency', 'live-activation']) {
+    assert.equal(await evaluate(id => !!document.querySelector(`[data-testid="${id}"]`), part), false, 'a manual account must not show ' + part)
+  }
+  const call = (method, path, data) => evaluate(async (method, path, data) => {
+    const response = await fetch('/api/live' + path, { method, headers: { 'Content-Type': 'application/json', 'X-Bullward-Environment': 'live' },
+      ...(data && { body: JSON.stringify(data) }) })
+    return { status: response.status, body: await response.json() }
+  }, method, path, data)
+  const execution = (await call('GET', '/execution')).body
+  assert.equal(execution.locked, true, 'live execution must be locked')
+  assert.equal(execution.locks.find(item => item.id === 'code').open, false, 'the lock in the code must be closed')
+  assert.deepEqual(execution.accounts, [], 'no account here can place orders')
+  const order = { side: 'buy', instrument: 'ZZZZ', quantity: 1, order_type: 'limit', limit_price: '1.00' }
+  const refused = await call('POST', '/accounts/' + created.id + '/orders/prepare', order)
+  assert.ok([404, 409].includes(refused.status), 'a manual account must refuse an order, got ' + refused.status)
+  assert.equal((await call('POST', '/orders/' + 'f'.repeat(32) + '/confirm', { consent: 'f'.repeat(64) })).status, 404)
+  await link('Chart')
+  await text('[data-testid="live-chart-no-account"]', 'No LIVE ticket')
+  assert.equal(await evaluate(() => !!document.querySelector('[data-testid="live-ticket"], [data-testid="live-confirm"]')), false, 'the LIVE Chart must offer no ticket without a connected account')
+  // The kill switch works on every LIVE page, and is released on Accounts, also when only a manual account exists.
+  const killOn = async () => (await call('GET', '/execution')).body.kill.on
+  assert.equal(await killOn(), false, 'the kill switch must start released')
+  await button('Pull the kill switch')
+  await text('[data-testid="live-kill-on"]', 'Kill switch on')
+  await text('[data-testid="live-kill-answer"]', 'The kill switch is on. No new buy order can be sent.')
+  assert.equal(await killOn(), true)
+  await link('Accounts')
+  await text('[data-testid="live-kill-on"]', 'Kill switch on')
+  await text('[data-testid="live-execution"]', 'Kill switch on')
+  await labeledField('Type “RE-ARM”', 'RE-ARM')
+  await button('Release the kill switch')
+  await text('[data-testid="live-released"]', 'The kill switch is released.')
+  await wait('no kill switch chip after the release', () => !document.querySelector('[data-testid="live-kill-on"], [data-testid="live-release"]'))
+  assert.equal(await killOn(), false)
+  await text('#live-manual-title', 'Smoke manual', true)
+  await button('Archive account')
+  // It holds cash and a stock, so archiving asks for its name.
+  await wait('archiving locked until the name is typed', () =>
+    [...document.querySelectorAll('button')].find(item => item.innerText.trim() === 'Archive now')?.disabled === true)
+  await labeledField('Type “Smoke manual” to archive it', 'Smoke manual')
+  await button('Archive now')
+  await text('[data-testid="live-manual-account"] .term-header', 'Archived')
+  assert.equal((await accounts()).find(item => item.id === created.id).status, 'archived')
+
+  await button('PAPER')
+  await wait('PAPER without the LIVE bar', () => !document.querySelector('[data-testid="live-bar"]') &&
+    !new URLSearchParams(location.search).has('env') && document.querySelector('h1')?.innerText.trim() === 'Dashboard')
+  assert.deepEqual(await paperPage(), before, 'the LIVE visit must leave the paper portfolios unchanged')
+  await link('User accounts')
+  console.log('Browser PASS: the switch opens LIVE with its bar, the order locks are closed, neither a manual account nor the LIVE Chart offers a ticket and the order routes refuse, the kill switch is pulled from the Chart and released on Accounts, a manual account and holding show their price source and archive only with the name typed, and PAPER portfolios are unchanged.')
+}
+
 async function checkAccountsAndOnboarding() {
   const password = 'Smoke!Trader-2026'
   await send('Page.navigate', { url: base + '/?source=signup' })
@@ -2321,7 +2534,7 @@ async function checkAccountsAndOnboarding() {
     document.querySelector('[data-testid="horizon-picker"] button[data-horizon="swing"]')?.getAttribute('aria-pressed') === 'true')
   await link('Paper Trade automation')
   await wait('Automation opens on Unified Auto-Horizon with overnight enabled and stopped', () =>
-    document.querySelector('[data-testid="auto-horizon-card"]')?.innerText.includes('UNIFIED AUTO') &&
+    document.querySelector('#auto-horizon-heading')?.innerText.includes('Auto Horizon') &&
     document.querySelector('[data-testid="allow-overnight-toggle"]')?.checked === true &&
     document.querySelector('main [role=status]')?.innerText.includes('Stopped'))
   assert.equal((await fixture('state')).automation_starts.length, startsBefore, 'onboarding must never start automation')
@@ -2344,6 +2557,7 @@ async function checkAccountsAndOnboarding() {
   await wait('news fallback restored', async () => (await (await fetch('/api/ai/providers')).json())
     .tasks.find(task => task.task === 'news_relevance').fallback === 'openai')
   await checkAccountAutomations(account.id)
+  await checkLiveEnvironment()
   await button('Sign out')
   await text('.auth-card h1', 'Sign in to Smoke trader', true)
   await labeledField('Username or email', 'smoke.trader')
@@ -2410,6 +2624,17 @@ async function checkWatchlistScanner() {
   console.log('Browser PASS: Watchlist scanner matches SQLite at 1280px and 390px in both themes, with chart and prefill links.')
 }
 
+async function apiQuiet(label, quietMs = 300, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs
+  let quietSince = Date.now()
+  while (Date.now() < deadline) {
+    if (apiInFlight.size) quietSince = Date.now()
+    else if (Date.now() - quietSince >= quietMs) return
+    await delay(25)
+  }
+  throw new Error('Timed out waiting for ' + label + ': ' + [...apiInFlight.values()].join(', '))
+}
+
 async function checkDemo() {
   const origin = new URL(base).origin
   const currentAccount = () => evaluate(async () => (await (await fetch('/api/auth/current')).json()).account)
@@ -2434,6 +2659,8 @@ async function checkDemo() {
   await send('Page.navigate', { url: origin + '/?source=signin' })
   await text('.auth-card h1', 'Sign in', true)
   assert.equal(await currentAccount(), null)
+  // The sign-in page's own startup reads (workspace, preferences) are not Demo traffic.
+  await apiQuiet('sign-in startup reads')
   trackDemo = true
   await button('Enter Demo mode')
   await text('.demo-clock strong', '2017-02-14', true)
@@ -2477,6 +2704,7 @@ async function checkDemo() {
   await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
   await send('Page.navigate', { url: origin + '/?source=signup' })
   await text('.auth-card h1', 'Create your account', true)
+  await apiQuiet('sign-up startup reads')
   trackDemo = true
   await button('Enter Demo mode')
   await text('.demo-clock strong', '2017-02-14', true)

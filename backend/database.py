@@ -8,7 +8,7 @@ import time
 
 PRIMARY = "primary"
 BARS = "bars"
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 16
 BUSY_TIMEOUT_MS = 30_000
 
 
@@ -668,6 +668,297 @@ def _migrate_bars_v13(connection):
     """Standing automation uses the primary database."""
 
 
+def _import_tables(connection):
+    """CSV imports (Prompt 87 B-be): one row per applied import, and one per holding a portfolio import changed.
+    Paper only: a target is a paper portfolio or a watchlist, so neither table can hold a live account id.
+
+    An adjustment is an in-kind external flow, never a fill or an order. ``value`` is the change in the position's
+    displayed value and ``basis`` the change in its cost basis; ``price`` and ``source`` say how it was valued.
+    ``equity_value`` is the same change as the standing run's equity measures it (see standing._equity). ``last_order``
+    is the book's newest paper order at the time, so later fills of the symbol are the ones with a higher order id."""
+    statements = (
+        """CREATE TABLE import_batches (
+            id TEXT PRIMARY KEY, book TEXT REFERENCES paper_portfolios(id) ON DELETE CASCADE,
+            watchlist TEXT REFERENCES watchlists(id) ON DELETE CASCADE,
+            mode TEXT NOT NULL CHECK (mode IN ('replace', 'update', 'append')),
+            sha256 TEXT NOT NULL, added INTEGER NOT NULL CHECK (added >= 0),
+            modified INTEGER NOT NULL CHECK (modified >= 0), removed INTEGER NOT NULL CHECK (removed >= 0),
+            unchanged INTEGER NOT NULL CHECK (unchanged >= 0), rejected INTEGER NOT NULL CHECK (rejected >= 0),
+            applied_at TEXT NOT NULL,
+            profile TEXT NOT NULL REFERENCES workstation_profiles(id) ON DELETE CASCADE,
+            UNIQUE (id, book), CHECK ((book IS NULL) <> (watchlist IS NULL))
+        )""",
+        "CREATE INDEX import_batches_book ON import_batches(book, applied_at)",
+        "CREATE INDEX import_batches_watchlist ON import_batches(watchlist, applied_at)",
+        """CREATE TABLE portfolio_adjustments (
+            id INTEGER PRIMARY KEY, book TEXT NOT NULL REFERENCES paper_portfolios(id) ON DELETE CASCADE,
+            batch TEXT NOT NULL, symbol TEXT NOT NULL,
+            quantity INTEGER NOT NULL, price TEXT NOT NULL, value TEXT NOT NULL, basis TEXT NOT NULL,
+            source TEXT NOT NULL CHECK (source IN ('mark', 'csv', 'import', 'basis')),
+            equity_value TEXT NOT NULL, last_order INTEGER NOT NULL, applied_at TEXT NOT NULL, UNIQUE (batch, symbol),
+            FOREIGN KEY (batch, book) REFERENCES import_batches(id, book) ON DELETE CASCADE
+        )""",
+        "CREATE INDEX portfolio_adjustments_time ON portfolio_adjustments(book, applied_at)",
+        "CREATE INDEX portfolio_adjustments_symbol ON portfolio_adjustments(book, symbol, applied_at)",
+        # An import reads the portfolio's newest order id inside its write transaction: one seek, as the rowid orders
+        # the entries of an account.
+        "CREATE INDEX paper_orders_account_id ON paper_orders(account_id)",
+        # The import guard asks for unfinished tickets inside its write transaction.
+        """CREATE INDEX tickets_working ON tickets(book, code)
+           WHERE status NOT IN ('filled','cancelled','canceled','rejected','expired','failed')""",
+    )
+    for statement in statements:
+        connection.execute(statement)
+
+
+def _migrate_primary_v14(connection):
+    _import_tables(connection)
+
+
+def _migrate_bars_v14(connection):
+    """Imports live in the primary database only."""
+
+
+def _decimal(column, top="1000000000000"):
+    """CHECK text for a plain, bounded, non-negative decimal kept as text: digits and at most one point."""
+    return (f"typeof({column})='text' AND length({column})<=32 AND {column} GLOB '[0-9]*' AND {column} NOT GLOB '*[^0-9.]*' "
+            f"AND {column} NOT GLOB '*.*.*' AND {column} NOT GLOB '*.' AND CAST({column} AS REAL)<={top}")
+
+
+_OCC = "'[A-Z]*[0-9][0-9][0-9][0-9][0-9][0-9][CP][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'"
+_OTHER = "SELECT RAISE(ABORT, 'This account id exists in the other environment.')"
+
+
+def _live_tables(connection):
+    """LIVE accounts (Prompt 87 C-be): the registry of broker and manually tracked accounts, apart from every paper table.
+
+    No raw broker identifier is stored, only a keyed fingerprint and a mask. ``execution`` is ``none`` or ``locked``: no
+    value in this schema allows an order. ``account_class`` is what the owner says about a broker account: brokers do not
+    reliably tell a retirement account from a taxable one, so ``locked`` needs the owner's "taxable". Rows are archived, never deleted. Holdings, cash, imports and split valuations
+    exist for manual accounts only; of a broker account at most one total per trading date is kept."""
+    statements = (
+        f"""CREATE TABLE live_accounts (
+            id TEXT PRIMARY KEY NOT NULL CHECK (typeof(id)='text' AND length(id)=35 AND substr(id,1,3)='lv_'
+                                                AND substr(id,4) NOT GLOB '*[^0-9a-f]*'),
+            profile TEXT NOT NULL REFERENCES workstation_profiles(id),
+            kind TEXT NOT NULL, provider TEXT NOT NULL, name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 48),
+            fingerprint TEXT CHECK (fingerprint IS NULL OR (length(fingerprint)=64 AND fingerprint NOT GLOB '*[^0-9a-f]*')),
+            mask TEXT,
+            account_type TEXT NOT NULL DEFAULT 'unknown' CHECK (account_type IN ('cash', 'margin', 'ira', 'unknown')),
+            account_class TEXT CHECK (account_class IN ('taxable', 'retirement')),
+            capabilities TEXT NOT NULL DEFAULT '{{}}' CHECK (json_valid(capabilities)),
+            execution TEXT NOT NULL DEFAULT 'none' CHECK (execution IN ('none', 'locked')),
+            manual_cash TEXT CHECK (manual_cash IS NULL OR ({_decimal("manual_cash")})), manual_cash_at TEXT,
+            status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
+            created_at TEXT NOT NULL, archived_at TEXT,
+            UNIQUE (id, kind),
+            CHECK ((kind='manual' AND provider='manual' AND fingerprint IS NULL AND mask IS NULL)
+                OR (kind='broker' AND provider IN ('schwab', 'webull') AND fingerprint IS NOT NULL AND mask IS NOT NULL)),
+            CHECK (kind='manual' OR (manual_cash IS NULL AND manual_cash_at IS NULL)),
+            CHECK ((manual_cash IS NULL) = (manual_cash_at IS NULL)),
+            CHECK ((kind='broker') = (account_class IS NOT NULL)),
+            CHECK (kind='manual' OR (account_class='retirement') = (account_type='ira')),
+            CHECK (execution='none' OR (kind='broker' AND account_class='taxable' AND account_type IN ('cash', 'margin'))),
+            CHECK ((status='archived') = (archived_at IS NOT NULL))
+        )""",
+        """CREATE UNIQUE INDEX live_accounts_linked ON live_accounts(provider, fingerprint)
+           WHERE fingerprint IS NOT NULL AND status='active'""",
+        "CREATE INDEX live_accounts_profile ON live_accounts(profile, status)",
+        # The workstation has one login per provider. ``token_owner`` is the profile it belongs to: for Schwab the one that
+        # signed in, for Webull the first that connected. Only that profile can connect it, and a disconnect changes neither.
+        # ``connected_at`` is set while the owner has it connected.
+        """CREATE TABLE broker_bindings (
+            provider TEXT PRIMARY KEY NOT NULL CHECK (provider IN ('schwab', 'webull')),
+            token_owner TEXT REFERENCES workstation_profiles(id), owned_at TEXT,
+            connected_at TEXT, disconnected_at TEXT,
+            CHECK (connected_at IS NULL OR (token_owner IS NOT NULL AND disconnected_at IS NULL))
+        )""",
+        f"""CREATE TABLE manual_holdings (
+            account TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'manual' CHECK (kind='manual'),
+            instrument TEXT NOT NULL CHECK (instrument GLOB '[A-Z]*' AND instrument NOT GLOB '*[^A-Z0-9.-]*'),
+            asset_type TEXT NOT NULL CHECK (asset_type IN ('equity', 'option')),
+            quantity TEXT NOT NULL CHECK ({_decimal("quantity")} AND CAST(quantity AS REAL)>0),
+            cost_basis TEXT CHECK (cost_basis IS NULL OR ({_decimal("cost_basis")})),
+            underlying TEXT, expiry TEXT, strike TEXT, option_type TEXT, multiplier INTEGER, updated_at TEXT NOT NULL,
+            PRIMARY KEY (account, instrument), FOREIGN KEY (account, kind) REFERENCES live_accounts(id, kind),
+            CHECK ((asset_type='equity' AND instrument NOT GLOB {_OCC} AND underlying IS NULL AND expiry IS NULL
+                    AND strike IS NULL AND option_type IS NULL AND multiplier IS NULL)
+                OR (asset_type='option' AND instrument GLOB {_OCC} AND underlying IS NOT NULL AND expiry IS NOT NULL
+                    AND strike IS NOT NULL AND option_type IS NOT NULL AND option_type IN ('CALL', 'PUT')
+                    AND multiplier IS NOT NULL AND multiplier>0))
+        )""",
+        f"""CREATE TABLE manual_valuations (
+            account TEXT NOT NULL, kind TEXT NOT NULL,
+            day TEXT NOT NULL CHECK (day GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+            equity TEXT NOT NULL CHECK ({_decimal("ltrim(equity, '-')", "1000000000000000")} AND equity NOT GLOB '--*'),
+            cash TEXT CHECK (cash IS NULL OR ({_decimal("cash")})),
+            positions_value TEXT CHECK (positions_value IS NULL OR ({_decimal("positions_value", "1000000000000000")})),
+            source TEXT NOT NULL, as_of TEXT NOT NULL,
+            PRIMARY KEY (account, day), FOREIGN KEY (account, kind) REFERENCES live_accounts(id, kind),
+            CHECK ((kind='manual' AND source IN ('marks', 'partial'))
+                OR (kind='broker' AND source='broker' AND cash IS NULL AND positions_value IS NULL))
+        )""",
+        """CREATE TABLE manual_imports (
+            id TEXT PRIMARY KEY NOT NULL, account TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'manual' CHECK (kind='manual'),
+            mode TEXT NOT NULL CHECK (mode IN ('replace', 'update', 'append')), sha256 TEXT NOT NULL,
+            added INTEGER NOT NULL CHECK (added >= 0), modified INTEGER NOT NULL CHECK (modified >= 0),
+            removed INTEGER NOT NULL CHECK (removed >= 0), unchanged INTEGER NOT NULL CHECK (unchanged >= 0),
+            rejected INTEGER NOT NULL CHECK (rejected >= 0), applied_at TEXT NOT NULL,
+            FOREIGN KEY (account, kind) REFERENCES live_accounts(id, kind)
+        )""",
+        "CREATE INDEX manual_imports_account ON manual_imports(account, applied_at)",
+        *(f"""CREATE TRIGGER {table}_not_live_{event} BEFORE {when} ON {table}
+              WHEN EXISTS (SELECT 1 FROM live_accounts WHERE id=new.id) BEGIN {_OTHER}; END"""
+          for table in ("paper_accounts", "paper_portfolios")
+          for event, when in (("insert", "INSERT"), ("update", "UPDATE OF id"))),
+        *(f"""CREATE TRIGGER live_accounts_not_paper_{event} BEFORE {when} ON live_accounts
+              WHEN EXISTS (SELECT 1 FROM paper_accounts WHERE id=new.id)
+                OR EXISTS (SELECT 1 FROM paper_portfolios WHERE id=new.id) BEGIN {_OTHER}; END"""
+          for event, when in (("insert", "INSERT"), ("update", "UPDATE OF id"))),
+        # Holds whatever removes a profile and also on a connection that does not enforce foreign keys.
+        *(f"""CREATE TRIGGER profile_keeps_live_accounts_{event} BEFORE {when} ON workstation_profiles
+              WHEN EXISTS (SELECT 1 FROM live_accounts WHERE profile=old.id)
+                OR EXISTS (SELECT 1 FROM broker_bindings WHERE token_owner=old.id)
+              BEGIN SELECT RAISE(ABORT, 'This profile owns LIVE accounts, so it cannot be removed.'); END"""
+          for event, when in (("delete", "DELETE"), ("update", "UPDATE OF id"))),
+    )
+    for statement in statements:
+        connection.execute(statement)
+
+
+def _migrate_primary_v15(connection):
+    _live_tables(connection)
+
+
+def _migrate_bars_v15(connection):
+    """LIVE accounts live in the primary database only."""
+
+
+def _live_execution_tables(connection):
+    """Owner-entered LIVE orders (Prompt 87 E-be): order intents, their history, switches and limits.
+
+    Nothing here allows an order by itself: ``live_execution`` checks its code constant before every request. A broker
+    order id is kept only as its keyed fingerprint (``broker_ref``). An intent is written once: it starts as ``prepared``,
+    is sent at most once, keeps its terms and its broker order for good, and never leaves a final state."""
+    final = "('void', 'rejected', 'filled', 'cancelled', 'expired')"
+    terms = ("id", "profile", "account", "kind", "generation", "session", "batch", "role", "instrument", "asset_type", "side",
+             "effect", "quantity", "order_type", "limit_price", "stop_price", "time_in_force", "trading_session",
+             "payload_hash", "idempotency_key", "reserved_amount", "reserved_quantity", "typed_text", "consent_expires_at",
+             "created_at")
+
+    def price(column):
+        return f"{column} TEXT CHECK ({column} IS NULL OR ({_decimal(column, '1000000')} AND CAST({column} AS REAL)>0))"
+
+    def abort(name, when, condition, message):
+        return f"CREATE TRIGGER {name} BEFORE {when} WHEN {condition} BEGIN SELECT RAISE(ABORT, '{message}'); END"
+
+    statements = (
+        f"""CREATE TABLE live_risk_limits (
+            account TEXT PRIMARY KEY NOT NULL, kind TEXT NOT NULL DEFAULT 'broker' CHECK (kind='broker'),
+            max_order_notional TEXT NOT NULL CHECK ({_decimal("max_order_notional")} AND CAST(max_order_notional AS REAL)>0),
+            max_market_notional TEXT NOT NULL CHECK ({_decimal("max_market_notional")} AND CAST(max_market_notional AS REAL)>0
+                AND CAST(max_market_notional AS REAL)<=CAST(max_order_notional AS REAL)),
+            max_position_pct TEXT NOT NULL CHECK ({_decimal("max_position_pct", "100")} AND CAST(max_position_pct AS REAL)>0),
+            max_open_orders INTEGER NOT NULL CHECK (typeof(max_open_orders)='integer' AND max_open_orders BETWEEN 1 AND 100),
+            daily_loss_pct TEXT NOT NULL CHECK ({_decimal("daily_loss_pct", "100")} AND CAST(daily_loss_pct AS REAL)>0),
+            options_allowed INTEGER NOT NULL DEFAULT 0 CHECK (options_allowed IN (0, 1)), updated_at TEXT NOT NULL,
+            FOREIGN KEY (account, kind) REFERENCES live_accounts(id, kind)
+        )""",
+        # One row for the workstation (the kill switch) and one for each account that was ever activated.
+        """CREATE TABLE live_execution_state (
+            scope TEXT PRIMARY KEY NOT NULL, account TEXT, kind TEXT CHECK (kind IS NULL OR kind='broker'),
+            killed INTEGER NOT NULL DEFAULT 0 CHECK (killed IN (0, 1)), killed_at TEXT, kill_reason TEXT,
+            activated_at TEXT, generation TEXT, confirmation_hash TEXT,
+            limits TEXT CHECK (limits IS NULL OR json_valid(limits)),
+            rearm_needed INTEGER NOT NULL DEFAULT 1 CHECK (rearm_needed IN (0, 1)), updated_at TEXT NOT NULL,
+            FOREIGN KEY (account, kind) REFERENCES live_accounts(id, kind),
+            CHECK ((scope='global' AND account IS NULL AND kind IS NULL AND activated_at IS NULL)
+                OR (account IS NOT NULL AND scope=account AND kind IS NOT NULL AND killed=0)),
+            CHECK (activated_at IS NULL OR (generation IS NOT NULL AND confirmation_hash IS NOT NULL AND limits IS NOT NULL)),
+            CHECK (killed=0 OR killed_at IS NOT NULL)
+        )""",
+        "INSERT INTO live_execution_state (scope, updated_at) VALUES ('global', '')",
+        # Only an account the owner calls taxable, and the broker cash or margin, is ever active. Losing either ends it.
+        *(abort(f"live_activation_needs_taxable_{event}", f"{when} ON live_execution_state",
+                "new.activated_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM live_accounts WHERE id=new.account AND execution='locked')",
+                "Only a taxable cash or margin account can be activated.")
+          for event, when in (("insert", "INSERT"), ("update", "UPDATE OF activated_at, scope, account, kind"))),
+        """CREATE TRIGGER live_activation_ends_with_execution AFTER UPDATE OF execution ON live_accounts
+           WHEN new.execution<>'locked' AND old.execution='locked'
+           BEGIN UPDATE live_execution_state SET activated_at=NULL, rearm_needed=1 WHERE account=new.id; END""",
+        abort("live_activation_keeps_its_account", "UPDATE OF id ON live_accounts",
+              "new.id<>old.id AND EXISTS (SELECT 1 FROM live_execution_state WHERE account IN (old.id, new.id))",
+              "An account with an activation keeps its id."),
+        f"""CREATE TABLE live_order_intents (
+            id TEXT PRIMARY KEY NOT NULL CHECK (length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),
+            profile TEXT NOT NULL REFERENCES workstation_profiles(id),
+            account TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'broker' CHECK (kind='broker'),
+            generation TEXT NOT NULL, session TEXT NOT NULL, batch TEXT,
+            role TEXT NOT NULL CHECK (role IN ('entry', 'exit')),
+            instrument TEXT NOT NULL CHECK (instrument GLOB '[A-Z]*' AND instrument NOT GLOB '*[^A-Z0-9.-]*'),
+            asset_type TEXT NOT NULL CHECK (asset_type IN ('equity', 'option')),
+            side TEXT NOT NULL, effect TEXT NOT NULL,
+            quantity INTEGER NOT NULL CHECK (typeof(quantity)='integer' AND quantity BETWEEN 1 AND 1000000),
+            order_type TEXT NOT NULL CHECK (order_type IN ('limit', 'market', 'stop', 'stop_limit')),
+            {price("limit_price")}, {price("stop_price")},
+            time_in_force TEXT NOT NULL CHECK (time_in_force IN ('day', 'gtc')),
+            trading_session TEXT NOT NULL CHECK (trading_session='normal'),
+            payload_hash TEXT NOT NULL CHECK (length(payload_hash)=64), idempotency_key TEXT NOT NULL UNIQUE,
+            state TEXT NOT NULL DEFAULT 'prepared' CHECK (state IN ('prepared', 'void', 'dispatching', 'accepted', 'rejected',
+                'unknown', 'working', 'partial', 'filled', 'cancelled', 'expired')),
+            broker_ref TEXT UNIQUE CHECK (broker_ref IS NULL OR (length(broker_ref)=64 AND broker_ref NOT GLOB '*[^0-9a-f]*')),
+            reserved_amount TEXT NOT NULL CHECK ({_decimal("reserved_amount")}),
+            reserved_quantity INTEGER NOT NULL DEFAULT 0 CHECK (reserved_quantity >= 0), released_at TEXT,
+            filled_quantity TEXT CHECK (filled_quantity IS NULL OR ({_decimal("filled_quantity")})), average_price TEXT,
+            typed_text TEXT, consent_expires_at TEXT NOT NULL, confirmed_at TEXT, dispatched_at TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            FOREIGN KEY (account, kind) REFERENCES live_accounts(id, kind),
+            CHECK ((role='entry' AND side='buy' AND effect='open' AND order_type IN ('limit', 'market') AND reserved_quantity=0)
+                OR (role='exit' AND side='sell' AND effect='close' AND reserved_quantity=quantity)),
+            CHECK ((limit_price IS NOT NULL) = (order_type IN ('limit', 'stop_limit'))),
+            CHECK ((stop_price IS NOT NULL) = (order_type IN ('stop', 'stop_limit'))),
+            CHECK (state IN ('prepared', 'void') OR dispatched_at IS NOT NULL),
+            CHECK ((released_at IS NOT NULL) = (state IN {final}))
+        )""",
+        "CREATE UNIQUE INDEX live_intents_in_flight ON live_order_intents(account) WHERE state='dispatching'",
+        f"CREATE INDEX live_intents_open ON live_order_intents(account, state) WHERE state NOT IN {final}",
+        "CREATE INDEX live_intents_recent ON live_order_intents(account, created_at)",
+        "CREATE INDEX live_intents_batch ON live_order_intents(batch) WHERE batch IS NOT NULL",
+        """CREATE TABLE live_order_events (
+            id INTEGER PRIMARY KEY, intent TEXT NOT NULL REFERENCES live_order_intents(id),
+            from_state TEXT, to_state TEXT NOT NULL, reason TEXT NOT NULL, broker_status TEXT, at TEXT NOT NULL
+        )""",
+        "CREATE INDEX live_events_intent ON live_order_events(intent, id)",
+        abort("live_intent_starts_prepared", "INSERT ON live_order_intents", "new.state<>'prepared' OR new.broker_ref IS NOT NULL",
+              "A LIVE order starts as prepared."),
+        abort("live_intent_sent_once", "UPDATE OF state ON live_order_intents",
+              "new.state='dispatching' AND old.state<>'prepared'", "A LIVE order is sent at most once."),
+        abort("live_intent_final", "UPDATE OF state ON live_order_intents", f"old.state IN {final} AND new.state<>old.state",
+              "This LIVE order is over."),
+        abort("live_intent_terms", f"UPDATE OF {', '.join(terms)} ON live_order_intents",
+              " OR ".join(f"new.{name} IS NOT old.{name}" for name in terms), "The terms of a LIVE order never change."),
+        abort("live_intent_bound_once", "UPDATE OF broker_ref ON live_order_intents",
+              "old.broker_ref IS NOT NULL AND new.broker_ref IS NOT old.broker_ref", "This LIVE order has its broker order."),
+        abort("live_intent_fills_only_grow", "UPDATE OF filled_quantity ON live_order_intents",
+              "old.filled_quantity IS NOT NULL AND (new.filled_quantity IS NULL "
+              "OR CAST(new.filled_quantity AS REAL)<CAST(old.filled_quantity AS REAL))", "A filled quantity never goes back."),
+        abort("live_intent_kept", "DELETE ON live_order_intents", "1", "LIVE orders are kept."),
+        abort("live_event_kept", "DELETE ON live_order_events", "1", "LIVE order events are kept."),
+        abort("live_event_fixed", "UPDATE ON live_order_events", "1", "LIVE order events never change."),
+    )
+    for statement in statements:
+        connection.execute(statement)
+
+
+def _migrate_primary_v16(connection):
+    _live_execution_tables(connection)
+
+
+def _migrate_bars_v16(connection):
+    """LIVE orders live in the primary database only."""
+
+
 PRIMARY_MIGRATIONS = {
     1: _migrate_primary_v1,
     2: _migrate_primary_v2,
@@ -682,6 +973,9 @@ PRIMARY_MIGRATIONS = {
     11: _migrate_primary_v11,
     12: _migrate_primary_v12,
     13: _migrate_primary_v13,
+    14: _migrate_primary_v14,
+    15: _migrate_primary_v15,
+    16: _migrate_primary_v16,
 }
 BARS_MIGRATIONS = {
     1: _migrate_bars_v1,
@@ -697,6 +991,9 @@ BARS_MIGRATIONS = {
     11: _migrate_bars_v11,
     12: _migrate_bars_v12,
     13: _migrate_bars_v13,
+    14: _migrate_bars_v14,
+    15: _migrate_bars_v15,
+    16: _migrate_bars_v16,
 }
 
 
@@ -779,6 +1076,12 @@ def migrate_database(db_path: Path, kind: str = PRIMARY) -> None:
                 connection.commit()
                 return
             connection.rollback()
+            if current < SCHEMA_VERSION:
+                # This reads every child row, so it never runs under the write lock. The upgrade itself keeps foreign keys
+                # enforced; a future step that turns them off to rebuild a table must check that table again.
+                violations = connection.execute("PRAGMA foreign_key_check").fetchall()
+                if violations:
+                    raise RuntimeError(f"SQLite foreign key check failed: {violations[:3]}")
             connection.execute("BEGIN IMMEDIATE")
             current, metadata = _schema_state(connection)
             _validate_schema_state(current, metadata, kind)
@@ -790,6 +1093,9 @@ def migrate_database(db_path: Path, kind: str = PRIMARY) -> None:
             for version in range(current + 1, SCHEMA_VERSION + 1):
                 migrations[version](connection)
                 connection.execute(f"PRAGMA user_version = {version}")
+            if current:     # an early v13 file also gets its stamped repair during the upgrade, not one start later
+                for ddl in _repairs_needed(connection, kind):
+                    connection.execute(ddl)
             if metadata is None:
                 connection.execute(
                     """CREATE TABLE IF NOT EXISTS schema_metadata (
@@ -799,9 +1105,6 @@ def migrate_database(db_path: Path, kind: str = PRIMARY) -> None:
                 connection.execute("INSERT INTO schema_metadata VALUES (?, ?)", (kind, SCHEMA_VERSION))
             else:
                 connection.execute("UPDATE schema_metadata SET version = ?", (SCHEMA_VERSION,))
-            violations = connection.execute("PRAGMA foreign_key_check").fetchall()
-            if violations:
-                raise RuntimeError(f"SQLite foreign key check failed: {violations[:3]}")
             connection.commit()
         except BaseException:
             if connection.in_transaction:

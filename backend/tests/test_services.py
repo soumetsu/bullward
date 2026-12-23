@@ -130,17 +130,27 @@ def test_spawn_runs_a_transient_service_with_config_env_only(tmp_path, monkeypat
     monkeypatch.setattr(services.subprocess, "run", fake_run)
     monkeypatch.setattr(services, "_unit_pid", lambda unit: 4242)
     env = {"PATH": "/usr/bin", "PYTHONPATH": "/x", "INVEST_LIVE_FEED": "1", "OPENAI_API_KEY": "sk-secret",
-           "HOME": "/home/u"}
+           "HOME": "/home/u", "BULLWARD_LIVE_EXECUTION": "1", "BULLWARD_LIVE_KILL_SWITCH": "1", "SCHWAB_KILL_SWITCH": "1"}
     handle = services._spawn("backend", ["python", "-m", "uvicorn"], env, 8001, ["uvicorn"])
     run = calls[-1]
     assert run[:5] == ["/usr/bin/systemd-run", "--user", "--quiet", "--collect", "--unit=bullward-backend-8001.service"]
     assert "--property=Restart=on-failure" in run and run[-4:] == ["--", "python", "-m", "uvicorn"]
     assert "--setenv=INVEST_LIVE_FEED=1" in run and "--setenv=PYTHONPATH=/x" in run
     assert not any("OPENAI_API_KEY" in part or "sk-secret" in part for part in run)
+    assert not any("BULLWARD_LIVE_EXECUTION" in part for part in run)      # .env only (Prompt 87); a kill switch passes
+    assert "--setenv=BULLWARD_LIVE_KILL_SWITCH=1" in run and "--setenv=SCHWAB_KILL_SWITCH=1" in run
     assert handle.unit == "bullward-backend-8001.service" and handle.pid == 4242
     state = json.loads((tmp_path / "backend.json").read_text(encoding="utf-8"))
     assert state["unit"] == "bullward-backend-8001.service" and state["pid"] == 4242
     assert (tmp_path / "backend.pid").read_text(encoding="ascii").strip() == "4242"
+
+
+def test_the_live_execution_flag_is_in_no_service_environment(monkeypatch):
+    """Without systemd the processes get this environment as it is."""
+    monkeypatch.setenv("BULLWARD_LIVE_EXECUTION", "1")
+    monkeypatch.setenv("BULLWARD_LIVE_KILL_SWITCH", "1")
+    env = services._base_env(True, 8001)
+    assert "BULLWARD_LIVE_EXECUTION" not in env and env["BULLWARD_LIVE_KILL_SWITCH"] == "1" and "PATH" in env
 
 
 def test_stop_uses_systemctl_for_a_recorded_unit(tmp_path, monkeypatch):

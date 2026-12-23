@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { requestJson } from '../api'
+import { buildExplainQuestion, isExplainQuestion } from '../explain'
 import { askChartAgent } from '../chartCapture'
 import { DATA_DISCLOSURE, replyLabel } from '../aiProviders'
 import {
@@ -15,6 +16,8 @@ import MarkdownText from './MarkdownText.vue'
 const props = defineProps({
   book: String, portfolioName: String,
   profile: String, ticker: String, visible: Boolean, mode: String, paper: Object,
+  // LIVE: terms and rules only. No profile, portfolio, chart or earlier message goes with a question.
+  explainOnly: Boolean,
   canAssess: Boolean, currentChart: Function, applyAssessment: Function,
 })
 const emit = defineEmits(['new-chat', 'close', 'open-ticker'])
@@ -22,9 +25,12 @@ const storageKey = 'invest-chart-chat-v1'
 const transcriptLimit = 30
 const replyContextLimit = 12
 
-const archiveKey = 'bullward-chats:' + (props.profile || 'default')
+// LIVE keeps its own conversations and draft, so a paper chat never opens there or the other way round.
+const owner = (props.explainOnly ? 'live:' : '') + (props.profile || 'default')
+const archiveKey = 'bullward-chats:' + owner
 const warning = ref('')
-const rules = [
+const rules = props.explainOnly ? ['buying power', 'settled cash', 'connection state', 'price source']
+  .map(term => ['What is ' + term + '?', buildExplainQuestion(term, 'LIVE accounts')]) : [
   ['Explain the rules', 'How do the moving averages trigger a buy or sell in this app?'],
   ['Hold or wait?', 'What is the difference between HOLD and WAIT in this strategy?'],
 ]
@@ -34,12 +40,12 @@ function load(store, key) {
 function blank() { return { id: crypto.randomUUID(), messages: [] } }
 const saved = load('localStorage', archiveKey)
 const chats = ref(Array.isArray(saved) ? saved : [])
-const legacy = load('sessionStorage', storageKey)
+const legacy = props.explainOnly ? null : load('sessionStorage', storageKey)
 const activeId = load('sessionStorage', archiveKey)
 const restored = chats.value.find(item => item.id === activeId) ??
   (legacy?.id && Array.isArray(legacy.messages) ? legacy : activeId ? { id: activeId, messages: [] } : chats.value[0] ?? blank())
 const conversationId = ref(restored.id)
-const question = ref(loadDraft(localStorage, props.profile))
+const question = ref(loadDraft(localStorage, props.explainOnly ? owner : props.profile))
 const messages = ref(restored.messages)
 const historyOpen = ref(false)
 const historyQuery = ref('')
@@ -66,7 +72,7 @@ const groups = computed(() => groupChats(chats.value, historyQuery.value, now.va
 const tickers = computed(() => knownTickers({ ticker: props.ticker, messages: messages.value }))
 const chip = computed(() => providerChip(aiSettings.value))
 const chartAttached = computed(() => props.canAssess && attachChart.value)
-const suggestions = computed(() => followUps({
+const suggestions = computed(() => props.explainOnly ? [] : followUps({
   ticker: props.ticker, portfolioName: props.portfolioName, canAssess: props.canAssess,
   chartAttached: attachChart.value, last: messages.value.at(-1) ?? null, messages: messages.value,
 }))
@@ -85,7 +91,7 @@ async function refreshSettings() {
 }
 onMounted(refreshSettings)
 watch(() => props.visible, value => { if (value) refreshSettings() })
-watch(question, value => saveDraft(localStorage, props.profile, value))
+watch(question, value => saveDraft(localStorage, props.explainOnly ? owner : props.profile, value))
 onBeforeUnmount(() => {
   disposedChat = true
   clearTimeout(settingsTimer)
@@ -240,12 +246,28 @@ async function discuss(decision, context) {
   return true
 }
 
+function explain(text, canSend) {
+  if (canSend && !busy.value) {
+    send(text)
+  } else {
+    question.value = text
+    nextTick(() => {
+      autosize()
+      focusInput()
+    })
+  }
+}
+
 async function send(text = question.value, requestId = crypto.randomUUID()) {
   const message = text.trim()
   if (!message || busy.value) return
-  const chart = chartAttached.value ? props.currentChart() : { selection: null }
-  const frozen = lastFrozenRequest?.id === requestId ? lastFrozenRequest.frozen : null
-  const history = historyTurns(messages.value, replyContextLimit)
+  const explanation = props.explainOnly || isExplainQuestion(message)
+  const chart = !explanation && chartAttached.value ? props.currentChart() : { selection: null }
+  const frozen = !explanation && lastFrozenRequest?.id === requestId ? lastFrozenRequest.frozen : null
+  const context = explanation ? {} : {
+    conversation_id: conversationId.value, history: historyTurns(messages.value, replyContextLimit),
+    profile_id: props.profile, book: props.book, ticker: props.ticker || '',
+  }
   const controller = new AbortController()
   pending = controller
   if (text === question.value) question.value = ''
@@ -260,8 +282,7 @@ async function send(text = question.value, requestId = crypto.randomUUID()) {
   scrollToEnd()
   try {
     const reply = await askChartAgent(message, chart.selection, exporter.value.take, controller.signal, {
-      request_id: requestId, conversation_id: conversationId.value, history,
-      profile_id:props.profile, book:props.book, ticker:props.ticker || '',
+      request_id: requestId, ...context,
     }, value => { stage.value = value }, {
       frozen, onFrozen: capture => { lastFrozenRequest = { id: requestId, frozen: capture } },
     })
@@ -299,7 +320,7 @@ async function send(text = question.value, requestId = crypto.randomUUID()) {
   }
 }
 
-defineExpose({ discuss, focusInput })
+defineExpose({ discuss, explain, focusInput })
 </script>
 
 <template>
@@ -339,12 +360,13 @@ defineExpose({ discuss, focusInput })
       <button aria-label="Close chat" title="Close chat (Esc)" @click="emit('close')">&#215;</button>
     </div>
     <div class="chat-context" aria-label="What the chat can see">
-      <span class="chip" title="Chart ticker and data mode sent with each question">{{ mode }}<template v-if="ticker"> · {{ ticker }}</template></span>
+      <span v-if="explainOnly" class="chip" title="Nothing about your accounts or the chart is sent">LIVE · explains only</span>
+      <span v-else class="chip" title="Chart ticker and data mode sent with each question">{{ mode }}<template v-if="ticker"> · {{ ticker }}</template></span>
       <span v-if="portfolioName" class="chip" title="Paper portfolio the chat may read">Portfolio · {{ portfolioName }}</span>
       <button v-if="canAssess" type="button" class="chip chip-toggle" :aria-pressed="attachChart" :disabled="busy"
               title="Attach a frozen copy of the current chart to each question. Assessments need it."
               @click="attachChart = !attachChart">Chart · {{ attachChart ? 'attached' : 'off' }}</button>
-      <span v-else class="chip chip-muted" title="Select a completed live candle or open Replay to attach a chart">Chart · none</span>
+      <span v-else-if="!explainOnly" class="chip chip-muted" title="Select a completed live candle or open Replay to attach a chart">Chart · none</span>
       <a v-if="chip" class="chip" :class="{ 'chip-warn': chip.warn }" :href="routeHref('profile')" :title="chip.title"
          data-testid="chat-provider-chip">AI · {{ chip.label }}<template v-if="chip.note"> · {{ chip.note }}</template></a>
     </div>
@@ -354,7 +376,7 @@ defineExpose({ discuss, focusInput })
         <h3>What would you like to explore?</h3>
         <button v-for="[label, prompt] in starters" :key="label"
                 @click="fill(prompt)">{{ label }} <span aria-hidden="true">&#8599;</span></button>
-        <small v-if="!canAssess">For an assessment, select a completed live candle or open Replay.</small>
+        <small v-if="!canAssess && !explainOnly">For an assessment, select a completed live candle or open Replay.</small>
       </div>
       <article v-for="(message, index) in messages" :key="index" :class="{ shared: message.shared }">
         <p v-if="message.question"><strong>You</strong> · {{ message.question }}</p>
@@ -374,7 +396,7 @@ defineExpose({ discuss, focusInput })
                   @click="retry(index)">Retry</button></p>
         <ChartAssessment v-if="message.assessment" :decision="message.assessment" />
         <p v-if="message.priorChart" class="muted">This result is for the earlier chart.</p>
-        <div v-if="message.clarification && index === messages.length - 1" class="chart-chat-actions">
+        <div v-if="!explainOnly && message.clarification && index === messages.length - 1" class="chart-chat-actions">
           <button type="button" :disabled="busy" @click="send('Explain the decision rules for this question: ' + message.question)">Explain the rule</button>
           <button type="button" :disabled="busy || !chartAttached" @click="send('Assess the current chart.')">Assess current chart</button>
         </div>
@@ -398,14 +420,17 @@ defineExpose({ discuss, focusInput })
       <span class="route-details">{{ elapsedText(now - startedAt) }}</span>
       <button type="button" class="mini" @click="cancel">Cancel</button>
     </div>
+    <p v-if="explainOnly" class="chat-disclosure" data-testid="live-chat-note">Explains terms and rules. Your accounts, holdings and chart are not shared; what you type goes to DeepSeek or OpenAI. Do not type balances, account numbers or personal details: DeepSeek is hosted in China.</p>
+    <template v-else>
     <p class="chat-disclosure">Typed chat goes to DeepSeek, with OpenAI as fallback. DeepSeek reads the chart as data;
       the OpenAI fallback and Assess current chart also receive the chart image. Chat can read paper portfolios
       (selected · {{ portfolioName }}), Webull quotes and minute bars. Provider charges may apply. Chat cannot place orders.</p>
     <p class="chat-disclosure chat-data-note">{{ DATA_DISCLOSURE }}</p>
+    </template>
     <form class="composer" @submit.prevent="send()">
       <textarea ref="composer" id="chart-agent-question" v-model="question" rows="1" maxlength="1200" required
                 aria-label="Message chart assistant" aria-keyshortcuts="Alt+C" aria-describedby="chat-keys"
-                :placeholder="mode==='Workspace' ? 'Ask about the workstation or strategy…' : 'Ask about the chart or strategy…'"
+                :placeholder="explainOnly ? 'Ask what a term or rule means…' : mode==='Workspace' ? 'Ask about the workstation or strategy…' : 'Ask about the chart or strategy…'"
                 @keydown.enter.exact="onEnter" @input="autosize"></textarea>
       <button class="primary" :disabled="busy || !question.trim()">Send</button>
     </form>

@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { requestJson, responseErrorMessage } from './api.js'
+import { patchJson, postJson, putJson, requestJson, responseErrorMessage } from './api.js'
 
 
 test('responseErrorMessage preserves backend validation messages', () => {
@@ -58,4 +58,34 @@ test('requestJson turns a Vite 502/503/504 non-JSON proxy outage into a calm rec
       globalThis.fetch = original
     }
   }
+})
+
+test('requestJson marks LIVE requests, and only those, in one place', async () => {
+  const original = globalThis.fetch
+  const seen = []
+  globalThis.fetch = async (url, options) => {
+    seen.push([url, new Headers(options.headers).get('X-Bullward-Environment'), options.method ?? 'GET'])
+    return { ok: true, status: 200, json: async () => ({}) }
+  }
+  try {
+    await requestJson('/api/live/accounts')
+    await postJson('/api/live/accounts', { name: 'A' })
+    await putJson('/api/live/accounts/lv_' + '0'.repeat(32) + '/cash', { amount: '1' })
+    await patchJson('/api/live/accounts/lv_' + '0'.repeat(32), { name: 'B' })
+    await requestJson('/api/workspace')
+    await postJson('/api/paper/orders', { book: 'live' })
+    assert.deepEqual(seen.map(([, header, method]) => [header, method]),
+      [['live', 'GET'], ['live', 'POST'], ['live', 'PUT'], ['live', 'PATCH'], [null, 'GET'], [null, 'POST']])
+    await assert.rejects(postJson('/api/paper/orders', { book: 'lv_' + '0'.repeat(32) }), /LIVE account/)
+    assert.equal(seen.length, 6)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('an answer without content is a success, not unreadable JSON', async () => {
+  const original = globalThis.fetch
+  globalThis.fetch = async () => new Response(null, { status: 204 })
+  try { assert.equal(await requestJson('/api/profiles/p/watchlists/w', { method: 'DELETE' }), null) }
+  finally { globalThis.fetch = original }
 })

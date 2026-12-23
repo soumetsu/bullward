@@ -133,6 +133,7 @@ def test_deepseek_default_uses_json_mode_and_records_usage(providers):
 
 def test_task_registry_defaults():
     expected = {"scanner_screen": ("deepseek", "openai"), "news_relevance": ("deepseek", "openai"),
+                "held_news": ("deepseek", "openai"),
                 "chat_agent": ("deepseek", "openai"), "strategy_check": ("deepseek", "openai"),
                 "strategy_pick": ("openai", "deepseek"), "rapid_scan": ("deepseek", "none"),
                 "profit_target": ("openai", "none"), "trade_review": ("openai", "none"),
@@ -937,3 +938,28 @@ def test_retry_after_accepts_seconds_or_an_http_date():
     header = datetime.fromtimestamp(future, UTC).strftime("%a, %d %b %Y %H:%M:%S GMT")
     error = SimpleNamespace(response=SimpleNamespace(headers={"retry-after": header}))
     assert 40 <= ai_router._retry_after_seconds(error) <= 42
+
+
+# --------------------------------------------------------------------------- Prompt 87: live data stays off DeepSeek
+
+def test_a_live_request_skips_deepseek_as_primary_and_never_falls_back_to_it(providers):
+    providers.openai.append(responses_reply(json.dumps({"proceed": True, "regime": "range"})))
+    result = asyncio.run(ai_router.ask_json("scanner_screen", instructions="Screen.", payload={"s": 1}, schema=Pick,
+                                            environment="live"))
+    assert result.provider == "openai" and not providers.calls("api.deepseek.com", "/chat/completions")
+    ai_router.update_settings(task="strategy_pick", fallback="deepseek")
+    providers.openai.append(httpx.Response(500, json={}))
+    result = asyncio.run(ai_router.ask_json("strategy_pick", instructions="Pick.", payload={"s": 1}, schema=Pick,
+                                            environment="live"))
+    assert result.provider == "none" and not providers.calls("api.deepseek.com", "/chat/completions")
+
+
+def test_a_live_request_with_only_deepseek_routed_returns_no_answer(providers):
+    ai_router.update_settings(task="scanner_screen", fallback="none")
+    result = asyncio.run(ai_router.ask_json("scanner_screen", instructions="Screen.", payload={"s": 1}, schema=Pick,
+                                            environment="live"))
+    assert (result.output, result.provider, result.error) == (None, "none", "live_needs_openai")
+    assert not providers.requests
+    with pytest.raises(ValueError):
+        asyncio.run(ai_router.ask_json("scanner_screen", instructions="Screen.", payload={"s": 1}, schema=Pick,
+                                       environment="LIVE"))

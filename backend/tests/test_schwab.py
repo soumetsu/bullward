@@ -53,7 +53,7 @@ class Handler:
 
 
 ENV = {"SCHWAB_CLIENT_ID": CLIENT_ID, "SCHWAB_CLIENT_SECRET": SECRET, "SCHWAB_CALLBACK_URL": "https://127.0.0.1:8182",
-       "SCHWAB_LIVE_ORDERS": "", "SCHWAB_KILL_SWITCH": "", "SCHWAB_ACCOUNT_HASH": "", "SCHWAB_MAX_CONTRACTS": ""}
+       "SCHWAB_ACCOUNT_HASH": ""}
 
 
 class SchwabCase(unittest.TestCase):
@@ -83,6 +83,11 @@ class SchwabCase(unittest.TestCase):
     def assertNoSecrets(self, text):
         for value in (CLIENT_ID, SECRET, ACCESS, REFRESH, "NEWACCESS", "NEWREFRESH", "IDTOKEN"):
             self.assertNotIn(value, text)
+
+
+def redirect(login_url):
+    """Where Schwab sends the browser after that login."""
+    return "https://127.0.0.1:8182/?code=abc&state=" + parse_qs(urlsplit(login_url).query)["state"][0]
 
 
 class OAuthTests(SchwabCase):
@@ -133,17 +138,50 @@ class OAuthTests(SchwabCase):
         self.assertNoSecrets(json.dumps(status))
 
     def test_bad_redirects(self):
-        client = self.client(Handler({}))
+        handler = Handler({"/v1/oauth/token": httpx.Response(200, json=token_body())})
+        client = self.client(handler)
         for url in ("https://127.0.0.1:8182/?session=1", "https://evil.example/?code=x",
-                    "https://127.0.0.1:8182/?error=access_denied", "https://127.0.0.1:8182/?code=x&state=forged"):
-            with self.assertRaises(schwab.SchwabError):
+                    "https://127.0.0.1:8182/?error=access_denied", "https://127.0.0.1:8182/?code=x&state=forged",
+                    "https://127.0.0.1:8182/?code=x", "https://127.0.0.1:8182/?code=x&state="):
+            with self.assertRaises(schwab.SchwabError) as ctx:
                 asyncio.run(client.authorize(url))
+            self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(handler.requests, [])
+        self.assertFalse(self.path.exists())
+
+    def test_a_late_401_does_not_touch_a_newer_login(self):
+        client = self.logged_in(Handler({}))
+
+        def rejected(request):
+            client.complete(client._token_record(token_body("NEWACCESS", "NEWREFRESH"), T0, refresh_issued=T0))
+            return httpx.Response(401)
+        client.transport = httpx.MockTransport(Handler({"/marketdata/v1/quotes": rejected}))
+        with self.assertRaises(schwab.SchwabError):
+            asyncio.run(client.request("GET", "/marketdata/v1/quotes"))
+        self.assertEqual(client.access_expires_at(), T0 + 1800)
+
+    def test_a_refresh_notices_a_new_login_with_the_same_refresh_token(self):
+        for reply in (httpx.Response(200, json=token_body("STALEACCESS")), httpx.Response(401, json={"error": "invalid_grant"})):
+            client = self.logged_in(Handler({}), access_left=0)
+
+            def answer(request, client=client, reply=reply):
+                client.complete(client._token_record(token_body("NEWACCESS"), T0, refresh_issued=T0))
+                return reply
+            client.transport = httpx.MockTransport(Handler({"/v1/oauth/token": answer}))
+            if reply.status_code == 200:
+                self.assertEqual(asyncio.run(client.access_token()), "NEWACCESS")
+            else:
+                with self.assertRaises(schwab.SchwabError):
+                    asyncio.run(client.access_token())
+            self.assertEqual(client.state(), "ok")
+            self.assertEqual(json.loads(self.path.read_text())["access_token"], "NEWACCESS")
 
     def test_rejected_exchange_error_is_sanitized(self):
         handler = Handler({"/v1/oauth/token": httpx.Response(400, json={"error": "invalid_grant",
                                                                          "error_description": f"bad {SECRET}"})})
+        client = self.client(handler)
         with self.assertRaises(schwab.SchwabError) as ctx:
-            asyncio.run(self.client(handler).authorize("https://127.0.0.1:8182/?code=abc"))
+            asyncio.run(client.authorize(redirect(client.authorize_url())))
         self.assertIn("invalid_grant", str(ctx.exception))
         self.assertNoSecrets(str(ctx.exception))
 
@@ -486,73 +524,44 @@ class BuilderTests(unittest.TestCase):
             schwab.build_single_option("SPY261215C00600000", "SELL_TO_CLOSE", 1, 1, now=NOW)  # expired
 
 
-class LiveGatingTests(SchwabCase):
-    def order(self):
-        return schwab.build_otoco(CALL, 1, 5, 7, 4, now=NOW)
+class ReadOnlyTests(SchwabCase):
+    """Prompt 87: this module cannot send an order. Live orders belong to backend/live_execution.py."""
 
-    def place(self, confirm, handler=None):
-        client = self.logged_in(handler or Handler({}))
-        return asyncio.run(schwab.place_order(self.order(), confirm=confirm, account_hash="ABCDEF0123456789",
-                                              client=client)), client
-
-    def test_blocked_by_default_even_with_confirm(self):
-        handler = Handler({})
-        result, _ = self.place(True, handler)
-        self.assertEqual(result["status"], "SIMULATED")
-        self.assertIn("disabled", result["reason"])
-        self.assertNotIn("SCHWAB_LIVE_ORDERS", result["reason"])   # no enablement instructions (Prompt 87)
-        self.assertEqual(handler.requests, [])
-
-    def test_env_without_confirm_is_simulated(self):
-        handler = Handler({})
+    def test_the_old_order_path_and_its_flags_are_gone(self):
+        for name in ("place_order", "check_live", "live_orders_enabled", "LIVE_SUBMISSION_FENCED", "LiveOrderBlocked"):
+            self.assertFalse(hasattr(schwab, name), name)
+        self.assertNotIn("SCHWAB_LIVE_ORDERS", Path(schwab.__file__).read_text(encoding="utf-8"))
         with patch.dict(os.environ, {"SCHWAB_LIVE_ORDERS": "1"}):
-            result, _ = self.place(False, handler)
-            self.assertFalse(schwab.preview(self.order())["live_orders_enabled"])  # Prompt 87 fence
-        self.assertEqual(result["status"], "SIMULATED")
-        self.assertEqual(handler.requests, [])
-
-    def test_kill_switch_wins(self):
-        handler = Handler({})
-        with patch.dict(os.environ, {"SCHWAB_LIVE_ORDERS": "1", "SCHWAB_KILL_SWITCH": "1"}):
-            result, _ = self.place(True, handler)
             self.assertFalse(schwab.get_client().status()["live_orders_enabled"])
-        self.assertIn("kill switch", result["reason"])
-        self.assertEqual(handler.requests, [])
 
-    def test_contract_limit(self):
-        with patch.dict(os.environ, {"SCHWAB_LIVE_ORDERS": "1", "SCHWAB_MAX_CONTRACTS": "2"}):
-            order = schwab.build_single_option(CALL, "BUY_TO_OPEN", 3, 1, now=NOW)
-            with self.assertRaises(schwab.LiveOrderBlocked):
-                schwab.check_live(order, True)
-
-    def test_fence_blocks_send_even_when_all_env_gates_pass(self):
-        """Prompt 87: SCHWAB_LIVE_ORDERS=1 plus confirm=True no longer reaches Schwab."""
-        handler = Handler({"/trader/v1/accounts/ABCDEF0123456789/orders": httpx.Response(
-            201, headers={"Location": "https://api.schwabapi.com/trader/v1/accounts/ABCDEF0123456789/orders/987"})})
-        with patch.dict(os.environ, {"SCHWAB_LIVE_ORDERS": "1"}):
-            result, _ = self.place(True, handler)
-            self.assertFalse(schwab.live_orders_enabled())
-            with self.assertRaises(schwab.LiveOrderBlocked) as blocked:
-                schwab.check_live(self.order(), True)
-        self.assertIn("fenced", str(blocked.exception))
-        self.assertEqual(result["status"], "SIMULATED")
-        self.assertIn("fenced", result["reason"])
-        self.assertEqual(handler.requests, [])
-
-    def test_client_refuses_write_methods(self):
+    def test_client_refuses_write_methods_and_bodies(self):
         handler = Handler({})
         client = self.logged_in(handler)
-        for method in ("POST", "PUT", "DELETE", "patch"):
+        for method, body in (("POST", {}), ("PUT", {}), ("DELETE", None), ("patch", None), ("GET", {}), ("get", None)):
             with self.assertRaises(schwab.SchwabError) as refused:
-                asyncio.run(client.request(method, "/trader/v1/accounts/ABCDEF0123456789/orders", json_body={}))
+                asyncio.run(client.request(method, "/trader/v1/accounts/ABCDEF0123456789/orders", json_body=body))
             self.assertEqual(refused.exception.status, 403)
         self.assertEqual(handler.requests, [])
 
+    def test_client_reads_listed_paths_only(self):
+        handler = Handler({})
+        client = self.logged_in(handler)
+        base = "/trader/v1/accounts"
+        for path in ("/", base, f"{base}/HASH/previewOrder", f"{base}/HASH/orders/1", f"{base}/../orders", f"{base}/%2e%2e/orders",
+                     f"{base}/HASH/orders?x=1", "/trader/v1/orders", "/v1/oauth/token", "https://example.com/marketdata/v1/quotes",
+                     f"{base}/HASH/orders\n"):
+            with self.assertRaises(schwab.SchwabError) as refused:
+                asyncio.run(client.request("GET", path))
+            self.assertEqual(refused.exception.status, 403, path)
+        self.assertEqual(handler.requests, [])
+        for path in (f"{base}/accountNumbers", f"{base}/AB12%3D%3D", f"{base}/AB12/orders", schwab.USER_PREFERENCE_PATH,
+                     schwab.QUOTES_PATH, schwab.CHAINS_PATH, schwab.EXPIRATIONS_PATH, schwab.PRICE_HISTORY_PATH):
+            self.assertTrue(schwab.READ_PATHS.fullmatch(path), path)
+
     def test_preview_has_no_network_and_warns(self):
         preview = schwab.preview(schwab.build_single_option("SPY261216C00600000", "BUY_TO_OPEN", 1, 1, now=NOW))
-        self.assertEqual(preview["mode"], "preview")
+        self.assertEqual((preview["mode"], preview["live_orders_enabled"]), ("preview", False))
         self.assertTrue(any("0DTE" in w for w in preview["warnings"]))
-        self.assertTrue(any("simulate" in w for w in preview["warnings"]))
 
 
 class SecrecyTests(SchwabCase):
@@ -565,7 +574,7 @@ class SecrecyTests(SchwabCase):
         try:
             ok = Handler({"/v1/oauth/token": httpx.Response(200, json=token_body("NEWACCESS-2", "NEWREFRESH-2"))})
             client = self.client(ok)
-            asyncio.run(client.authorize("https://127.0.0.1:8182/?code=abc"))
+            asyncio.run(client.authorize(redirect(client.authorize_url())))
             client = self.logged_in(Handler({"/v1/oauth/token": httpx.Response(401, json={"error": "invalid_client"})}),
                                     access_left=0)
             with self.assertRaises(schwab.SchwabError) as ctx:
@@ -616,9 +625,21 @@ class RouteTests(SchwabCase):
         self.assertEqual(body["source"], "Schwab")
         self.assertEqual(body["contracts"][0]["history"], [0.185])
 
+    def sign_in(self):
+        """Schwab sign-in needs a session on a password-protected profile (Prompt 87 C-be)."""
+        from backend import auth
+        from backend.observations import initialize_database
+        path = Path(self.dir.name) / "db.sqlite3"
+        initialize_database(path)
+        owner = auth.create_account(path, auth.SignUp(display_name="Owner", login="owner", password="Rudder!Lake7"))
+        self.http.cookies.set(auth.COOKIE_NAME, auth.create_session(path, owner["id"])[0])
+
     def test_authorize_route(self):
+        self.sign_in()
         schwab.set_client(self.client(Handler({"/v1/oauth/token": httpx.Response(200, json=token_body())})))
-        response = self.http.post("/api/schwab/authorize", json={"redirect_url": "https://127.0.0.1:8182/?code=abc"})
+        with patch("backend.schwab_callback.start"):
+            opened = self.http.get("/api/schwab/login", follow_redirects=False)
+        response = self.http.post("/api/schwab/authorize", json={"redirect_url": redirect(opened.headers["location"])})
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["state"], "ok")
         self.assertNoSecrets(response.text)
@@ -626,8 +647,10 @@ class RouteTests(SchwabCase):
         self.assertEqual(bad.status_code, 400)
 
     def test_login_redirect(self):
+        self.sign_in()
         schwab.set_client(self.client())
-        response = self.http.get("/api/schwab/login", follow_redirects=False)
+        with patch("backend.schwab_callback.start"):        # no real listener, which would leave its certificate behind
+            response = self.http.get("/api/schwab/login", follow_redirects=False)
         self.assertEqual(response.status_code, 307)
         self.assertTrue(response.headers["location"].startswith("https://api.schwabapi.com/v1/oauth/authorize?"))
 

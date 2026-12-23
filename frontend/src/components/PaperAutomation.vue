@@ -1,4 +1,6 @@
 <script setup>
+import ExplainButton from './ExplainButton.vue'
+import ShowMore from './ShowMore.vue'
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { postJson, requestJson } from '../api'
 import { routeHref } from '../routes'
@@ -30,6 +32,7 @@ const busy = ref(false)
 const stopping = ref(false)
 const error = ref('')
 const active = computed(() => Boolean(state.value?.run.enabled))
+const latestJob = computed(() => state.value?.jobs?.[0])
 const key = `invest-paper-automation-${props.replay ? 'replay' : props.book === 'live' ? 'live' : props.book}`
 const money = (value) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(Number(value))
 const utc = (value) => value.replace('T', ' ').replace(/(?:\.0+)?(?:Z|\+00:00)$/, ' UTC')
@@ -168,23 +171,33 @@ onBeforeUnmount(() => {
 
 <template>
   <FrozenChartCapture ref="exporter" />
-  <section v-if="!replay" class="panel tool-panel" aria-labelledby="automation-heading" data-testid="live-chart-auto-redirect">
+  <section v-if="!replay" class="panel tool-panel paper-automation" aria-labelledby="automation-heading" data-testid="live-chart-auto-redirect">
     <h2 id="automation-heading">Paper automation</h2>
-    <p data-testid="chart-rule">Live paper automation runs server-side with automatic per-ticker strategy selection, horizon exit profiles and risk controls in the Paper Trade automation desk.</p>
+    <p data-testid="chart-rule">Runs server-side in the Paper Trade automation desk.</p>
+    <ShowMore storage-key="paper-live-rules" label="Chart automation">
+      <p>The desk selects strategies per ticker and shows horizon exit profiles and risk controls.</p>
+    </ShowMore>
     <div class="automation-controls">
       <a class="primary-action" :href="routeHref('automation', { symbol })">Open Auto trading for {{ symbol }}</a>
     </div>
   </section>
-  <section v-else class="panel tool-panel" aria-labelledby="automation-heading">
+  <section v-else class="panel tool-panel paper-automation" aria-labelledby="automation-heading">
     <h2 id="automation-heading">Paper automation</h2>
-    <p data-testid="chart-rule">Replay uses the SMA crossover rule.</p>
+    <p><span data-testid="chart-rule">Replay uses the SMA crossover rule.</span>
+      <ExplainButton term="SMA crossover" section="Replay automation" />
+    </p>
     <label><input type="checkbox" v-model="aiReview" :disabled="active || busy" data-testid="paper-ai-review"> AI trade review</label>
-    <p v-if="aiReview" class="muted">Each completed candle can send chart imagery, SMA values and simulated balances to the AI analyst and reviewer for two paid model calls.</p>
-    <p v-else>Buy on upward crossovers and sell held shares on downward crossovers. No API tokens used.</p>
-    <p class="muted">{{ symbol }} · {{ interval }} · SMA {{ windows.short }}/{{ windows.long }} · Simulated orders<span v-if="!replay"> · {{ portfolioName }}</span></p>
-    <label v-if="aiReview"><input type="checkbox" v-model="scanner" :disabled="active || busy"> Screen for SMA crossovers first</label>
-    <p v-if="aiReview" class="muted">The scanner checks this symbol with one additional paid model call per completed candle.
-      Only confirmed crossovers go to the analyst and reviewer. Stop automation to change the review setting.</p>
+    <ExplainButton term="AI trade review" section="Replay automation" />
+    <p class="muted">{{ symbol }} · {{ interval }} · SMA {{ windows.short }}/{{ windows.long }} · Simulated orders</p>
+    <ShowMore storage-key="paper-replay-rules" label="Replay rules">
+      <p v-if="aiReview">Each completed candle can send chart imagery, SMA values and simulated balances to the AI analyst and reviewer for two paid model calls.</p>
+      <p v-else>Buy on upward crossovers and sell held shares on downward crossovers. No API tokens used.</p>
+    </ShowMore>
+    <ShowMore v-if="aiReview" storage-key="paper-replay-scanner" label="Crossover scanner" advanced>
+      <label><input type="checkbox" v-model="scanner" :disabled="active || busy"> Screen for SMA crossovers first</label>
+      <p>The scanner checks this symbol with one additional paid model call per completed candle.
+        Only confirmed crossovers go to the analyst and reviewer. Stop automation to change the review setting.</p>
+    </ShowMore>
     <div class="automation-controls">
       <button :disabled="active || busy || stopping || (replay && !replayReady)" @click="start">Start paper automation</button>
       <button :disabled="!active || stopping" @click="stop">Stop paper automation</button>
@@ -197,7 +210,9 @@ onBeforeUnmount(() => {
         <div><dt>Cash</dt><dd data-testid="automation-cash">{{ money(state.account.cash) }}</dd></div>
         <div><dt>{{ state.run.symbol }} shares</dt><dd data-testid="automation-shares">{{ state.account.shares }}</dd></div>
       </dl>
-      <div v-if="state.jobs.length" class="table-scroll">
+      <p v-if="latestJob?.reason && !latestJob.fill_price">{{ latestJob.status }} · {{ latestJob.reason }}</p>
+      <ShowMore v-if="state.jobs.length" storage-key="paper-replay-history" label="Decision history" data-testid="paper-replay-history-disclosure">
+      <div class="table-scroll">
         <table aria-label="Paper automation history">
           <thead><tr><th>Candle start</th><th>Crossover</th><th>Proposal</th><th>Review</th><th>Outcome</th><th>Decision</th></tr></thead>
           <tbody>
@@ -221,7 +236,17 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
       </div>
+      </ShowMore>
       <p v-else class="muted">Newly completed candles will appear here.</p>
     </template>
   </section>
 </template>
+
+
+<style scoped>
+.paper-automation { font-variant-numeric:tabular-nums; }
+.paper-automation h2 { margin-block:0 6px; }
+#app .paper-automation .primary-action { background:var(--term-accent-soft); border-color:var(--term-accent); color:var(--term-accent-hover); }
+.paper-automation p { margin-block:5px; }
+.paper-automation .automation-controls { gap:8px; margin-block:8px; }
+</style>

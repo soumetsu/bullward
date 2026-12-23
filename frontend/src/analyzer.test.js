@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import {
   ANALYZE_REASONS_URL,
   ANALYZE_URL,
@@ -17,6 +18,7 @@ import {
   buildAnalyzeRequest,
   buildDataBanners,
   buildPaperPlanPayload,
+  allowedMode,
   canMakePaperPlan,
   createEmptyTarget,
   expiryDateBounds,
@@ -609,8 +611,22 @@ test('Make a paper plan eligibility, payload builder, and AutomationDesk URL par
   assert.equal(parsedEmpty.symbol, null)
 })
 
+test('the LIVE Analyzer is stock-only, also after Reset', () => {
+  assert.equal(allowedMode('portfolio', true), 'stock_only')
+  assert.equal(allowedMode('stock_only', true), 'stock_only')
+  assert.equal(allowedMode('portfolio', false), 'portfolio')
+  const source = readFileSync(new URL('./components/Analyzer.vue', import.meta.url), 'utf8')
+  const body = name => source.slice(source.indexOf(`function ${name}(`), source.indexOf('\n}\n', source.indexOf(`function ${name}(`)))
+  assert.match(body('resetForm'), /analysisMode\.value = allowedMode\(DEFAULT_ANALYSIS_MODE, IS_LIVE\)/)
+  assert.match(body('setAnalysisMode'), /if \(IS_LIVE \|\|/)
+  assert.match(body('buildCurrentInput'), /const mode = allowedMode\(analysisMode\.value, IS_LIVE\)/)
+  assert.doesNotMatch(body('buildCurrentInput'), /mode: analysisMode/)
+  assert.match(body('handleSwitchMode'), /IS_LIVE/)
+  const result = readFileSync(new URL('./components/AnalyzerResult.vue', import.meta.url), 'utf8')
+  assert.match(result, /v-if="!IS_LIVE && nextAction\?\.kind === 'switch_portfolio'"/)
+})
+
 test('Analyzer.vue and AnalyzerResult.vue enforce accessibility, disclaimers, and gate/AI copy', async () => {
-  const { readFileSync } = await import('node:fs')
   const analyzerSrc = readFileSync(new URL('./components/Analyzer.vue', import.meta.url), 'utf8')
   const resultSrc = readFileSync(new URL('./components/AnalyzerResult.vue', import.meta.url), 'utf8')
   const deskSrc = readFileSync(new URL('./components/AutomationDesk.vue', import.meta.url), 'utf8')
@@ -644,7 +660,6 @@ test('Analyzer.vue and AnalyzerResult.vue enforce accessibility, disclaimers, an
 })
 
 test('HIGH 6: option unit formatting avoids 100x errors for iv_percentile, spread_pct, and iv', async () => {
-  const { readFileSync } = await import('node:fs')
   const resultSrc = readFileSync(new URL('./components/AnalyzerResult.vue', import.meta.url), 'utf8')
 
   // (a) iv_percentile is 0..100: 1st-percentile IV renders "1%", never "100%"
@@ -672,7 +687,6 @@ test('HIGH 6: option unit formatting avoids 100x errors for iv_percentile, sprea
 })
 
 test('HIGH 7: Make a paper plan preserves side and enables only long stocks with verdict do/wait and quantity > 0', async () => {
-  const { readFileSync } = await import('node:fs')
   const resultSrc = readFileSync(new URL('./components/AnalyzerResult.vue', import.meta.url), 'utf8')
 
   // Short stock: side preserved, button visible but disabled with clear explanation
@@ -729,7 +743,6 @@ test('HIGH 7: Make a paper plan preserves side and enables only long stocks with
 })
 
 test('MEDIUM 10: normalizeGate fails closed, quantity <= 0 downgrades do to wait, and green styling requires gate.passed === true', async () => {
-  const { readFileSync } = await import('node:fs')
   const resultSrc = readFileSync(new URL('./components/AnalyzerResult.vue', import.meta.url), 'utf8')
 
   // normalizeGate fails closed on missing, null, empty, or non-boolean passed
@@ -805,7 +818,6 @@ test('MEDIUM 10: normalizeGate fails closed, quantity <= 0 downgrades do to wait
 })
 
 test('LOW 14: formatFactValue formats bid_size, ask_size, and extension_atr without dollar signs while preserving money fields', async () => {
-  const { readFileSync } = await import('node:fs')
   const resultSrc = readFileSync(new URL('./components/AnalyzerResult.vue', import.meta.url), 'utf8')
 
   assert.equal(prettyFactKey('bid_size'), 'Bid size')
@@ -928,7 +940,6 @@ test('LOW 16: client validators mirror backend/analyzer_routes.py ticker, expiry
 })
 
 test('Milestone 1: Stock only mode omits portfolio_id, preserves DO without quantity, and normalizes assessment/recovery', async () => {
-  const { readFileSync } = await import('node:fs')
   const analyzerSrc = readFileSync(new URL('./components/Analyzer.vue', import.meta.url), 'utf8')
   const resultSrc = readFileSync(new URL('./components/AnalyzerResult.vue', import.meta.url), 'utf8')
 
@@ -1177,7 +1188,6 @@ test('Z26, Z34: portfolio read failures have their own category and no emoji ico
 })
 
 test('P87: result card and form wiring', async () => {
-  const { readFileSync } = await import('node:fs')
   const card = readFileSync(new URL('./components/AnalyzerResult.vue', import.meta.url), 'utf8')
   const form = readFileSync(new URL('./components/Analyzer.vue', import.meta.url), 'utf8')
   for (const label of ['Loss at stop', 'Max loss (premium)', 'Reward / risk', 'Position value', 'Earnings', 'DATA CHECK INCOMPLETE', 'SIZING']) {

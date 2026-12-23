@@ -12,16 +12,20 @@ def plan(c,book):
         prior=counts.get(code,0)
         counts[code]=max(0,prior-n) if side.lower()=="sell" else prior+(n if ai else 0)
 
+    # Replay in the order the fills were recorded: the clock can step back, and a sale counted before its buy would
+    # leave shares marked as AI-owned that belong to the owner.
     if venues.exists(c,"run_symbols"):
         for r in c.execute("""SELECT o.symbol,o.side,o.quantity,j.id IS NOT NULL AND coalesce(s.mode,'openai')='openai'
             FROM paper_orders o JOIN paper_fills f ON f.order_id=o.id
             LEFT JOIN paper_automation_jobs j ON j.order_id=o.id
             LEFT JOIN run_symbols s ON s.run=j.run_id AND s.ticker=j.symbol
-            WHERE o.account_id=? ORDER BY f.executed_at,o.id""",(book,)):
+            LEFT JOIN paper_pnl p ON p.account_id=o.account_id AND p.event='Fill' AND p.event_key=CAST(o.id AS TEXT)
+            WHERE o.account_id=? ORDER BY +p.id,o.id""",(book,)):
             add(*r)
     contracts={}
     if venues.exists(c,"tickets"):
-        for r in c.execute("SELECT code,side,qty,job IS NOT NULL FROM tickets WHERE book=? AND status='filled' ORDER BY submitted,rowid",(book,)):
+        for r in c.execute("""SELECT code,side,qty,job IS NOT NULL FROM tickets
+            WHERE book=? AND status='filled' ORDER BY rowid""",(book,)):
             add(*r)
         contracts=dict(c.execute("SELECT code,qty FROM contracts WHERE book=?",(book,)))
     orders=[]

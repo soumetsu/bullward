@@ -1,0 +1,793 @@
+/** The mounted LIVE components against a fake backend: what stays on screen, and what can be pressed, when requests fail. */
+import assert from 'node:assert/strict'
+import { after, afterEach, before, describe, test } from 'node:test'
+import { DOWN, HOLD, backend, closeAll, fail, mount, settle, start } from './testkit/mount.mjs'
+import { KILL_WAIT_MS } from './liveStatus.js'
+
+const A = 'lv_' + 'a'.repeat(32), B = 'lv_' + 'b'.repeat(32), INTENT = 'c'.repeat(32), HELD = 'AAPL270115C00200000'
+const status = (account = A, name = 'Alpha', changes) => ({ account, provider: 'schwab', name, mask: '…1111', orders_available: true, can_cancel: true, reason: null, active: true, problem: null,
+  activated_at: '2026-12-23T15:00:00Z', rearm_needed: false, rearm_text: 'RE-ARM', activation_text: 'ACTIVATE', limits: null, unresolved: 0, ...changes })
+const execution = changes => ({ locked: false, locks: [], consent_seconds: 60, kill: { on: false, reason: null, by_setting: [], rearm_text: 'RE-ARM' }, fees: {}, typed_above: {}, suggested_limits: {}, accounts: [status()], ...changes })
+const ON = { on: true, reason: 'The kill switch is on.', by_setting: [], rearm_text: 'RE-ARM' }
+const KILLED = execution({ kill: ON, accounts: [status(A, 'Alpha', { rearm_needed: true })] })          // a kill takes the re-arm of every account
+const killedNow = status => ({ killed: true, accounts: [{ account: A, cancelled: [], open: [], read: true, complete: true, as_of: '2026-12-23T15:00:00Z' }], notes: [], status })
+const orders = changes => ({ account: A, read: true, complete: true, message: '', as_of: '2026-12-23T15:00:00Z', open: [], recent: [], ledger: [], positions_read: true, positions: [], expiring_today: [], unresolved: 0, ...changes })
+const review = changes => ({ intent: INTENT, consent: 'd'.repeat(64), can_confirm: true, confirm_text: null, expires_at: null, order: { instrument: 'AAPL', quantity: 5, order_type: 'limit', limit_price: '190.00', stop_price: null },
+  gates: [{ code: 'x', ok: true, message: 'Fine.' }], warnings: [], notice: null, locks: [], estimate: { price: '190', value: '950.00', fees: '0.00', total: '950.00', note: '' }, ...changes })
+const outcome = state => ({ state, side: 'buy', quantity: 5, instrument: 'AAPL', events: [] })
+const PROTECTION = { ref: '1'.repeat(64), side: 'SELL', quantity: '5', symbol: 'AAPL', role: 'exit', protective: true }
+const REACHED = /may have reached the broker/
+
+describe('the LIVE screens', () => {
+  let kit, live, page
+  const parts = {}
+  before(async () => {
+    kit = await start()
+    live = await kit.module('liveStatus.js')
+    for (const name of ['LiveAccounts', 'LiveActivation', 'LiveBar', 'LiveBrokerAccount', 'LiveChartTrade', 'LiveContracts', 'LiveEmergency', 'LiveExpiryAlerts', 'LiveTicket', 'LiveConnect', 'CsvImport']) parts[name] = await kit.component(name)
+  })
+  afterEach(async () => { await closeAll(); live.resetLiveStatus({}); live.keptAnswers.clear(); localStorage.removeItem('bullward-live-account-p') })
+  after(() => kit.stop())
+
+  /** Routes of one working account; `changes` are looked up first, by the end of the path. */
+  const routes = (changes = {}) => (method, path, body) => {
+    const own = Object.keys(changes).find(end => path.endsWith(end))
+    if (own) return typeof changes[own] === 'function' ? changes[own](body, method, path) : changes[own]
+    if (path === '/api/live/execution') return execution()
+    if (path.endsWith('/orders')) return orders()
+    if (path.endsWith('/prepare')) return review()
+    return { quote: null }
+  }
+  async function open(name, props) { page = mount(parts[name], props); await settle(); return page }
+  const chart = props => open('LiveChartTrade', { profile: 'p', symbol: 'AAPL', session: 'RTH', ...props })
+  /** A component whose props can change: `shown` is reactive. */
+  async function follow(name, props) {
+    const { h, reactive } = await import('vue')
+    const shown = reactive(props)
+    page = mount({ setup: () => () => h(parts[name], shown) })
+    await settle()
+    return shown
+  }
+  const asks = () => { let held = false; for (const listener of window.listeners.beforeunload ?? []) listener({ preventDefault() { held = true } }); return held }
+  const clock = (t, now = 1_800_000_000_000) => t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now })
+  const pass = async (t, ms) => { t.mock.timers.tick(ms); await settle() }
+  async function fill() { await page.type('Shares', '5'); await page.type('Limit price', '190.00'); await page.press('Review buy') }
+
+  // ---------------------------------------------------------------- H1: a failed read removes nothing
+
+  test('a lost confirmation keeps the ticket, its warning, the orders and the emergency controls while nothing answers', async () => {
+    let down = false
+    const { release } = backend((...request) => down ? DOWN : routes({ '/confirm': HOLD, '/orders': orders({ open: [PROTECTION] }) })(...request))
+    await chart()
+    await fill()
+    await page.press('live-confirm')
+    down = true
+    await release(DOWN)
+    assert.match(page.text(), REACHED)
+    for (const id of ['live-ticket', 'live-orders', 'live-open-orders', 'live-emergency']) assert.ok(page.has(id), id)
+    assert.match(page.id('live-chart-error').text, /Backend unavailable.*are old, from/)
+    assert.match(page.id('live-orders').text, /Old · as of/)
+    down = false
+    await page.press('Retry')
+    assert.match(page.text(), REACHED)
+    assert.equal(page.has('live-chart-error'), false, 'live-chart-error')
+  })
+
+  test('the Accounts page keeps the ticket and the controls when the order locks cannot be read again', async () => {
+    let down = false
+    const row = { id: A, name: 'Alpha', kind: 'broker', provider: 'schwab', status: 'active', mask: '…1111', fingerprint: '1'.repeat(64), account_type: 'margin', account_class: 'taxable', execution: 'locked', cash: null }
+    backend((...request) => down ? DOWN : routes({ '/live/accounts': { accounts: [row], providers: [] }, '/brokers/accounts': { providers: [] }, '/valuations': { valuations: [] }, '/confirm': DOWN, '/discard': DOWN,
+      '/balances': { state: 'connected', balances: {} }, '/positions': { state: 'connected', positions: [] } })(...request))
+    await open('LiveAccounts', { profile: { id: 'p' }, session: 'RTH' })
+    await page.type('Ticker', 'AAPL')
+    await page.press('Open ticket')
+    await fill()
+    down = true
+    await page.press('live-confirm')
+    await page.press('Refresh orders')          // what the warning asks for
+    assert.match(page.text(), REACHED)
+    for (const id of ['live-ticket', 'live-emergency']) assert.ok(page.has(id), id)
+    assert.match(page.id('live-execution-old').text, /are old, from/)
+  })
+
+  test('orders that the broker did not state again stay on screen, marked as old', async () => {
+    let read = true
+    backend(routes({ '/orders': () => read ? orders({ open: [PROTECTION], positions: [{ instrument: 'AAPL', quantity: '5', free_to_sell: '5' }] })
+      : orders({ read: false, positions_read: false, positions: null, message: 'Rate limited.', as_of: '2026-12-23T16:00:00Z' }) }))
+    await chart()
+    await page.press('Sell')
+    read = false
+    await page.press('Refresh orders')
+    assert.ok(page.has('live-open-orders'), 'live-open-orders')
+    assert.match(page.id('live-orders').text, /the list below is old, from Dec 23, 10:00 AM ET.*Rate limited/)
+    assert.ok(page.has('Holding'), 'the sale can still be filled in')
+    assert.match(page.id('live-holdings-old').text, /could not be read again/)
+  })
+
+  // ---------------------------------------------------------------- M1: the answer of a sent order stays
+
+  for (const [what, confirm, wording] of [['lost', DOWN, REACHED], ['unknown', outcome('unknown'), /Do not send it again/], ['accepted', outcome('accepted'), /Accepted by the broker/]]) {
+    test(`a${what[0] === 'l' ? '' : 'n'} ${what} answer stays until New order, which empties the ticket`, async () => {
+      backend(routes({ '/confirm': confirm, '/discard': DOWN, '/execution/kill': { killed: true, accounts: [], notes: [], status: KILLED } }))
+      await chart()
+      await fill()
+      await page.press('live-confirm')
+      const stays = when => { assert.match(page.text(), wording, when); assert.equal(page.has('live-review'), false, when); assert.equal(page.has('Shares'), false, when) }
+      stays('at once')
+      await page.press('Pull the kill switch')
+      stays('after an emergency action')
+      page.close()
+      await chart()
+      stays('after the ticket was opened again')
+      await page.press('New order')
+      assert.doesNotMatch(page.id('live-ticket').text, wording)
+      assert.deepEqual([page.field('Shares').value, page.field('Limit price').value, page.id('live-review').disabled], ['', '', true])
+    })
+  }
+
+  test('an order that was not sent can be reviewed again at once', async () => {
+    for (const state of ['void', 'rejected']) {
+      backend(routes({ '/confirm': outcome(state) }))
+      await chart()
+      await fill()
+      await page.press('live-confirm')
+      assert.equal(page.has('New order'), false, state)
+      assert.equal(page.id('live-review').disabled, false, state)
+      page.close()
+    }
+  })
+
+  // ---------------------------------------------------------------- M2: the 0DTE reminder is never silent
+
+  test('a 0DTE read that fails says so, also after a good one, and keeps the older alerts', async t => {
+    t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.parse('2026-12-23T20:21:00Z') })
+    const due = { instrument: 'AAPL261223C00200000', quantity: '1', alert_at: '2026-12-23T20:20:00Z', close_before: '2026-12-23T20:30:00Z' }
+    let answer = orders(), list = execution()
+    const later = async () => { t.mock.timers.tick(5 * 60_000 + 5000); await settle() }
+    backend((method, path) => path === '/api/live/execution' ? list : answer)
+    await open('LiveExpiryAlerts', { session: 'RTH' })
+    assert.equal(page.text(), '')
+    answer = fail(503, 'Schwab sign-in expired.')
+    await later()
+    assert.match(page.text(), /Could not check Alpha/)
+    answer = orders({ expiring_today: [due] })
+    await later()
+    assert.match(page.text(), /AAPL \$200 Call/)
+    assert.doesNotMatch(page.text(), /Could not check/)
+    answer = DOWN
+    await later()
+    assert.match(page.text(), /AAPL.*Could not check Alpha/)
+    list = DOWN
+    await later()
+    assert.match(page.text(), /AAPL.*Could not check your accounts/)
+    // 409 is an account without orders here, not a failure.
+    list = execution(); answer = fail(409, 'Read-only.')
+    page.close()
+    await open('LiveExpiryAlerts', { session: 'RTH' })
+    assert.equal(page.text(), '')
+  })
+
+  test('the reminder speaks up when nothing answers from the start, and not while the market is known to be closed', async () => {
+    backend(() => DOWN)
+    await open('LiveExpiryAlerts', { session: undefined })
+    assert.match(page.text(), /Could not check your accounts/)
+    page.close()
+    await open('LiveExpiryAlerts', { session: 'closed' })
+    assert.equal(page.text(), '')
+  })
+
+  // ---------------------------------------------------------------- M4: the kill switch on every page
+
+  test('the bar pulls the kill switch with one press, says it is on, and voids an open review', async () => {
+    let killed = false
+    const { calls } = backend(routes({ '/execution/kill': () => { killed = true; return { killed: true, accounts: [], notes: ['Protective orders were left in place.'], status: KILLED } }, '/live/execution': () => killed ? KILLED : execution() }))
+    await chart()
+    await fill()
+    const bar = mount(parts.LiveBar, { ready: true, profile: 'p' })
+    await settle()
+    assert.match(bar.id('live-bar').text, /Confirmed orders use real money/)
+    await bar.press('live-kill')
+    assert.deepEqual(calls.filter(call => call.startsWith('POST') && call.endsWith('/kill')).length, 1)
+    assert.match(bar.id('live-kill-on').text, /Kill switch on/)
+    assert.doesNotMatch(bar.id('live-bar').text, /real money/)
+    assert.match(bar.id('live-kill-answer').text, /No new buy order can be sent/)
+    assert.equal(page.has('live-review-panel'), false, 'live-review-panel')          // the backend voided it
+    assert.match(page.id('live-emergency').text, /Kill switch on/)
+  })
+
+  test('the kill button works while another request waits, and says when its own answer is lost', async () => {
+    let kill = DOWN, now = execution()
+    backend(routes({ '/confirm': HOLD, '/execution/kill': () => kill, '/live/execution': () => now }))
+    await chart()
+    await fill()
+    await page.press('live-confirm')
+    const bar = mount(parts.LiveBar, { ready: true, profile: 'p' })
+    await settle()
+    assert.equal(bar.id('live-kill').disabled, false)
+    await bar.press('live-kill')
+    assert.match(bar.id('live-kill-answer').text, /may or may not be on\. Pull it again/)
+    now = KILLED
+    kill = { killed: true, accounts: [], notes: [], status: null }
+    await bar.press('live-kill')
+    assert.match(bar.id('live-kill-answer').text, /The kill switch is on/)
+  })
+
+  test('the bar says nothing about orders before the backend did, and offers no kill to a page that is not open', async () => {
+    backend(() => DOWN)
+    await open('LiveBar', { ready: true, profile: 'p' })
+    assert.equal(page.id('live-bar').text, 'LIVE · real accountsPull the kill switch')
+    page.close()
+    await open('LiveBar', { ready: false, profile: 'p' })          // signed out: nothing here could be stopped
+    assert.equal(page.has('live-kill'), false, 'live-kill')
+  })
+
+  test('a kill from another tab reaches an open page', async t => {
+    t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 1_800_000_000_000 })
+    let now = execution()
+    backend(() => now)
+    await open('LiveBar', { ready: true, profile: 'p' })
+    now = KILLED
+    t.mock.timers.tick(30_000)
+    await settle()
+    assert.ok(page.has('live-kill-on'), 'live-kill-on')
+    now = DOWN
+    t.mock.timers.tick(30_000)
+    await settle()
+    assert.ok(page.has('live-kill-on'), 'a failed read never clears it')
+    assert.match(page.text(), /old, from/)
+  })
+
+  // ---------------------------------------------------------------- the low findings
+
+  test('L1: another account cannot be opened while an order waits for its answer', async () => {
+    const row = (id, name, print) => ({ id, name, kind: 'broker', provider: 'schwab', status: 'active', mask: '…' + print, fingerprint: print.repeat(64), account_type: 'margin', account_class: 'taxable', execution: 'locked', cash: null })
+    const busy = []
+    const { release } = backend(routes({ '/live/execution': execution({ accounts: [status(), status(B, 'Bravo')] }), '/confirm': HOLD, '/schwab/discover': { connected: true, accounts: [] },
+      '/live/accounts': { accounts: [row(A, 'Alpha', '1'), row(B, 'Bravo', '2')], providers: [{ provider: 'schwab', configured: true, connected: true, owned: true, available: true }] },
+      '/schwab/status': { configured: true, authorized: true, state: 'ok', auth_url: '/api/schwab/login' }, '/brokers/accounts': { providers: [] }, '/valuations': { valuations: [] },
+      '/balances': { state: 'connected', balances: {} }, '/positions': { state: 'connected', positions: [] } }))
+    await open('LiveAccounts', { profile: { id: 'p' }, session: 'RTH', onOrderBusy: value => busy.push(value) })
+    await page.type('Ticker', 'AAPL')
+    await page.press('Open ticket')
+    await fill()
+    await page.press('live-confirm')
+    for (const name of ['Choose accounts', 'Change class', 'Bravo']) { assert.equal(page.button(name).disabled, true, name); await page.press(name) }
+    assert.deepEqual(busy, [true])
+    await release(outcome('unknown'))
+    assert.match(page.text(), /Do not send it again/)
+    assert.equal(page.button('Bravo').disabled, false)
+  })
+
+  const emergency = (view = orders({ open: [PROTECTION] })) => open('LiveEmergency', { account: status(), execution: execution(), view })
+  const ASK = fail(409, { message: 'This also cancels protective orders.', confirm_text: 'CANCEL ALL', orders: [PROTECTION] })
+
+  test('L2: the answer of a kill stays when an older request answers, and that request keeps its controls busy', async () => {
+    const { release } = backend(routes({ '/cancel-all': body => body.typed ? HOLD : ASK, '/execution/kill': { killed: true, accounts: [], notes: [], status: KILLED } }))
+    const bar = await open('LiveBar', { ready: true, profile: 'p' })
+    await emergency()
+    await page.press('Cancel all orders')
+    await page.type('Type “CANCEL ALL”', 'CANCEL ALL')
+    await page.press('Cancel 1 orders')
+    await page.press('Pull the kill switch')
+    assert.match(bar.id('live-kill-answer').text, /The kill switch is on\./)
+    assert.equal(page.button('Liquidate').disabled, true)
+    await release({ cancelled: [], open: [], read: true, complete: true })
+    assert.match(bar.id('live-kill-answer').text, /The kill switch is on\./)
+    assert.match(page.text(), /All orders: cancel requested/)
+    assert.equal(page.button('Liquidate').disabled, false)
+  })
+
+  test('L3: the list of orders to cancel ends with another read of the orders, and by time', async t => {
+    const { reactive, h } = await import('vue')
+    backend(routes({ '/cancel-all': ASK }))
+    const shown = reactive({ view: orders({ open: [PROTECTION] }) })
+    page = mount({ setup: () => () => h(parts.LiveEmergency, { account: status(), execution: execution(), view: shown.view }) })
+    await page.press('Cancel all orders')
+    assert.ok(page.has('live-cancel-all'), 'live-cancel-all')
+    shown.view = orders({ open: [PROTECTION, { ...PROTECTION, ref: '2'.repeat(64) }] })
+    await settle()
+    assert.equal(page.has('live-cancel-all'), false, 'live-cancel-all')
+    assert.match(page.id('live-plan-note').text, /read again/)
+    page.close()
+    t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: 1_800_000_000_000 })
+    await emergency()
+    await page.press('Cancel all orders')
+    await page.type('Type “CANCEL ALL”', 'CANCEL ALL')
+    assert.equal(page.button('Cancel 1 orders').disabled, false)
+    t.mock.timers.tick(61_000)
+    await settle()
+    assert.equal(page.button('Cancel 1 orders').disabled, true)
+  })
+
+  test('L4, L8: the kill says what it cancels, and Enter presses nothing that sells, cancels all or activates', async () => {
+    backend(routes({ '/cancel-all': ASK, '/liquidate/prepare': { batch: INTENT, confirm_text: 'LIQUIDATE', positions: [{ intent: INTENT, instrument: 'AAPL', quantity: 5, value: null }], skipped: [{ instrument: 'MSFT', quantity: null, reason: 'Quantity not stated.' }], cancels: [], locks: [], warnings: [] } }))
+    await emergency()
+    assert.match(page.text(), /cancel the open buy orders/)
+    const sent = name => { const button = page.button(name); assert.equal(button.fire('keydown', { key: 'Enter' }), true, name); assert.equal(button.fire('keydown', { key: ' ' }), false, name) }
+    await page.press('Cancel all orders')
+    sent('Cancel 1 orders')
+    await page.press('Liquidate')
+    sent('Sell this position at market')
+    // M3: a missing value is unknown, on the row and for the whole sale.
+    assert.match(page.id('live-liquidate').text, /AAPL · value not known/)
+    assert.ok(page.has('live-total-unknown'), 'live-total-unknown')
+    assert.match(page.id('live-liquidate').text, /Not sold: — MSFT\. Quantity not stated\./)
+    assert.doesNotMatch(page.id('live-liquidate').text, /\$0/)
+    page.close()
+    await open('LiveActivation', { account: status(A, 'Alpha', { active: false, limits: { max_order_notional: '1', max_market_notional: '1', max_position_pct: '1', max_open_orders: 1, daily_loss_pct: '1', options_allowed: false } }), execution: execution() })
+    sent('Activate for real orders')
+  })
+
+  test('L6: a contract to sell shows its bid and ask before the review', async () => {
+    const { calls } = backend(routes({ '/orders': orders({ positions: [{ instrument: HELD, quantity: '2', free_to_sell: '2' }] }),
+      '&center=200': { contracts: [{ symbol: HELD.replace('C', 'P'), bid: 9, ask: 9.5 }, { symbol: HELD, bid: 4.1, ask: 4.3 }] } }))
+    await chart()
+    await page.press('Sell')
+    assert.match(page.id('live-ticket-quote').text, /Bid \$4\.10 · Ask \$4\.30/)
+    assert.ok(calls.includes('GET /api/options?symbol=AAPL&expiry=2027-01-15&count=1&center=200'))
+  })
+
+  test('L7: a chosen contract stays in the list when its strike is no longer among the listed ones', async () => {
+    backend(() => ({ expiry: '2027-01-15', dates: ['2027-01-15'], contracts: [{ symbol: 'AAPL270115P00300000', kind: 'PUT', strike: 300, bid: 1, ask: 2 }] }))
+    await open('LiveContracts', { symbol: 'AAPL', modelValue: 'AAPL270115P00200000' })
+    assert.ok(page.field('Contract').options.some(option => option.includes('$200 Put') && option.includes('no current quote')))
+  })
+
+  test('L9: leaving the page asks first while an order waits for its answer, and only then', async () => {
+    const { release } = backend(routes({ '/confirm': HOLD }))
+    await chart()
+    await fill()
+    assert.equal(asks(), false)
+    await page.press('live-confirm')
+    assert.equal(asks(), true)
+    await release(outcome('accepted'))
+    assert.equal(asks(), false)
+  })
+
+  test('L10: an expired sign-in offers the sign-in button, whatever the Schwab status said before', async () => {
+    backend(routes({ '/schwab/status': { configured: true, authorized: true, state: 'ok', auth_url: '/api/schwab/login' } }))
+    const login = { provider: 'schwab', configured: true, connected: true, owned: true, available: true }
+    const connect = state => open('LiveConnect', { providers: [login], states: [{ provider: 'schwab', state, message: '', as_of: '2026-12-23T15:00:00Z', accounts: [] }] })
+    await connect('connected')
+    assert.equal(page.has('schwab-connect-link'), false, 'schwab-connect-link')
+    page.close()
+    await connect('auth_expired')
+    assert.ok(page.has('schwab-connect-link'), 'schwab-connect-link')
+  })
+
+  test('L11: an import whose answer is lost makes the page read its list again', async () => {
+    const applied = [], preview = { preview_id: 'x', can_apply: true, totals: { added: 1, modified: 0, removed: 0, rejected: 0, unchanged: 0 }, rows: { added: [], modified: [], removed: [], rejected: [], unchanged: [] }, warnings: [], blockers: [] }
+    let answer = DOWN
+    backend((method, path) => path.endsWith('/preview') ? preview : answer)
+    for (const [last, times] of [[DOWN, 1], [fail(409, 'The account changed. Preview the file again.'), 0]]) {
+      answer = last
+      applied.length = 0
+      await open('CsvImport', { base: '/api/x/import', name: 'x', onApplied: result => applied.push(result) })
+      page.field('Holdings CSV').fire('change', { target: { files: [{ size: 1, text: async () => 'Symbol' }] } })
+      await settle()
+      await page.press('Apply import')
+      assert.equal(applied.length, times)
+      assert.equal(page.has('Apply import'), false, 'Apply import')
+      assert.equal(/may have been applied/.test(page.text()), times === 1)
+      page.close()
+    }
+  })
+
+  test('the review shows failed checks and warnings, and puts the passed ones behind Show more', async () => {
+    backend(routes({ '/prepare': review({ can_confirm: false, warnings: ['This contract expires today.'], gates: [{ code: 'a', ok: true, message: 'The price fits.' }, { code: 'b', ok: false, message: 'The spread is too wide.' }] }) }))
+    await chart()
+    await fill()
+    assert.equal(page.id('live-gates').text, 'Fail The spread is too wide.')
+    assert.match(page.id('live-review-panel').text, /This contract expires today\./)
+    assert.equal(page.id('live-gates-passed').folded, true)
+    for (const id of ['live-gates', 'live-review-panel']) assert.equal(page.id(id).folded, false, id)
+    assert.match(page.id('live-review-panel').text, /Show more · 1 check passed/)
+  })
+
+  // ---------------------------------------------------------------- the kill switch on a bad connection
+
+  test('N1: a kill without an answer gives its button back, says what is not known, and its late answer still shows', async t => {
+    clock(t)
+    let now = execution()
+    const { calls, release } = backend(routes({ '/execution/kill': HOLD, '/live/execution': () => now }))
+    const bar = await open('LiveBar', { ready: true, profile: 'p' })
+    await emergency()
+    await bar.press('live-kill')
+    await pass(t, KILL_WAIT_MS - 1000)
+    assert.deepEqual([bar.id('live-kill').disabled, page.button('Stopping…').disabled, asks()], [true, true, true])
+    await pass(t, 1000)
+    assert.deepEqual([bar.id('live-kill').disabled, page.button('Pull the kill switch').disabled, asks()], [false, false, false])
+    assert.match(bar.id('live-kill-answer').text, /No answer yet\..*may or may not be on\. Pull it again: repeating it is safe\./)
+    await bar.press('live-kill')
+    assert.equal(calls.filter(call => call.endsWith('/kill')).length, 2)
+    now = KILLED
+    await release(killedNow(KILLED))          // the first pull, while the second one waits
+    assert.match(bar.id('live-kill-answer').text, /The kill switch is on\..*Alpha.*no open orders/)
+    assert.ok(bar.has('live-kill-on'), 'live-kill-on')
+    await release(DOWN)
+    assert.match(bar.id('live-kill-answer').text, /The kill switch is on\..*Alpha/, 'a lost second answer does not hide that the first one worked')
+  })
+
+  test('N1: the answer of an older pull neither replaces a newer one nor says that the switch is off', async t => {
+    clock(t)
+    let now = execution()
+    const { release } = backend(routes({ '/live/execution': () => now, '/execution/kill': HOLD }))
+    await open('LiveBar', { ready: true, profile: 'p' })
+    await page.press('live-kill')
+    await pass(t, KILL_WAIT_MS)
+    await page.press('live-kill')
+    now = KILLED
+    await release(killedNow(KILLED), 1)
+    await release({ killed: true, accounts: [{ account: A, problem: 'Old answer.' }], notes: [], status: execution() })
+    assert.ok(page.has('live-kill-on'), 'live-kill-on')
+    assert.doesNotMatch(page.id('live-kill-answer').text, /Old answer/)
+  })
+
+  test('N1: a late answer does not undo a release that came after it', async t => {
+    clock(t)
+    let now = execution()
+    const { release } = backend(routes({ '/live/execution': () => now, '/execution/kill': HOLD }))
+    await open('LiveBar', { ready: true, profile: 'p' })
+    await page.press('live-kill')
+    now = KILLED          // the backend cancels account by account before it answers
+    await pass(t, KILL_WAIT_MS)
+    assert.ok(page.has('live-kill-on'), 'live-kill-on')
+    assert.match(page.id('live-kill-answer').text, /No answer yet\.The kill switch is on, but whether the open buy orders were cancelled is not known/)
+    now = execution({ accounts: [status(A, 'Alpha', { rearm_needed: true })] })          // released in another tab since
+    await release(killedNow(KILLED))
+    assert.deepEqual([page.has('live-kill-on'), page.has('live-kill-answer')], [false, false])
+  })
+
+  test('N2: a kill whose sign-in ended says that it did nothing, beside the sign-in page, until another profile opens', async () => {
+    let lost = 0
+    backend(routes({ '/execution/kill': fail(401, 'Sign in.') }))
+    const shown = await follow('LiveBar', { ready: true, profile: 'p', onSessionLost: () => { lost += 1; shown.ready = false } })
+    await page.press('live-kill')
+    assert.deepEqual([lost, page.has('live-kill')], [1, false])
+    assert.match(page.id('live-kill-answer').text, /The kill switch was not pulled because your sign-in ended\./)
+    shown.ready = true
+    await settle()
+    assert.ok(page.has('live-kill-answer'), 'live-kill-answer')
+    shown.profile = 'q'
+    await settle()
+    assert.equal(page.has('live-kill-answer'), false, 'live-kill-answer')
+  })
+
+  // ---------------------------------------------------------------- the release
+
+  const accountsPage = (accounts, changes) => routes({ '/live/accounts': { accounts, providers: [] }, '/brokers/accounts': { providers: [] }, '/holdings': { holdings: [], total: null }, '/valuations': { valuations: [] },
+    '/balances': { state: 'connected', balances: {} }, '/positions': { state: 'connected', positions: [] }, ...changes })
+  const MANUAL = { id: B, name: 'By hand', kind: 'manual', provider: null, status: 'active', account_type: 'unknown', cash: null }
+  const BROKER = { id: A, name: 'Alpha', kind: 'broker', provider: 'schwab', status: 'active', mask: '…1111', fingerprint: '1'.repeat(64), account_type: 'margin', account_class: 'taxable', execution: 'locked', cash: null }
+
+  test('the switch is released on the Accounts page, whatever accounts it has', async () => {
+    for (const [accounts, own] of [[[], []], [[MANUAL], []], [[BROKER], [status(A, 'Alpha', { rearm_needed: true })]]]) {
+      let now = execution({ kill: ON, accounts: own })
+      const { calls } = backend(accountsPage(accounts, { '/live/execution': () => now, '/live/execution/rearm': () => now = execution({ accounts: own }) }))
+      const bar = await open('LiveBar', { ready: true, profile: 'p' })
+      await open('LiveAccounts', { profile: { id: 'p' }, session: 'RTH' })
+      const button = () => page.button('Release the kill switch')
+      assert.equal(button().disabled, true)
+      await page.type('Type “RE-ARM”', 're-arm')
+      assert.equal(button().fire('keydown', { key: 'Enter' }), true)          // Enter presses nothing
+      await page.press('Release the kill switch')
+      assert.equal(calls.filter(call => call === 'POST /api/live/execution/rearm').length, 1)
+      assert.deepEqual([bar.has('live-kill-on'), page.has('live-release')], [false, false])
+      assert.match(page.id('live-released').text, own.length ? /is released\. Cannot buy until re-armed: Alpha\./ : /is released\. An account can buy once it is activated and re-armed\./)
+      page.close()
+      bar.close()
+    }
+  })
+
+  test('a switch that a setting holds cannot be released there, and the emergency controls only name the place', async () => {
+    backend(accountsPage([], { '/live/execution': execution({ kill: { ...ON, by_setting: ['BULLWARD_LIVE_KILL_SWITCH'] } }) }))
+    await open('LiveAccounts', { profile: { id: 'p' }, session: 'RTH' })
+    assert.match(page.id('live-release').text, /BULLWARD_LIVE_KILL_SWITCH is set in the backend/)
+    assert.deepEqual([page.has('Type “RE-ARM”'), page.has('Release the kill switch')], [false, false])
+    await open('LiveEmergency', { account: status(A, 'Alpha', { rearm_needed: true }), execution: KILLED, view: orders() })
+    assert.match(page.text(), /Release it at the top of the Accounts page/)
+    assert.deepEqual([page.has('Release'), page.has('Type “RE-ARM”')], [false, false])
+  })
+
+  test('a release without an answer, or with a refusal, says so and reads the status again', async () => {
+    for (const [answer, wording] of [[DOWN, /No answer arrived\. If the switch still shows as on, release it again/], [fail(409, 'X is set. Remove it first.'), /X is set\. Remove it first/]]) {
+      const { calls } = backend(accountsPage([], { '/live/execution': KILLED, '/live/execution/rearm': answer }))
+      await open('LiveAccounts', { profile: { id: 'p' }, session: 'RTH' })
+      const reads = () => calls.filter(call => call === 'GET /api/live/execution').length, before = reads()
+      await page.type('Type “RE-ARM”', 'RE-ARM')
+      await page.press('Release the kill switch')
+      assert.match(page.id('live-release').text, wording)
+      assert.equal(reads(), before + 1)
+      page.close()
+    }
+  })
+
+  // ---------------------------------------------------------------- one order of the states
+
+  test('N3: an account never reads "Orders on" while the kill switch is on', async () => {
+    backend(accountsPage([]))
+    for (const [kill, label] of [[{ ...ON, by_setting: ['BULLWARD_LIVE_KILL_SWITCH'] }, 'Kill switch on'], [execution().kill, 'Orders on']]) {
+      await open('LiveBrokerAccount', { account: BROKER, execution: execution({ kill }), session: 'RTH' })
+      assert.equal(page.id('live-access').text, label)
+      page.close()
+    }
+  })
+
+  test('N4: the answer of a release does not hide a newer kill', async () => {
+    let now = KILLED
+    const { release } = backend(accountsPage([], { '/live/execution': () => now, '/live/execution/rearm': HOLD }))
+    const bar = await open('LiveBar', { ready: true, profile: 'p' })
+    await open('LiveAccounts', { profile: { id: 'p' }, session: 'RTH' })
+    await page.type('Type “RE-ARM”', 'RE-ARM')
+    await page.press('Release the kill switch')
+    assert.equal(asks(), true)
+    await release(execution())          // released, and pulled again in another tab before this answer arrived
+    assert.ok(bar.has('live-kill-on'), 'live-kill-on')
+    assert.doesNotMatch(page.text(), /is released/)
+    assert.equal(asks(), false)
+  })
+
+  test('N4: a re-arm that a kill overtook does not say that the account can buy again', async () => {
+    const before = execution({ accounts: [status(A, 'Alpha', { rearm_needed: true })] })
+    let now = before
+    const { release } = backend(routes({ '/live/execution': () => now, [A + '/execution/rearm']: HOLD, '/execution/kill': () => { now = KILLED; return killedNow(KILLED) } }))
+    await chart()
+    await page.type('Type “RE-ARM”', 'RE-ARM')
+    await page.press('Re-arm')
+    await page.press('Pull the kill switch')
+    await release(status())
+    assert.doesNotMatch(page.text(), /can buy again/)
+    assert.match(page.id('live-rearm').text, /Release the kill switch first/)
+    page.close()
+    // Without a kill in between it does say so, once the status confirms it.
+    now = before
+    await chart()
+    await page.type('Type “RE-ARM”', 'RE-ARM')
+    await page.press('Re-arm')
+    now = execution()
+    await release(status())
+    assert.match(page.id('live-rearmed').text, /Alpha is re-armed\. It can buy again/)
+    now = KILLED
+    await page.press('Refresh orders')
+    assert.doesNotMatch(page.text(), /can buy again/)
+  })
+
+  test('a re-armed account that is switched off or disconnected is no longer said to buy', async () => {
+    for (const next of [{ active: false, rearm_needed: true, activated_at: null }, { orders_available: false }]) {
+      let now = execution({ accounts: [status(A, 'Alpha', { rearm_needed: true })] })
+      backend(routes({ '/live/execution': () => now, [A + '/execution/rearm']: () => { now = execution(); return status() } }))
+      await chart()
+      await page.type('Type “RE-ARM”', 'RE-ARM')
+      await page.press('Re-arm')
+      assert.match(page.id('live-rearmed').text, /It can buy again/)
+      now = execution({ accounts: [status(A, 'Alpha', next)] })
+      await live.readLiveStatus()
+      await settle()
+      assert.doesNotMatch(page.text(), /can buy again/, Object.keys(next)[0])
+      page.close()
+    }
+  })
+
+  test('orders that a kill did not cancel stay on screen after a release', async t => {
+    clock(t)
+    const rest = { cancelled: [], open: [], read: true, complete: true, as_of: '2026-12-23T15:00:00Z' }
+    const left = { ...PROTECTION, side: 'BUY', role: 'entry', protective: false, ended: false, request: 'refused', filled: '0', message: '' }
+    for (const [item, words] of [[{ problem: 'The open orders could not be cancelled. Cancel them at Schwab.' }, /Alpha: The open orders could not be cancelled/],
+      [{ ...rest, cancelled: [left] }, /not cancelled/], [{ ...rest, read: false }, /what is still open is not known/], [{ ...rest, complete: false }, /holds more orders than were read/]]) {
+      let now = execution()
+      const { release } = backend(routes({ '/live/execution': () => now, '/execution/kill': HOLD }))
+      await open('LiveBar', { ready: true, profile: 'p' })
+      await page.press('live-kill')
+      await pass(t, KILL_WAIT_MS)
+      now = execution({ accounts: [status(A, 'Alpha', { rearm_needed: true })] })          // released before the answer arrived
+      await release({ killed: true, accounts: [{ account: A, ...item }], notes: [], status: KILLED })
+      assert.equal(page.has('live-kill-on'), false)
+      assert.match(page.id('live-kill-answer').text, words)
+      assert.doesNotMatch(page.id('live-kill-answer').text, /The kill switch is on/)
+      await page.press('Close')
+      assert.equal(page.has('live-kill-answer'), false)
+      page.close()
+    }
+  })
+
+  test('N7: the bar no longer says that the switch is on after a release', async t => {
+    clock(t)
+    let now = execution()
+    backend(routes({ '/live/execution': () => now, '/execution/kill': () => { now = KILLED; return killedNow(KILLED) } }))
+    await open('LiveBar', { ready: true, profile: 'p' })
+    await page.press('live-kill')
+    assert.ok(page.has('live-kill-answer'), 'live-kill-answer')
+    now = execution()
+    await pass(t, 35_000)
+    assert.deepEqual([page.has('live-kill-on'), page.has('live-kill-answer')], [false, false])
+  })
+
+  test('N9: a late kill answer shows nothing of its profile on the page of another one', async () => {
+    let now = execution()
+    const { release } = backend(routes({ '/live/execution': () => now, '/execution/kill': HOLD }))
+    const shown = await follow('LiveBar', { ready: true, profile: 'p' })
+    await page.press('live-kill')
+    now = execution({ accounts: [status(B, 'Bravo')] })
+    shown.profile = 'q'
+    await settle()
+    assert.equal(page.id('live-kill').disabled, false)
+    now = execution({ kill: ON, accounts: [status(B, 'Bravo', { rearm_needed: true })] })
+    await release(killedNow(KILLED))
+    assert.deepEqual(live.liveStatus.view.accounts.map(item => item.name), ['Bravo'])
+    assert.equal(page.has('live-kill-answer'), false, 'live-kill-answer')
+    assert.ok(page.has('live-kill-on'), 'the switch is one for all, so the status is read again')
+  })
+
+  test('N5: a ticket that is opened again while its order is being sent shows that, and takes over the answer', async () => {
+    let now = execution()
+    const { release, calls } = backend(routes({ '/live/execution': () => now, '/confirm': HOLD }))
+    await chart()
+    await fill()
+    await page.press('live-confirm')
+    now = execution({ accounts: [status(A, 'Alpha', { orders_available: false })] })
+    await live.readLiveStatus()
+    await settle()
+    assert.deepEqual([page.has('live-ticket'), asks()], [false, true])
+    now = execution()
+    await live.readLiveStatus()
+    await settle()
+    assert.match(page.id('live-review-panel').text, /BUY 5 AAPL.*This order is being sent\..*Waiting for the answer/)
+    assert.deepEqual([page.id('live-review').disabled, page.id('live-confirm').disabled, asks()], [true, true, true])
+    await release(outcome('unknown'))
+    assert.match(page.text(), /Do not send it again/)
+    assert.deepEqual([page.has('Shares'), asks(), calls.filter(call => call.endsWith('/confirm')).length], [false, false, 1])
+  })
+
+  // ---------------------------------------------------------------- N8: the 0DTE reminder
+
+  test('N8: the reminder speaks up when the market session is unknown, unless there is no account to check', async () => {
+    backend(routes())
+    const shown = await follow('LiveExpiryAlerts', { session: undefined })
+    assert.match(page.text(), /Could not check your accounts/)
+    shown.session = 'RTH'
+    await settle()
+    assert.equal(page.text(), '')
+    page.close()
+    backend(routes({ '/live/execution': execution({ accounts: [] }) }))
+    await open('LiveExpiryAlerts', { session: undefined })
+    assert.equal(page.text(), '')
+  })
+
+  test('N8: the reminder speaks up when a read never answers, until it does', async t => {
+    clock(t)
+    for (const [path, name, answer] of [['/live/execution', 'your accounts', execution()], ['/orders', 'Alpha', orders()]]) {
+      const { release } = backend(routes({ [path]: HOLD }))
+      await open('LiveExpiryAlerts', { session: 'RTH' })
+      await pass(t, 25_000)
+      assert.equal(page.text(), '')
+      await pass(t, 10_000)
+      assert.ok(page.text().startsWith('Could not check ' + name), name)
+      await release(answer)
+      assert.equal(page.text(), '')
+      page.close()
+    }
+  })
+
+  // ---------------------------------------------------------------- what nothing tested
+
+  test('a status that a kill returned drops an older read on its way', async t => {
+    clock(t)
+    let answer = execution()
+    const { release } = backend(routes({ '/live/execution': () => answer, '/execution/kill': killedNow(KILLED) }))
+    await open('LiveBar', { ready: true, profile: 'p' })
+    answer = HOLD
+    await pass(t, 30_000)
+    await page.press('live-kill')
+    await release(execution())          // "released", as it was before the kill
+    assert.ok(page.has('live-kill-on'), 'live-kill-on')
+  })
+
+  test('a kill that returns no status counts as on, also when the status cannot be read', async () => {
+    let answer = execution()
+    backend(routes({ '/live/execution': () => answer, '/execution/kill': killedNow(null) }))
+    await open('LiveBar', { ready: true, profile: 'p' })
+    answer = DOWN
+    await page.press('live-kill')
+    assert.ok(page.has('live-kill-on'), 'live-kill-on')
+    assert.match(page.id('live-kill-answer').text, /The kill switch is on\..*Alpha/)
+  })
+
+  test('another profile starts without the status of the one before', async () => {
+    let answer = KILLED
+    backend(routes({ '/live/execution': () => answer }))
+    const shown = await follow('LiveBar', { ready: true, profile: 'p' })
+    assert.ok(page.has('live-kill-on'), 'live-kill-on')
+    answer = HOLD
+    shown.profile = 'q'
+    await settle()
+    assert.equal(page.id('live-bar').text, 'LIVE · real accountsPull the kill switch')
+    assert.equal(live.liveStatus.view === null, true)
+  })
+
+  test('leaving the page asks first while an emergency request waits, and only then', async () => {
+    const { release } = backend(routes({ '/cancel-entries': HOLD }))
+    await emergency()
+    await page.press('Cancel entry orders')
+    assert.equal(asks(), true)
+    await release({ cancelled: [], open: [], read: true, complete: true })
+    assert.equal(asks(), false)
+  })
+
+  test('a status read that never answers marks the status as old', async t => {
+    clock(t)
+    let answer = execution()
+    backend(routes({ '/live/execution': () => answer }))
+    await open('LiveBar', { ready: true, profile: 'p' })
+    answer = HOLD
+    await pass(t, 30_000)
+    assert.doesNotMatch(page.text(), /old, from/)
+    await pass(t, 30_000)
+    assert.match(page.text(), /Confirmed orders use real money · old, from/)
+  })
+})
+
+describe('the LIVE pages of the whole app', () => {
+  let kit
+  afterEach(async () => { await closeAll(); kit.stop() })
+  async function app(address, changes = {}) {
+    kit = await start(address)
+    const session = { account: { id: 'p', name: 'Pat' } }
+    const calls = backend((method, path) => {
+      const own = Object.keys(changes).find(end => path.endsWith(end))
+      if (own) return typeof changes[own] === 'function' ? changes[own](session) : changes[own]
+      if (path.startsWith('/api/workspace')) return { profiles: ['p', 'q'].map(id => ({ id, name: id, has_credentials: true })), default_profile_id: 'p', portfolio_profile_id: 'p', portfolios: [], market: { session: 'RTH' } }
+      if (path === '/api/auth/current') return session
+      if (path === '/api/live/execution') return session.account ? execution() : fail(401, 'Sign in.')
+      if (path === '/api/live/accounts') return { accounts: [], providers: [] }
+      return DOWN
+    })
+    const page = mount(await kit.component('../App'))
+    await settle()
+    return { page, ...calls }
+  }
+
+  for (const address of ['/?env=live', '/?env=live&source=watchlists', '/?env=live&source=analyzer', '/?env=live&source=live', '/?env=live&source=live&panel=quote']) {
+    test('the bar with its kill button is on ' + address, async () => {
+      const { page } = await app(address)
+      assert.match(page.id('live-bar').text, /Confirmed orders use real money/)
+      assert.equal(page.id('live-kill').disabled, false)
+    })
+  }
+
+  test('N2: a kill whose sign-in ended leaves its message beside the sign-in page', async () => {
+    const { page } = await app('/?env=live', { '/execution/kill': session => { session.account = null; return fail(401, 'Sign in.') } })
+    await page.press('live-kill')
+    assert.deepEqual([page.has('live-gate'), page.has('live-kill')], [true, false])
+    assert.match(page.id('live-kill-answer').text, /was not pulled because your sign-in ended/)
+  })
+
+  test('another profile in the same window does not see what a kill answered', async () => {
+    const { page } = await app('/?env=live', { '/execution/kill': killedNow(KILLED) })
+    await page.press('live-kill')
+    assert.match(page.id('live-kill-answer').text, /Alpha/)
+    localStorage.setItem('invest-workspace-profile', 'q')
+    for (const listener of window.listeners.storage) listener({ key: 'invest-workspace-profile', newValue: 'q' })
+    await settle()
+    assert.deepEqual([page.has('live-gate'), page.has('live-kill-answer')], [true, false])
+  })
+
+  test('N6: PAPER and LIVE cannot be switched while a kill waits, and a hung one does not keep it so', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_800_000_000_000 })
+    const { page } = await app('/?env=live', { '/execution/kill': HOLD })
+    assert.equal(page.button('PAPER').disabled, false)
+    await page.press('live-kill')
+    assert.equal(page.button('PAPER').disabled, true)
+    t.mock.timers.tick(KILL_WAIT_MS)
+    await settle()
+    assert.equal(page.button('PAPER').disabled, false)
+  })
+
+  test('N6: PAPER and LIVE cannot be switched while the kill switch is being released', async () => {
+    const { page, release } = await app('/?env=live', { '/live/execution': KILLED, '/live/execution/rearm': HOLD })
+    await page.type('Type “RE-ARM”', 'RE-ARM')
+    await page.press('Release the kill switch')
+    assert.equal(page.button('PAPER').disabled, true)
+    await release(execution())
+    assert.equal(page.button('PAPER').disabled, false)
+  })
+})

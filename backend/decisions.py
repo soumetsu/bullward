@@ -207,14 +207,14 @@ def _historical_account(connection, symbol, book, cutoff, through_id, at_id):
         if not live and account and account[0] != symbol:
             return None
         fill = connection.execute(
-            """SELECT p.cash, p.shares
+            """SELECT p.cash, p.shares, o.id
                FROM paper_fills f JOIN paper_orders o ON o.id = f.order_id
                LEFT JOIN paper_pnl p ON p.account_id = o.account_id
                   AND p.event = 'Fill' AND p.event_key = CAST(o.id AS TEXT)
                WHERE o.account_id = ? AND o.symbol = ? AND f.executed_at <= ?
                  AND (? OR (f.observation_id <= ? AND
                       (f.executed_at < ? OR f.observation_id <= ?)))
-               ORDER BY f.executed_at DESC, f.order_id DESC LIMIT 1""",
+               ORDER BY +p.id DESC, o.id DESC LIMIT 1""",       # as recorded, because the clock can step back
             (book, symbol, cutoff, live, through_id, cutoff, at_id),
         ).fetchone()
         if live and account:
@@ -222,7 +222,7 @@ def _historical_account(connection, symbol, book, cutoff, through_id, at_id):
             latest = connection.execute("""
                 SELECT p.cash, f.executed_at FROM paper_fills f JOIN paper_orders o ON o.id=f.order_id
                 JOIN paper_pnl p ON p.account_id=o.account_id AND p.event='Fill' AND p.event_key=CAST(o.id AS TEXT)
-                WHERE o.account_id=? AND f.executed_at<=? ORDER BY f.executed_at DESC, o.id DESC LIMIT 1
+                WHERE o.account_id=? AND f.executed_at<=? ORDER BY +p.id DESC LIMIT 1
             """, (book, cutoff)).fetchone()
             cash = latest[0] if latest else STARTING_CASH
             if connection.execute("SELECT 1 FROM sqlite_master WHERE name='portfolio_contributions'").fetchone():
@@ -241,6 +241,14 @@ def _historical_account(connection, symbol, book, cutoff, through_id, at_id):
                                              (book, symbol, cutoff)).fetchone()
                 if initial:
                     shares = initial[0]
+            if connection.execute("SELECT 1 FROM sqlite_master WHERE name='portfolio_adjustments'").fetchone():
+                # CSV imports since that fill change the holding without a fill of their own.
+                imported = connection.execute(
+                    """SELECT SUM(quantity) FROM portfolio_adjustments
+                       WHERE book=? AND symbol=? AND last_order>=? AND applied_at<=?""",
+                    (book, symbol, fill[2] if fill else 0, cutoff)).fetchone()[0]
+                if imported:
+                    shares = (shares or 0) + imported
             return {"book": book, "cash": cash, "shares": shares}
         if fill:
             return {"book": book, "cash": fill[0], "shares": fill[1]} if fill[0] is not None else None

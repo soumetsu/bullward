@@ -68,6 +68,46 @@ def holdings(connection, book):
             yield position(connection, book, row[0])
 
 
+def imported_mark(connection, book, symbol):
+    """(price, applied_at, last_order) of the latest CSV import that changed this holding, or None (Prompt 87 B-be)."""
+    return connection.execute("""SELECT price, applied_at, last_order FROM portfolio_adjustments
+                                 WHERE book=? AND symbol=? ORDER BY applied_at DESC, id DESC LIMIT 1""",
+                              (book, symbol)).fetchone()
+
+
+def imported_value(connection, book, symbol, shares, price, last_order, before="9999"):
+    """Value of a holding that no market print has priced since its CSV import. Shares filled afterwards (a manual order
+    pinned to the older displayed trade) enter at their fill price and leave at the holding's average value, so buying
+    is neither a gain nor a loss. The import price only covers what is left of the imported shares. ``before`` values
+    the ``shares`` held at an earlier time."""
+    filled = connection.execute("SELECT ref FROM scanner_last_fill WHERE book=? AND code=? AND instrument='stock'",
+                                (book, symbol)).fetchone()
+    # After an import read only the newest orders of all books; a holding imported at creation reads its own book's.
+    # They replay in the order they were recorded (paper_pnl.id): the clock can step back, and an older limit order can
+    # fill after a newer one.
+    fills = connection.execute(f"""SELECT o.side, o.quantity, f.price FROM paper_orders o
+        JOIN paper_fills f ON f.order_id=o.id
+        JOIN paper_pnl p ON p.account_id=o.account_id AND p.event='Fill' AND p.event_key=CAST(o.id AS TEXT)
+        WHERE o.id>? AND {"+" if last_order else ""}o.account_id=? AND o.symbol=? AND f.executed_at<?
+        ORDER BY +p.id""", (last_order, book, symbol, before)).fetchall() \
+        if filled and int(filled[0]) > last_order else []
+    held = shares - sum(quantity if side == "buy" else -quantity for side, quantity, _ in fills)
+    value = held * Decimal(price)
+    for side, quantity, paid in fills:
+        value += quantity * Decimal(paid) if side == "buy" else -(value * quantity / held if held else 0)
+        held += quantity if side == "buy" else -quantity
+    return value
+
+
+def _marked_until(connection, book, symbol):
+    """When this holding was last valued: its latest P&L event or CSV import. Earlier candles are never marked."""
+    last = connection.execute(
+        "SELECT event_time FROM paper_pnl WHERE account_id = ? AND symbol = ? ORDER BY id DESC LIMIT 1", (book, symbol)
+    ).fetchone()
+    imported = imported_mark(connection, book, symbol)
+    return max((row for row in (last and last[0], imported and imported[1]) if row), default=None)
+
+
 def watched_symbols(db_path):
     with closing(sqlite3.connect(db_path)) as db:
         return {row[0] for row in db.execute("""
@@ -282,8 +322,13 @@ def _pnl(connection, account, event, key, event_time, price_time, price, multipl
     for other in holdings(connection, account["id"]):
         if other["symbol"] == account["symbol"]:
             continue
-        mark = connection.execute("SELECT price FROM paper_pnl WHERE account_id=? AND symbol=? ORDER BY id DESC LIMIT 1",
+        mark = connection.execute("""SELECT price, event_time, event, event_key FROM paper_pnl
+                                     WHERE account_id=? AND symbol=? ORDER BY id DESC LIMIT 1""",
                                   (account["id"], other["symbol"])).fetchone()
+        imported = imported_mark(connection, account["id"], other["symbol"])
+        # A fill is older than the import when its order is; only a candle has nothing but its time to compare.
+        if imported and (not mark or (int(mark[3]) <= imported[2] if mark[2] == "Fill" else imported[1] > mark[1])):
+            mark = imported
         if mark:
             unrealized += other["shares"] * Decimal(mark[0]) - Decimal(other["cost_basis"])
     connection.execute(
@@ -298,13 +343,11 @@ def _pnl(connection, account, event, key, event_time, price_time, price, multipl
 def _mark_candles(connection, account, candles):
     if not account["shares"]:
         return
-    last = connection.execute(
-        "SELECT event_time FROM paper_pnl WHERE account_id = ? AND symbol = ? ORDER BY id DESC LIMIT 1", (account["id"], account["symbol"])
-    ).fetchone()
+    last = _marked_until(connection, account["id"], account["symbol"])
     for row in candles:
         candle = row["candle"]
         ended_at = stamp(datetime.fromisoformat(candle["timestamp"]) + timedelta(minutes=1))
-        if row["ended"] and (not last or ended_at > last["event_time"]):
+        if row["ended"] and (not last or ended_at > last):
             price = _price(candle["close"])
             if price is not None:
                 _pnl(connection, account, "Candle close", account["symbol"] + "/" + candle["timestamp"],
@@ -445,6 +488,12 @@ def _reject_fill(connection, order_id, job, reason):
         )
 
 
+# The subquery keeps SQLite on the small index of pending orders (scanner_pending_orders). A plain WHERE walks all of
+# the account's orders, because their index is already in id order.
+PENDING_ORDERS = """SELECT * FROM paper_orders WHERE id IN (
+                        SELECT id FROM paper_orders WHERE account_id = ? AND status = 'pending') ORDER BY id"""
+
+
 def replay_account_cursor(db_path, book, symbol):
     """Recover a committed step after navigation and protect next-receipt fills."""
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
@@ -481,7 +530,7 @@ def advance_replay_account(db_path, book, symbol, previous_id, observation_id, c
         price = _price(observation["price"])
         if price is not None:
             orders = connection.execute(
-                "SELECT * FROM paper_orders WHERE account_id = ? AND status = 'pending' ORDER BY id", (book,)
+                PENDING_ORDERS, (book,)
             ).fetchall()
             if skipping and orders:
                 raise ValueError("A new order needs the next receipt. Resume replay to process it.")
@@ -493,7 +542,7 @@ def advance_replay_account(db_path, book, symbol, previous_id, observation_id, c
 
 def _live_fills(connection, book):
     orders = connection.execute(
-        "SELECT * FROM paper_orders WHERE account_id = ? AND status = 'pending' ORDER BY id", (book,)
+        PENDING_ORDERS, (book,)
     ).fetchall()
     matches = []
     for order in orders:
@@ -575,14 +624,12 @@ def process_live_account(db_path):
         if not books:
             return
     def unmarked(connection, account):
-        # _mark_candles only writes candles that ended after the account's last P&L event for the symbol, so the
-        # read starts one minute before that event (bounded per pass); with no event yet, the full history.
-        last = connection.execute(
-            "SELECT event_time FROM paper_pnl WHERE account_id = ? AND symbol = ? ORDER BY id DESC LIMIT 1",
-            (account["id"], account["symbol"])).fetchone()
+        # _mark_candles only writes candles that ended after the account's last P&L event (or CSV import) for the
+        # symbol, so the read starts one minute before that event (bounded per pass); with none yet, the full history.
+        last = _marked_until(connection, account["id"], account["symbol"])
         if not last:
             return None
-        moment = datetime.fromisoformat(last[0])
+        moment = datetime.fromisoformat(last)
         moment = moment if moment.tzinfo else moment.replace(tzinfo=UTC)
         return (moment - timedelta(minutes=1)).replace(second=0, microsecond=0)
 
@@ -668,14 +715,25 @@ def closed_positions(db_path, book, period="daily", *, now=None):
                     "SELECT symbol, shares, basis FROM opening_positions WHERE book = ?", (book,)
                 ):
                     lots[row["symbol"]] = [int(row["shares"]), Decimal(row["basis"])]
+            # CSV imports change the shares and cost a later sale disposes of; they are never sales themselves.
+            imported = connection.execute("""SELECT symbol, quantity, basis, last_order FROM portfolio_adjustments
+                WHERE book = ? ORDER BY applied_at DESC, id DESC""", (book,)).fetchall() \
+                if "portfolio_adjustments" in tables else []
             if {"paper_orders", "paper_fills"} <= tables:
                 for row in connection.execute(
-                    """SELECT o.symbol, o.side, o.quantity, f.price, f.executed_at
+                    """SELECT o.id, o.symbol, o.side, o.quantity, f.price, f.executed_at
                        FROM paper_orders o JOIN paper_fills f ON f.order_id = o.id
+                       LEFT JOIN paper_pnl p ON p.account_id = o.account_id AND p.event = 'Fill'
+                           AND p.event_key = CAST(o.id AS TEXT)
                        WHERE o.account_id = ? AND o.status = 'filled'
-                       ORDER BY f.executed_at ASC, o.id ASC""",
+                       ORDER BY +p.id, o.id""",             # as recorded, because the clock can step back
                     (book,),
                 ):
+                    while imported and imported[-1]["last_order"] < row["id"]:
+                        change = imported.pop()
+                        shares, basis = lots.get(change["symbol"], [0, Decimal(0)])
+                        lots[change["symbol"]] = [max(0, shares + change["quantity"]),
+                                                  max(Decimal(0), basis + Decimal(change["basis"]))]
                     symbol = row["symbol"]
                     qty = int(row["quantity"])
                     price = Decimal(row["price"])
@@ -709,7 +767,7 @@ def closed_positions(db_path, book, period="daily", *, now=None):
                 opt_lots = {}
                 for row in connection.execute(
                     """SELECT code, side, qty, price, submitted FROM tickets
-                       WHERE book = ? AND status = 'filled' ORDER BY submitted ASC, rowid ASC""",
+                       WHERE book = ? AND status = 'filled' ORDER BY rowid""",
                     (book,),
                 ):
                     code = row["code"]

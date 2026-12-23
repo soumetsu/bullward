@@ -5,6 +5,8 @@
  * navigation so paper automation lifecycles and component mounts are unchanged.
  */
 
+import { LIVE, PAGE_ENVIRONMENT, PAPER, environmentFrom, popoutWindowName } from './environment.js'
+
 // Broad-market default when a page has no ticker. Matches the backend's always-on feed (live_feed.SYMBOL).
 export const DEFAULT_SYMBOL = 'SPY'
 export const DEFAULT_SESSION = 'ALL'
@@ -21,14 +23,18 @@ export const TRADING_SESSIONS = Object.freeze({
 export const POPOUT_PANELS = Object.freeze(['chart', 'inspector', 'quote', 'order', 'setup', 'decisions', 'positions', 'blotter'])
 // Chart pop-outs share the chart page and its sessionStorage snapshot; the rest are self-loading panels.
 export const CHART_POPOUTS = Object.freeze(['chart', 'inspector', 'quote'])
+// The other panels (order ticket, automation) are paper only.
+const LIVE_POPOUTS = Object.freeze({ live: new Set(CHART_POPOUTS) })
 const POPOUTS_BY_VIEW = Object.freeze({
   live: new Set(['chart', 'inspector', 'quote', 'order']),
   replay: new Set(CHART_POPOUTS),
   automation: new Set(['setup', 'decisions', 'positions', 'blotter']),
 })
+const popoutsOf = (view, env) => (env === LIVE ? LIVE_POPOUTS : POPOUTS_BY_VIEW)[view]
 
 export const WORKSTATION_VIEWS = Object.freeze([
   'dashboard',
+  'accounts',
   'live',
   'automation',
   'watchlists',
@@ -46,6 +52,10 @@ export const WORKSTATION_VIEWS = Object.freeze([
 ])
 export const ACCOUNT_VIEWS = Object.freeze(['signin', 'signup', 'onboarding'])
 
+// Pages that exist in one environment only. The others (chart, watchlists, Analyzer, user accounts) work in both.
+const PAPER_VIEWS = new Set(['dashboard', 'automation', 'replay', 'backtest', 'technical', 'paper', 'voice'])
+export const viewEnvironment = view => PAPER_VIEWS.has(view) ? PAPER : view === 'accounts' ? LIVE : null
+
 const VALID_VIEWS = new Set(WORKSTATION_VIEWS)
 const VALID_POPOUTS = new Set(POPOUT_PANELS)
 const VALID_HORIZONS = new Set(['scalp', 'intraday', 'swing'])
@@ -53,19 +63,26 @@ const VALID_AUTOMATION_INTERVALS = new Set(['1m', '5m', '15m', '1h', '1d'])
 const FALLBACK_ORIGIN = 'http://localhost'
 
 export const PRIMARY_NAV_ITEMS = Object.freeze([
-  { view: 'dashboard', label: 'Dashboard', href: routeHref('dashboard') },
-  { view: 'live', label: 'Live chart', href: routeHref('live') },
-  { view: 'automation', label: 'Paper Trade automation', href: routeHref('automation') },
-  { view: 'watchlists', label: 'Watchlists', href: routeHref('watchlists') },
-  { view: 'analyzer', label: 'Analyzer', href: routeHref('analyzer') },
-  { view: 'technical', label: 'Technical', href: routeHref('technical') },
+  { view: 'dashboard', label: 'Dashboard', href: routeHref('dashboard', { env: PAPER }) },
+  { view: 'live', label: 'Chart', href: routeHref('live', { env: PAPER }) },
+  { view: 'automation', label: 'Paper Trade automation', href: routeHref('automation', { env: PAPER }) },
+  { view: 'watchlists', label: 'Watchlists', href: routeHref('watchlists', { env: PAPER }) },
+  { view: 'analyzer', label: 'Analyzer', href: routeHref('analyzer', { env: PAPER }) },
+  { view: 'technical', label: 'Technical', href: routeHref('technical', { env: PAPER }) },
+])
+
+export const LIVE_NAV_ITEMS = Object.freeze([
+  { view: 'accounts', label: 'Accounts', href: routeHref('accounts', { env: LIVE }) },
+  { view: 'live', label: 'Chart', href: routeHref('live', { env: LIVE }) },
+  { view: 'watchlists', label: 'Watchlists', href: routeHref('watchlists', { env: LIVE }) },
+  { view: 'analyzer', label: 'Analyzer', href: routeHref('analyzer', { env: LIVE }) },
 ])
 
 // Secondary tools reached from the header Settings menu instead of the main nav.
 export const SETTINGS_NAV_ITEMS = Object.freeze([
-  { view: 'replay', label: 'Replay', href: routeHref('replay') },
-  { view: 'backtest', label: 'Backtest', href: routeHref('backtest') },
-  { view: 'voice', label: 'Chat & voice', href: routeHref('voice') },
+  { view: 'replay', label: 'Replay', href: routeHref('replay', { env: PAPER }) },
+  { view: 'backtest', label: 'Backtest', href: routeHref('backtest', { env: PAPER }) },
+  { view: 'voice', label: 'Chat & voice', href: routeHref('voice', { env: PAPER }) },
 ])
 
 export function isValidSymbol(value) {
@@ -108,6 +125,7 @@ export function parseRoute(input) {
   } catch {
     return {
       view: 'dashboard',
+      env: PAPER,
       rawSource: null,
       sandbox: false,
       symbol: DEFAULT_SYMBOL,
@@ -121,13 +139,17 @@ export function parseRoute(input) {
   }
 
   const params = url.searchParams
+  const env = environmentFrom(params.get('env'))
+  const home = env === LIVE ? 'accounts' : 'dashboard'
+  const homeLabel = env === LIVE ? 'Accounts' : 'Dashboard'
   const rawSourceParam = params.get('source')
   const trimmedSource = rawSourceParam === null ? null : rawSourceParam.trim()
   const normalizedSource = trimmedSource ? trimmedSource.toLowerCase() : null
 
   if (!isKnownPathname(url.pathname)) {
     return {
-      view: 'dashboard',
+      view: home,
+      env,
       rawSource: trimmedSource,
       sandbox: false,
       symbol: DEFAULT_SYMBOL,
@@ -136,26 +158,25 @@ export function parseRoute(input) {
       decision: '',
       symbolNotice: '',
       invalid: true,
-      invalidReason: `Unknown path “${url.pathname}”. Showing Dashboard.`,
+      invalidReason: `Unknown path “${url.pathname}”. Showing ${homeLabel}.`,
     }
   }
 
-  let view = 'dashboard'
+  let view = home
   let invalid = false
   let invalidReason = null
 
-  if (normalizedSource === null) {
-    view = 'dashboard'
+  if (normalizedSource === null || normalizedSource === 'dashboard') {
+    view = home
   } else if (VALID_VIEWS.has(normalizedSource)) {
     view = normalizedSource
   } else {
-    view = 'dashboard'
     invalid = true
-    invalidReason = `Unknown view “${trimmedSource}”. Showing Dashboard.`
+    invalidReason = `Unknown view “${trimmedSource}”. Showing ${homeLabel}.`
   }
 
   const rawFeed = params.get('feed')?.trim().toLowerCase() ?? ''
-  const sandbox = view === 'live' && rawFeed === 'paper'
+  const sandbox = env === PAPER && view === 'live' && rawFeed === 'paper'
   const rawSymbol = params.get('symbol')
   const symbol = normalizeSymbol(rawSymbol, DEFAULT_SYMBOL)
   // A ticker the app cannot chart (e.g. "/ES", "$SPX", "BRK/B") used to open the default chart without a word.
@@ -166,11 +187,12 @@ export function parseRoute(input) {
   const session = normalizeSession(params.get('session'), DEFAULT_SESSION)
 
   const rawPanel = params.get('panel')?.trim().toLowerCase() ?? ''
-  const popout = POPOUTS_BY_VIEW[view]?.has(rawPanel) ? rawPanel : null
+  const popout = popoutsOf(view, env)?.has(rawPanel) ? rawPanel : null
   const decision = params.get('decision')?.trim() ?? ''
 
   return {
     view,
+    env,
     rawSource: trimmedSource,
     sandbox,
     symbol,
@@ -183,7 +205,9 @@ export function parseRoute(input) {
   }
 }
 
+/** Links stay in the environment of the page that shows them unless `options.env` names the other one. */
 export function routeHref(view = 'dashboard', options = {}) {
+  const env = environmentFrom(options.env ?? PAGE_ENVIRONMENT)
   const normalizedView = VALID_VIEWS.has(view) ? view : 'dashboard'
   const params = new URLSearchParams()
 
@@ -195,7 +219,7 @@ export function routeHref(view = 'dashboard', options = {}) {
     if (options.symbol && isValidSymbol(options.symbol)) {
       params.set('symbol', normalizeSymbol(options.symbol))
     }
-    if (options.paperFeed) {
+    if (options.paperFeed && env === PAPER) {
       params.set('feed', 'paper')
     }
     if (options.regular) {
@@ -203,7 +227,7 @@ export function routeHref(view = 'dashboard', options = {}) {
     } else if (options.session && Object.hasOwn(TRADING_SESSIONS, String(options.session).trim().toUpperCase())) {
       params.set('session', normalizeSession(String(options.session)))
     }
-    if (POPOUTS_BY_VIEW.live.has(options.panel)) {
+    if (popoutsOf('live', env)?.has(options.panel)) {
       params.set('panel', options.panel)
     }
   } else if (normalizedView === 'automation') {
@@ -241,17 +265,38 @@ export function routeHref(view = 'dashboard', options = {}) {
     }
   }
 
+  if (env === LIVE) params.set('env', LIVE)
+
   const query = params.toString()
   return query ? '/?' + query : '/'
 }
 
-export function chartHref({ symbol, paperFeed = false, regular = false, session, panel } = {}) {
-  return routeHref('live', { symbol, paperFeed, regular, session, panel })
+export function chartHref({ symbol, paperFeed = false, regular = false, session, panel, env } = {}) {
+  return routeHref('live', { symbol, paperFeed, regular, session, panel, env })
+}
+
+const SHARED_PAGES = new Set(['live', 'watchlists', 'analyzer'])
+
+/** Where the PAPER/LIVE switch goes: the same page where both have one, else the home of the other environment. */
+export function switchHref(currentHref, target) {
+  const url = toUrl(currentHref)
+  const env = environmentFrom(target)
+  const { view } = parseRoute(url)
+  url.searchParams.delete('env')
+  if (!SHARED_PAGES.has(view)) {
+    if (env === LIVE) return routeHref('accounts', { env })
+    if (view === 'accounts') return routeHref('dashboard', { env })
+  }
+  if (env === LIVE) {
+    url.searchParams.delete('feed')
+    url.searchParams.set('env', LIVE)
+  }
+  return '/' + url.search
 }
 
 export function popoutHref(currentHref, { replay = false, panel, session = DEFAULT_SESSION, symbol = DEFAULT_SYMBOL, sandbox = false } = {}) {
-  if (!POPOUTS_BY_VIEW[replay ? 'replay' : 'live'].has(panel)) return null
   const url = toUrl(currentHref)
+  if (!popoutsOf(replay ? 'replay' : 'live', replay ? PAPER : parseRoute(url.href).env)?.has(panel)) return null
   url.pathname = '/'
   url.searchParams.set('source', replay ? 'replay' : 'live')
   if (replay) {
@@ -301,7 +346,8 @@ export function liveSocketUrl(currentHref, { symbol = DEFAULT_SYMBOL, interval =
 /** Opens (or refocuses) a named pop-out window so a panel can be moved to another screen. */
 export function openPopoutWindow(href, panel, { width = 1100, height = 760 } = {}) {
   if (!href || typeof window === 'undefined') return null
-  const handle = window.open(href, 'bullward-' + panel, `popup=yes,width=${width},height=${height},resizable=yes,scrollbars=yes`)
+  // The environment is part of the name, so a PAPER and a LIVE pop-out of one panel are two windows.
+  const handle = window.open(href, popoutWindowName(parseRoute(href).env, panel), `popup=yes,width=${width},height=${height},resizable=yes,scrollbars=yes`)
   if (!handle) {
     // Pop-up blocked: open the panel here instead of silently doing nothing.
     window.location.assign(href)
@@ -311,17 +357,17 @@ export function openPopoutWindow(href, panel, { width = 1100, height = 760 } = {
   return handle
 }
 
-export const POPOUT_SNAPSHOT_KEY = 'invest-popout'
+export const popoutSnapshotKey = env => environmentFrom(env) === LIVE ? 'invest-popout-live' : 'invest-popout'
 
 /**
  * Chart pop-out snapshot. Prefer the opener's sessionStorage: a named pop-out window that is already open keeps
  * its own copy from when it was first opened, so reading only local storage showed stale (or no) replay data.
  */
-export function readPopoutSnapshot(win = typeof window === 'undefined' ? null : window) {
+export function readPopoutSnapshot(win = typeof window === 'undefined' ? null : window, env = PAGE_ENVIRONMENT) {
   const sources = [() => win?.opener?.sessionStorage, () => win?.sessionStorage]
   for (const source of sources) {
     try {
-      const raw = source()?.getItem(POPOUT_SNAPSHOT_KEY)
+      const raw = source()?.getItem(popoutSnapshotKey(env))
       if (raw) {
         const value = JSON.parse(raw)
         if (value && typeof value === 'object' && !Array.isArray(value)) return value

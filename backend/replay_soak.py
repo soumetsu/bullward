@@ -40,7 +40,7 @@ from typing import Callable, Sequence
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from . import automation_engine, costs, decisions, exits, option_chain, paper, paper_automation, risk, venues
+from . import automation_engine, costs, decisions, exits, news_watch, option_chain, paper, paper_automation, risk, venues
 from . import recommend  # noqa: F401  (imported so the simulated clock also patches its datetime)
 from .observations import SOURCE, initialize_database, record_observation
 from .timeframes import trading_bounds
@@ -1200,6 +1200,8 @@ class ReplayHarness:
         stack.enter_context(patch.object(decisions, "request_decision", forbid("decisions.request_decision (model)")))
         stack.enter_context(patch.object(paper_automation, "request_decision",
                                          forbid("paper_automation.request_decision (model)")))
+        # A replay never reads live news verdicts, also when it runs inside a process that has some.
+        stack.enter_context(patch.object(news_watch, "material", lambda *_args, **_kwargs: False))
         stack.enter_context(patch.object(socket.socket, "connect", forbid("socket.connect (network)")))
         stack.enter_context(patch.object(socket, "create_connection", forbid("socket.create_connection (network)")))
         stack.enter_context(patch.object(socket, "getaddrinfo", forbid("socket.getaddrinfo (network)")))

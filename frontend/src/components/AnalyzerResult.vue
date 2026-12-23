@@ -1,6 +1,7 @@
 <script setup>
 import { computed } from 'vue'
 import Scorecard from './Scorecard.vue'
+import { IS_LIVE } from '../environment'
 import { chartHref, routeHref } from '../routes'
 import { formatTimestamp } from '../horizons'
 import {
@@ -75,7 +76,8 @@ const marketAssessment = computed(() => assessment.value?.market ?? null)
 const marketVerdictMeta = computed(() => presentVerdict(marketAssessment.value?.verdict ?? verdict.value.verdict))
 const portfolioAssessment = computed(() => isStockOnly.value ? null : (assessment.value?.portfolio ?? null))
 const dataInfo = computed(() => assessment.value?.data ?? null)
-const technicalHref = routeHref('technical')
+// The Schwab sign-in is on Technical in PAPER and on Accounts in LIVE.
+const schwabHref = routeHref(IS_LIVE ? 'accounts' : 'technical')
 const chartLinkHref = computed(() => {
   const sym = props.result?.target?.kind === 'option' ? props.result.target.underlying : props.result?.target?.symbol
   return sym ? chartHref({ symbol: sym }) : routeHref('live')
@@ -113,7 +115,9 @@ const option = computed(() => props.result.facts?.option ?? null)
 const backtest = computed(() => props.result.facts?.backtest ?? { scorecard: null, rawScorecard: null, note: '' })
 const ai = computed(() => props.result.ai ?? { used: false, model: null, overridden_by_gate: false, error: null })
 
-const planEligibility = computed(() => canMakePaperPlan(props.result, { horizon: props.horizon, expired: props.expired }))
+// LIVE has no paper plan to hand over to.
+const planEligibility = computed(() => IS_LIVE ? { visible: false, enabled: false, reason: '' }
+  : canMakePaperPlan(props.result, { horizon: props.horizon, expired: props.expired }))
 const longTerm = computed(() => props.horizon === 'long_term' ? props.result?.facts?.longTerm ?? props.result?.facts?.long_term ?? null : null)
 function pct(value, { signed = true } = {}) {
   const n = typeof value === 'number' && Number.isFinite(value) ? value : null
@@ -367,7 +371,7 @@ function openPaperPlan() {
               Analyze in Stock only mode
             </button>
             <button
-              v-if="nextAction?.kind === 'switch_portfolio'"
+              v-if="!IS_LIVE && nextAction?.kind === 'switch_portfolio'"
               type="button"
               class="quiet"
               :disabled="running"
@@ -385,8 +389,8 @@ function openPaperPlan() {
             >
               Switch to Swing horizon
             </button>
-            <a v-if="nextAction?.kind === 'reauth_schwab'" :href="technicalHref" class="analyzer-inline-link">
-              Open Technical / Schwab settings →
+            <a v-if="nextAction?.kind === 'reauth_schwab'" :href="schwabHref" class="analyzer-inline-link">
+              {{ IS_LIVE ? 'Open Accounts / Schwab sign-in →' : 'Open Technical / Schwab settings →' }}
             </a>
           </div>
         </div>
@@ -617,7 +621,7 @@ function openPaperPlan() {
           <Scorecard v-if="backtest.rawScorecard" :scorecard="backtest.rawScorecard" compact />
           <p v-else class="analyzer-backtest-note">
             <span>{{ backtest.note || 'No historical scorecard is cached for this target and horizon.' }}</span>
-            <a :href="backtestHref" class="analyzer-inline-link">Inspect scorecards in Backtest →</a>
+            <a v-if="!IS_LIVE" :href="backtestHref" class="analyzer-inline-link">Inspect scorecards in Backtest →</a>
           </p>
         </div>
       </details>
@@ -628,7 +632,7 @@ function openPaperPlan() {
           <span v-if="ai.overridden_by_gate" class="analyzer-chip tone-bad" data-testid="ai-overruled">AI was overruled by the safety gates</span>
         </div>
         <div class="analyzer-plan-actions">
-          <a v-if="isStockOnly" :href="chartLinkHref" class="analyzer-inline-link">Open Live chart →</a>
+          <a v-if="isStockOnly" :href="chartLinkHref" class="analyzer-inline-link">Open chart →</a>
           <small v-if="planEligibility.visible && !planEligibility.enabled && planEligibility.reason" class="muted analyzer-plan-reason">{{ planEligibility.reason }}</small>
           <button
             v-if="planEligibility.visible"
@@ -642,7 +646,7 @@ function openPaperPlan() {
             {{ horizon === 'long_term' ? 'Open paper order ticket →' : 'Make a paper plan →' }}
           </button>
         </div>
-        <small class="muted analyzer-disclaimer">Decision support only · Paper trading only · Nothing starts automatically.</small>
+        <small class="muted analyzer-disclaimer">Decision support only · {{ IS_LIVE ? 'No orders can be placed' : 'Paper trading only' }} · Nothing starts automatically.</small>
       </footer>
     </div>
   </article>

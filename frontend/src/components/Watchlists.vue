@@ -3,8 +3,11 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { requestJson, postJson } from '../api'
 import { dayChange, money } from '../portfolioFormatting'
 import { accountKind } from '../accounts.js'
+import { IS_LIVE } from '../environment'
 import { chartHref, routeHref } from '../routes'
+import CsvImport from './CsvImport.vue'
 import HoldingsImport from './HoldingsImport.vue'
+import ShowMore from './ShowMore.vue'
 import StockIcon from './StockIcon.vue'
 import {
   buildWatchlistRows,
@@ -15,6 +18,7 @@ import {
 } from '../watchlists'
 
 const props = defineProps({ profile: Object, portfolios: Array })
+const emit = defineEmits(['session-lost'])
 const path = '/api/profiles/' + props.profile.id + '/watchlists'
 
 const lists = ref([])
@@ -22,6 +26,7 @@ const activeId = ref('')
 const draft = ref(null)
 const error = ref('')
 const busy = ref(false)
+const importing = ref(false)
 const blocked = ref(false)
 
 // Live quote state (batched via /api/stocks/tape)
@@ -136,6 +141,11 @@ async function fetchQuotes(targetList = activeList.value) {
   }
 }
 
+function failed(cause) {
+  error.value = cause.message
+  if (cause.status === 401) emit('session-lost')
+}
+
 async function load() {
   try {
     const prevId = activeId.value
@@ -145,7 +155,7 @@ async function load() {
     }
     if (activeList.value && activeId.value === prevId) fetchQuotes(activeList.value)
   } catch (e) {
-    error.value = e.message
+    failed(e)
   }
 }
 
@@ -159,7 +169,7 @@ async function save() {
     await load()
     if (saved?.id) activeId.value = saved.id
   } catch (e) {
-    error.value = e.message
+    failed(e)
   } finally {
     busy.value = false
   }
@@ -171,15 +181,10 @@ async function removeWatchlist(list) {
   busy.value = true
   error.value = ''
   try {
-    const response = await fetch(path + '/' + encodeURIComponent(list.id), { method: 'DELETE' })
-    if (!response.ok) {
-      let msg = `Could not delete watchlist (HTTP ${response.status}).`
-      try { const data = await response.json(); if (data?.detail) msg = data.detail } catch {}
-      throw new Error(msg)
-    }
+    await requestJson(path + '/' + encodeURIComponent(list.id), { method: 'DELETE' })
     await load()
   } catch (e) {
-    error.value = e.message
+    failed(e)
   } finally {
     busy.value = false
   }
@@ -200,7 +205,7 @@ async function mutateActiveSymbols(nextSymbols) {
     })
     await load()
   } catch (e) {
-    error.value = e.message
+    failed(e)
   } finally {
     quickBusy.value = false
   }
@@ -318,13 +323,13 @@ onBeforeUnmount(() => {
       <div>
         <span class="label">{{ profile.name }}</span>
         <h1>Watchlists</h1>
-        <p>Live market quotes, portfolio weight breakdown, return tracking, and one-click links into Charts, Analyzer, and Automation.</p>
+        <p>Live market quotes, portfolio weight breakdown, return tracking, and one-click links into {{ IS_LIVE ? 'Charts and Analyzer' : 'Charts, Analyzer, and Automation' }}.</p>
       </div>
       <div class="wl-head-actions">
         <button v-if="activeList" type="button" class="quiet" :disabled="quotesLoading" data-testid="watchlist-refresh-quotes" @click="fetchQuotes(activeList)">
           {{ quotesLoading ? 'Refreshing quotes…' : 'Refresh quotes' }}
         </button>
-        <button class="primary-action" :disabled="!!draft" @click="edit(null)">New watchlist</button>
+        <button class="primary-action" :disabled="!!draft || importing" @click="edit(null)">New watchlist</button>
       </div>
     </div>
 
@@ -336,7 +341,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="tool-form">
         <label>Name<input required maxlength="48" v-model="draft.name"></label>
-        <label>
+        <label v-if="!IS_LIVE">
           <span>
             <img v-if="portfolios.find(p => p.id === draft.tag)?.webull" class="webull-logo" src="/webull.png" alt="Webull">
             Portfolio tag
@@ -376,6 +381,7 @@ onBeforeUnmount(() => {
           class="wl-tab"
           :class="{ active: item.id === activeList.id }"
           :aria-selected="item.id === activeList.id"
+          :disabled="importing"
           @click="activeId = item.id"
         >
           <strong>{{ item.name }}</strong>
@@ -479,13 +485,13 @@ onBeforeUnmount(() => {
               <img v-if="activeTagPortfolio.webull" class="webull-logo" src="/webull.png" alt="">
               {{ accountKind(activeTagPortfolio).short }} · {{ activeTagPortfolio.symbol }} {{ activeTagPortfolio.name }}
             </span>
-            <span v-else class="wl-meta-muted">No portfolio tag</span>
+            <span v-else-if="!IS_LIVE" class="wl-meta-muted">No portfolio tag</span>
             <small v-if="quotesUpdatedAt" class="wl-meta-muted">· Quotes {{ quotesUpdatedAt.toLocaleTimeString() }}</small>
           </div>
           <div class="wl-list-actions">
             <button type="button" class="quiet" :disabled="!visibleRows.length" @click="exportCsv">Export CSV</button>
-            <button type="button" :disabled="!!draft || busy" @click="edit(activeList)">Edit watchlist</button>
-            <button type="button" class="quiet wl-delete-btn" :disabled="!!draft || busy" data-testid="watchlist-delete" @click="removeWatchlist(activeList)">Delete</button>
+            <button type="button" :disabled="!!draft || busy || importing" @click="edit(activeList)">Edit watchlist</button>
+            <button type="button" class="quiet wl-delete-btn" :disabled="!!draft || busy || importing" data-testid="watchlist-delete" @click="removeWatchlist(activeList)">Delete</button>
           </div>
         </div>
 
@@ -498,14 +504,14 @@ onBeforeUnmount(() => {
               placeholder="+ Add ticker to watchlist (e.g. GLD, PLTR)…"
               aria-label="Add ticker to watchlist"
               data-testid="watchlist-quick-add"
-              :disabled="quickBusy || !!draft"
+              :disabled="quickBusy || !!draft || importing"
               @input="onQuickInput"
               @keydown="onQuickKeydown"
             >
             <button
               type="button"
               class="quiet"
-              :disabled="quickBusy || !!draft || !quickQuery.trim()"
+              :disabled="quickBusy || !!draft || importing || !quickQuery.trim()"
               data-testid="watchlist-quick-add-btn"
               @click="quickAddSymbol(quickQuery)"
             >
@@ -626,13 +632,13 @@ onBeforeUnmount(() => {
                 </td>
                 <td class="actions-col">
                   <div class="row-actions">
-                    <a class="row-link" :href="chartHref({ symbol: r.symbol })" title="Open Live Chart">Chart</a>
+                    <a class="row-link" :href="chartHref({ symbol: r.symbol })" title="Open Chart">Chart</a>
                     <a class="row-link" :href="routeHref('analyzer', { symbol: r.symbol })" title="Open Trade Analyzer">Analyze</a>
-                    <a class="row-link" :href="routeHref('automation', { symbol: r.symbol })" title="Configure Automation">Automate</a>
+                    <a v-if="!IS_LIVE" class="row-link" :href="routeHref('automation', { symbol: r.symbol })" title="Configure Automation">Automate</a>
                     <button
                       type="button"
                       class="row-remove"
-                      :disabled="quickBusy || !!draft"
+                      :disabled="quickBusy || !!draft || importing"
                       :aria-label="'Remove ' + r.symbol"
                       :title="'Remove ' + r.symbol + ' from watchlist'"
                       @click="removeSymbol(r.symbol)"
@@ -645,6 +651,10 @@ onBeforeUnmount(() => {
             </tbody>
           </table>
         </div>
+        <ShowMore v-if="!draft" storage-key="watchlist-import" label="Import from a CSV">
+          <CsvImport :key="activeList.id" kind="watchlist" :base="'/api/watchlists/' + activeList.id + '/import'" :name="activeList.name"
+                     @applied="load" @busy="importing = $event" @session-lost="emit('session-lost')" />
+        </ShowMore>
       </section>
     </template>
   </div>

@@ -89,6 +89,7 @@ const newsChip = computed(() => {
                 <small>{{ row.news.reason }}</small>
               </template>
               <template v-else>—</template>
+              <small v-if="row.heldNews">{{ row.heldNews }}</small>
             </td>
             <td>
               <div v-for="p in row.positions" :key="p.symbol" class="exit-plan">

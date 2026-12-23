@@ -1,5 +1,5 @@
 <script setup>
-import { nextTick, computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { nextTick, computed, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import Watchlists from './components/Watchlists.vue'
 import AutomationDesk from './components/AutomationDesk.vue'
 import WatchlistScanner from './components/WatchlistScanner.vue'
@@ -12,6 +12,14 @@ import CandleChart from './components/CandleChart.vue'
 import ChartTimeControls from './components/ChartTimeControls.vue'
 import ChartDecision from './components/ChartDecision.vue'
 import ChartAgentChat from './components/ChartAgentChat.vue'
+import { explainInChatKey } from './explain'
+import { liveStatus } from './liveStatus'
+import EnvironmentSwitch from './components/EnvironmentSwitch.vue'
+import LiveAccounts from './components/LiveAccounts.vue'
+import LiveBar from './components/LiveBar.vue'
+import LiveChartTrade from './components/LiveChartTrade.vue'
+import LiveExpiryAlerts from './components/LiveExpiryAlerts.vue'
+import LiveGate from './components/LiveGate.vue'
 import DecisionVoice from './components/DecisionVoice.vue'
 import PaperAccount from './components/PaperAccount.vue'
 import PaperAutomation from './components/PaperAutomation.vue'
@@ -32,6 +40,10 @@ import {
   AUTH_CHANGED_KEY, PROFILE_KEY, analyzerHorizon, automationHorizon, broadcastAuthChange, dashboardSymbols,
   fetchCurrentAccount, loadPreferences, onboardingSkippedKey, portfolioAutomation, portfolioKey, resolveActiveProfile, signOut,
 } from './accounts.js'
+import {
+  IS_LIVE, LIVE, MAIN_ENVIRONMENT_KEY, PAGE_ENVIRONMENT, PAPER, announceEnvironment, chatAllowed, endEnvironment, liveAccess, mainEnvironment,
+  paperRunning,
+} from './environment.js'
 import { savedReplay } from './replaySession'
 import { askBlockedReason } from './assessmentView'
 import { postJson, requestJson } from './api'
@@ -39,6 +51,7 @@ import { candleIndex, indicatorColor, mergeCandleDelta, utcDate, utcTime } from 
 import {
   ACCOUNT_VIEWS,
   CHART_POPOUTS,
+  LIVE_NAV_ITEMS,
   PRIMARY_NAV_ITEMS,
   SETTINGS_NAV_ITEMS,
   STOCK_SYMBOL_PATTERN,
@@ -46,12 +59,14 @@ import {
   chartHref,
   isHashOnlyNavigation,
   liveSocketUrl,
-  POPOUT_SNAPSHOT_KEY,
   openPopoutWindow,
   parseRoute,
   popoutHref,
+  popoutSnapshotKey,
   readPopoutSnapshot,
   routeHref,
+  switchHref,
+  viewEnvironment,
   withSymbolHref,
 } from './routes'
 import {
@@ -64,9 +79,15 @@ import './style.css'
 
 const props = defineProps({ initialAuthMode: { type: String, default: '' } })
 const emit = defineEmits(['open-demo'])
+if (IS_LIVE && parseRoute(location.href).env !== LIVE) {
+  // A pop-out that lost the value from its URL stays LIVE by its window name; put it back so every link agrees.
+  const url = new URL(location.href)
+  url.searchParams.set('env', LIVE)
+  history.replaceState(history.state, '', url)
+}
 const route = ref(parseRoute(location.href))
-const navItems = PRIMARY_NAV_ITEMS
-const settingsItems = SETTINGS_NAV_ITEMS
+const navItems = IS_LIVE ? LIVE_NAV_ITEMS : PRIMARY_NAV_ITEMS
+const settingsItems = IS_LIVE ? [] : SETTINGS_NAV_ITEMS
 const drawerOpen = ref(false)
 const menuButton = ref(null)
 function closeDrawer() {
@@ -76,12 +97,39 @@ function closeDrawer() {
 const tapeOn = ref(localStorage.getItem('bullward-ticker-tape') !== 'off')
 watch(tapeOn, value => localStorage.setItem('bullward-ticker-tape', value ? 'on' : 'off'))
 const dashboardHref = routeHref('dashboard')
-const paperHref = routeHref('paper')
+const paperHref = IS_LIVE ? '' : routeHref('paper')
 const profileHref = routeHref('profile')
 const popout = computed(() => route.value.popout)
 // Order ticket and automation sections load their own data; chart pop-outs reuse the opener's snapshot.
 const panelPopout = computed(() => Boolean(popout.value) && !CHART_POPOUTS.includes(popout.value))
 const view = computed(() => route.value.view)
+// PAPER and LIVE (Prompt 87). A page keeps its environment while it is open; the switch loads the other one.
+const otherEnvironment = computed(() => [null, PAGE_ENVIRONMENT].includes(viewEnvironment(view.value)) ? '' : viewEnvironment(view.value))
+const pageLabel = computed(() => ({ dashboard: 'Dashboard', paper: 'Paper portfolios', accounts: 'Accounts' })[view.value] ??
+  [...PRIMARY_NAV_ITEMS, ...SETTINGS_NAV_ITEMS].find(item => item.view === view.value)?.label ?? 'This page')
+let environmentEnded = false
+function switchEnvironment(target) {
+  if (switchBlocked.value) return
+  environmentEnded = true
+  endEnvironment()
+  workspaceRead?.abort()
+  location.assign(switchHref(location.href, target))
+}
+// The browser can bring the old page back from memory with its requests cancelled: load it again.
+function onPageShow(event) { if (event.persisted && environmentEnded) location.reload() }
+const mainWindow = ref(null)
+const environmentMismatch = computed(() => Boolean(popout.value && mainWindow.value && mainWindow.value !== PAGE_ENVIRONMENT))
+function readMainWindow() { if (popout.value) mainWindow.value = mainEnvironment(window) }
+const liveGated = computed(() => IS_LIVE && !otherEnvironment.value && view.value !== 'profile' && !ACCOUNT_VIEWS.includes(view.value) && access.value !== 'ok')
+const access = computed(() => liveAccess({ loaded: authLoaded.value, profile: profile.value, account: account.value }))
+// The chart feed and the workspace polling of a LIVE page run only while it is open, never behind the gate.
+const liveOpen = computed(() => IS_LIVE && !otherEnvironment.value && access.value === 'ok')
+const chatReady = computed(() => chatAllowed({ profile: profile.value, screen: accountScreen.value, elsewhere: otherEnvironment.value, live: IS_LIVE, access: access.value }))
+// A session that was read before the backend stopped answering is not the current one.
+const liveSession = computed(() => workspaceError.value ? undefined : marketPhase.value)
+const paperAutomationRuns = computed(() => IS_LIVE && !popout.value && access.value === 'ok' &&
+  workspace.value?.portfolio_profile_id === profileId.value && paperRunning(workspace.value))
+const paperAutomationHref = routeHref('automation', { env: PAPER })
 const invalidRoute = computed(() => route.value.invalid ? route.value.invalidReason : '')
 const symbolNotice = ref(route.value.symbolNotice || '')
 const popoutReturnHref = computed(() =>
@@ -100,10 +148,10 @@ function openPanel(panel) {
   if (!href) return
   const settings = { enabledIndicators: enabledIndicators.value, selected: selectedTime.value, interval: interval.value, range: range.value }
   try {
-    sessionStorage.setItem(POPOUT_SNAPSHOT_KEY, JSON.stringify({ ...settings, rows: rows.value, context: replayContext.value, indicators: indicators.value }))
+    sessionStorage.setItem(popoutSnapshotKey(PAGE_ENVIRONMENT), JSON.stringify({ ...settings, rows: rows.value, context: replayContext.value, indicators: indicators.value }))
   } catch {
     // Long histories can exceed the storage quota. Live pop-outs reload their own candles, so keep the view settings.
-    try { sessionStorage.setItem(POPOUT_SNAPSHOT_KEY, JSON.stringify(settings)) } catch { /* storage unavailable */ }
+    try { sessionStorage.setItem(popoutSnapshotKey(PAGE_ENVIRONMENT), JSON.stringify(settings)) } catch { /* storage unavailable */ }
   }
   openPopoutWindow(href, panel)
 }
@@ -194,7 +242,7 @@ const refreshing = ref(false)
 const workspace = ref(null)
 const workspaceError = ref('')
 const workspaceCheckedAtMs = ref(null)
-const workspacePolled = computed(() => !replay.value && !profilePage.value && !voice.value && !backtest.value && !analyzerView.value && !ACCOUNT_VIEWS.includes(view.value) && (!popout.value || panelPopout.value))
+const workspacePolled = computed(() => !IS_LIVE && !replay.value && !profilePage.value && !voice.value && !backtest.value && !analyzerView.value && !ACCOUNT_VIEWS.includes(view.value) && (!popout.value || panelPopout.value))
 const engineTelemetry = ref(initialEngineTelemetryState())
 let telemetryPoller
 function refreshEngineTelemetry() {
@@ -225,6 +273,8 @@ const accountScreen = computed(() => {
     if (claimRequested && authMode.value === 'signup' && profile.value && !profile.value.has_credentials) return 'claim'
     return authMode.value
   }
+  // LIVE explains why it needs a sign-in before it asks for one (LiveGate).
+  if (IS_LIVE && view.value !== 'profile') return ''
   return needsSignIn.value ? authMode.value : ''
 })
 const authTarget = computed(() => accountScreen.value === 'claim' || (needsSignIn.value && accountScreen.value === 'signin') ? profile.value : null)
@@ -283,6 +333,7 @@ async function signOutAccount() {
 }
 let storedSelectionPending = false
 function onStorage(event) {
+  if (event.key === MAIN_ENVIRONMENT_KEY) { readMainWindow(); return }
   // AC7-2: a sign-in or sign-out in another tab changes which preferences this tab may read, with the same profile.
   if (event.key === AUTH_CHANGED_KEY) { refreshAccount().then(() => refreshWorkspace()).then(() => refreshPreferences()); return }
   if (!event.newValue || (event.key !== PROFILE_KEY && event.key !== portfolioKey(profileId.value))) return
@@ -297,7 +348,8 @@ function applyStoredSelection() {
   const storedPortfolio = localStorage.getItem(portfolioKey(profileId.value))
   if (storedPortfolio && storedPortfolio !== portfolioId.value) selectPortfolio(storedPortfolio, { persist: false })
 }
-const portfolios = computed(() => workspace.value?.portfolios.filter(item => item.profile_id === profileId.value) ?? [])
+// LIVE has no paper portfolio, so nothing on a LIVE page can show one or send its id.
+const portfolios = computed(() => IS_LIVE ? [] : workspace.value?.portfolios.filter(item => item.profile_id === profileId.value) ?? [])
 const portfolio = computed(() => portfolios.value.find(item => item.id === portfolioId.value))
 const chartAutomation = computed(() => {
   const automation = portfolioAutomation(portfolio.value)
@@ -310,6 +362,7 @@ const chartAutomation = computed(() => {
   return symbols.includes(symbol.value) ? 'On' : 'Off'
 })
 const orderBusy = ref(false)
+const switchBlocked = computed(() => orderBusy.value || liveStatus.held > 0)        // a LIVE request waits for its answer
 const portfolioLocked = computed(() => orderBusy.value || (automationActive.value && !desk.value) || automationBusy.value || decisionBusy.value)
 watch(portfolioLocked, locked => {
   if (!locked && storedSelectionPending) { storedSelectionPending = false; applyStoredSelection() }
@@ -491,6 +544,7 @@ function selectCandle(timestamp) {
 }
 
 function connect(clearHistory = false) {
+  if (IS_LIVE && !liveOpen.value) return
   clearTimeout(retry)
   socket?.close()
   if (clearHistory) setRows([])
@@ -568,7 +622,7 @@ function handlePopstate() {
   const previousPopout = route.value.popout
   route.value = next
   symbolNotice.value = next.symbolNotice || ''
-  if (next.view !== previousView || next.sandbox !== previousSandbox || next.popout !== previousPopout) {
+  if (next.env !== PAGE_ENVIRONMENT || next.view !== previousView || next.sandbox !== previousSandbox || next.popout !== previousPopout) {
     location.reload()
     return
   }
@@ -641,6 +695,7 @@ function selectProfile(id, { persist = true } = {}) {
   if (portfolioLocked.value || !workspace.value?.profiles.some(item => item.id === id)) return
   profileId.value = id
   if (persist) localStorage.setItem(PROFILE_KEY, id)
+  if (IS_LIVE) return       // no paper portfolio to choose
   if (workspace.value.portfolio_profile_id !== id) {
     portfolioId.value = null
     refreshWorkspace()
@@ -665,7 +720,7 @@ async function refreshWorkspace({ profile: nextProfile, portfolio: nextPortfolio
     workspaceCheckedAtMs.value = Date.now()
     if (nextProfile || !profile.value) selectProfile(nextProfile ?? next.portfolio_profile_id ?? resolveActiveProfile({
       profiles: next.profiles, account: account.value, defaultId: next.default_profile_id }).profileId)
-    else if (!portfolio.value) selectProfile(profileId.value)
+    else if (!portfolio.value && !IS_LIVE) selectProfile(profileId.value)
     if (nextPortfolio) selectPortfolio(nextPortfolio)
   } catch (cause) {
     if (!pending.signal.aborted) workspaceError.value = cause.message
@@ -695,7 +750,7 @@ watch(() => JSON.stringify([
   chartDecision.value?.clearChatAssessment()
 }, { flush: 'sync' })
 
-const chatHasChart = computed(() => !sandbox.value && !popout.value && (liveView.value || replay.value))
+const chatHasChart = computed(() => !IS_LIVE && !sandbox.value && !popout.value && (liveView.value || replay.value))
 function currentChatChart() {
   if (!chatHasChart.value) return { selection: null }
   const selection = chartSelection(chatCandle.value?.timestamp)
@@ -713,9 +768,14 @@ function applyChatAssessment(request, frozen, result) {
 }
 
 const chatPanel = ref(null)
+provide(explainInChatKey, async question => {
+  if (!profile.value || !chatPanel.value) return
+  await openSide('chat')
+  chatPanel.value.explain(question, Boolean(account.value?.id && account.value.id === profileId.value))
+})
 const askKeyMissing = ref(false)
 const assessmentScope = computed(() => `${profileId.value || 'default'}:${replay.value ? 'replay' : 'live'}`)
-const askBlocked = computed(() => askBlockedReason({ busy: decisionBusy.value, replay: replay.value,
+const askBlocked = computed(() => IS_LIVE ? 'Chart questions are available in PAPER.' : askBlockedReason({ busy: decisionBusy.value, replay: replay.value,
   replayContext: replayContext.value, portfolio: portfolio.value, candle: chatCandle.value, keyMissing: askKeyMissing.value }))
 async function discussInChat(decision, summary) {
   if (!chatPanel.value) return
@@ -735,7 +795,7 @@ function chatAskShortcut(event) {
   if (event.code === 'KeyA' && !typing && !sandbox.value && !panelPopout.value && (liveView.value || replay.value) && !askBlocked.value) {
     event.preventDefault()
     askAboutChart()
-  } else if (event.code === 'KeyC' && profile.value && !panelPopout.value) {
+  } else if (event.code === 'KeyC' && chatReady.value && !panelPopout.value) {
     event.preventDefault()
     openSide('chat')
   }
@@ -748,10 +808,44 @@ function askAboutChart() {
   if (!popout.value) openSide('analysis')
 }
 
+function pollWorkspace(every) {
+  workspacePolling = setInterval(() => {
+    if (!document.hidden && !workspaceRead) refreshWorkspace()
+  }, every)
+}
+function startChart() {
+  loadHistory()
+  clock = setInterval(() => { now.value = Date.now() }, 1000)
+}
+function startLivePage() {
+  if (!popout.value) pollWorkspace(liveView.value ? 5000 : 30_000)
+  if (liveView.value) startChart()
+}
+function stopPage() {
+  clearTimeout(retry)
+  clearInterval(workspacePolling)
+  if (liveView.value) clearInterval(clock)
+  indicatorPending?.abort()
+  const connection = socket
+  socket = undefined
+  connection?.close()
+}
+
+watch(liveOpen, open => open ? startLivePage() : stopPage())
+watch(chatReady, ready => { if (!ready && side.value === 'chat') side.value = '' })
+
 onMounted(() => {
   window.addEventListener('popstate', handlePopstate)
   window.addEventListener('keydown', chatAskShortcut)
   window.addEventListener('storage', onStorage)
+  window.addEventListener('focus', readMainWindow)
+  window.addEventListener('pageshow', onPageShow)
+  if (IS_LIVE) {
+    document.title = 'LIVE · Bullward'
+    document.documentElement.dataset.environment = LIVE
+  }
+  if (popout.value) readMainWindow()
+  else announceEnvironment(localStorage, PAGE_ENVIRONMENT)
   // Workspace first: every page needs it. Account and preferences follow and only refine the choice.
   refreshWorkspace().finally(() => {
     if (accountReads.signal.aborted) return
@@ -764,12 +858,8 @@ onMounted(() => {
       }
     })
   })
-  if (workspacePolled.value) {
-    workspacePolling = setInterval(() => {
-      if (!document.hidden && !workspaceRead) refreshWorkspace()
-    }, 5000)
-  }
-  if (!popout.value) {
+  if (workspacePolled.value) pollWorkspace(5000)
+  if (!popout.value && !IS_LIVE) {
     telemetryPoller = createEngineTelemetryPoller({
       onUpdate: (next) => { engineTelemetry.value = next },
       baseIntervalMs: technical.value ? TECHNICAL_POLL_MS : DEFAULT_POLL_MS,
@@ -797,43 +887,42 @@ onMounted(() => {
     if (!popout.value) clock = setInterval(() => { now.value = Date.now() }, 5000)
     return
   }
-  loadHistory()
-  clock = setInterval(() => { now.value = Date.now() }, 1000)
+  if (!IS_LIVE) startChart()        // a LIVE chart starts once its page is open (liveOpen)
 })
 onBeforeUnmount(() => {
   window.removeEventListener('popstate', handlePopstate)
   window.removeEventListener('keydown', chatAskShortcut)
   window.removeEventListener('storage', onStorage)
+  window.removeEventListener('focus', readMainWindow)
+  window.removeEventListener('pageshow', onPageShow)
   document.removeEventListener('visibilitychange', onTelemetryVisibility)
   window.removeEventListener('online', onTelemetryOnline)
   telemetryPoller?.dispose()
-  clearTimeout(retry)
+  stopPage()
   clearInterval(clock)
-  clearInterval(workspacePolling)
   accountReads.abort()
   workspaceRead?.abort()
-  indicatorPending?.abort()
-  const connection = socket
-  socket = undefined
-  connection?.close()
 })
 </script>
 
 <template>
-  <header class="app-header">
+  <LiveBar v-if="IS_LIVE" :ready="access === 'ok'" :profile="profileId" @session-lost="refreshAccount" />
+  <p v-if="environmentMismatch" class="env-mismatch" role="status" data-testid="environment-mismatch">This window stays in {{ PAGE_ENVIRONMENT === LIVE ? 'LIVE' : 'PAPER' }}. The main window now shows {{ mainWindow === LIVE ? 'LIVE' : 'PAPER' }}.</p>
+  <header v-if="!popout" class="app-header">
     <div class="header-start">
       <button ref="menuButton" type="button" class="menu-button" aria-label="Open menu" title="Menu"
               aria-controls="nav-drawer" :aria-expanded="drawerOpen" @click="drawerOpen = !drawerOpen">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
       </button>
-      <a class="brand" :href="dashboardHref" aria-label="Bullward home" title="Dashboard"><span class="brand-mark" aria-hidden="true">I↗</span></a>
+      <a class="brand" :href="dashboardHref" aria-label="Bullward home" :title="IS_LIVE ? 'Accounts' : 'Dashboard'"><span class="brand-mark" aria-hidden="true">I↗</span></a>
+      <EnvironmentSwitch :env="PAGE_ENVIRONMENT" :disabled="switchBlocked" @switch="switchEnvironment" />
     </div>
     <nav aria-label="Workspace">
       <a v-for="item in navItems" :key="item.view" :href="item.href" :aria-current="view === item.view && !invalidRoute ? 'page' : undefined">{{ item.label }}</a>
       <div class="header-actions">
-        <a class="paper-nav" :href="paperHref" :aria-current="paper ? 'page' : undefined">Paper portfolios</a>
+        <a v-if="!IS_LIVE" class="paper-nav" :href="paperHref" :aria-current="paper ? 'page' : undefined">Paper portfolios</a>
         <EngineStatus
-          v-if="!popout"
+          v-if="!IS_LIVE"
           :telemetry="engineTelemetry"
           :now="now"
           :automation-running-locally="automationActive"
@@ -845,6 +934,7 @@ onBeforeUnmount(() => {
           :selected-portfolio-automated-symbols="portfolio ? (portfolio.automated_symbols ?? []) : null"
           @refresh="refreshEngineTelemetry"
         />
+        <a v-if="paperAutomationRuns" class="paper-running" :href="paperAutomationHref" title="Opens Paper Trade automation in PAPER" data-testid="paper-running">Paper automation running</a>
         <button class="theme-toggle" :aria-label="dark ? 'Light mode' : 'Dark mode'" :title="dark ? 'Switch to light mode' : 'Switch to dark mode'" @click="dark = !dark">
           <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <g v-if="dark"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M19 5l-1.5 1.5m-11 11L5 19"/></g>
@@ -865,8 +955,8 @@ onBeforeUnmount(() => {
              @close="closeDrawer" @select-portfolio="selectPortfolio" @select-profile="selectProfile" @sign-out="signOutAccount"
              @toggle-dark="dark = !dark" @toggle-tape="tapeOn = !tapeOn" @open-demo="emit('open-demo')" />
   <TickerTape v-if="tapeShown" :holdings="portfolio?.position_details ?? []" />
-  <FillAlerts v-if="profile && !popout && !accountScreen" :key="profile.id" :profile="profile.id" :portfolios="portfolios" :desk="desk"/>
-  <WelcomeBack v-if="profile && !popout && !accountScreen" :key="'welcome-' + profile.id" :profile="profile.id" :portfolios="portfolios"/>
+  <FillAlerts v-if="!IS_LIVE && profile && !popout && !accountScreen" :key="profile.id" :profile="profile.id" :portfolios="portfolios" :desk="desk"/>
+  <WelcomeBack v-if="!IS_LIVE && profile && !popout && !accountScreen" :key="'welcome-' + profile.id" :profile="profile.id" :portfolios="portfolios"/>
   <OnboardingWizard v-if="accountScreen === 'onboarding'" :key="'onboarding-' + profile.id" :profile="profile"
                     :preferences="activePreferences" :editing="Boolean(activePreferences?.updated_at)" :dark="dark"
                     @saved="onboardingSaved" @skip="skipOnboarding" @toggle-dark="dark = !dark" />
@@ -874,10 +964,19 @@ onBeforeUnmount(() => {
               :account="account" :current-profile="profile" :dark="dark" @authenticated="authenticated" @mode="changeAuthMode"
               @use-profile="useProfile" @cancel="leaveAccountScreen" @toggle-dark="dark = !dark" @open-demo="emit('open-demo', accountScreen)" />
   <main v-else-if="ACCOUNT_VIEWS.includes(view)" role="status">Loading account…</main>
+  <main v-else-if="otherEnvironment">
+    <p class="env-note" data-testid="environment-note"><span><strong>{{ otherEnvironment === PAPER ? 'Paper only.' : 'LIVE only.' }}</strong>{{ pageLabel }} {{ otherEnvironment === PAPER ? 'works with simulated money.' : 'shows your real accounts.' }}</span>
+      <button type="button" :disabled="switchBlocked" @click="switchEnvironment(otherEnvironment)">Switch to {{ otherEnvironment === PAPER ? 'PAPER' : 'LIVE' }}</button></p>
+  </main>
+  <LiveGate v-else-if="liveGated" :access="access" :profile="profile" :account="account" :error="workspaceError" :popout="Boolean(popout)" :disabled="switchBlocked" @paper="switchEnvironment(PAPER)" @use-account="selectProfile" />
+  <main v-else-if="view === 'accounts'">
+    <p v-if="invalidRoute" class="notice route-notice" role="status">{{ invalidRoute }}</p>
+    <LiveAccounts :key="account.id" :profile="profile" :session="liveSession" @order-busy="orderBusy = $event" @session-lost="refreshAccount" />
+  </main>
   <main v-else-if="!authLoaded && profile?.has_credentials" role="status">Checking session…</main>
   <main v-else-if="desk || listsPage" :class="panelPopout ? `panel-popout popout-${popout}` : ''">
     <p v-if="workspaceError" role="alert">{{ workspaceError }}</p>
-    <Watchlists v-if="listsPage && profile" :key="profile.id" :profile="profile" :portfolios="portfolios"/>
+    <Watchlists v-if="listsPage && profile" :key="profile.id" :profile="profile" :portfolios="portfolios" @session-lost="refreshAccount"/>
     <AutomationDesk v-if="desk && portfolio" :key="profile.id" :profile="profile" :portfolio="portfolio" :portfolios="portfolios" :section="popout || ''"
                     :preferred-horizon="automationHorizon(activePreferences)" :preferred-risk-percent="activePreferences?.completed ? activePreferences.default_risk_percent : null"
                     @select="selectPortfolio" @changed="refreshWorkspace()" @busy="automationBusy = $event"/>
@@ -901,7 +1000,7 @@ onBeforeUnmount(() => {
                      @select="selectProfile" @changed="refreshWorkspace({ profile: $event })" @sign-out="signOutAccount" />
     <PaperPortfolios v-if="paper && profile && portfolio" :key="profile.id" :profile="profile"
                      :portfolio="portfolio" :portfolios="portfolios" @select="selectPortfolio"
-                     @changed="refreshWorkspace({ portfolio: $event })" @ordered="refreshWorkspace()" />
+                     @changed="refreshWorkspace({ portfolio: $event })" @ordered="refreshWorkspace()" @session-lost="refreshAccount" />
     <p v-if="workspaceError" role="alert">{{ workspaceError }} <button @click="refreshWorkspace()">Retry</button></p>
     <p v-else-if="!profile || (paper && !portfolio)" role="status">Loading workspace…</p>
   </main>
@@ -925,7 +1024,7 @@ onBeforeUnmount(() => {
       <div>
         <strong>{{ sandbox ? 'PaperTrade sandbox' : 'Production data' }}</strong>
         <small v-if="sandbox">May be delayed or synthetic. Chart only. No account or order changes.</small>
-        <small><a :href="chartLink({ paperFeed: !sandbox })">{{ sandbox ? 'View production chart' : 'Open PaperTrade chart' }}</a></small>
+        <small v-if="!IS_LIVE"><a :href="chartLink({ paperFeed: !sandbox })">{{ sandbox ? 'View production chart' : 'Open PaperTrade chart' }}</a></small>
       </div>
       <StockSearch v-if="!rows.length || error" :symbol="symbol" :disabled="portfolioLocked"
                    :sessions="chartSessions" :session="session" @session="changeSession" @select="selectSymbol" />
@@ -938,8 +1037,8 @@ onBeforeUnmount(() => {
         <small v-else>{{ historyStatus }}<template v-if="!sandbox"> · {{ feedStatus === 'live' ? 'Snapshot polling active' : 'Live snapshots unavailable' }}
           <template v-if="latest && feedStatus !== 'live'"> · Showing saved history</template></template>
         </small>
-        <small v-if="session !== 'RTH'">Daily bars are grouped by session. <a v-if="!sandbox" :href="chartLink({ regular: true })">Regular chart with paper automation</a></small>
-        <a v-if="!sandbox" :href="routeHref('automation', { symbol })">Automate {{ symbol }} or multiple stocks</a>
+        <small v-if="session !== 'RTH'">Daily bars are grouped by session. <a v-if="!sandbox" :href="chartLink({ regular: true })">Regular chart{{ IS_LIVE ? '' : ' with paper automation' }}</a></small>
+        <a v-if="!sandbox && !IS_LIVE" :href="routeHref('automation', { symbol })">Automate {{ symbol }} or multiple stocks</a>
       </div>
       <a v-if="!sandbox && !popout && portfolio" href="#manual-order">Paper order</a>
       <button :disabled="refreshing" @click="refreshHistory">Refresh Webull</button>
@@ -952,13 +1051,13 @@ onBeforeUnmount(() => {
                     :automation-active="automationActive" :automation-busy="automationBusy"
                     @frame="setRows($event.map(({ candle, ...status }) => ({ ...candle, ...status })))"
                     @playing="playing = $event" @context="replayContext = $event" @ready="replayReady = $event" @busy="replayBusy = $event" />
-    <p v-if="!sandbox && !popout && !rows.length && askBlocked" class="muted" data-testid="ask-blocked">Ask about chart · {{ askBlocked }}</p>
+    <p v-if="!IS_LIVE && !sandbox && !popout && !rows.length && askBlocked" class="muted" data-testid="ask-blocked">Ask about chart · {{ askBlocked }}</p>
     <div class="analysis-grid" :class="{ 'has-viewer': showViewer }">
       <ChartPositions v-if="showViewer" :key="profile.id" :profile="profile" :portfolio="portfolio"
                       :symbol="symbol" :disabled="portfolioLocked" :market="marketPhase" @select="selectSymbol" />
       <section v-if="loading || (!replay && !rows.length && !error && historyStatus === 'Checking Webull history')" class="notice" role="status">Loading candles…</section>
       <section v-else-if="error" class="notice error" role="alert"><h2>Unable to load history</h2><p>{{ error }}</p><p v-if="popout"><a :href="popoutReturnHref">Return to workstation</a></p><button @click="loadHistory">Retry</button></section>
-      <section v-else-if="popout === 'quote' && (replay || sandbox)" class="notice" role="status"><h2>Live quote pop-out unavailable here</h2><p>The quote summary panel is available on the production Live chart.</p><p><a :href="popoutReturnHref">Return to {{ replay ? 'Replay' : 'PaperTrade chart' }}</a></p></section>
+      <section v-else-if="popout === 'quote' && (replay || sandbox)" class="notice" role="status"><h2>Live quote pop-out unavailable here</h2><p>The quote summary panel is available on the production chart.</p><p><a :href="popoutReturnHref">Return to {{ replay ? 'Replay' : 'PaperTrade chart' }}</a></p></section>
       <section v-else-if="!rows.length && !replay" class="notice" role="status"><h2>No candles available for {{ symbol }}</h2><p>{{ historyStatus }}. Saved candles appear here when available.</p><p v-if="popout"><a :href="popoutReturnHref">Open full chart</a></p><button @click="loadHistory">Reload history</button></section>
       <section v-else-if="!rows.length && replay && popout" class="notice" role="status"><h2>No replay data loaded in this pop-out</h2><p>Open a replay pop-out from an active Replay view to inspect candles here.</p><p><a :href="popoutReturnHref">Open Replay</a></p></section>
       <template v-else-if="rows.length">
@@ -973,10 +1072,10 @@ onBeforeUnmount(() => {
             <p v-else-if="replay">▶︎ Replay</p>
             <p v-else-if="sandbox">Webull PaperTrade · Sandbox prices may be delayed or synthetic</p>
             <div class="chart-actions">
-              <button v-if="!sandbox && !popout" @click="openSide('chat')">Chart chat</button>
-              <button v-if="!sandbox" :disabled="!!askBlocked" aria-controls="chart-decision" aria-keyshortcuts="Alt+A"
+              <button v-if="!sandbox && !popout" @click="openSide('chat')">{{ IS_LIVE ? 'Chat' : 'Chart chat' }}</button>
+              <button v-if="!sandbox && !IS_LIVE" :disabled="!!askBlocked" aria-controls="chart-decision" aria-keyshortcuts="Alt+A"
                       :title="askBlocked || 'Ask about chart (Alt+A)'" @click="askAboutChart"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Ask about chart</button>
-              <small v-if="!sandbox && askBlocked" data-testid="ask-blocked">{{ askBlocked }}</small>
+              <small v-if="!sandbox && !IS_LIVE && askBlocked" data-testid="ask-blocked">{{ askBlocked }}</small>
               <span class="interval">{{ intervals[interval] }} · UTC</span><button class="quiet" aria-label="Pop out chart" title="Pop out chart" @click="openPanel('chart')">↗</button><button class="quiet" @click="chart?.resetView()">Reset view</button></div>
           </div>
           <ChartTimeControls position="above" :presets="ranges" :range="range" :intervals="intervals"
@@ -1062,10 +1161,10 @@ onBeforeUnmount(() => {
           <dl class="price-grid"><div v-for="field in ['open', 'high', 'low', 'close']" :key="field"><dt>{{ field }}</dt><dd :data-testid="`selected-${field}`">{{ price(selected[field]) }}</dd></div></dl>
           <div class="volume-detail"><span class="label">Candle volume</span><strong data-testid="selected-volume">{{ count(selected.volume) }} <small v-if="selected.volume !== null">shares</small></strong></div>
           <p class="inspector-note">{{ selected.ended ? 'Interval ended' : 'Forming' }} · {{ selected.observed_minutes }} of {{ selected.expected_minutes }} minutes observed</p>
-          <button v-if="!sandbox && popout === 'inspector'" :disabled="!!askBlocked" aria-controls="chart-decision" aria-keyshortcuts="Alt+A"
+          <button v-if="!IS_LIVE && !sandbox && popout === 'inspector'" :disabled="!!askBlocked" aria-controls="chart-decision" aria-keyshortcuts="Alt+A"
                   :title="askBlocked || 'Ask about chart (Alt+A)'" @click="askAboutChart"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Ask about chart</button>
-          <small v-if="!sandbox && popout === 'inspector' && askBlocked" data-testid="ask-blocked">{{ askBlocked }}</small>
-          <small v-else-if="!sandbox && !selected.ended">Analysis uses the latest completed candle.</small>
+          <small v-if="!IS_LIVE && !sandbox && popout === 'inspector' && askBlocked" data-testid="ask-blocked">{{ askBlocked }}</small>
+          <small v-else-if="!IS_LIVE && !sandbox && !selected.ended">Analysis uses the latest completed candle.</small>
           <dl v-if="selectedIndicators.length" class="indicator-values">
             <div v-for="item in selectedIndicators" :key="item.id">
               <dt>{{ item.name }}</dt><dd>{{ item.point?.value == null ? 'Unavailable' : price(item.point.value) }}<small v-if="item.point?.partial"> · partial session</small></dd>
@@ -1080,7 +1179,8 @@ onBeforeUnmount(() => {
       <div v-if="candlesExpanded" id="candle-data" class="table-scroll"><table><thead><tr><th scope="col">Start (UTC)</th><th scope="col">Open</th><th scope="col">High</th><th scope="col">Low</th><th scope="col">Close</th><th scope="col">Volume (shares)</th></tr></thead><tbody><tr v-for="row in candlePageRows" :key="row.timestamp" :class="{ selected: selectedTime === row.timestamp }"><th scope="row"><button class="time-button" :aria-pressed="selectedTime === row.timestamp" @click="selectCandle(row.timestamp)">{{ utcDate(row.timestamp) }} · {{ utcTime(row.timestamp) }}</button></th><td>{{ price(row.open) }}</td><td>{{ price(row.high) }}</td><td>{{ price(row.low) }}</td><td>{{ price(row.close) }}</td><td>{{ count(row.volume) }}</td></tr></tbody></table></div>
     </section>
     <div v-if="replay && !popout" id="replay-ledger"></div>
-    <PaperAccount v-if="!replay && !sandbox && (!popout || popout === 'order') && portfolio"
+    <LiveChartTrade v-if="liveOpen && liveView && !popout" :key="profileId" :profile="profileId" :symbol="symbol" :session="liveSession" @busy="orderBusy = $event" @session-lost="refreshAccount" />
+    <PaperAccount v-if="!IS_LIVE && !replay && !sandbox && (!popout || popout === 'order') && portfolio"
                   id="manual-order" :key="portfolio.id + orderSymbol" :locked="targetTicker !== orderSymbol" live orders-only :book="portfolio.id"
                   :venue="portfolio" :portfolio-name="portfolio.name" :symbol="orderSymbol"
                   :regular-session="(scheduled !== 'unknown' ? scheduled : workspace?.market?.session) === 'RTH'"
@@ -1111,22 +1211,23 @@ onBeforeUnmount(() => {
     </section>
     <div class="assistant-pane" :class="{ 'side-open': side === 'analysis', 'chart-decision-active': !!popout }" @keydown.esc="closeSide">
       <button v-if="side === 'analysis'" class="close-side" @click="closeSide">Close analysis</button>
-      <ChartDecision v-if="!sandbox" :key="replay ? assessmentScope : assessmentScope + ':' + portfolio?.id + ':' + symbol" ref="chartDecision"
+      <ChartDecision v-if="!sandbox && !IS_LIVE" :key="replay ? assessmentScope : assessmentScope + ':' + portfolio?.id + ':' + symbol" ref="chartDecision"
                      :history-scope="assessmentScope" :blocked-reason="askBlocked" @busy="decisionBusy = $event"
                      @ask-again="askAboutChart" @discuss="discussInChat" @key-status="askKeyMissing = !$event.openai" />
     </div>
     <footer class="attribution">TradingView Lightweight Charts™<br>Copyright (с) 2025 TradingView, Inc. <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView</a> · <a href="https://tradingview.github.io/lightweight-charts/docs" target="_blank" rel="noopener noreferrer">Chart documentation</a></footer>
   </main>
-  <button v-if="!panelPopout" class="chat-launch" aria-controls="chart-agent-chat" :aria-expanded="side === 'chat'"
-          aria-label="Toggle chart chat" title="Open chat" :disabled="!profile" @click="side === 'chat' ? closeSide() : openSide('chat')">
+  <LiveExpiryAlerts v-if="liveOpen && !popout" :key="'expiry-' + profileId" :session="liveSession" @session-lost="refreshAccount" />
+  <button v-if="chatReady && !panelPopout" class="chat-launch" aria-controls="chart-agent-chat" :aria-expanded="side === 'chat'"
+          aria-label="Toggle chart chat" title="Open chat" @click="side === 'chat' ? closeSide() : openSide('chat')">
     <svg viewBox="0 0 32 32" width="30" height="30" fill="none" aria-hidden="true">
       <path d="M24 12v7a6 6 0 0 1-6 6h-7l-6 4 1-7a6 6 0 0 1-2-5v-5a6 6 0 0 1 6-6h6" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
       <path fill="currentColor" d="M24 1q1 6 7 7-6 1-7 7-1-6-7-7 6-1 7-7ZM14 11q1 4 5 5-4 1-5 5-1-4-5-5 4-1 5-5Z"/>
     </svg>
   </button>
   <div v-show="side === 'chat'" class="side-open chat-window" @keydown.esc="closeSide">
-    <ChartAgentChat v-if="profile" ref="chatPanel" :key="profileId" :profile="profileId" :book="portfolio?.id" :portfolio-name="portfolio?.name" :ticker="!chatHasChart ? '' : replay ? replayContext?.symbol : symbol"
-                    :visible="side === 'chat'" :paper="paperPanel?.state" :mode="!chatHasChart ? 'Workspace' : replay ? 'Replay' : 'Live'"
+    <ChartAgentChat v-if="chatReady" ref="chatPanel" :key="profileId" :profile="profileId" :book="portfolio?.id" :portfolio-name="portfolio?.name" :ticker="!chatHasChart ? '' : replay ? replayContext?.symbol : symbol"
+                    :visible="side === 'chat'" :explain-only="IS_LIVE" :paper="paperPanel?.state" :mode="!chatHasChart ? 'Workspace' : replay ? 'Replay' : 'Chart'"
                     :can-assess="chatHasChart && !!chatCandle" :current-chart="currentChatChart"
                     :apply-assessment="applyChatAssessment" @close="closeSide" @open-ticker="openChatTicker"
                     @new-chat="chartDecision?.clearChatAssessment(); openSide('chat')" />
@@ -1179,7 +1280,6 @@ onBeforeUnmount(() => {
 .chart-time-standalone { margin-bottom: 16px; }
 .crossover-list { width: 100%; max-height: 240px; overflow: auto; display: flex; flex-wrap: wrap; gap: 8px; }
 #candle-data { max-height: 360px; overflow: auto; }
-body:has(.popout, .panel-popout) .app-header { display: none; }
 .panel-popout { max-width: none; padding: 14px; }
 .popout-order > :not(#manual-order) { display: none !important; }
 .popout-button { min-width: 30px; height: 28px; padding: 0 8px; }

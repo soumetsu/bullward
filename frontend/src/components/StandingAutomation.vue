@@ -1,10 +1,12 @@
 <script setup>
+import ExplainButton from './ExplainButton.vue'
+import ShowMore from './ShowMore.vue'
 import { computed, ref, watch } from 'vue'
 import { createChart, LineSeries } from 'lightweight-charts'
 import { postJson, putJson, requestJson } from '../api'
 import { getHorizon } from '../horizons'
 
-const props = defineProps({ run: Object, profile: String, book: String, webull: Boolean })
+const props = defineProps({ run: Object, profile: String, book: String, webull: Boolean, lossReason: String })
 const emit = defineEmits(['changed'])
 const history = ref(null)
 const edit = ref(null)
@@ -13,7 +15,6 @@ const selected = ref('')
 const name = ref('')
 const error = ref('')
 const busy = ref(false)
-const open = ref(false)
 const chartHost = ref(null)
 const endpoint = computed(() => props.run && '/api/paper/automation/' + encodeURIComponent(props.run.id))
 const profileEndpoint = computed(() => props.profile && '/api/profiles/' + encodeURIComponent(props.profile) + '/automation')
@@ -45,7 +46,6 @@ function adopt(payload) {
 }
 
 async function load() {
-  if (!open.value) return
   const ticket = ++sequence
   try {
     const [details, saved] = await Promise.all([
@@ -61,12 +61,25 @@ async function load() {
   }
 }
 
-watch([endpoint, profileEndpoint, open], () => {
+watch([endpoint, profileEndpoint], () => {
   sequence++
   error.value = ''
   history.value = null
   edit.value = null
   load()
+}, { immediate: true })
+
+// The header shows net result and the loss limit while history is collapsed, so refresh those
+// figures when the run changes state. The settings form and its version are left as they are.
+watch(() => props.run?.state, async (state, previous) => {
+  if (!previous || !state || !endpoint.value) return
+  const ticket = sequence
+  try {
+    const { days, track_record } = await requestJson(endpoint.value + '/history')
+    if (ticket === sequence && history.value) history.value = { ...history.value, days, track_record }
+  } catch (cause) {
+    if (ticket === sequence) error.value = cause.message
+  }
 })
 
 watch([chartHost, history], ([host, payload], _, cleanup) => {
@@ -82,7 +95,7 @@ watch([chartHost, history], ([host, payload], _, cleanup) => {
   })
   theme.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
   cleanup(() => { theme.disconnect(); chart.remove() })
-  for (const [field, color] of [['return_pct', '#27977c'], ['spy_return_pct', '#8296c2']]) {
+  for (const [field, color] of [['return_pct', '#5587ca'], ['spy_return_pct', '#9298a4']]) {
     const line = chart.addSeries(LineSeries, { color, lineWidth: 2, priceFormat: { type: 'percent' } })
     let equity = 1
     line.setData(days.map(day => {
@@ -146,57 +159,74 @@ function templateAction(kind) {
 
 <template>
   <section class="panel tool-panel standing-automation">
-    <details @toggle="open = $event.target.open">
-      <summary><strong>Standing automation</strong><span v-if="lifecycle"> · {{ lifecycle }}</span></summary>
-      <p v-if="run?.next_open">Next open {{ new Date(run.next_open).toLocaleString() }}</p>
-      <p v-if="today?.metrics?.loss_limit_hit" role="status">Daily loss limit reached. Exits remain active.</p>
-      <p v-if="error" role="alert">{{ error }}</p>
-      <template v-if="history">
-        <h3>History</h3>
-        <button type="button" :disabled="busy" @click="load">Refresh history</button>
-        <p v-if="!history.days.length">No session history yet.</p>
-        <p v-else>{{ history.track_record.days }} completed sessions · Net {{ money(history.track_record.net_pnl) }}
-          · PF {{ history.track_record.profit_factor?.toFixed(2) ?? '—' }}
-          · Expectancy {{ history.track_record.expectancy_r?.toFixed(2) ?? '—' }} R
-          · Drawdown {{ percentage(history.track_record.max_drawdown * 100) }}
-          · Sharpe {{ history.track_record.sharpe?.toFixed(2) ?? '—' }}
-          · Sortino {{ history.track_record.sortino?.toFixed(2) ?? '—' }}</p>
-        <figure v-if="history.track_record.days >= 2" class="standing-curve">
-          <figcaption><span>Portfolio</span> · <span>SPY</span> cumulative return</figcaption>
-          <div ref="chartHost" aria-label="Cumulative standing automation and SPY returns"></div>
-        </figure>
-        <div v-if="history.days.length" class="standing-days">
-          <details v-for="day in history.days" :key="day.session">
-            <summary>{{ day.session }} · {{ money(day.metrics.net_pnl) }} ({{ percentage(day.metrics.return_pct) }})
-              · SPY {{ percentage(day.metrics.spy_return_pct) }} · {{ day.metrics.trades ?? 0 }} exits · v{{ day.settings_version }}</summary>
-            <p>Win rate {{ percentage(day.metrics.win_rate == null ? null : 100 * day.metrics.win_rate) }}
-              · Drawdown {{ percentage(day.metrics.max_drawdown == null ? null : 100 * day.metrics.max_drawdown) }}</p>
-            <p v-for="(record, strategy) in day.metrics.by_strategy" :key="strategy">
-              {{ strategy }} · {{ record.exits }} exits · {{ money(record.realized) }} realized
-            </p>
-            <ul v-if="day.metrics.switches?.length">
-              <li v-for="(change, index) in day.metrics.switches" :key="index">{{ change.symbol }} · {{ change.trigger }} · {{ change.rationale }}</li>
-            </ul>
-          </details>
-        </div>
-      </template>
-      <form v-if="edit && run?.enabled" class="standing-form" @submit.prevent="save">
+    <header class="standing-heading">
+      <h3>Standing automation <ExplainButton term="standing automation" section="Standing automation settings" /></h3>
+      <span v-if="lifecycle">{{ lifecycle }}</span>
+      <strong v-if="history?.days.length"
+              :class="{ 'positive-change': history.track_record.net_pnl > 0, 'negative-change': history.track_record.net_pnl < 0 }">
+        Net {{ money(history.track_record.net_pnl) }}
+      </strong>
+    </header>
+    <p v-if="run?.next_open">Next open {{ new Date(run.next_open).toLocaleString() }}</p>
+    <p v-if="lossReason || today?.metrics?.loss_limit_hit" class="standing-loss" role="status">
+      Daily loss limit reached. {{ lossReason }} Exits remain active.
+    </p>
+    <p v-if="error" role="alert">{{ error }}</p>
+    <div v-if="profileEndpoint" class="standing-actions">
+      <button type="button" :disabled="busy" @click="action(() => postJson(profileEndpoint + '/pause-all', {}))">Pause all automations</button>
+    </div>
+    <ShowMore v-if="history" storage-key="standing-history" label="History" data-testid="standing-history-disclosure" v-slot="{ open }">
+      <button type="button" :disabled="busy" @click="load">Refresh history</button>
+      <p v-if="!history.days.length">No session history yet.</p>
+      <p v-else>{{ history.track_record.days }} completed sessions · Net {{ money(history.track_record.net_pnl) }}
+        · PF {{ history.track_record.profit_factor?.toFixed(2) ?? '—' }}
+        · Expectancy {{ history.track_record.expectancy_r?.toFixed(2) ?? '—' }} R
+        · Drawdown {{ percentage(history.track_record.max_drawdown * 100) }}
+        · Sharpe {{ history.track_record.sharpe?.toFixed(2) ?? '—' }}
+        · Sortino {{ history.track_record.sortino?.toFixed(2) ?? '—' }}</p>
+      <figure v-if="open && history.track_record.days >= 2" class="standing-curve">
+        <figcaption><span>Portfolio</span> · <span>SPY</span> cumulative return</figcaption>
+        <div ref="chartHost" aria-label="Cumulative standing automation and SPY returns"></div>
+      </figure>
+      <div v-if="history.days.length" class="standing-days">
+        <details v-for="day in history.days" :key="day.session">
+          <summary>{{ day.session }} · {{ money(day.metrics.net_pnl) }} ({{ percentage(day.metrics.return_pct) }})
+            · SPY {{ percentage(day.metrics.spy_return_pct) }} · {{ day.metrics.trades ?? 0 }} exits · v{{ day.settings_version }}</summary>
+          <p>Win rate {{ percentage(day.metrics.win_rate == null ? null : 100 * day.metrics.win_rate) }}
+            · Drawdown {{ percentage(day.metrics.max_drawdown == null ? null : 100 * day.metrics.max_drawdown) }}</p>
+          <p v-for="(record, strategy) in day.metrics.by_strategy" :key="strategy">
+            {{ strategy }} · {{ record.exits }} exits · {{ money(record.realized) }} realized
+          </p>
+          <ul v-if="day.metrics.switches?.length">
+            <li v-for="(change, index) in day.metrics.switches" :key="index">{{ change.symbol }} · {{ change.trigger }} · {{ change.rationale }}</li>
+          </ul>
+        </details>
+      </div>
+    </ShowMore>
+    <p v-if="edit?.options && run?.enabled" class="standing-cutoff-note">Multi-day options always flatten by 15:30 ET one trading day before expiry (0DTE at 15:30 ET).</p>
+    <ShowMore v-if="edit && run?.enabled" storage-key="standing-settings" label="Settings" advanced data-testid="standing-settings-disclosure">
+      <form class="standing-form" @submit.prevent="save">
         <h3>Settings · v{{ history?.version }}</h3>
         <label>Tickers <input v-model="edit.symbols" required></label>
-        <label>Horizon <select v-model="edit.horizon_choice" @change="edit.horizon_choice && edit.horizon_choice !== 'auto' && (edit.interval = getHorizon(edit.horizon_choice).defaultInterval)">
+        <div class="standing-field"><label>Horizon <select v-model="edit.horizon_choice" @change="edit.horizon_choice && edit.horizon_choice !== 'auto' && (edit.interval = getHorizon(edit.horizon_choice).defaultInterval)">
           <option v-if="edit.selection" value="auto">Auto (Scalp · Intraday · Swing)</option>
           <option v-if="!edit.horizon && edit.horizon_choice !== 'auto'" value="">Original</option>
           <option value="scalp">Scalp</option><option value="intraday">Intraday</option><option value="swing">Swing</option>
         </select></label>
+          <ExplainButton term="horizon" section="Standing automation settings" />
+        </div>
         <label v-if="edit.horizon_choice !== 'auto'">Interval <input v-model="edit.interval" required></label>
-        <label><input type="checkbox" v-model="edit.allow_overnight"> Hold swing positions overnight</label>
-        <p v-if="edit.options" class="standing-cutoff-note">Multi-day options always flatten by 15:30 ET one trading day before expiry (0DTE at 15:30 ET).</p>
+        <div class="standing-field"><label><input type="checkbox" v-model="edit.allow_overnight"> Hold swing positions overnight</label>
+          <ExplainButton term="overnight hold" section="Standing automation settings" />
+        </div>
         <label v-if="edit.options"><input type="checkbox" v-model="edit.small_portfolio_options_override"> Small portfolio (&lt;$6k) 1-contract option override</label>
         <label>Risk <select v-model="edit.risk_level"><option>conservative</option><option>balanced</option><option>aggressive</option></select></label>
         <label><input type="checkbox" v-model="edit.ai_review" :disabled="!edit.selection"> AI trade review</label>
         <label><input type="checkbox" v-model="edit.options"> Options</label>
         <label v-if="edit.options"><input type="checkbox" v-model="edit.mixed"> Shares and options</label>
-        <label>Daily loss % <input type="number" min=".1" max="10" step=".1" v-model="edit.daily_loss" placeholder="Risk default"></label>
+        <div class="standing-field"><label>Daily loss % <input type="number" min=".1" max="10" step=".1" v-model="edit.daily_loss" placeholder="Risk default"></label>
+          <ExplainButton term="daily loss limit" section="Standing automation settings" />
+        </div>
         <label>Account daily loss % <input type="number" min=".1" max="10" step=".1" v-model="edit.account_daily_loss" placeholder="Off"></label>
         <label>Maximum positions <input type="number" min="1" max="5" v-model="edit.max_positions" required></label>
         <label>Maximum position % <input type="number" min="1" max="20" step=".1" v-model="edit.max_position_pct" required></label>
@@ -204,12 +234,17 @@ function templateAction(kind) {
         <label>Daily switches per ticker <input type="number" min="0" max="5" v-model="edit.max_daily_switches" required></label>
         <label>Swing dwell, sessions <input type="number" min="1" max="20" v-model="edit.swing_min_sessions" required></label>
         <label><input type="checkbox" v-model="edit.intraday_hold_to_close"> Hold intraday selections to close</label>
-        <label>Challenger expectancy margin % <input type="number" min="1" max="100" v-model="edit.expectancy_margin" required></label>
-        <label>Challenger fit margin % <input type="number" min="1" max="50" v-model="edit.fit_margin" required></label>
+        <div class="standing-field"><label>Challenger expectancy margin % <input type="number" min="1" max="100" v-model="edit.expectancy_margin" required></label>
+          <ExplainButton term="expectancy margin" section="Standing automation settings" />
+        </div>
+        <div class="standing-field"><label>Challenger fit margin % <input type="number" min="1" max="50" v-model="edit.fit_margin" required></label>
+          <ExplainButton term="fit margin" section="Standing automation settings" />
+        </div>
         <button :disabled="busy">Save automation settings</button>
       </form>
-      <div v-if="profileEndpoint" class="standing-form">
-        <h3>Templates</h3>
+    </ShowMore>
+    <ShowMore v-if="profileEndpoint" storage-key="standing-templates" label="Templates" advanced>
+      <div class="standing-form">
         <label>Saved template <select v-model="selected"><option value="">Choose…</option>
           <option v-for="item in templates" :key="item.id" :value="item.id">{{ item.name }}</option>
         </select></label>
@@ -219,22 +254,27 @@ function templateAction(kind) {
           <button :disabled="busy || !name.trim() || !selected" @click="templateAction('rename')">Rename</button>
           <button :disabled="busy || !selected || run?.enabled" @click="templateAction('start')">Start template</button>
           <button :disabled="busy || !selected" @click="templateAction('delete')">Delete template</button>
-          <button :disabled="busy" @click="action(() => postJson(profileEndpoint + '/pause-all', {}))">Pause all automations</button>
         </div>
       </div>
-    </details>
+    </ShowMore>
   </section>
 </template>
 
 <style scoped>
+.standing-automation { font-variant-numeric:tabular-nums; }
+.standing-heading { display:flex; flex-wrap:wrap; align-items:center; gap:6px 12px; }
+.standing-heading h3 { margin:0; font-size:15px; }
+.standing-heading > span { color:var(--term-text-muted); }
+#app .standing-loss { color:var(--term-warn); }
+.standing-field { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:4px; align-items:start; }
 .standing-form { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr)); gap:.65rem; margin-block:1rem; }
-.standing-form h3,.standing-actions,.standing-cutoff-note { grid-column:1/-1; }
+.standing-form h3,.standing-actions { grid-column:1/-1; }
 .standing-cutoff-note { margin:0; font-size:.85rem; opacity:.82; }
 .standing-form label { display:grid; gap:.3rem; align-content:start; }
 .standing-form label:has(input[type="checkbox"]) { display:flex; align-items:center; }
 .standing-actions { display:flex; gap:.5rem; flex-wrap:wrap; }
 .standing-days { display:grid; gap:.5rem; }
 .standing-curve { margin:1rem 0; }
-.standing-curve figcaption span:first-child { color:#27977c; }
-.standing-curve figcaption span:nth-child(2) { color:#8296c2; }
+#app .standing-curve figcaption span:first-child { color:var(--term-accent); }
+#app .standing-curve figcaption span:nth-child(2) { color:var(--term-text-muted); }
 </style>

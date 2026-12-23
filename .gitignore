@@ -21,7 +21,12 @@ __pycache__/
 /backend/data/market-observations.sqlite3*
 /backend/data/invest-*/
 /backend/data/schwab-token.json*
+/backend/data/.schwab-token.*
 /backend/data/spread_calibration.json*
+# The broker fingerprint key and the Webull live access token (backend/brokers/); the * covers temporary files
+/backend/data/broker-fingerprint.key*
+/backend/data/broker-rejections.json*
+/backend/data/webull-live-token.json*
 
 # Project notes stay on this computer (the GitHub repository is public); see AGENTS.md
 /handoffs/

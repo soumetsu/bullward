@@ -14,14 +14,16 @@ import SchwabStatus from './SchwabStatus.vue'
 import HorizonPicker from './HorizonPicker.vue'
 import UniversePicker from './UniversePicker.vue'
 import Recommendations from './Recommendations.vue'
+import ExplainButton from './ExplainButton.vue'
+import ShowMore from './ShowMore.vue'
 import {
   DEFAULT_UNIVERSE_CATALOG, buildUniversePayload, createUniverseState, resolveUniverseState,
   universeStateFromSymbols,
 } from '../universe'
 import {
-  AUTOMATION_INTERVALS, buildRiskOverrides, buildStartPayload, confirmedMap,
+  AUTOMATION_INTERVALS, buildRiskOverrides, buildStartPayload, collectRunInsights, confirmedMap,
   normalizeAutomationInterval, normalizeAutomationOptions, normalizeNewsMode, normalizeSelection,
-  normalizeSelectionPayload, pendingConfirmations, riskLevelHelp,
+  normalizeSelectionPayload, pendingConfirmations, riskLabel, riskLevelHelp,
 } from '../automationOptions'
 import {
   DEFAULT_HORIZON,
@@ -316,6 +318,7 @@ const deskStatus=computed(()=>{
 const pauseInfo=computed(()=>paused.value ? pauseSummary(state.value.run) : null)
 const pauseStrategies=computed(()=>pausedStrategies(state.value))
 const history=computed(()=>runEventLines(state.value?.events))
+const lossEvent = computed(() => state.value?.events?.find(event => event.kind === 'daily_loss'))
 const feasibility=ref(null), checkingPause=ref(false), pauseError=ref('')
 const options=ref(false), previous=ref(null)
 watch(active, value => { if (!value) schedulePreview() })
@@ -566,7 +569,29 @@ function viewRow(row){
   writePositionsScope(props.profile.id,'current')
   switchPortfolio(row.portfolioId)
 }
-const more=ref(false), result=ref('')
+const allDecisions = ref(false)
+try { allDecisions.value = localStorage.getItem('bullward-disclosure:desk-older-decisions') === 'open' } catch {}
+watch(allDecisions, value => {
+  try { localStorage.setItem('bullward-disclosure:desk-older-decisions', value ? 'open' : 'closed') } catch {}
+})
+const result=ref('')
+const runInsights = computed(() => collectRunInsights(state.value, state.value?.run?.symbols ?? symbols.value))
+const blockedRows = computed(() => runInsights.value.rows.filter(row => row.gates?.ok === false || row.sizing?.reason))
+const flattenDeadlines = computed(() => [...new Set([
+  runInsights.value.flattenAt,
+  ...runInsights.value.rows.flatMap(row => [row.flattenAt, ...row.positions.map(position => position.flattenAt)]),
+].filter(deadline => Number.isFinite(Date.parse(deadline))))])
+const latestRefusals = computed(() => {
+  const latest = new Map()
+  for (const job of state.value?.jobs ?? []) {
+    if (!latest.has(job.symbol)) latest.set(job.symbol, job)
+  }
+  return [...latest.values()].filter(job => job.reason && !job.fill_price &&
+    !(job.status === 'no_order' && /^(No entry or exit signal from |Hold creates no order\.$)/.test(job.reason)),
+  )
+})
+const flattenTime = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', dateStyle: 'short', timeStyle: 'short' })
+
 const closedPeriod=ref('daily'), closedPositions=ref(null), closedError=ref('')
 const signedUSD=new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',signDisplay:'exceptZero'})
 let closedRead
@@ -582,7 +607,7 @@ async function loadClosed(){
     if(!pending.signal.aborted) closedError.value=e.message
   }
 }
-watch(()=>props.portfolio.id,()=>{result.value='';more.value=false;closedPositions.value=null})
+watch(()=>props.portfolio.id,()=>{result.value='';closedPositions.value=null})
 watch([()=>props.portfolio.id,closedPeriod,()=>props.portfolio.cash,()=>props.portfolio.gain_loss],loadClosed,{immediate:true})
 async function liquidate(){
   const book=props.portfolio
@@ -614,13 +639,13 @@ onMounted(async()=>{
 onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracker.abort();disposed=true;stopPolling();emit('busy',false)})
 </script>
 <template>
-  <div v-if="!section" class="page-heading"><div><span class="eyebrow">Simulation · Regular session</span><h1>Paper Trade automation</h1>
-    <p>The backend runs automation on each completed candle for the selected interval, sharing the portfolio cash. Closing this page does not stop it.</p></div>
+  <div v-if="!section" class="page-heading automation-heading"><div><span class="eyebrow">Simulation · Regular session</span><h1>Paper Trade automation</h1>
+    <p>Runs server-side. Closing this page leaves it running.</p></div>
     <strong role="status" class="auto-label" :class="{running: deskStatus.startsWith('Running')}">
       (AUTO TRADING) · {{ deskStatus }}
     </strong></div>
   <SchwabStatus v-if="!section" mode="compact"/>
-  <div v-if="section" class="popout-titlebar"><strong>{{ { setup: 'Automation setup', decisions: 'Latest decisions', positions: 'Account & positions', blotter: 'Portfolio blotter' }[section] }}</strong>
+  <div v-if="section" class="popout-titlebar automation-heading"><strong>{{ { setup: 'Automation setup', decisions: 'Latest decisions', positions: 'Account & positions', blotter: 'Portfolio blotter' }[section] }}</strong>
     <PortfolioSwitcher v-if="section !== 'positions'" class="popout-switch" compact hide-label label="Pop-out portfolio" :portfolios="portfolios"
                        :model-value="portfolio.id" :disabled="busy || savingRisk" @change="switchPortfolio" />
     <span role="status" class="auto-label" :class="{running: deskStatus.startsWith('Running')}">(AUTO TRADING) · {{ deskStatus }}</span></div>
@@ -629,7 +654,7 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
     <h2 id="resume-heading">Automation paused · {{ portfolio.name }}</h2>
     <p>Paused by {{ pauseInfo.by }} on <time :datetime="pauseInfo.at">{{ pauseInfo.when }}</time> · {{ pauseInfo.elapsed }} elapsed</p>
     <p v-if="pauseInfo.reason">{{ pauseInfo.reason }}</p>
-    <p>Exit rules continue to manage open positions.</p>
+    <p>Exit rules continue to manage open positions. <ExplainButton term="protective exit" section="Automation pause" /></p>
     <ul class="resume-strategies" aria-label="Paused strategies by ticker">
       <li v-for="item in pauseStrategies" :key="item.symbol">
         <strong>{{ item.symbol }}</strong> · {{ item.watchOnly ? 'Watch-only' : item.strategies.join(', ') }}
@@ -641,12 +666,16 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
       <ul v-if="feasibility.reasons.length || feasibility.changes.length">
         <li v-for="note in [...feasibility.reasons, ...feasibility.changes]" :key="note">{{ note }}</li>
       </ul>
-      <details v-if="feasibility.checks.length">
-        <summary>Feasibility details</summary>
-        <dl><template v-for="check in feasibility.checks" :key="check.key">
+      <dl v-if="feasibility.checks.some(check => check.status !== 'ok')">
+        <template v-for="check in feasibility.checks.filter(check => check.status !== 'ok')" :key="check.key">
+          <dt>{{ check.label }}</dt><dd>{{ check.detail }}</dd>
+        </template>
+      </dl>
+      <ShowMore v-if="feasibility.checks.some(check => check.status === 'ok')" storage-key="desk-feasibility" label="Passed feasibility checks">
+        <dl><template v-for="check in feasibility.checks.filter(check => check.status === 'ok')" :key="check.key">
           <dt>{{ check.label }}</dt><dd>{{ check.detail }}</dd>
         </template></dl>
-      </details>
+      </ShowMore>
     </div>
     <p v-if="pauseError || (section === 'decisions' && error)" role="alert">{{ pauseError || error }}</p>
     <div class="automation-actions">
@@ -661,23 +690,14 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
     <button v-if="!section" type="button" class="quiet popout-button section-popout" aria-label="Pop out automation setup" title="Pop out automation setup" @click="popOut('setup')">↗</button>
     <div class="setup-col setup-config">
     <section class="auto-horizon-card" data-testid="auto-horizon-card" aria-labelledby="auto-horizon-heading">
-      <div class="auto-horizon-head">
-        <div>
-          <h3 id="auto-horizon-heading">
-            <template v-if="horizonMode === 'auto'">Auto Horizon · Scalp, Intraday &amp; Swing</template>
-            <template v-else>Pinned Horizon · {{ getHorizon(horizon).label }}</template>
-          </h3>
-          <p v-if="horizonMode === 'auto'">
-            Evaluates scalp, intraday, and swing setups per ticker automatically and manages each position on its best-fit timeframe.
-          </p>
-          <p v-else>
-            Locked to {{ getHorizon(horizon).label }} ({{ interval }} bars). Switch back to Auto Horizon in the advanced section below anytime.
-          </p>
-        </div>
-        <span class="horizon-pill" :class="{ 'is-auto': horizonMode === 'auto' }">
-          {{ horizonMode === 'auto' ? 'UNIFIED AUTO' : 'SINGLE HORIZON' }}
-        </span>
+      <div class="heading-row">
+        <h3 id="auto-horizon-heading">
+          <template v-if="horizonMode === 'auto'">Auto Horizon · Scalp, Intraday &amp; Swing</template>
+          <template v-else>Pinned Horizon · {{ getHorizon(horizon).label }}</template>
+        </h3>
+        <ExplainButton term="horizon" section="Automation setup" />
       </div>
+      <div class="overnight-row">
       <label class="overnight-toggle">
         <input
           type="checkbox"
@@ -687,15 +707,29 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
         >
         <span>
           <strong>Hold swing positions overnight</strong>
-          <small>
+        </span>
+      </label>
+      <ExplainButton term="overnight hold" section="Automation setup" />
+      </div>
+      <p class="exit-cutoff">
+        {{ allowOvernight ? 'Scalp and intraday flatten by the close.' : 'Same-day only. Swing is disabled.' }}
+        <ExplainButton term="flat by close" section="Automation setup" />
+      </p>
+      <ShowMore storage-key="desk-horizon-notes" label="Horizon and exit rules">
+          <p v-if="horizonMode === 'auto'">
+            Evaluates scalp, intraday, and swing setups per ticker automatically and manages each position on its best-fit timeframe.
+          </p>
+          <p v-else>
+            Locked to {{ getHorizon(horizon).label }} ({{ interval }} bars). Switch back to Auto Horizon in the advanced section below anytime.
+          </p>
+          <p>
             {{ allowOvernight
               ? 'On. Only swing positions may hold across sessions; scalp and intraday always close by the session end (swing options target 14–45 DTE and auto-flatten at 15:30 ET one trading day before expiry). 0DTE always flattens at 15:30–15:45 ET.'
               : 'Off. Same-day only — scalp and intraday strategies flatten before the regular close (swing disabled).' }}
-          </small>
-        </span>
-      </label>
-      <details class="horizon-override" :open="horizonMode === 'pinned'" data-testid="advanced-horizon-override">
-        <summary>Advanced: lock to one horizon</summary>
+          </p>
+      </ShowMore>
+      <ShowMore class="horizon-override" storage-key="desk-pinned-horizon" label="Pin one horizon" advanced
+                :default-open="horizonMode === 'pinned'" data-testid="advanced-horizon-override">
         <div class="override-body">
           <div class="override-mode-bar" role="group" aria-label="Horizon mode">
             <button type="button" class="quiet" :aria-pressed="horizonMode === 'auto'" :disabled="active || busy || savingRisk"
@@ -712,13 +746,15 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
             </label>
           </template>
         </div>
-      </details>
+      </ShowMore>
     </section>
     <fieldset :disabled="active || busy || savingRisk" class="tool-form">
       <PortfolioSwitcher class="setup-portfolio" :portfolios="portfolios" :model-value="portfolio.id" :disabled="busy || savingRisk"
                          @change="switchPortfolio" />
     </fieldset>
-    <p class="selection-note" data-testid="automation-selection-note">Strategies and timeframes are chosen per ticker: open positions take highest priority, followed by High-focus tickers. Python ranks walk-forward scorecards across horizons, an AI check scores fit for the current regime, and an AI pick selects 1–3 passing strategies.</p>
+    <ShowMore storage-key="desk-selection-rules" label="Strategy selection">
+      <p class="selection-note" data-testid="automation-selection-note">Strategies and timeframes are chosen per ticker: open positions take highest priority, followed by High-focus tickers. Python ranks walk-forward scorecards across horizons, an AI check scores fit for the current regime, and an AI pick selects 1–3 passing strategies.</p>
+    </ShowMore>
     <p v-if="restoreNote" class="options-note" data-testid="restore-note">{{ restoreNote }}</p>
     <Recommendations
       :horizon="effectiveHorizonLabel"
@@ -745,14 +781,24 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
       @recheck="recheck"
       @confirm="confirmSelection"
     />
+    <ShowMore storage-key="desk-ai-review" :label="`AI trade review ${aiReview ? 'on' : 'off'}`" advanced data-testid="automation-review-disclosure">
     <fieldset :disabled="active || busy" class="tool-form engine-toggles">
       <label class="toggle"><input type="checkbox" v-model="aiReview" data-testid="automation-ai-review">
         <span>AI trade review<small>{{ aiReview ? 'On. When an active strategy signals, an AI analyst and reviewer check it before the order (2 paid calls per signal). Python still sizes, gates and exits every order.' : 'Off. Python signals trade directly. Options and the AI scanner need AI trade review.' }}</small></span></label>
       <label class="toggle"><input type="checkbox" v-model="supervisor" :disabled="!aiReview" data-testid="automation-supervisor">
         <span>AI supervisor<small>{{ !aiReview ? 'Needs AI trade review.' : supervisor ? 'Adds regime, strategy and catalyst questions to the AI trade review. May make paid model calls.' : 'Off. No supervisor questions.' }}</small></span></label>
     </fieldset>
+    </ShowMore>
+    <div v-if="riskInvalid" class="decision-notices" role="alert">
+      <strong>Correct the risk overrides before starting.</strong>
+      <ul><li v-for="(message, field) in riskCheck.errors" :key="field">{{ riskLabel(field) }} · {{ message }}</li></ul>
+    </div>
     <p v-if="optionsError" class="options-note">{{ optionsError }}</p>
-    <AutomationAdvanced v-model="riskValues" :news-mode="newsMode" :news-available="engineOptions.newsAvailable" @update:news-mode="setNewsMode" @gate-saved="onGateSaved" :defaults="engineOptions.riskDefaults" :loaded="engineOptions.loaded && Object.keys(engineOptions.riskDefaults).length>0" :disabled="active || busy"/>
+    <div class="risk-heading">
+      <strong>Risk controls</strong>
+      <span>Correlated cluster cap <ExplainButton term="correlated cluster cap" section="Automation setup" /></span>
+    </div>
+    <ShowMore :as="AutomationAdvanced" storage-key="desk-risk-thresholds" label="Risk thresholds" advanced v-model="riskValues" :news-mode="newsMode" :news-available="engineOptions.newsAvailable" @update:news-mode="setNewsMode" @gate-saved="onGateSaved" :defaults="engineOptions.riskDefaults" :loaded="engineOptions.loaded && Object.keys(engineOptions.riskDefaults).length>0" :disabled="active || busy"/>
     <div class="risk-settings">
       <label>Risk per entry<select data-testid="automation-risk-level" :value="portfolio.risk_level" :disabled="savingRisk || busy" @change="setRisk">
         <option value="conservative">Conservative</option><option value="balanced">Balanced</option>
@@ -763,7 +809,9 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
       </select></label>
       <div data-testid="automation-risk-help">{{ riskHelp }}
         <small v-if="preferredRiskPercent != null" data-testid="preferred-risk-hint">Your account preference: {{ preferredRiskPercent }}% per trade. Not applied automatically; adjust Risk per trade in Advanced settings to use it.</small>
+        <ShowMore storage-key="desk-risk-notes" label="Risk rules">
         <small>Saved for {{ portfolio.name }}. Applies to future entries, including during a run. Existing orders stay unchanged. Exits close the managed position; an AI reduce sells a fraction of it. Crossover, review and balance checks still apply.</small>
+        </ShowMore>
       </div>
     </div>
     <div v-if="aiReview && options && isSmallPortfolio" class="small-portfolio-warning" data-testid="small-portfolio-options-warning" role="region" aria-label="Small portfolio options warning">
@@ -783,28 +831,28 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
         <span>Override small-portfolio option limit (under {{ usd(smallPortfolioThreshold) }}): allow <strong>1-contract</strong> option entries when cash covers it (capped at 50% of equity per contract). Hard stops, liquidity/spread gates, daily loss limit, and pre-expiry / 0DTE flatten remain active.</span>
       </label>
     </div>
+    <ShowMore v-if="aiReview && options" storage-key="desk-option-notes" label="Options rules" data-testid="automation-option-notes">
     <p v-if="aiReview&&options==='both'">The AI compares shares and long options. It can submit one checked order per ticker per candle or skip. Risk sizing applies to both.</p>
-    <p v-if="aiReview&&options">Long options only. An up signal can open a call and a down signal can open a put when the active strategies agree. An opposite signal from the strategy that opened the contract exits first. The agent reviews a near-money contract beyond today. Each contract represents 100 shares. Contract counts come from the risk level, the premium stop and the position cap, not a fixed count. Sandbox quotes may be delayed. Close local positions before expiry.</p>
-    <p v-if="portfolio.webull"><b>Webull PaperTrade</b> · Stock strategies use the same server-side signal, quote, sizing and exit checks as local paper runs, then send DAY limits to the sandbox. Options require AI trade review. Stop leaves submitted orders at Webull. Manage them there. Last sync {{new Date(portfolio.synced).toLocaleString()}}.</p>
+    <p v-if="aiReview&&options">Long options only. An up signal can open a call and a down signal can open a put when the active strategies agree. An opposite signal from the strategy that opened the contract exits first. The agent reviews a near-money contract beyond today. Each contract represents 100 shares. Contract counts come from the risk level, the premium stop and the position cap, not a fixed count.</p>
+    </ShowMore>
+    <p v-if="aiReview && options">Sandbox quotes may be delayed. Close local positions before expiry. Multi-day options flatten at 15:30 ET one trading day before expiry. 0DTE flattens at 15:30–15:45 ET.</p>
+    <p v-if="portfolio.webull"><b>Webull PaperTrade</b> · Stop leaves submitted orders at Webull. Manage them there.</p>
+    <ShowMore v-if="portfolio.webull" storage-key="desk-webull-notes" label="Webull PaperTrade">
+      <p>Stock strategies use the same server-side signal, quote, sizing and exit checks as local paper runs, then send DAY limits to the sandbox. Options require AI trade review. Last sync {{new Date(portfolio.synced).toLocaleString()}}.</p>
+    </ShowMore>
     </div>
     <div class="setup-col setup-run">
-    <UniversePicker
-      v-model="universeState"
-      :catalog="universeCatalog"
-      :held-symbols="heldSymbols"
-      :holdings-map="holdings"
-      :watchlists="lists"
-      :scorecard-coverage="engineOptions.scorecardCoverage"
-      :disabled="active || busy || savingRisk"
-    />
+    <ShowMore storage-key="desk-execution-notes" label="Execution and restart rules">
     <p v-if="aiReview">With AI trade review, each Python signal from an active strategy gets an analyst and a reviewer call (your backend keys). With automatic news, recent headlines add one short relevance check per symbol at most every 15 minutes. Candles without a signal make no model call.</p>
     <p v-else>No trade-review model calls. Entries are risk-sized from portfolio equity. A position exits on the sell signal of the strategy that opened it; shares this run did not open are sold only on the primary strategy's sell signal.</p>
-    <p v-if="!portfolio.webull && !(aiReview && options)">Orders wait for a later eligible trade. Starting replaces any active run for this portfolio. Stopping cancels its pending automated orders.</p>
+    <p v-if="!portfolio.webull && !(aiReview && options)">Orders wait for a later eligible trade.</p>
     <p v-if="aiReview">On restart, the AI reviews the last outcome and available intervening candles for each ticker. Missed signals are never replayed.</p>
+    </ShowMore>
     <div v-if="pending.length" class="gate-warning-banner" data-testid="failing-strategy-banner">
       <div id="start-gate-warning" role="alert">
         <div class="gate-warning-head">
           <strong><span aria-hidden="true">⚠</span> {{ pending.length }} ticker{{ pending.length === 1 ? ' has' : 's have' }} no strategy that passes the full validation bar</strong>
+          <ExplainButton term="evidence gate" section="Automation setup" />
         </div>
         <p>Unconfirmed tickers start watch-only: signals are shown but no entries are made. Confirm to trade the proposed strategy on paper anyway.</p>
         <ul class="gate-failing-checks" aria-label="Proposed strategies needing confirmation">
@@ -818,6 +866,7 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
         <span>I understand {{ pendingSymbols }} did not pass (or were never tested against) the full validation bar and want to trade the proposed strategies on paper anyway.</span>
       </label>
     </div>
+    <p v-if="!portfolio.webull && !(aiReview && options)" class="action-note">Starting replaces the portfolio's active run. Stopping cancels its pending automated orders.</p>
     <div class="automation-actions">
     <button v-if="previous&&!active" :disabled="busy" @click="restore">Restore last settings</button>
     <button class="primary-action" :disabled="active || busy || savingRisk || !symbols.length || symbols.length>30 || invalid.length || riskInvalid || !previewReady" :aria-describedby="pending.length ? 'start-gate-warning' : undefined" data-testid="automation-start" @click="start()">{{portfolio.webull?'Start Webull paper automation':'Start automation'}}</button>
@@ -828,36 +877,67 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
     </div>
     <p role="status" v-if="result">{{result}}</p>
     <p v-if="error" role="alert">{{ error }}</p>
-    <div v-if="symbols.length" class="chart-links" aria-label="Open live charts">
+    <div v-if="symbols.length" class="chart-links" aria-label="Open charts">
       <small>Open chart:</small>
       <a v-for="s in symbols" :key="s" target="_blank" rel="noopener" :href="'/?source=live&session=RTH&symbol='+encodeURIComponent(s)">{{ s }} ↗</a>
     </div>
+    <UniversePicker
+      v-model="universeState"
+      :catalog="universeCatalog"
+      :held-symbols="heldSymbols"
+      :holdings-map="holdings"
+      :watchlists="lists"
+      :scorecard-coverage="engineOptions.scorecardCoverage"
+      :disabled="active || busy || savingRisk"
+    />
     </div>
   </section>
   <AccountAutomations v-if="shows('setup')" :portfolios="portfolios" :profile-id="profile.id"
                       :selected="portfolio.id" :disabled="busy || savingRisk" @select="switchPortfolio" />
   <StandingAutomation v-if="shows('setup')" :run="state?.run" :profile="profile?.id" :book="portfolio.id"
-                      :webull="!!portfolio.webull" @changed="emit('changed')" />
+                      :webull="!!portfolio.webull" :loss-reason="lossEvent?.reason" @changed="emit('changed')" />
   <p v-if="section === 'decisions' && !state" class="panel tool-panel" role="status">No automation run is being observed for {{ portfolio.name }}. Decisions appear here once a run starts.</p>
-  <section v-if="state && shows('decisions')" class="panel tool-panel has-popout">
-    <button v-if="!section" type="button" class="quiet popout-button section-popout" aria-label="Pop out latest decisions" title="Pop out latest decisions" @click="popOut('decisions')">↗</button><details open><summary><strong>Latest decisions · {{ state.run.selection === 'auto' ? 'Auto-selected strategies' + (state.run.ai_review ? ' · AI trade review' : '') : String(state.run.strategy_name || state.run.strategy || '').split('-')[0].toUpperCase() }}</strong></summary>
-    <AutomationInsights :state="state" :symbols="state.run.symbols ?? symbols"/>
+  <section v-if="state && shows('decisions')" class="panel tool-panel has-popout automation-decisions">
+    <button v-if="!section" type="button" class="quiet popout-button section-popout" aria-label="Pop out latest decisions" title="Pop out latest decisions" @click="popOut('decisions')">↗</button>
+    <h3>Latest decisions <ExplainButton term="uncertain order" section="Latest decisions" /></h3>
+    <p>{{ portfolio.name }} · Available cash {{ Number(state.account.cash).toLocaleString('en-US',{style:'currency',currency:'USD'}) }}</p>
+    <p v-if="!state.jobs.length && phase === 'running'">Waiting for a newly completed candle.</p>
+    <ul v-if="blockedRows.length || latestRefusals.length" class="decision-notices" aria-label="Entry refusals and order outcomes">
+      <li v-for="row in blockedRows" :key="'gate-' + row.symbol">
+        <strong>{{ row.symbol }}</strong>
+        <span v-if="row.gates?.ok === false"> · Blocked<span v-for="(reason, i) in row.gates.reasons" :key="i"> · {{ reason.code }} {{ reason.message }}</span></span>
+        <span v-if="row.sizing?.reason"> · {{ row.sizing.reason }}</span>
+      </li>
+      <li v-for="job in latestRefusals" :key="job.id"><strong>{{ job.symbol }}</strong> · {{ job.status }} · {{ job.reason }}</li>
+    </ul>
+    <p v-if="section === 'decisions' && lossEvent" class="decision-notices" role="status">Daily loss limit reached. {{ lossEvent.reason }} Exits remain active.</p>
+    <p v-for="position in state.positions?.filter(item => item.sizing?.exit_alert?.message) ?? []"
+       :key="position.id" class="decision-notices" role="status">{{ position.symbol }} · {{ position.sizing.exit_alert.message }}</p>
+    <p v-for="deadline in flattenDeadlines" :key="deadline" class="exit-cutoff">
+      Option flatten · <time :datetime="deadline">{{ flattenTime.format(new Date(deadline)) }} ET</time>
+    </p>
+    <ShowMore storage-key="desk-engine" label="Engine and exit profiles" data-testid="automation-engine-disclosure">
+      <strong>Protective exits <ExplainButton term="protective exit" section="Latest decisions" /></strong>
+      <AutomationInsights :state="state" :symbols="state.run.symbols ?? symbols"/>
+    </ShowMore>
+    <ShowMore storage-key="desk-decisions" label="Decision and run history" data-testid="automation-decisions-disclosure">
     <ol v-if="history.length" class="run-events" aria-label="Automation run history">
       <li v-for="event in history" :key="event.key">
         <strong>{{ event.text }}</strong> · {{ event.when }}<p v-if="event.detail">{{ event.detail }}</p>
       </li>
     </ol>
-    <p>{{ portfolio.name }} · Available cash {{ Number(state.account.cash).toLocaleString('en-US',{style:'currency',currency:'USD'}) }}</p>
-    <p v-if="!state.jobs.length && phase === 'running'">Waiting for a newly completed candle.</p>
-    <div class="table-scroll"><table><thead><tr><th>Candle UTC</th><th>Stock</th><th>Signal</th><th>Decision</th><th>Outcome</th></tr></thead>
-      <tbody><tr v-for="j in (more ? state.jobs : state.jobs.slice(0,5))" :key="j.id"><td>{{ j.candle }}</td><td>{{ j.symbol }}</td><td>{{ j.crossover || '—' }}<small v-if="j.signal_label && j.crossover" class="signal-label"> · {{ j.signal_label }}</small></td>
+    <div v-if="state.jobs.length" class="table-scroll"><table><thead><tr><th>Candle UTC</th><th>Stock</th><th>Signal</th><th>Decision</th><th>Outcome</th></tr></thead>
+      <tbody><tr v-for="j in (allDecisions ? state.jobs : state.jobs.slice(0,5))" :key="j.id"><td>{{ j.candle }}</td><td>{{ j.symbol }}</td><td>{{ j.crossover || '—' }}<small v-if="j.signal_label && j.crossover" class="signal-label"> · {{ j.signal_label }}</small></td>
         <td>{{ j.proposal || j.action || '—' }} {{ j.verdict }}<span v-if="j.capture?.source === 'server'" class="capture-badge">Server chart</span><details v-if="j.handoff"><summary>Restart handoff</summary>
           Last cutoff {{j.handoff.last_cutoff}} · {{j.handoff.status}} · {{j.handoff.outcome}}
           <p>{{j.handoff.observed_minutes}} recorded minutes across {{j.handoff.elapsed_minutes}} elapsed · {{j.handoff.crossover_count}} crossovers
           <span v-if="j.handoff.change_percent!=null"> · {{j.handoff.change_percent}}%</span></p>{{j.handoff.coverage}}
         </details><details v-if="j.explanation"><summary>Evidence</summary>{{ j.explanation }}</details></td>
         <td>{{ j.status }} · {{ j.fill_price || j.reason }}</td></tr></tbody></table></div>
-    <button v-if="state.jobs.length>5" :aria-expanded="more" @click="more=!more">{{more?'Show less':'Show more ('+(state.jobs.length-5)+')'}}</button></details>
+    <button v-if="state.jobs.length > 5" type="button" :aria-expanded="allDecisions" @click="allDecisions = !allDecisions">
+      {{ allDecisions ? 'Show less' : 'Show more (' + (state.jobs.length - 5) + ')' }}
+    </button>
+    </ShowMore>
   </section>
   <div v-if="shows('positions') || section === 'blotter'" class="portfolio-grid" :class="{ 'blotter-only': section === 'blotter' }">
     <PaperAccount :key="portfolio.id" :portfolio-name="portfolio.name" :portfolio-summary="portfolio"
@@ -983,24 +1063,33 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
 .resume-card dd { margin:2px 0 10px; }
 .run-events p { margin:3px 0 10px; }
 .ticker-editor { flex:1 0 100%; min-width:0; }
-.auto-horizon-card { display:grid; gap:10px; padding:12px 14px; border:1px solid var(--term-border-strong); border-radius:8px; background:var(--term-surface); margin-bottom:14px; }
-.auto-horizon-head { display:flex; justify-content:space-between; align-items:flex-start; gap:10px; flex-wrap:wrap; }
-.auto-horizon-head h3 { margin:0; font-size:15px; }
-.auto-horizon-head p { margin:4px 0 0; font-size:12.5px; color:var(--term-text-muted); }
-.horizon-pill { font:700 10.5px/1.2 var(--term-mono); letter-spacing:.05em; padding:3px 8px; border-radius:999px; border:1px solid var(--term-border-strong); color:var(--term-text-muted); white-space:nowrap; }
-.horizon-pill.is-auto { color:var(--term-buy); border-color:var(--term-buy); background:var(--term-buy-soft); }
-.overnight-toggle { display:flex; align-items:flex-start; gap:9px; padding:8px 10px; border-radius:6px; background:var(--term-surface-alt, #65897612); cursor:pointer; }
+.auto-horizon-card { display:grid; gap:4px; margin-bottom:12px; }
+.auto-horizon-card h3 { margin:0; font-size:15px; }
+#app .automation-heading .auto-label.running { background:var(--term-accent-soft); color:var(--term-accent); }
+.automation-setup, .automation-decisions, .resume-card, .portfolio-grid { font-variant-numeric:tabular-nums; }
+#app :is(.automation-setup, .resume-card) .primary-action { background:var(--term-accent-soft); border-color:var(--term-accent); color:var(--term-accent-hover); }
+#app :is(.automation-setup, .resume-card) .primary-action:hover:enabled { background:var(--term-surface-alt); }
+#app .automation-decisions :deep(.engine-insights [data-testid="run-news"] .positive-change),
+#app .automation-decisions :deep(.engine-insights td:nth-child(4) .positive-change) { color:var(--term-text); }
+#app .automation-decisions :deep(.engine-insights td:nth-child(4) .negative-change),
+#app .automation-decisions :deep(.engine-insights td:last-child .negative-change) { color:var(--term-warn); }
+#app .automation-decisions :deep(.engine-insights .chip.flatten.urgent) { color:var(--term-warn); border-color:var(--term-warn-border); }
+.automation-decisions h3 { margin:0; font-size:15px; }
+#app .decision-notices { padding-inline-start:1.25rem; color:var(--term-warn); }
+#app .decision-notices :is(strong, span, li) { color:var(--term-warn); }
+.heading-row, .overnight-row, .risk-heading { display:flex; align-items:center; gap:6px; }
+.risk-heading > span { color:var(--term-text-muted); font-size:.8125rem; }
+.exit-cutoff, .action-note { margin-block:4px; font-size:.8125rem; color:var(--term-text-muted); }
+.overnight-toggle { display:flex; align-items:flex-start; gap:9px; padding:2px 0; cursor:pointer; }
 .overnight-toggle input { width:17px; height:17px; margin-top:2px; flex:none; }
-.overnight-toggle small { display:block; margin-top:3px; font-size:12px; color:var(--term-text-muted); }
 .horizon-override { font-size:12.5px; }
-.horizon-override summary { cursor:pointer; font-weight:600; color:var(--term-text-muted); }
 .override-body { display:grid; gap:10px; margin-top:10px; }
 .override-mode-bar { display:flex; gap:8px; flex-wrap:wrap; }
 .override-mode-bar button[aria-pressed="true"] { border-color:var(--term-accent); color:var(--term-accent); font-weight:700; }
 .override-interval { display:grid; gap:4px; max-width:220px; }
 .chart-links { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; margin-top:10px; font-size:12.5px; }
 .chart-links small { color:var(--term-text-muted); }
-.engine-toggles { display:flex; flex-wrap:wrap; gap:14px 28px; margin-block:14px; }
+.engine-toggles { display:flex; flex-wrap:wrap; gap:14px 28px; margin-block:8px; }
 .engine-toggles .toggle { display:flex; align-items:flex-start; gap:9px; flex:1 1 260px; }
 .engine-toggles .toggle input { width:18px; height:18px; margin-top:2px; }
 .engine-toggles .toggle small { display:block; margin-top:3px; }
@@ -1012,17 +1101,17 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
 .gate-failing-checks { margin:0 0 10px; padding-left:18px; font-size:13px; display:grid; gap:4px; }
 .gate-confirm-label { display:flex; align-items:flex-start; gap:8px; font-size:13px; font-weight:600; cursor:pointer; }
 .gate-confirm-label input { width:18px; height:18px; margin-top:2px; flex:none; }
-.small-portfolio-warning { margin:12px 0; padding:12px 14px; border:1px solid #d97706; border-left:5px solid #d97706; border-radius:8px; background:#fffbeb; color:#78350f; display:grid; gap:8px; }
-[data-theme=dark] .small-portfolio-warning { background:#451a0355; color:#fde68a; border-color:#f59e0b; }
+.small-portfolio-warning { margin:12px 0; padding:12px 14px; border:1px solid var(--term-warn-border); border-left-width:4px; border-radius:var(--term-radius); background:var(--term-warn-soft); color:var(--term-warn); display:grid; gap:8px; }
+#app .small-portfolio-warning :is(strong, p, label, span) { color:var(--term-warn); }
 .small-warning-head { font-size:13.5px; }
 .small-portfolio-warning p { margin:0; font-size:12.5px; line-height:1.45; }
 .small-override-label { display:flex; align-items:flex-start; gap:8px; font-size:12.5px; font-weight:600; cursor:pointer; }
 .small-override-label input { width:17px; height:17px; margin-top:2px; flex:none; }
-.risk-settings { display:flex; flex-wrap:wrap; align-items:center; gap:16px; padding:14px; background:#65897615; border-radius:8px; }
+.risk-settings { display:flex; flex-wrap:wrap; align-items:center; gap:10px; padding-block:6px; border-block:1px solid var(--term-border); }
 .risk-settings label { display:grid; gap:5px; }
-.risk-settings div { flex:1 1 260px; }
+.risk-settings > div { flex:1 1 260px; }
 .risk-settings small { display:block; margin-top:5px; }
-fieldset + fieldset, .risk-settings { margin-block:14px; }
+fieldset + fieldset, .risk-settings { margin-block:8px; }
 /* textarea styles live in TickerTextarea.vue */
 .ticker-editor :deep(textarea) { box-sizing:border-box; width:100%; resize:vertical; font:inherit; color:inherit; background:transparent; border:1px solid #82988c; border-radius:6px; padding:10px; }
 .ticker-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
