@@ -14,6 +14,7 @@
 
 export const SCHWAB_STATUS_URL = '/api/schwab/status'
 export const SCHWAB_AUTHORIZE_URL = '/api/schwab/authorize'
+export const SCHWAB_LOGIN_URL = '/api/schwab/login'
 export const SCHWAB_STATES = Object.freeze(['ok', 'expiring', 'expired', 'needs_login', 'unconfigured'])
 
 function safeIso(value) {
@@ -28,11 +29,12 @@ function safeDays(value) {
   return Number.isFinite(num) ? num : null
 }
 
-/** Allow only https:// URLs for the external Schwab OAuth login link. */
+/** Allow only the backend's own login page (it redirects to Schwab) or an https:// URL. */
 export function safeAuthUrl(value) {
   if (typeof value !== 'string') return null
   const trimmed = value.trim()
   if (!trimmed) return null
+  if (trimmed === SCHWAB_LOGIN_URL) return trimmed
   try {
     const parsed = new URL(trimmed)
     return parsed.protocol === 'https:' ? parsed.toString() : null

@@ -127,3 +127,15 @@ test('authorizeSchwab posts redirect_url and normalizes the returned status', as
   assert.equal(notFound.ok, false)
   assert.match(notFound.error, /not enabled/i)
 })
+
+test("the backend's own login page is an allowed sign-in link, and no other local path is", () => {
+  assert.equal(safeAuthUrl('/api/schwab/login'), '/api/schwab/login')
+  for (const path of ['/api/schwab/login/../logout', '/api/schwab/login?next=//evil', '//evil.test/api/schwab/login', '/api/other']) {
+    assert.equal(safeAuthUrl(path), null, path)
+  }
+  // The exact value GET /api/schwab/status sends: without it no page offers Connect Schwab.
+  for (const state of ['needs_login', 'ok', 'expiring', 'expired']) {
+    const status = normalizeSchwabStatus({ configured: true, state, auth_url: '/api/schwab/login' })
+    assert.equal(summarizeSchwabStatus(status).canConnect, true, state)
+  }
+})
