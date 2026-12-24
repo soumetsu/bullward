@@ -108,7 +108,17 @@ class Handle {
     for (const listener of this.#node.listeners[type] ?? []) listener({ target: this.#node, currentTarget: this.#node, preventDefault() { prevented = true }, stopPropagation() {}, ...event })
     return prevented
   }
-  set(value) { this.#node.value = value; this.fire('input'); this.fire('change') }
+  /** Like a browser, a button of a form sends the form, unless it has another type. */
+  press() {
+    if (this.fire('click') || (this.#node.attrs.type ?? 'submit') !== 'submit') return
+    for (let node = this.#node.parentNode; node; node = node.parentNode) if (node.tag === 'form') return new Handle(node).fire('submit')
+  }
+  set(value) {
+    this.#node.value = value
+    if (this.#node.tag === 'select') for (const option of this.#node.options) option.selected = option.value === String(value)
+    this.fire('input')
+    this.fire('change')
+  }
 }
 
 export function mount(component, props = {}) {
@@ -123,11 +133,13 @@ export function mount(component, props = {}) {
     field: name => { const node = inside(name); return node && new Handle(node) },
     /** Whether the page has an element with this test id, or a button or field that starts with these words. */
     has: name => Boolean(page.id(name) ?? page.button(name) ?? page.field(name)),
+    /** The texts of the buttons that say they are pressed. */
+    pressed: () => walk(root).filter(node => node.tag === 'button' && String(node.attrs['aria-pressed']) === 'true').map(label),
     /** Like a browser, a press on a disabled button does nothing. */
     async press(name) {
       const button = page.id(name) ?? page.button(name)
       if (!button) throw new Error('No button: ' + name)
-      if (!button.disabled) button.fire('click')
+      if (!button.disabled) button.press()
       await settle()
     },
     async type(name, value) { page.field(name).set(value); await settle() },

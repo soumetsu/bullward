@@ -5,7 +5,7 @@ import { postJson, requestJson } from '../api'
 import { dayChange } from '../portfolioFormatting'
 import { dropRetry, keepRetry, orderRefused, savedRetry } from '../orderRetry'
 import { DEFAULT_SYMBOL } from '../routes'
-import { easternDateKey, formatMoney, formatPrice, formatUtcTimestamp } from '../orderTicket'
+import { easternDateKey, formatMoney, formatPrice, formatQty, formatUtcTimestamp, sharesHeld } from '../orderTicket'
 import OptionChain from './OptionChain.vue'
 import OrderTicket from './OrderTicket.vue'
 import TradingBlotter from './TradingBlotter.vue'
@@ -21,6 +21,7 @@ const props = defineProps({
   ordersOnly: Boolean,
   portfolioName: String,
   portfolioSummary: Object,
+  portfolios: { type: Array, default: () => [] },
   venue: Object,
   showReplayHistory: Boolean,
   locked: Boolean,
@@ -67,6 +68,10 @@ const quote = computed(() => props.live
   : Number(props.replayPrice) > 0 ? { id: props.cursor, price: props.replayPrice } : null)
 
 const stockQuote = ref(null)
+const pricing = ref(false)      // a limit or stop price is being chosen
+const manual = computed(() => props.ordersOnly && props.live)
+const held = computed(() => sharesHeld(props.portfolios, props.book, props.symbol, remote.value ? null : state.value?.account))
+const sharesText = count => `${formatQty(count)} ${count === 1 ? 'share' : 'shares'}`
 const submitting = ref(false)
 const retry = ref(null)
 const notice = ref('')
@@ -113,9 +118,12 @@ async function refreshDetails() {
   } catch {
     if (!pending.signal.aborted) stockQuote.value = null
   } finally {
-    if (!pending.signal.aborted) detailsTimer = setTimeout(refreshDetails, 30000)
+    if (!pending.signal.aborted) detailsTimer = setTimeout(refreshDetails, !document.hidden && (pricing.value || (remote.value && !options.value)) ? 3000 : 30000)
   }
 }
+
+// A tab that comes back must not offer prices from before it was hidden.
+function shown() { if (!document.hidden && manual.value) refreshDetails() }
 
 async function refreshClosed() {
   closedRead?.abort()
@@ -152,6 +160,8 @@ async function refresh() {
     if (!pending.signal.aborted && !state.value) error.value = cause.message
   }
 }
+
+watch([pricing, options, remote], () => { if (manual.value) refreshDetails() })
 
 watch(state, current => {
   const item = current?.orders.find(row => row.id === trackedOrder.value)
@@ -321,6 +331,7 @@ watch([selectedBook, () => props.symbol, () => props.cursor], ([book, symbol], [
 watch([selectedBook, closedPeriod, () => summary.value?.cash, () => summary.value?.gain_loss], refreshClosed, { immediate: true })
 
 onMounted(() => {
+  document.addEventListener('visibilitychange', shown)
   if (props.live) polling = setInterval(refresh, 1500)
   if (props.live && showTicket.value) retry.value = savedRetry(sessionStorage, props.book, props.symbol)
   if (retry.value) {
@@ -330,6 +341,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', shown)
   clearInterval(polling)
   clearTimeout(detailsTimer)
   read?.abort()
@@ -347,7 +359,7 @@ onBeforeUnmount(() => {
       </h2>
       <div class="term-header-meta">
         <p
-          v-if="!remote && !archived && !historyOnly && state?.account?.symbol === symbol && state.account.shares > 0"
+          v-if="!manual && !remote && !archived && !historyOnly && state?.account?.symbol === symbol && state.account.shares > 0"
           class="term-owned-chip"
           aria-live="polite"
         >
@@ -381,6 +393,11 @@ onBeforeUnmount(() => {
       </a>
     </div>
 
+    <p v-if="manual" class="term-held" data-testid="held-shares">
+      <span>You own <strong>{{ sharesText(held.here) }}</strong> of {{ symbol }} in this account</span>
+      <span v-if="held.accounts > 1"><strong>{{ sharesText(held.total) }}</strong> in all {{ held.accounts }} paper accounts</span>
+    </p>
+
     <div v-if="notice || error" class="term-feedback-strip">
       <p v-if="notice" class="term-status-bar" role="status">{{ notice }}</p>
       <p v-if="error" class="term-alert-bar" role="alert">{{ error }}</p>
@@ -392,6 +409,7 @@ onBeforeUnmount(() => {
         :symbol="symbol"
         :option="options"
         :positions="venue?.position_details"
+        :stock-quote="stockQuote"
         :remote="remote"
         :locked="locked"
         @ordered="emit('ordered')"
@@ -435,6 +453,7 @@ onBeforeUnmount(() => {
           :regular-session="regularSession"
           @submit="submitOrder"
           @retry="retryOrder"
+          @pricing="pricing = $event"
         />
 
         <TradingBlotter

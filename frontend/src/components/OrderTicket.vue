@@ -1,5 +1,6 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import PricePicks from './PricePicks.vue'
 import {
   buildQuoteStrip,
   buildReviewSummary,
@@ -23,7 +24,7 @@ const props = defineProps({
   regularSession: Boolean,
 })
 
-const emit = defineEmits(['submit', 'retry'])
+const emit = defineEmits(['submit', 'retry', 'pricing'])
 
 const side = ref('buy')
 const quantity = ref(1)
@@ -44,6 +45,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   clearInterval(ageTimer)
+  emit('pricing', false)
 })
 
 watch(() => props.stockQuote, () => {
@@ -51,6 +53,7 @@ watch(() => props.stockQuote, () => {
 })
 
 const conditional = computed(() => orderType.value !== 'market')
+watch(conditional, on => emit('pricing', on))        // the page reads bid and ask more often meanwhile
 const useQuote = computed(() => !conditional.value && (immediate.value || props.finished))
 const quoteStrip = computed(() => buildQuoteStrip({
   symbol: props.symbol,
@@ -317,8 +320,18 @@ function confirmSubmit() {
             required
           >
         </label>
+        <PricePicks
+          v-if="conditional && live"
+          :bid="quoteStrip.bid"
+          :ask="quoteStrip.ask"
+          :side="side"
+          :value="target"
+          :note="orderType === 'stop' ? 'A stop at these prices can trigger at once.' : ''"
+          :disabled="submitting || locked || Boolean(retry)"
+          @pick="target = $event"
+        />
 
-        <label v-else class="term-field term-field-full">
+        <label v-if="!conditional" class="term-field term-field-full">
           Execution
           <select
             :value="useQuote ? 'now' : 'next'"

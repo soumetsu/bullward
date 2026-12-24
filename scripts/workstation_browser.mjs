@@ -433,7 +433,8 @@ async function checkProfilesAndPortfolios() {
   assert.ok(Number.isSafeInteger((await fixture('portfolio-price/fill', 'POST')).row_id))
   await text('[data-testid="paper-shares"]', '2', true)
   await text('[data-testid="paper-cash"]', '$950.00', true)
-  await text('#manual-order', 'You own 2 shares')
+  await text('[data-testid="held-shares"]', 'You own 2 shares of SPY in this account')
+  await text('[data-testid="held-shares"]', '2 shares in all 2 paper accounts')
   await text('.alerts', 'BUY 2 SPY')
   await link('Dashboard')
   await text('.holdings', 'SPY')
@@ -784,6 +785,14 @@ async function checkWorkstation() {
   await text('.chain','15 min delay')
   await button('CALL 19 ask 2')
   await text('.chain','$200.00 at limit')
+  const look=()=>[...document.querySelectorAll('.chain button[aria-pressed=true], #manual-order .term-mode-tabs button[aria-pressed=true]')]
+    .map(item=>item.innerText.replace(/\s+/g,' ').trim().toLowerCase())
+  assert.deepEqual(await evaluate(look),['options chain','2','ask 2.00'])
+  await evaluate(()=>[...document.querySelectorAll('.term-picks button')].find(item=>/mid/i.test(item.innerText)).click())
+  await text('.chain','$195.00 at limit')
+  assert.deepEqual(await evaluate(look),['options chain','mid 1.95'])
+  assert.equal(await evaluate(()=>!!document.querySelector('[data-testid="limit-misses"]')),
+    await evaluate(()=>/Local paper/.test(document.querySelector('.chain form').innerText)))
   assert.equal(await evaluate(()=>document.querySelectorAll('.chain svg').length),2)
   await button('Next expiration · 2039-12-23')
   await wait('two expiration groups',()=>document.querySelectorAll('.chain tbody').length===2)
@@ -1636,12 +1645,14 @@ async function checkTickerSelection() {
     return {
       hasHoldOrWait: labels.includes('Hold') || labels.includes('Wait'),
       sharesIsPrimary: shares?.classList.contains('primary-action') ?? true,
-      hasDistinctOptions: Boolean(options && options.innerText.trim() === 'Options chain'),
+      // The one that is not open must not look selected.
+      optionsLookIdle: options?.innerText.trim() === 'Options chain' && getComputedStyle(options).backgroundColor === 'rgba(0, 0, 0, 0)' &&
+        getComputedStyle(options).boxShadow === 'none' && getComputedStyle(shares).boxShadow !== 'none',
       hasBuySellClose: Boolean(buy && sell && close),
     }
   })
   assert.deepEqual(orderControls, {
-    hasHoldOrWait: false, sharesIsPrimary: false, hasDistinctOptions: true, hasBuySellClose: true,
+    hasHoldOrWait: false, sharesIsPrimary: false, optionsLookIdle: true, hasBuySellClose: true,
   })
   await text('.range-stats', 'Volume')
   await evaluate(() => document.querySelector('.candle-details summary').click())
@@ -2048,11 +2059,17 @@ async function checkBacktestComparison() {
   console.log('Browser PASS: Backtest comparison view renders passing and failing scorecards side by side.')
 }
 
+// The portfolio that arrives after the page cancels an analysis that is already running.
+async function openAnalyzer() {
+  await link('Analyzer')
+  await text('h1', 'Trade Analyzer', true)
+  await wait('the sizing portfolio of the Analyzer', () => !!document.querySelector('.portfolio-picker'))
+}
+
 async function checkAnalyzerFlow() {
   const cfg = await fixture('analyzer-config')
   await fixture('analyzer-mode/normal', 'POST')
-  await link('Analyzer')
-  await text('h1', 'Trade Analyzer', true)
+  await openAnalyzer()
 
   // 1) Stock analysis with reasons + free text -> DO verdict -> Make a paper plan pre-fills Automation without starting.
   await field('[data-testid="analyzer-target-row-0"] input[type="text"]', 'AAPL')
@@ -2106,8 +2123,7 @@ async function checkAnalyzerFlow() {
   assert.equal((await fixture('state')).automation_starts.length, startsBeforePlan)
 
   // 2) Forced gate failure: red GATE FAILED list, verdict never "do", AI overruled badge, no Make a paper plan button.
-  await link('Analyzer')
-  await text('h1', 'Trade Analyzer', true)
+  await openAnalyzer()
   await fixture('analyzer-mode/gate_fail', 'POST')
   await field('[data-testid="analyzer-target-row-0"] input[type="text"]', 'AAPL')
   await wait('toggle reason Earnings', () => {

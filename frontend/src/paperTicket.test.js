@@ -1,0 +1,178 @@
+/** The mounted paper order window against a fake backend: shares owned, prices to pick, and what looks selected. */
+import assert from 'node:assert/strict'
+import { after, afterEach, before, describe, test } from 'node:test'
+import { backend, closeAll, mount, settle, start } from './testkit/mount.mjs'
+
+const CODE = 'SPY261231C00740000'
+const contract = { symbol: CODE, kind: 'CALL', strike: 740, expiry: '2026-12-31', bid: '1.90', ask: '2.00', time: 1_800_000_000_000, delay: 15, source: 'Webull sandbox' }
+const later = { ...contract, symbol: 'SPY270108C00740000', expiry: '2027-01-08', ask: '3.00' }
+
+describe('the paper order window', () => {
+  let kit, PaperAccount, page, quote, sent
+  before(async () => { kit = await start('/?env=paper'); PaperAccount = await kit.component('PaperAccount') })
+  afterEach(closeAll)
+  after(() => kit.stop())
+
+  function answer(method, path, body) {
+    if (method === 'POST') { sent.push(body); return { id: 7, status: 'pending', trigger_price: body.trigger_price, order_type: body.order_type, message: 'ok' } }
+    if (path.startsWith('/api/paper/closed')) return { positions: [] }
+    if (path.startsWith('/api/paper')) return { account: { symbol: 'SPY', cash: '9000', shares: 2 }, orders: [], pnl: [], replays: [], last_trade: { id: 1, price: 740.4 } }
+    if (path.startsWith('/api/stocks/details')) return { quote }
+    const next = path.includes('expiry=2027')
+    return { spot: 740, dates: ['2026-12-31', '2027-01-08'], expiry: next ? '2027-01-08' : '2026-12-31', contracts: [next ? later : contract] }
+  }
+  async function open(own = {}, others = [{ id: 'b', position_details: [{ symbol: 'SPY', shares: 3 }] }]) {
+    sent = []
+    quote = { price: 740.39, bid: 740.38, ask: 740.41, source: 'schwab', delayed: false, quote_time_ms: 1_800_000_000_000 }
+    const venue = { id: 'a', name: 'Default', cash: '9000', position_details: [{ symbol: 'SPY', shares: 2 }], ...own }
+    const { calls } = backend(answer)
+    page = mount(PaperAccount, { live: true, ordersOnly: true, book: 'a', symbol: 'SPY', portfolioName: 'Default', venue, portfolios: [venue, ...others] })
+    await settle()
+    return calls
+  }
+  const pressed = () => page.pressed()
+  const quotes = calls => calls.filter(call => call.includes('/api/stocks/details')).length
+
+  test('shares in this account and in all paper accounts, also while the chain is open and on Webull paper', async () => {
+    await open()
+    const owned = /You own 2 shares of SPY in this account ?5 shares in all 2 paper accounts/
+    assert.match(page.id('held-shares').text, owned)
+    await page.press('Options chain')
+    assert.match(page.id('held-shares').text, owned)
+    page.close()
+    await open({ webull: true })
+    assert.match(page.id('held-shares').text, owned)
+    page.close()
+    await open({ webull: true, position_details: [] }, [])
+    assert.equal(page.id('held-shares').text, 'You own 0 shares of SPY in this account')
+  })
+
+  test('only the instrument that is open looks selected, and in the chain only the price the order uses', async () => {
+    await open()
+    assert.deepEqual(pressed(), ['Shares', 'Buy'])
+    await page.press('Options chain')
+    assert.deepEqual(pressed(), ['Options chain'])
+    await page.press('2.00')
+    assert.deepEqual(pressed(), ['Options chain', '2.00', 'Ask 2.00'])
+    await page.press('Mid')
+    assert.deepEqual(pressed(), ['Options chain', 'Mid 1.95'])
+  })
+
+  test('bid, mid and ask fill a limit and a stop price; a market order has none', async () => {
+    await open()
+    assert.equal(page.has('price-picks'), false)
+    for (const [type, pick, price] of [['limit', 'Mid', '740.39'], ['stop', 'Bid', '740.38'], ['limit', 'Ask', '740.41']]) {
+      await page.type('Order type', type)
+      await page.press(pick)
+      assert.equal(String(page.field(type === 'limit' ? 'Limit price' : 'Stop price').value), price)
+      assert.equal(/can trigger at once/.test(page.id('price-picks').text), type === 'stop')
+      await page.press('Review Buy')
+      await page.press('order-confirm-submit')
+      assert.deepEqual([sent.at(-1).order_type, sent.at(-1).trigger_price], [type, price])
+    }
+    await page.press('Sell')
+    await page.press('Mid')
+    assert.equal(String(page.field('Limit price').value), '740.40', 'a sale rounds up')
+  })
+
+  test('without a quote nothing can be picked and the price is typed', async () => {
+    await open()
+    quote = { price: 740.39, source: 'webull' }
+    await page.type('Order type', 'limit')
+    assert.ok(['Bid', 'Mid', 'Ask'].every(name => page.button(name).disabled))
+    assert.match(page.id('price-picks').text, /No usable bid and ask right now/)
+  })
+
+  test('quotes are read every 3 seconds while a price is chosen, and every 30 otherwise', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_800_000_000_000 })
+    const pass = async ms => { t.mock.timers.tick(ms); await settle() }
+    const calls = await open()
+    await pass(3000)
+    assert.equal(quotes(calls), 1)
+    await page.type('Order type', 'limit')
+    assert.equal(quotes(calls), 2, 'at once')
+    await pass(3000)
+    assert.equal(quotes(calls), 3)
+    await page.press('Bid')
+    quote = { ...quote, bid: 740.4 }
+    await pass(3000)
+    assert.match(page.button('Bid').text, /740\.40/)
+    assert.equal(String(page.field('Limit price').value), '740.38', 'the chosen price does not follow the quote')
+    await page.type('Order type', 'market')
+    const before = quotes(calls)
+    await pass(6000)
+    assert.equal(quotes(calls), before)
+    // The chain replaces the ticket, which comes back with a market order.
+    await page.type('Order type', 'limit')
+    await page.press('Options chain')
+    const chain = quotes(calls)
+    await pass(6000)
+    assert.equal(quotes(calls), chain, 'not while the chain is open')
+    await page.press('Shares')
+    const back = quotes(calls)
+    await pass(6000)
+    assert.equal(quotes(calls), back, 'not for the new market order')
+  })
+
+  test('a tab that is shown again reads the quote at once, and a closed window listens no more', async () => {
+    const listeners = new Set(), { addEventListener, removeEventListener } = document
+    Object.assign(document, { addEventListener: (type, listener) => type === 'visibilitychange' && listeners.add(listener), removeEventListener: (_, listener) => listeners.delete(listener) })
+    try {
+      const calls = await open(), tell = async hidden => { document.hidden = hidden; listeners.forEach(listener => listener()); await settle() }
+      await tell(true)
+      assert.equal(quotes(calls), 1)
+      await tell(false)
+      assert.equal(quotes(calls), 2)
+      page.close()
+      assert.equal(listeners.size, 0)
+    } finally { Object.assign(document, { hidden: false, addEventListener, removeEventListener }) }
+  })
+
+  test('Webull paper shares take the stock quote; a local contract warns when the order would be declined', async () => {
+    await open({ webull: true })
+    await page.press('Ask')
+    assert.match(page.text(), /\$740\.41 at limit/)
+    assert.match(page.id('price-picks').text, /Schwab real-time · quote/)
+    await page.press('BUY · Webull paper')
+    assert.deepEqual([sent[0].code, sent[0].side, sent[0].limit], ['SPY', 'BUY', '740.41'])
+    page.close()
+    await open()
+    await page.press('Options chain')
+    await page.press('2.00')
+    assert.equal(page.has('limit-misses'), false)
+    await page.press('Mid')
+    assert.match(page.id('limit-misses').text, /Below the ask of \$2\.00 from .*at that ask it is declined/)
+    assert.match(page.id('price-picks').text, /15 min delay/)
+    await page.press('1.90')
+    assert.equal(page.has('limit-misses'), false, 'a sale at the bid')
+    await page.press('Ask')
+    assert.match(page.id('limit-misses').text, /Above the bid of \$1\.90 from .*at that bid it is declined/)
+    page.close()
+    await open({ webull: true })
+    await page.press('Options chain')
+    await page.press('2.00')
+    await page.press('Mid')
+    assert.equal(page.has('limit-misses'), false, 'a Webull order can wait')
+    page.close()
+    contract.ask = null
+    try {
+      await open()
+      await page.press('Options chain')
+      await page.press('1.90')
+      await page.type('Side', 'BUY')
+      assert.match(page.id('limit-misses').text, /No ask is quoted now/)
+    } finally { contract.ask = '2.00' }
+  })
+
+  test('a contract of a later expiry stays chosen when the chain refreshes', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_800_000_000_000 })
+    await open()
+    await page.press('Options chain')
+    await page.press('Next expiration')
+    await page.press('3.00')
+    t.mock.timers.tick(30_000)
+    await settle()
+    assert.match(page.text(), /CALL · 740 · 2027-01-08/)
+    assert.ok(page.has('price-picks'))
+  })
+})

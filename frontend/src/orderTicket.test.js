@@ -6,6 +6,9 @@ import {
   buildReviewSummary,
   easternDateKey,
   estimateOrderTicket,
+  midPrice,
+  pricePicks,
+  sharesHeld,
   formatMoney,
   formatPercent,
   formatPrice,
@@ -534,4 +537,30 @@ test('terminal Vue components preserve review-fix and Level 1 quote invariants',
   assert.match(summary, /normalizeStockSummary/)
   assert.match(summary, /summary\.hasPrevious/)
   assert.match(summary, /summary\.sourceLabel/)
+})
+
+test('midPrice stays on a step the price may have and rounds in favour of the order', () => {
+  assert.deepEqual([midPrice(100, 100.02), midPrice(740.38, 740.41), midPrice(740.38, 740.41, { side: 'SELL' })], [100.01, 740.39, 740.4])
+  assert.deepEqual([midPrice('0.1001', '0.1004'), midPrice(5, 5)], [0.1002, 5])
+  // Contracts: nickels below $3 and dimes from there, only while both sides are quoted that way.
+  assert.deepEqual([midPrice(1.9, 2, { option: true }), midPrice(1.9, 1.95, { option: true }), midPrice(6, 6.3, { option: true }), midPrice(6, 6.15, { option: true, side: 'sell' }), midPrice(6.01, 6.16, { option: true })],
+    [1.95, 1.9, 6.1, 6.1, 6.08])
+  for (const [bid, ask] of [[null, 5], [0, 5], [5, null], [5.01, 5], ['x', 5]]) assert.equal(midPrice(bid, ask), null, `${bid} ${ask}`)
+})
+
+test('pricePicks offers what is quoted, as a ticket takes it', () => {
+  assert.deepEqual(pricePicks(740.4, '740.5').map(pick => pick.price), ['740.40', '740.45', '740.50'])
+  assert.deepEqual(pricePicks(0.1234, 0.1236).map(pick => pick.price), ['0.1234', '0.1235', '0.1236'])
+  assert.deepEqual(pricePicks(null, 12).map(pick => [pick.key, pick.price]), [['bid', null], ['mid', null], ['ask', '12.00']])
+  assert.deepEqual(pricePicks(0, undefined).map(pick => pick.price), [null, null, null])
+  assert.deepEqual(pricePicks(741, 740.5).map(pick => pick.price), [null, null, null], 'a crossed quote offers nothing')
+})
+
+test('sharesHeld counts one ticker in this account and in all, without contracts', () => {
+  const book = (id, ...position_details) => ({ id, position_details })
+  const all = [book('a', { symbol: 'SPY', shares: 2 }, { symbol: 'QQQ', shares: 9 }), book('b', { symbol: 'SPY', shares: '3.5', instrument: 'EQUITY' }, { symbol: 'SPY', shares: 7, instrument: 'OPTION' }), { id: 'c' }]
+  assert.deepEqual(sharesHeld(all, 'a', 'SPY'), { here: 2, total: 5.5, accounts: 3 })
+  assert.deepEqual(sharesHeld(all, 'a', 'SPY', { symbol: 'SPY', shares: 4 }), { here: 4, total: 7.5, accounts: 3 }, 'the newer reading of this account counts, once')
+  assert.deepEqual(sharesHeld(all, 'a', 'SPY', { symbol: 'QQQ', shares: 4 }), { here: 2, total: 5.5, accounts: 3 }, 'a reading of another ticker does not')
+  assert.deepEqual(sharesHeld([], 'a', 'SPY'), { here: 0, total: 0, accounts: 0 })
 })

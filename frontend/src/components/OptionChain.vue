@@ -1,8 +1,10 @@
 <script setup>
 import {computed,ref,onBeforeUnmount,watch} from 'vue'
 import {requestJson,postJson} from '../api'
+import PricePicks from './PricePicks.vue'
+import {formatQuoteSource} from '../orderTicket'
 import {forgetTicket,sendTicket,ticketStorage,unansweredTickets} from '../orderRetry'
-const props=defineProps({book:String,symbol:String,remote:Boolean,positions:Array,locked:Boolean,option:Boolean})
+const props=defineProps({book:String,symbol:String,remote:Boolean,positions:Array,stockQuote:Object,locked:Boolean,option:Boolean})
 const emit=defineEmits(['ordered'])
 const data=ref(null), expiry=ref(''), count=ref(10), center=ref(''), strategy=ref('Single'), legs=ref([])
 const busy=ref(false), sending=ref(false), message=ref(''), limit=ref(''), qty=ref(1), side=ref('BUY')
@@ -29,6 +31,23 @@ async function showHeld(code){
 }
 const held=computed(()=>props.option?legs.value[0]?.symbol:props.symbol)
 const total=computed(()=>Number(limit.value)*qty.value*(props.option?100:1))
+const quoted=computed(()=>(props.option?legs.value[0]:props.stockQuote)??null)
+const quotedNote=computed(()=>{
+  const q=quoted.value
+  if(!q)return ''
+  const time=props.option?q.time:q.quote_time_ms
+  return [props.option?q.source:formatQuoteSource(q.source,{delayed:q.delayed}),q.delayed||q.delay>0?(q.delay?q.delay+' min delay':'Delayed'):'',
+    time?'quote '+new Date(time).toLocaleTimeString():''].filter(Boolean).join(' · ')
+})
+// A local option order never rests: it fills at the quoted price at once, or it is declined.
+const misses=computed(()=>{
+  const q=quoted.value,price=Number(limit.value),buy=side.value==='BUY',name=buy?'ask':'bid',market=Number(q?.[name])
+  if(props.remote||!props.option||!q||!(price>0))return ''
+  if(!(market>0))return 'No '+name+' is quoted now. A local option order does not wait, so without one it is declined.'
+  if(buy?price>=market:price<=market)return ''
+  return (buy?'Below':'Above')+' the '+name+' of $'+market.toFixed(2)+(q.time?' from '+new Date(q.time).toLocaleTimeString():'')+
+    '. A local option order does not wait: at that '+name+' it is declined.'
+})
 const strategies={
  Single:'Select an ask to buy or a bid to sell an owned contract.',
  Vertical:'Preview a long first leg and short second leg of the same type at different strikes.',
@@ -85,7 +104,7 @@ async function load(auto=false){
     data.value=r
     if(!r.dates.includes(r.expiry))r.dates.push(r.expiry)
     expiry.value=r.expiry
-    legs.value=legs.value.map(l=>r.contracts.find(q=>q.symbol===l.symbol)).filter(Boolean)
+    legs.value=legs.value.map(l=>contracts.value.find(q=>q.symbol===l.symbol)).filter(Boolean)
   }catch(e){if(!next.signal.aborted){message.value=e.message;data.value=null;legs.value=[]}}
   finally{if(next===controller)busy.value=false}
 }
@@ -99,6 +118,8 @@ function select(q,key){
   if(strategy.value!=='Single'){legs.value=legs.value.length===1&&legs.value[0].expiry===q.expiry?[legs.value[0],q]:[q];return}
   legs.value=[q];side.value=key==='bid'?'SELL':'BUY';limit.value=q[key];message.value=''
 }
+// Only the price that the order really uses looks pressed. The row shows which contract is chosen.
+const inUse=(q,key)=>strategy.value==='Single'&&legs.value[0]?.symbol===q.symbol&&key===(side.value==='SELL'?'bid':'ask')&&Number(limit.value)===Number(q[key])
 function spark(values){
   const lo=Math.min(...values),span=Math.max(...values)-lo
   return values.map((v,i)=>[2+54*i/(values.length-1),span?16-14*(v-lo)/span:9].join(',')).join(' ')
@@ -144,11 +165,11 @@ async function order(saved){
         <table aria-label="Option chain">
           <thead><tr><th colspan="8">Calls</th><th>{{symbol}}</th><th colspan="8">Puts</th></tr>
             <tr><th v-for="(name,i) in columns" :key="i">{{name}}</th></tr></thead>
-          <tbody v-for="page in pages" :key="page.expiry"><tr><th colspan="17" style="text-align:left;background:#467c8420">{{page.expiry}} · {{page.contracts[0]?.source}} · {{page.contracts[0]?.delay??"?"}} min delay</th></tr><tr v-for="row in rows(page)" :key="row[8].strike">
+          <tbody v-for="page in pages" :key="page.expiry"><tr><th colspan="17" class="expiry">{{page.expiry}} · {{page.contracts[0]?.source}} · {{page.contracts[0]?.delay??"?"}} min delay</th></tr><tr v-for="row in rows(page)" :key="row[8].strike">
             <td v-for="({strike,q,key},i) in row" :key="i" :class="{strike,chosen:q&&legs.some(l=>l.symbol===q.symbol)}"
                 :title="q?.time?q.symbol+' · '+new Date(q.time).toLocaleString()+' · '+q.delay+' min delay':''">
               <b v-if="strike">{{strike}}</b>
-              <button v-else-if="q&&(key==='bid'||key==='ask')" :disabled="!(Number(q[key])>0)||sending"
+              <button v-else-if="q&&(key==='bid'||key==='ask')" :disabled="!(Number(q[key])>0)||sending" :aria-pressed="inUse(q,key)"
                 :aria-label="q.kind+' '+q.strike+' '+key+' '+fmt(q,key)" @click="select(q,key)">{{fmt(q,key)}}</button>
               <span v-else-if="maxima[key]" class="bar" :style="{'--width':100*(Number(q?.[key])||0)/maxima[key]+'%'}">{{fmt(q,key)}}</span>
               <template v-else>{{fmt(q,key)}}
@@ -171,9 +192,11 @@ async function order(saved){
     <label>Side<select v-model="side"><option>BUY</option><option>SELL</option></select></label>
     <label>{{option?'Contracts':'Shares'}}<input type="number" min="1" step="1" required v-model.number="qty"></label>
     <label>Limit (USD)<input type="number" min=".0001" step=".0001" required v-model="limit"></label>
+    <PricePicks :bid="quoted?.bid" :ask="quoted?.ask" :side="side" :option="option" :value="limit" :note="quotedNote" :disabled="sending||locked" @pick="limit=$event"/>
     <strong>${{total.toFixed(2)}} at limit</strong>
     <button :class="side === 'BUY' ? 'action-buy' : 'action-sell'" :disabled="sending||locked||!limit">{{side}} · {{remote?'Webull paper':'Local paper'}}</button>
   </form>
+  <p v-if="misses" class="term-warn-text" data-testid="limit-misses">{{misses}}</p>
   <small>{{remote?'Webull sandbox DAY limits. Manage resting orders in Webull PaperTrade.':'Local options fill immediately at the quoted ask or bid if within your limit. Otherwise the order is declined.'}}
     <template v-if="option"> Standard contracts × 100. Long positions only. Close local contracts before expiry. No automatic exercise or settlement.</template></small>
   <p v-for="t in unanswered" :key="t.request_id">No final answer yet: {{t.side}} {{t.quantity}} {{t.code}} at {{t.limit}}
@@ -187,11 +210,10 @@ async function order(saved){
 .scroll{overflow:auto;max-height:440px;margin:12px 0}
 table{width:100%;font-variant-numeric:tabular-nums;border-collapse:separate;border-spacing:0}
 td,th{text-align:center;padding:6px 5px;font-size:12px}
-thead{position:sticky;top:0;z-index:1;background:var(--panel,#fff)}
-thead tr:first-child th{background:#174c42;color:white;font-size:14px}
-td button{padding:4px 8px;min-width:54px;border-color:#379573}
+thead{position:sticky;top:0;z-index:1;background:var(--term-surface)}
+thead tr:first-child th{font-size:13px;border-bottom:1px solid var(--term-border-strong)}
+.expiry{text-align:left;background:var(--term-surface-alt)}
 .strike{background:#82959136;font-weight:700}
-.chosen{background:#169f8621}
 .bar{display:block;padding:6px 3px;background:linear-gradient(90deg,#efb52e55 var(--width),transparent var(--width))}
 svg{display:block;width:52px;height:17px;margin:auto;color:#298fb4}
 input{max-width:145px}

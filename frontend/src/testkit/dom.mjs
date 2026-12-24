@@ -36,7 +36,7 @@ class Comment extends Node {
 class Element extends Node {
   constructor(tag) {
     super()
-    Object.assign(this, { tag, nodeType: 1, attrs: {}, listeners: {}, style: {}, typed: '', disabled: false, checked: false, selected: false, multiple: false, open: false, className: '' })
+    Object.assign(this, { tag, nodeType: 1, attrs: {}, listeners: {}, style: { setProperty(name, value) { this[name] = value } }, typed: '', disabled: false, checked: false, selected: false, multiple: false, open: false, className: '' })
   }
   get tagName() { return this.tag.toUpperCase() }
   setAttribute(name, value) { this.attrs[name] = String(value); if (name === 'value') this.typed = String(value); if (name === 'disabled') this.disabled = true }
@@ -45,13 +45,14 @@ class Element extends Node {
   hasAttribute(name) { return name in this.attrs }
   addEventListener(type, listener) { (this.listeners[type] ??= []).push(listener) }
   removeEventListener(type, listener) { this.listeners[type] = (this.listeners[type] ?? []).filter(item => item !== listener) }
-  get value() { return this.typed }
+  get value() { return this.tag === 'option' && !this.typed ? this.textContent : this.typed }
   set value(value) { this.typed = value }
   get options() { return walk(this).filter(node => node.tag === 'option') }
   get selectedIndex() { return this.options.findIndex(option => option.selected) }
   set selectedIndex(index) { this.options.forEach((option, at) => { option.selected = at === index }) }
   get type() { return this.attrs.type ?? (this.tag === 'select' ? 'select-one' : 'text') }
   set type(value) { this.attrs.type = value }
+  focus() {}
   getRootNode() { return globalThis.document }
 }
 export const walk = node => node.childNodes.flatMap(child => child.nodeType === 1 ? [child, ...walk(child)] : [])

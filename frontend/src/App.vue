@@ -1188,7 +1188,7 @@ onBeforeUnmount(() => {
     <LiveChartTrade v-if="liveOpen && liveView && !popout" :key="profileId" :profile="profileId" :symbol="symbol" :session="liveSession" @busy="orderBusy = $event" @session-lost="refreshAccount" />
     <PaperAccount v-if="!IS_LIVE && !replay && !sandbox && (!popout || popout === 'order') && portfolio"
                   id="manual-order" :key="portfolio.id + orderSymbol" :locked="targetTicker !== orderSymbol" live orders-only :book="portfolio.id"
-                  :venue="portfolio" :portfolio-name="portfolio.name" :symbol="orderSymbol"
+                  :venue="portfolio" :portfolios="portfolios" :portfolio-name="portfolio.name" :symbol="orderSymbol"
                   :regular-session="(scheduled !== 'unknown' ? scheduled : workspace?.market?.session) === 'RTH'"
                   @busy="orderBusy = $event"
                   @ordered="refreshWorkspace()" @select-symbol="!portfolioLocked && (orderSymbol = draft = $event)">

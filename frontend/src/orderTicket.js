@@ -346,6 +346,42 @@ export function normalizeStockSummary(quote, { paper = false } = {}) {
   }
 }
 
+/** A price as a ticket takes it: two decimals, more only when the price has them. */
+function ticketPrice(value) {
+  return value.toFixed(4).replace(/(\.\d\d)0{1,2}$/, '$1')
+}
+
+/**
+ * The middle of bid and ask on a step the price may have, rounded in favour of the order: down for a buy, up for a sell.
+ * A contract that is quoted in nickels or dimes takes no single cents.
+ */
+export function midPrice(bid, ask, { side = 'buy', option = false } = {}) {
+  const low = Math.round((parseFiniteNumber(bid) ?? 0) * 1e4), high = Math.round((parseFiniteNumber(ask) ?? 0) * 1e4)
+  if (low <= 0 || high < low) return null
+  const middle = (low + high) / 2, whole = step => low % step === 0 && high % step === 0
+  const step = option ? (middle >= 30000 && whole(1000) ? 1000 : whole(500) ? 500 : 100) : middle >= 10000 ? 100 : 1
+  return (String(side).toLowerCase() === 'sell' ? Math.ceil(middle / step) : Math.floor(middle / step)) * step / 1e4
+}
+
+/** Bid, mid and ask for a ticket's price field. `price` is null while that one is not quoted, and for all of a crossed quote. */
+export function pricePicks(bid, ask, choice) {
+  const low = parseFiniteNumber(bid), high = parseFiniteNumber(ask), crossed = low > 0 && high > 0 && high < low
+  const quoted = number => number > 0 && !crossed ? number : null
+  return [['bid', 'Bid', quoted(low)], ['mid', 'Mid', midPrice(bid, ask, choice)], ['ask', 'Ask', quoted(high)]]
+    .map(([key, label, price]) => ({ key, label, price: price > 0 ? ticketPrice(price) : null }))
+}
+
+/** Shares of one ticker in this paper account and in all of them. `account` is the ticket's own, newer reading of this one. */
+export function sharesHeld(portfolios, book, symbol, account = null) {
+  const count = portfolio => (portfolio.position_details ?? [])
+    .filter(item => item.instrument !== 'OPTION' && item.symbol === symbol)
+    .reduce((sum, item) => sum + (parseFiniteNumber(item.shares) ?? 0), 0)
+  const own = portfolios.find(item => item.id === book)
+  const here = account?.symbol === symbol ? parseFiniteNumber(account.shares) ?? 0 : own ? count(own) : 0
+  const total = portfolios.reduce((sum, item) => sum + (item.id === book ? 0 : count(item)), here)
+  return { here, total, accounts: portfolios.length }
+}
+
 export function quantityValidationMessage(quantity) {
   const parsed = parseFiniteNumber(quantity)
   if (parsed === null) return 'Enter a whole number of shares (at least 1).'
