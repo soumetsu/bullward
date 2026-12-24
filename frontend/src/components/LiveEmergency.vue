@@ -117,7 +117,7 @@ onBeforeUnmount(() => { clearInterval(clock); scope.dispose() })
           <small v-if="known">{{ entries.goes.length ? 'Cancels: ' + list(entries.goes) + '.' : 'No open order would add a position.' }}{{ entries.stays.length ? ' Keeps: ' + list(entries.stays) + '.' : '' }}</small>
           <small v-else>Cancels the orders that would add a position, and keeps those that close or protect one.</small></div>
           <button type="button" :disabled="!!busy || !!blocked" @click="cancelEntries">Cancel entry orders</button></div>
-        <div class="live-control"><div><strong>Cancel all orders</strong><small>Also cancels the orders that protect your positions.</small></div>
+        <div class="live-control"><div><strong>Cancel all orders</strong><small>Also cancels the orders that protect your positions, and ends automation’s management of its position here.</small></div>
           <button type="button" :disabled="!!busy || !!blocked" @click="askAll">Cancel all orders…</button></div>
         <p v-if="planNote" class="live-hint" role="status" data-testid="live-plan-note">{{ planNote }}</p>
         <div v-if="plan?.kind === 'all'" class="live-plan" role="group" aria-label="Confirm cancelling all orders" data-testid="live-cancel-all">
@@ -138,7 +138,8 @@ onBeforeUnmount(() => { clearInterval(clock); scope.dispose() })
           <p v-if="plan.cancels.length">Cancels first: {{ list(plan.cancels) }}.</p>
           <p v-for="line in plan.warnings" :key="line" class="live-warning">{{ line }}</p>
           <div v-if="plan.locks.length" class="live-answer" data-kind="locked"><strong>Live execution is locked</strong><ul><li v-for="line in closedLocks(plan.locks)" :key="line">{{ line }}</li></ul></div>
-          <template v-if="plan.batch"><label class="term-field">Type “{{ plan.confirm_text }}”<input v-model="typed.liquidate" autocomplete="off" spellcheck="false" :disabled="!!busy || !left"></label>
+          <template v-if="plan.batch"><p>Confirming also ends automation’s management of its position here.</p>
+            <label class="term-field">Type “{{ plan.confirm_text }}”<input v-model="typed.liquidate" autocomplete="off" spellcheck="false" :disabled="!!busy || !left"></label>
             <p class="live-countdown">{{ left ? 'This plan ends in ' + countdownText(left) : 'This plan has ended. Start again.' }}</p></template>
           <div class="term-confirm-actions"><button v-if="plan.batch" type="button" class="live-danger" :disabled="!!busy || !left || !typedMatches(typed.liquidate, plan.confirm_text)" @keydown.enter.prevent @click="liquidate">Sell {{ plan.positions.length === 1 ? 'this position' : plan.positions.length + ' positions' }} at market</button><button type="button" :disabled="!!busy" @click="plan = null">Close</button></div></div>
       </template>

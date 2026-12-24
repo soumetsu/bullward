@@ -31,9 +31,10 @@ export function resetLiveStatus(profile) {
   if (profile !== owner) Object.assign(liveStatus, { pulling: false, kill: null })
   owner = profile
 }
-/** A status that the backend just gave. It is newer than any read on its way, so that one is dropped. */
+/** A status that the backend just gave. It is newer than any read on its way, so that one is dropped. Only a read has `automation`: without it the last one stays. */
 export function setLiveStatus(view) {
   scope.next()
+  if (!view.automation && liveStatus.view?.automation) view = { ...view, automation: liveStatus.view.automation }
   if (!killOn(view) && (liveStatus.kill?.items || killOn(liveStatus.view))) {          // released since: only orders that may still be open stay
     const items = liveStatus.kill?.items?.filter(item => item.unsure)
     liveStatus.kill = items?.length ? { items } : null

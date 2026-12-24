@@ -2386,6 +2386,36 @@ async function checkAccountAutomations(profile) {
   console.log('Browser PASS: two authorized portfolios switch while enabled, Dashboard and switchers match SQLite, and the account list updates from running to waiting while the other stays paused in both themes and viewport sizes.')
 }
 
+/** Live Automation of the signed-in profile: check a setup, observe, find arming locked, and stop. Starts and ends on a LIVE page. */
+async function checkLiveAutomation() {
+  const state = () => evaluate(async () => (await fetch('/api/live/automation', { headers: { 'X-Bullward-Environment': 'live' } })).json())
+  await link('Live Automation')
+  await text('[data-testid="live-automation-no-account"]', 'needs a connected Schwab account')
+  const { account } = await fixture('live-account?profile=' + await evaluate(() => localStorage.getItem('invest-workspace-profile')), 'POST')
+  await send('Page.reload')
+  await text('[data-testid="live-automation-idle"]', 'sends no orders')
+  await labeledField('Ticker 1', 'spy')
+  await button('Check setup')
+  await text('[data-testid="live-automation-checked"]', 'Does not qualify')
+  assert.deepEqual((await state()).runs, [], 'a check sets nothing up')
+  await button('Start observing')
+  await text('[data-testid="live-run-sentence"]', 'Observing. Sends no orders.')
+  const [run] = (await state()).runs
+  assert.deepEqual([run.account, run.state, run.armed, run.settings.tickers], [account, 'running', false, [{ symbol: 'SPY', interval: '15m' }]])
+  await text('[data-testid="live-run-tickers"] [data-symbol="SPY"]', 'Does not qualify')
+  await button('Arm…')
+  await text('[data-testid="live-run-locks"] li[data-open="false"]', 'A code change that you approve.')
+  await button('Arm with real money')
+  await text('[data-testid="live-run-arm-why"]', 'Not armed. Nothing was sent.')
+  await button('Stop…')
+  await text('[data-testid="live-run-stop"]', 'nothing is sold')
+  await button('Stop the run')
+  await text('[data-testid="live-automation"]', 'The run is stopped. Stopping sold nothing.')
+  await text('[data-testid="live-automation-idle"]', 'Not set up.')
+  assert.deepEqual((await state()).runs, [])
+  console.log('Browser PASS: Live Automation checks a setup, starts a run that observes, explains the closed locks instead of arming, and stops it.')
+}
+
 /** LIVE with the signed-in, password-protected profile: a manual account from creation to archive. Starts and ends on User accounts. */
 async function checkLiveEnvironment() {
   const paperPage = async () => {
@@ -2477,6 +2507,7 @@ async function checkLiveEnvironment() {
   await button('Archive now')
   await text('[data-testid="live-manual-account"] .term-header', 'Archived')
   assert.equal((await accounts()).find(item => item.id === created.id).status, 'archived')
+  await checkLiveAutomation()
 
   await button('PAPER')
   await wait('PAPER without the LIVE bar', () => !document.querySelector('[data-testid="live-bar"]') &&

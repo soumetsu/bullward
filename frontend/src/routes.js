@@ -35,6 +35,7 @@ const popoutsOf = (view, env) => (env === LIVE ? LIVE_POPOUTS : POPOUTS_BY_VIEW)
 export const WORKSTATION_VIEWS = Object.freeze([
   'dashboard',
   'accounts',
+  'live-automation',
   'live',
   'automation',
   'watchlists',
@@ -54,7 +55,8 @@ export const ACCOUNT_VIEWS = Object.freeze(['signin', 'signup', 'onboarding'])
 
 // Pages that exist in one environment only. The others (chart, watchlists, Analyzer, user accounts) work in both.
 const PAPER_VIEWS = new Set(['dashboard', 'automation', 'replay', 'backtest', 'technical', 'paper', 'voice'])
-export const viewEnvironment = view => PAPER_VIEWS.has(view) ? PAPER : view === 'accounts' ? LIVE : null
+const LIVE_VIEWS = new Set(['accounts', 'live-automation'])
+export const viewEnvironment = view => PAPER_VIEWS.has(view) ? PAPER : LIVE_VIEWS.has(view) ? LIVE : null
 
 const VALID_VIEWS = new Set(WORKSTATION_VIEWS)
 const VALID_POPOUTS = new Set(POPOUT_PANELS)
@@ -73,6 +75,7 @@ export const PRIMARY_NAV_ITEMS = Object.freeze([
 
 export const LIVE_NAV_ITEMS = Object.freeze([
   { view: 'accounts', label: 'Accounts', href: routeHref('accounts', { env: LIVE }) },
+  { view: 'live-automation', label: 'Live Automation', href: routeHref('live-automation', { env: LIVE }) },
   { view: 'live', label: 'Chart', href: routeHref('live', { env: LIVE }) },
   { view: 'watchlists', label: 'Watchlists', href: routeHref('watchlists', { env: LIVE }) },
   { view: 'analyzer', label: 'Analyzer', href: routeHref('analyzer', { env: LIVE }) },
@@ -284,8 +287,8 @@ export function switchHref(currentHref, target) {
   const { view } = parseRoute(url)
   url.searchParams.delete('env')
   if (!SHARED_PAGES.has(view)) {
-    if (env === LIVE) return routeHref('accounts', { env })
-    if (view === 'accounts') return routeHref('dashboard', { env })
+    if (env === LIVE) return routeHref(LIVE_VIEWS.has(view) ? view : 'accounts', { env })
+    if (LIVE_VIEWS.has(view)) return routeHref('dashboard', { env })
   }
   if (env === LIVE) {
     url.searchParams.delete('feed')

@@ -47,11 +47,13 @@ from uuid import uuid4
 from . import horizons as horizon_mod
 from .database import BUSY_TIMEOUT_MS
 from .scorecard import DEFAULT_GATE, GateConfig, evaluate_checks, finalize_benchmark, merge_gate
+from .signal_core import STRATEGY_ALIASES, live_strategy_name, resolve_strategy, strategy_label, validated_params
 from .tax import DEFAULT_TAX_RATE, after_tax, validate_rate
 
 log = logging.getLogger(__name__)
 
 DEFAULT_MAX_AGE = timedelta(days=7)
+LIVE_MAX_AGE = timedelta(days=7)     # older evidence or test data never authorizes a live order (qualified)
 MAX_FAILING = 5
 MAX_STORED_PNLS = 5_000            # per-trade OOS P&L values kept per scorecard (bounded)
 MAX_STORED_FOLDS = 64
@@ -60,8 +62,6 @@ MAX_JOBS = 20
 SYMBOL_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9.\-]{0,15}$")
 FAIL_NOTE_PREFIX = "Did not pass the bar:"
 ELIGIBLE, WEAK, FAILS = "passes", "passes base bar only", "fails"
-# Strategy names used by automation runs -> sweep family names used in scorecards.
-STRATEGY_ALIASES = {"sma": "sma_cross", "ema": "ema_cross"}
 
 
 class GateError(ValueError):
@@ -125,9 +125,13 @@ def defaults_payload() -> dict:
 
 def get_gate(db_path) -> tuple[GateConfig, float]:
     """The stored pass bar and tax rate, or the defaults when nothing was saved."""
+    with _connect(db_path) as connection:
+        return _stored_gate(connection)
+
+
+def _stored_gate(connection) -> tuple[GateConfig, float]:
     try:
-        with _connect(db_path) as connection:
-            row = connection.execute("SELECT pass_bar, tax_rate FROM strategy_gate_settings WHERE id = 1").fetchone()
+        row = connection.execute("SELECT pass_bar, tax_rate FROM strategy_gate_settings WHERE id = 1").fetchone()
     except sqlite3.OperationalError as error:
         if _missing_table(error):
             return DEFAULT_GATE, DEFAULT_TAX_RATE
@@ -135,7 +139,7 @@ def get_gate(db_path) -> tuple[GateConfig, float]:
     if row is None:
         return DEFAULT_GATE, DEFAULT_TAX_RATE
     try:
-        return merge_gate(json.loads(row["pass_bar"])), validate_rate(row["tax_rate"])
+        return merge_gate(json.loads(row[0])), validate_rate(row[1])
     except (ValueError, TypeError):
         log.warning("Stored strategy gate is invalid; using the defaults.")
         return DEFAULT_GATE, DEFAULT_TAX_RATE
@@ -260,17 +264,6 @@ def strategy_key(name: str | None) -> str | None:
     except ValueError:
         canonical = str(name).strip()
     return STRATEGY_ALIASES.get(canonical.lower(), canonical)
-
-
-# Inverse of STRATEGY_ALIASES: scorecard family -> live automation mode (sma_cross -> sma, ema_cross -> ema).
-LIVE_STRATEGY_NAMES = {family: mode for mode, family in STRATEGY_ALIASES.items()}
-
-
-def live_strategy_name(name: str) -> str:
-    """Live automation name for a scorecard family name (sma_cross -> sma, ema_cross -> ema); other names are
-    returned stripped and unchanged. strategy_key(live_strategy_name(x)) == strategy_key(x) for every family."""
-    key = str(name).strip()
-    return LIVE_STRATEGY_NAMES.get(key.lower().replace("-", "_").replace(" ", "_"), key)
 
 
 def _rows_for(result: dict, sweep_id: str, generated_at: str) -> list[tuple]:
@@ -510,6 +503,111 @@ def stored_entries(db_path, horizon: str, symbol: str | None, gate: GateConfig, 
     with _connect(db_path) as connection:
         trials = symbol_trials(connection, symbol)
     return [_entry(row, gate, tax_rate, trials.get(row["symbol"])) for row in rows]
+
+
+def _live_gate(gate: GateConfig) -> GateConfig:
+    """The owner's pass bar, never looser than the default one in any field."""
+    own, least = gate.to_dict(), DEFAULT_GATE.to_dict()
+    return GateConfig(**{name: (min if name == "max_drawdown_pct" else max)(own[name], least[name]) for name in own})
+
+
+def _live_evidence(entry: dict, now: datetime, min_trades: int) -> tuple[dict, list[str]]:
+    """What a live run needs from one re-scored card, and every reason it may not use it."""
+    from .exits import ExitProfile
+    card = entry["scorecard"]
+    metrics, reasons = card["metrics"], [check["label"] for check in card["checks"] if not check["ok"]]
+    reasons += entry["evidence_reasons"]
+    published = (card.get("evidence_scope") or {}).get("published_variant") or {}
+    net, trades, folds = (_finite(published.get(name)) for name in ("net_pnl", "trades", "folds"))
+    if None in (net, trades, folds):
+        reasons.append("Run a refresh: this result does not say what its published settings earned.")
+    elif net <= 0:
+        reasons.append("Its published settings made no money after costs in their own test periods "
+                       f"({'-' if net < 0 else ''}${abs(net):,.2f}).")
+    elif trades * folds < min_trades:       # one test period needs the whole minimum on its own, several share it
+        reasons.append(f"Its published settings made {trades:.0f} trades in {folds:.0f} test periods of their own, too few "
+                       f"for a bar of {min_trades}.")
+    generated = _parse_time(entry["generated_at"])
+    age = None if generated is None else now - generated
+    if age is None or age < timedelta(0):
+        reasons.append("Run a refresh: the date of this result is missing or in the future.")
+    elif age > LIVE_MAX_AGE:
+        reasons.append(f"Run a refresh: this result is {age / timedelta(days=1):.1f} days old, the limit is "
+                       f"{LIVE_MAX_AGE.days}.")
+    tested_until = _parse_time((card.get("period") or {}).get("end"))
+    if tested_until is None:
+        reasons.append("Run a refresh: this result does not say when its tested period ended.")
+    elif tested_until > now:
+        reasons.append("Run a refresh: its tested period ends in the future.")
+    elif now - tested_until > LIVE_MAX_AGE:
+        reasons.append(f"Its tested prices end {(now - tested_until) / timedelta(days=1):.1f} days ago, the limit is "
+                       f"{LIVE_MAX_AGE.days}. Download newer price history and run a refresh.")
+    strategy, params, usable = entry["strategy"], None, True
+    try:
+        strategy = resolve_strategy(strategy)
+        params, usable = validated_params(strategy, entry["params"])
+        usable = usable and ExitProfile.from_dict(entry["exit_profile"]).horizon == entry["horizon"]
+    except (AttributeError, KeyError, TypeError, ValueError):
+        usable = False
+    if not usable:
+        reasons.append("Its strategy, settings or exit profile cannot run live.")
+    elif entry["exit_profile"].get("scale_out"):
+        reasons.append("It was tested selling in parts, and a live position is sold at once.")
+    return {"strategy": strategy, "label": strategy_label(strategy), "params": params,
+            "interval": entry["interval"], "horizon": entry["horizon"], "exit_profile": entry["exit_profile"],
+            "entry_rule": "state", "side": "long", "generated_at": entry["generated_at"], "numbers": {
+                "trades": metrics["trades"], "net_pnl": metrics["net_pnl"],
+                "net_pnl_after_tax": metrics["net_pnl_after_tax"], "profit_factor": _finite(metrics.get("profit_factor")),
+                "max_drawdown_pct": metrics["max_drawdown_pct"], "published": published,
+                "tested_until": (card.get("period") or {}).get("end"), "age_days": None if age is None else round(age / timedelta(days=1), 2)}}, reasons
+
+
+def qualified(connection, symbol: str, horizon: str, interval: str, now: datetime) -> dict:
+    """The one strategy a LIVE run may use for ``symbol`` on exactly ``interval``, or the reason there is none. PAPER
+    does not use it: it is stricter than automatic selection there and has no override.
+
+    A card qualifies when it passes the full bar (evidence_of, with the current simulation rules; the owner's pass bar
+    counts only where it is stricter than the default), its published settings made money after costs over enough trades
+    of their own folds, it does not scale out, and both the card and its last tested bar are at most LIVE_MAX_AGE old.
+    A card that cannot be read is refused. Several: the best by _rank_key. Swing never qualifies: a live lot is closed
+    before the end of the day. Stored cards are long only (the refresh job never sweeps shorts).
+
+    {"qualified": True, "reason": None, "evidence_id", "strategy", "params", "entry_rule", "exit_profile", ...,
+    "numbers"} can be passed as a member to signal_core.evaluate_strategies. Otherwise {"qualified": False, "reason",
+    "reasons"}, about the closest result. One read by primary key covers the cards and the symbol's search count."""
+    from .sweep import symbol_trial_counts
+    if now.utcoffset() is None:
+        raise ValueError("now must have a timezone.")
+    symbol = str(symbol).upper()
+    if horizon == "swing":
+        reason = "A live position is closed before the end of the day, and swing results hold overnight."
+        return {"qualified": False, "reason": reason, "reasons": [reason]}
+    cursor = connection.cursor()
+    cursor.row_factory = sqlite3.Row
+    rows = cursor.execute(f"""SELECT {_SEARCH_COLUMNS}, rowid AS id, generated_at, scorecard, oos_pnls, detail
+                              FROM strategy_scorecards WHERE symbol = ?""", (symbol,)).fetchall()
+    exact = [row for row in rows if (row["horizon"], row["interval"]) == (horizon, interval)]
+    if not exact:
+        reason = f"{symbol} has no {horizon} {interval} test result. Run a refresh."
+        return {"qualified": False, "reason": reason, "reasons": [reason]}
+    trials = symbol_trial_counts(tuple(row)[:6] for row in rows)[symbol]
+    gate, tax_rate = _stored_gate(connection)
+    gate, found = _live_gate(gate), []
+    for row in exact:
+        try:
+            entry = _entry(row, gate, tax_rate, trials)
+            evidence, reasons = _live_evidence(entry, now, gate.min_trades)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            found.append((math.inf, (), {"label": strategy_label(row["strategy"])},
+                          ["This result cannot be read. Run a refresh."]))
+            continue
+        evidence["evidence_id"] = f"{row['id']}:{row['generated_at']}"
+        found.append((len(reasons), _rank_key(entry), evidence, reasons))
+    _, _, evidence, reasons = min(found, key=lambda item: item[:2])
+    if reasons:
+        return {"qualified": False, "reasons": reasons,
+                "reason": f"None of {len(exact)} results qualifies. Closest is {evidence['label']}: {reasons[0]}"}
+    return {"qualified": True, "reason": None, **evidence}
 
 
 def normalize_symbol(symbol: str | None) -> str | None:

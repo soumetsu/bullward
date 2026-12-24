@@ -8,7 +8,10 @@ import {
   PROVIDER_NAMES, accountTypeText, asOfText, brokerAccountPath, connectionState, hasAmount, isConnected, killOn, liveAccountPath, moneyText, priceText,
   quantityText, signedMoneyText, splitOrders, tone,
 } from '../liveAccounts'
+import { handOverAsked, handOverNote, orderAnswer } from '../liveOrders'
+import { readLiveStatus } from '../liveStatus'
 import ExplainButton from './ExplainButton.vue'
+import LiveHandOver from './LiveHandOver.vue'
 import LiveHistory from './LiveHistory.vue'
 import LiveTrade from './LiveTrade.vue'
 import ShowMore from './ShowMore.vue'
@@ -62,16 +65,23 @@ function load() {
   scope.run(signal => requestJson(liveAccountPath(props.account.id, 'valuations'), { signal }), result => { history.value = result.valuations },
     cause => { if (cause.status === 401) emit('session-lost'); else historyError.value = cause.message })
 }
-const asking = ref(false), saving = ref(false), ordering = ref(false), classError = ref('')
+const asking = ref(false), saving = ref(false), ordering = ref(false), classError = ref(''), handOver = ref(null), taken = ref('')          // handOver: live automation's position comes first
 const taxable = computed(() => props.account.account_class === 'taxable')
-async function changeClass() {
+async function changeClass(words) {
   if (saving.value || ordering.value) return
   saving.value = true
-  classError.value = ''
+  classError.value = taken.value = ''
   emit('busy', true)
-  await scope.run(() => putJson(liveAccountPath(props.account.id, 'class'), { account_class: taxable.value ? 'retirement' : 'taxable' }),
-    result => { asking.value = false; emit('class-changed', result) },
-    cause => { if (cause.status === 401) emit('session-lost'); else classError.value = cause.message })
+  await scope.run(() => putJson(liveAccountPath(props.account.id, 'class'), { account_class: taxable.value ? 'retirement' : 'taxable', hand_over: words }),
+    result => { asking.value = false; handOver.value = null; taken.value = handOverNote(words, result); emit('class-changed', result) },
+    cause => {
+      if (cause.status === 401) return emit('session-lost')
+      handOver.value = handOverAsked(cause)
+      if (handOver.value) return
+      classError.value = orderAnswer(cause).message
+      taken.value = handOverNote(words, null, cause)
+      if (taken.value) readLiveStatus(() => emit('session-lost'))
+    })
   saving.value = false
   emit('busy', false)
 }
@@ -90,15 +100,17 @@ onBeforeUnmount(() => { scope.dispose(); emit('busy', false) })
         <span v-if="active" class="live-chip" :data-tone="connection.tone">{{ connection.label }}</span><span v-else class="live-chip">Archived</span>
         <ExplainButton v-if="active" term="connection state" :section="SECTION" />
         <span v-if="access" class="live-chip" :data-tone="{ 'Kill switch on': 'bad', 'Orders on': 'warn' }[access]" data-testid="live-access">{{ access }}</span>
-        <button v-if="active" type="button" class="quiet" :disabled="saving || ordering" :aria-expanded="asking" @click="asking = !asking">Change class</button>
+        <button v-if="active" type="button" class="quiet" :disabled="saving || ordering" :aria-expanded="asking" @click="asking = !asking; handOver = null">Change class</button>
       </div>
     </header>
     <div v-if="active && asking" class="live-form" role="group" aria-label="Confirm the account class">
       <p v-if="taxable">Mark “{{ account.name }}” as a retirement account? It then stays read-only, also once live trading is unlocked.</p>
       <p v-else>Mark “{{ account.name }}” as taxable? Do this only if it is not an IRA, 401(k) or other retirement account. Live trading is off for every account now, but a taxable account can be used once it is unlocked. If the broker reports an IRA, the account goes back to retirement.</p>
       <p v-if="classError" role="alert">{{ classError }}</p>
-      <button type="button" class="primary-action" :disabled="saving || ordering" @click="changeClass">{{ taxable ? 'Mark as retirement' : 'Mark as taxable' }}</button><button type="button" :disabled="saving" @click="asking = false">Keep {{ taxable ? 'taxable' : 'retirement' }}</button>
+      <button type="button" class="primary-action" :disabled="saving || ordering || !!handOver" @click="changeClass()">{{ taxable ? 'Mark as retirement' : 'Mark as taxable' }}</button><button type="button" :disabled="saving" @click="asking = false; handOver = null">Keep {{ taxable ? 'taxable' : 'retirement' }}</button>
+      <LiveHandOver v-if="handOver" :key="handOver.confirm_text" :asked="handOver" :busy="saving || ordering" action="Take it over and change the class" @repeat="changeClass" @close="handOver = null" />
     </div>
+    <p v-if="taken" class="live-message" role="status" data-testid="live-taken-over">{{ taken }}</p>
     <p v-if="!active" class="live-empty">This account is archived. Bullward no longer reads it; its saved daily totals are below.</p>
     <template v-else>
       <p v-if="connection.message && connection.tone !== 'good'" class="live-message">{{ connection.message }}</p>

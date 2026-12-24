@@ -1,0 +1,116 @@
+# Brokerage accounts, live trading and their locks
+
+What exists, what it stores, how it would be switched on and how to stop it. The design and its reasons are in `docs/design-pipeline.md` ("PAPER and LIVE environments"). Setup of the Schwab app is in `docs/schwab.md`, Webull market data and PaperTrade in `docs/webull.md`.
+
+**State on December 23, 2026: every live order path is locked in the code. Bullward has never sent a real order.** Unlocking is a separate decision of the owner, after the real-money checklist in `AGENTS.md`.
+
+## Two environments
+
+| | PAPER | LIVE |
+| --- | --- | --- |
+| Accounts | Simulated portfolios, some linked to Webull's sandbox | Connected brokerage accounts (`lv_…`) and accounts tracked by hand |
+| Orders | Simulated or sandbox | Schwab only, locked |
+| Automation | Paper Automation | Live Automation, locked; it can observe |
+| Server routes for accounts and orders | the existing paper routes | `/api/live/*` only |
+
+- The server decides which environment an account belongs to. A paper id on a LIVE route, or the other way round, is refused.
+- LIVE needs a password-protected profile and a signed-in session. A brokerage login belongs to the profile that connected it.
+- Paper code cannot reach a live order route: one module may import the order transports, a test checks the imports, and a full paper run is tested with every lock open and the live transport raising on use.
+- AI: the chat on a LIVE page only explains terms. It gets no account, holding or chart, but **what you type goes to the chat provider, DeepSeek by default**, so do not type amounts or account numbers there. No other AI call exists on LIVE yet; a later one about an account may use OpenAI only, with rounded percentages. No model or news is in the path of a live order.
+
+## What each broker supports
+
+| | Charles Schwab | Webull | Tracked by hand |
+| --- | --- | --- | --- |
+| Balances, positions, orders | Yes | Built, off; needs Webull's approval of production access | You enter them, or import a CSV |
+| Manual orders | Built, locked: buy stocks and single calls or puts, sell what is held, protective stops | No | Never |
+| Automation | Built, locked: stocks and ETFs, long, whole shares, in and out on the same day | No | Never |
+| Not supported | Short selling, writing options, spreads, fractional shares, orders outside regular hours, retirement accounts | Live orders | Orders |
+
+Schwab has no practice environment, so its order code is tested only against a simulated broker.
+
+## Signing in
+
+- **Schwab:** `SCHWAB_CLIENT_ID` and `SCHWAB_CLIENT_SECRET` in `.env`, then **Connect Schwab** in the app. Schwab ends the sign-in after 7 days; sign in again before that. Signing in again keeps the activations. **Disconnect** and then **Connect** ends them.
+- **Webull production accounts:** `WEBULL_LIVE_READ_ENABLED=1`, `WEBULL_LIVE_APP_KEY`, `WEBULL_LIVE_APP_SECRET`, and an access token you approve in the Webull app. Bullward never creates that token. The sandbox keys are separate and are never used here.
+- When you add an account you say whether it is taxable or a retirement account. Bullward cannot verify that. Retirement accounts stay read-only.
+
+## What is stored on this computer
+
+| Data | Where | Kept |
+| --- | --- | --- |
+| Keys and secrets | `.env` | Until you remove them |
+| Schwab sign-in | `backend/data/schwab-token.json`, readable only by you | Until the sign-in ends or is replaced |
+| Webull live token (if you set it up) | `backend/data/webull-live-token.json` | Until you remove it |
+| Raw account numbers and hashes | Memory only | Until the backend stops |
+| Fingerprint key | `backend/data/broker-fingerprint.key` | Permanently; losing it means connecting again |
+| How often a broker refused a sign-in | `backend/data/broker-rejections.json` | Until a sign-in works |
+| The newest live order and the kill switch, to notice a restored backup | `backend/data/live-ledger.json` | Kept, replaced with each order |
+| Chats on LIVE pages | This browser, apart from the PAPER chats | Until you delete them |
+| Account name, mask (`••1234`), fingerprint, class | Database | Archived, not deleted, on a disconnect |
+| Balances, positions, orders read from the broker | Memory, about 30 seconds | Not saved |
+| One total value per account and day | Database, on an explicit refresh | Kept |
+| Orders prepared or sent through Bullward, with their history | Database | Kept as evidence |
+| Live automation: runs, positions, events | Database | Kept as evidence |
+| Live automation: decisions without an order | Database | 90 days |
+| Accounts tracked by hand | Database | Holdings until you remove them; an archived account stays viewable |
+
+None of the files is in Git. Disconnecting Schwab removes the account links and what is in memory. It keeps the sign-in, because market data uses it.
+
+## The locks
+
+**A manual buy** needs all of these, checked again at the moment of sending:
+
+1. `LIVE_EXECUTION_ACTIVATION_ALLOWED` in the code. It is `False`.
+2. `BULLWARD_LIVE_EXECUTION=1` in `.env`.
+3. The account activated with typed words, after limits are set. New limits, or disconnecting and connecting again, end the activation.
+4. Your confirmation of exactly this order, within a short time.
+5. The kill switch released, and buying re-armed after a start, a kill or an activation.
+
+**An automatic buy** needs 1, 2, 3 and 5, and in place of your confirmation:
+
+6. `LIVE_AUTOMATION_ACTIVATION_ALLOWED` in the code. It is `False`.
+7. `BULLWARD_LIVE_AUTOMATION=1` in `.env`.
+8. The run armed with typed words. That lasts one session and ends with a restart, a kill, a pause or a change of settings.
+9. A strategy that passes the full evidence bar for that ticker and interval. There is no override.
+
+**Selling** needs neither the re-arm nor a released kill switch, so a stop can still work and you can still sell after a kill. One exception for automation: when it has just taken a stop away to sell and you switch off number 7, it may put a stop back at the same price, for the shares it still holds. It sends nothing else then. If you want to sell at Schwab yourself, look for that stop first.
+
+The limits form suggests $1,000 per order, $500 per market order, 10% of equity per position, 5 open orders, a 2% daily loss and no options. Nothing applies until you save it. Live automation starts with 0.25% risk per trade, 10% per position, a 1% loss per session, 3 buys and 3 losing trades in a row.
+
+## Stopping it
+
+| You want | Do this | Effect |
+| --- | --- | --- |
+| No more buys, now | **Pull the kill switch** in the bar of any LIVE page | Stops every live buy, ends every arming, and asks Schwab to cancel **every open buy order of every account that was ever activated here, also ones you placed at Schwab yourself**. Orders that sell what you hold stay, stops included. |
+| The same without the app | `BULLWARD_LIVE_KILL_SWITCH=1` in `.env` | Stops every live buy. Open buy orders stay at Schwab: cancel them there. |
+| Automation off, manual trading stays | **All live automation off** on the Live Automation page | Ends every arming. A position it holds is still sold by its rules. |
+| To take over one position | Type `HAND OVER` and the ticker | Automation sends nothing more for it. A stop that rests at Schwab stays there. |
+| Everything sold | **Liquidate** on the LIVE Accounts page | Lists the positions, asks for typed words, **cancels every open order of the account, stops included**, then sells. If a sale is refused after that, the position has no stop. |
+| The backend off | `python -m scripts.services stop` | Nothing is sent any more. **Orders at Schwab stay, software stops do not work.** |
+
+If the app does not answer, act at Schwab directly, on its website or by phone. While the code locks are closed, the kill switch is saved but cancels nothing at Schwab, not even your own orders there: cancel those at Schwab. Any profile of this computer that may use LIVE can pull the switch and release it; after a release each account stays blocked until its own profile re-arms it.
+
+## Known limits and remaining risks
+
+- **An answer from Schwab can be lost.** The order is then marked unknown, new buys on that account stop, and nothing is sent again by itself. You settle it on the LIVE Accounts page.
+- **Schwab's position list may lag behind its order list.** The delay is not measured yet. Bullward assumes up to 133 seconds and refuses a sale it cannot prove during that time.
+- **Automation's stop at Schwab is placed after the buy fills,** so there are some seconds without one. Only that first stop rests at Schwab. Trailing stops, targets and the exit before the close need Bullward to run.
+- **A stop is not a guaranteed price.** A gap or a halt can lose more than the planned risk.
+- **An order placed elsewhere in a ticker that automation holds** makes it lose track of the position on purpose, and it stops acting for it.
+- **Options that expire the same day** have no automatic live exit. The ticket warns and the app alerts, you close them.
+- **A stop can be missing for a moment.** Between taking a stop away and selling, a missing time stamp or a clock error can refuse both the sale and the put-back until Schwab is read cleanly again. An alert says so.
+- **Reviews:** the live code was written and reviewed by different Claude models while Codex and Gemini were out of quota. One review by another model family is recommended before any unlock.
+
+## Restoring a backup of the database
+
+A backup does not know what happened after it was made: orders sent since then, the positions automation held, a kill switch pulled later. Bullward keeps the newest order it sent and the state of the kill switch in a small file beside the database, `backend/data/live-ledger.json` (no account data). When the database is older than that file, it starts with the **kill switch pulled** and says why. Then look at the positions, open orders and stops at Schwab, and release the switch when they are right. Automation no longer knows a position it held, so that position is yours. **Leave this file where it is when you put a backup back**; without it a restore is not noticed.
+
+## Before any unlock
+
+1. The real-money checklist in `AGENTS.md`: several weeks of paper results that meet your bar, limits enforced by the server, a tested kill switch, your explicit confirmation.
+2. Your decisions for manual and for automatic trading (Gates E and F, `docs/design-pipeline.md`).
+3. The rest of the read-only check at Schwab, after your next own trade there: the delay between fills and positions, times of fills, shapes of orders.
+4. A review by Codex or Gemini.
+5. The open points of the last review: that moment without a stop, the note file named after its database, "can sell" that also knows about the clock, and the put-back limited to exactly the stop that was taken away.
+6. A first real order in the smallest size, with you present.

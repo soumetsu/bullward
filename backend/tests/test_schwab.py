@@ -367,6 +367,26 @@ class MarketDataTests(SchwabCase):
             asyncio.run(self.logged_in(handler).quotes(["SPY"]))
         self.assertNoSecrets(str(ctx.exception))
 
+    def test_market_data_leaves_requests_for_orders(self):
+        calls = []
+
+        def answer(request):
+            calls.append(request.url.path)
+            return httpx.Response(200, json={})
+        client = self.logged_in(answer)
+        for _ in range(schwab.RATE_LIMIT - schwab.RATE_RESERVE - 1):
+            client.limiter.reserve()
+        asyncio.run(client.quotes(["AAPL"]))
+        asyncio.run(client.quotes(["AAPL"]))        # without live automation all 120 are there
+        calls.clear()
+        client.limiter.kept = schwab.RATE_RESERVE
+        with self.assertRaises(schwab.SchwabError):
+            asyncio.run(client.quotes(["AAPL"]))
+        asyncio.run(client.quotes(["AAPL"], for_order=True))
+        asyncio.run(client.request("GET", schwab.USER_PREFERENCE_PATH))
+        self.assertEqual(calls, ["/marketdata/v1/quotes", "/trader/v1/userPreference"])
+        self.assertEqual(client.limiter.remaining, schwab.RATE_RESERVE - 3)
+
     def test_rate_limiter(self):
         clock = Clock(0.0)
         limiter = schwab.RateLimiter(limit=3, window=60, clock=clock)

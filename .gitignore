@@ -26,6 +26,8 @@ __pycache__/
 # The broker fingerprint key and the Webull live access token (backend/brokers/); the * covers temporary files
 /backend/data/broker-fingerprint.key*
 /backend/data/broker-rejections.json*
+# The newest live order and the kill switch, beside the database (backend/live_execution.py)
+/backend/data/live-ledger.json*
 /backend/data/webull-live-token.json*
 
 # Project notes stay on this computer (the GitHub repository is public); see AGENTS.md

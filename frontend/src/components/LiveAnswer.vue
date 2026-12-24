@@ -13,7 +13,7 @@ const last = order => order.events?.at(-1)?.reason ?? ''
     <template v-if="answer.kind === 'locked'">
       <strong>{{ answer.message }}</strong>
       <ul><li v-for="line in answer.locks" :key="line">{{ line }}</li></ul>
-      <p>This is the normal state for now, not a fault.</p>
+      <p v-if="answer.normal">This is the normal state for now, not a fault.</p>
     </template>
     <template v-else-if="answer.kind === 'refused'">
       <strong v-if="answer.unsent">No order was sent.</strong>

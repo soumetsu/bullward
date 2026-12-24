@@ -7,11 +7,12 @@ import { contractLabel, contractParts } from '../contractLabel'
 import { PAGE_ENVIRONMENT, createRequestScope } from '../environment'
 import { asOfText, liveAccountPath, moneyText, priceText, quantityText } from '../liveAccounts'
 import {
-  closedLocks, consentLeft, countdownText, exitAdvice, heldQuotePath, holdingText, holdingsFor, keepsAnswer, newTicket, orderAnswer, orderPath, orderTypes, saleNote, sessionReason, ticketBody, ticketKey, typedMatches, typedRule,
+  closedLocks, consentLeft, countdownText, exitAdvice, handOverAsked, handOverNote, heldQuotePath, holdingText, holdingsFor, keepsAnswer, newTicket, orderAnswer, orderPath, orderTypes, saleNote, sessionReason, ticketBody, ticketKey, typedMatches, typedRule,
 } from '../liveOrders'
-import { keptAnswers, untilAnswered } from '../liveStatus'
+import { keptAnswers, readLiveStatus, untilAnswered } from '../liveStatus'
 import LiveAnswer from './LiveAnswer.vue'
 import LiveContracts from './LiveContracts.vue'
+import LiveHandOver from './LiveHandOver.vue'
 import ShowMore from './ShowMore.vue'
 
 const props = defineProps({
@@ -22,7 +23,7 @@ const emit = defineEmits(['busy', 'answered', 'session-lost'])
 const scope = createRequestScope(), quotes = createRequestScope()
 const draft = reactive({ ...newTicket(props.symbol), ...props.preset })
 const key = ticketKey(PAGE_ENVIRONMENT, props.account.account, props.symbol), kept = keptAnswers.get(key)
-const review = ref(kept?.review ?? null), answer = ref(kept?.answer ?? null), typed = ref(''), busy = ref(kept && !kept.answer ? 'confirm' : ''), notice = ref('')
+const review = ref(kept?.review ?? null), answer = ref(kept?.answer ?? null), typed = ref(''), busy = ref(kept && !kept.answer ? 'confirm' : ''), notice = ref(''), taken = ref(''), handOver = ref(null)          // handOver: live automation's position in this account comes first
 const quote = ref(null), quoteError = ref('')
 const receivedAt = ref(0), now = ref(Date.now())
 const owned = computed(() => holdingsFor(props.positions, props.symbol))
@@ -53,7 +54,7 @@ function voidReview(reason = '') {
   const open = review.value?.intent && !answer.value ? review.value.intent : null
   if (review.value) notice.value = reason
   scope.next()
-  review.value = answer.value = null
+  review.value = answer.value = handOver.value = null
   typed.value = ''
   busy.value = ''
   if (open) postJson(orderPath(open, 'discard'), {}).catch(() => {})        // it lapses by itself as well
@@ -73,18 +74,23 @@ function setSide(side) {
   Object.assign(draft, { side, type: 'limit', quantity: '', limit: '', stop: '', ...(side === 'sell' && first !== draft.symbol
     ? { kind: 'option', contract: first } : { kind: 'stock', contract: '' }) })
 }
-async function prepare() {
+async function prepare(words) {
   if (busy.value || held.value || check.value.error) return
   voidReview()
-  notice.value = ''
+  notice.value = taken.value = ''
   busy.value = 'review'
-  const applied = await scope.run(() => postJson(liveAccountPath(props.account.account, 'orders', 'prepare'), check.value.body), result => {
+  const applied = await scope.run(() => postJson(liveAccountPath(props.account.account, 'orders', 'prepare'), { ...check.value.body, hand_over: words }), result => {
     review.value = { ...result, side: draft.side }
     receivedAt.value = now.value = Date.now()
+    taken.value = handOverNote(words, result)
   }, cause => {
     if (cause.status === 401) return emit('session-lost')
+    handOver.value = handOverAsked(cause)
+    if (handOver.value) return
     const failure = orderAnswer(cause)
     notice.value = failure.kind === 'lost' ? `The review did not arrive. ${cause.message}` : failure.message        // nothing can have been sent
+    taken.value = handOverNote(words, null, cause)
+    if (taken.value) readLiveStatus(() => emit('session-lost'))
   })
   if (applied) busy.value = ''
 }
@@ -169,8 +175,10 @@ const reviewed = computed(() => {
       <p v-if="today" class="live-warning" data-testid="live-0dte">This contract expires today. {{ buying ? 'Bullward does not sell it for you: you must close it yourself. The review names the time.' : '' }}</p>
       <p v-if="note" class="live-warning" data-testid="live-sale-note">{{ note }}</p>
       <p class="live-hint">Good for today only. {{ typedRule(execution) }}</p>
-      <button type="button" class="term-submit-btn" :class="draft.side" :disabled="!!busy || !!check.error" data-testid="live-review" @click="prepare">{{ busy === 'review' ? 'Checking…' : 'Review ' + draft.side }}</button>
+      <button type="button" class="term-submit-btn" :class="draft.side" :disabled="!!busy || !!check.error" data-testid="live-review" @click="prepare()">{{ busy === 'review' ? 'Checking…' : 'Review ' + draft.side }}</button>
       <p v-if="check.error && (draft.quantity || draft.limit || draft.stop || draft.contract)" class="live-hint" data-testid="live-ticket-problem">{{ check.error }}</p>
+      <LiveHandOver v-if="handOver" :asked="handOver" :busy="!!busy" action="Take it over and review" @repeat="prepare" @close="handOver = null" />
+      <p v-if="taken" role="status" class="live-hint" data-testid="live-taken-over">{{ taken }}</p>
       <p v-if="notice" class="live-message" role="status" data-testid="live-ticket-notice">{{ notice }}</p>
     </div>
 

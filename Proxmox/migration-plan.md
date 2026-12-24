@@ -12,7 +12,7 @@ Status: plan only. Nothing here is built yet unless it is marked done. Assessed 
   - `tailscale serve` terminates HTTPS with a real certificate and forwards to the app on `127.0.0.1`.
   - No router port forwarding. No Tailscale Funnel (that would make it public).
 - **One app process.** The backend serves the built frontend, the API and the WebSockets from one origin. The trading engine runs inside that process.
-  - Run exactly one copy. Two copies would run two engines against the same portfolios.
+  - Run exactly one copy. Two copies would run two engines against the same portfolios. Live automation holds a lease in the database, so a second backend on the same database does nothing for live runs until 30 seconds after the first one stops; paper automation has no such guard.
 - **Packaging.** Choose one of two:
   - Docker Compose: one service, with the data and secrets as mounted volumes. Easiest to rebuild and roll back.
   - A systemd unit running the same commands as `scripts/services.py`.
@@ -53,7 +53,7 @@ Already portable:
    - `backend/data/market-observations.sqlite3` and its `*.paper-bars.sqlite3` companion (use `sqlite3 <db> ".backup <copy>"` or copy while stopped);
    - `backend/data/schwab-token.json` and `spread_calibration.json`;
    - the Webull OpenAPI token folder `.bullward-local/webull-openapi/`;
-   - once LIVE accounts exist (Prompt 87): `backend/data/broker-fingerprint.key` (losing it changes every account fingerprint, so linked LIVE accounts no longer match), `backend/data/broker-rejections.json` (the Webull rejected-sign-in hold) and `backend/data/webull-live-token.json` if present;
+   - once LIVE accounts exist (Prompt 87): `backend/data/broker-fingerprint.key` (losing it changes every account fingerprint, so linked LIVE accounts no longer match), `backend/data/broker-rejections.json` (the Webull rejected-sign-in hold), `backend/data/live-ledger.json` (the last live order and the kill switch: a database that is older than it starts with the kill switch pulled) and `backend/data/webull-live-token.json` if present;
    - `.env`.
 3. Copy them to the VM over Tailscale (`scp`), outside Git, and `chmod 600` the secret files.
 4. Start the app on the VM, then check:

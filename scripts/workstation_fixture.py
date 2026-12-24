@@ -302,6 +302,20 @@ def serve(port, database):
                 conn.execute("INSERT INTO paper_fills VALUES (?, ?, ?, ?)", (order_id, obs_id, fill_price, ts))
         return {"seeded": len(entries)}
 
+    @app.post("/api/workstation-smoke/live-account")
+    def live_account(profile: UUID):
+        """A connected Schwab account of this profile. No sign-in is behind it, so nothing can be read or sent."""
+        from backend.paper import stamp, transaction
+        now, account = stamp(datetime.now(UTC)), "lv_" + "5" * 32
+        with transaction(database) as conn:
+            conn.execute("""INSERT INTO broker_bindings (provider, token_owner, owned_at, connected_at) VALUES ('schwab', ?, ?, ?)
+                            ON CONFLICT(provider) DO UPDATE SET token_owner=excluded.token_owner, owned_at=excluded.owned_at,
+                            connected_at=excluded.connected_at, disconnected_at=NULL""", (str(profile), now, now))
+            conn.execute("""INSERT INTO live_accounts (id, profile, kind, provider, name, fingerprint, mask, account_type, account_class,
+                            execution, created_at) VALUES (?, ?, 'broker', 'schwab', 'Smoke Schwab', ?, '••0000', 'margin', 'taxable', 'locked', ?)""",
+                         (account, str(profile), "5" * 64, now))
+        return {"account": account}
+
     @app.post("/api/workstation-smoke/stale-presence")
     def stale_presence():
         """Backdate every profile's last heartbeat two hours so the next page load shows Welcome back."""

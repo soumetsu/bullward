@@ -30,6 +30,7 @@ import os
 import sqlite3
 from uuid import uuid4
 
+from .bar_reads import sessions as _sessions
 from .paper import stamp, transaction
 from .timeframes import EASTERN, INTERVAL_MINUTES, session_bounds
 
@@ -150,19 +151,6 @@ def max_paused_sessions(horizon):
 
 
 # --------------------------------------------------------------------------- exchange calendar
-
-def _sessions(since, now, limit=120):
-    """Regular sessions (open, close) of the ET days from ``since`` to ``now`` (bounded day walk)."""
-    day, end, out = since.astimezone(EASTERN).date(), now.astimezone(EASTERN).date(), []
-    for _ in range(limit):
-        if day > end:
-            break
-        bounds = session_bounds(day)
-        if bounds:
-            out.append(bounds)
-        day += timedelta(days=1)
-    return out
-
 
 def session_opens(since, now):
     """Regular-session opens in (since, now]: how many trading sessions began while the run was paused."""

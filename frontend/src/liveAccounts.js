@@ -160,6 +160,12 @@ export function barStatus(view) {
   return { kill: killOn(view), text: killOn(view) ? 'No new buy order can be sent' : view.locked ? 'Bullward reads balances and positions only' : 'Confirmed orders use real money' }
 }
 
+/** What live automation needs the owner for, in one line, or ''. The number comes first: the end can be cut off. */
+export function automationNeeds(view) {
+  const alerts = view?.automation?.alerts ?? [], [first] = alerts
+  return !first ? '' : [`Live automation: ${alerts.length} ${alerts.length === 1 ? 'alert' : 'alerts'}`, (first.account ? first.name + ': ' : '') + first.text].join(' · ')
+}
+
 export function executionSummary(view) {
   if (typeof view?.locked !== 'boolean') return { label: 'Lock state unavailable', tone: 'warn', rows: [] }
   const rows = (view.locks ?? []).map(lock => ({ name: lock.name, open: lock.open === true, detail: lock.detail ?? '' }))

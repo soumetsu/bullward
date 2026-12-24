@@ -32,4 +32,5 @@ test('LIVE terms are registered for the explain-only chat', () => {
     assert.equal(isExplainQuestion(buildExplainQuestion(term, 'LIVE accounts')), true, term)
   }
   for (const term of ['protective order', 'kill switch']) assert.equal(isExplainQuestion(buildExplainQuestion(term, 'LIVE orders')), true, term)
+  for (const term of ['observing', 'arming', 'evidence bar', 'risk per trade', 'software stop', 'hand-over']) assert.equal(isExplainQuestion(buildExplainQuestion(term, 'Live Automation')), true, term)
 })

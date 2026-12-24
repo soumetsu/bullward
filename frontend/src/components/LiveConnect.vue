@@ -7,7 +7,9 @@ import {
   ACCOUNT_CLASSES, ACCOUNT_TYPES, LIVE_BROKERS_URL, PROVIDER_NAMES, asOfText, claimBody, connectBlock, connectionState,
   isConnected, loginProblem, loginSummary,
 } from '../liveAccounts'
+import { handOverAsked, handOverNote } from '../liveOrders'
 import ExplainButton from './ExplainButton.vue'
+import LiveHandOver from './LiveHandOver.vue'
 import SchwabStatus from './SchwabStatus.vue'
 
 const props = defineProps({ providers: { type: Array, required: true }, states: Array, disabled: Boolean })
@@ -15,6 +17,7 @@ const emit = defineEmits(['changed', 'reload', 'session-lost', 'busy'])
 const scope = createRequestScope()
 const found = reactive({}), picked = reactive({}), classes = reactive({}), errors = reactive({}), notes = reactive({})
 const busy = ref(''), asking = ref('')       // asking: "disconnect:schwab" or "release:webull"
+const handOver = ref(null)                   // what a disconnect needs first: live automation's position taken over
 const schwab = ref(null)                     // null until its sign-in was read
 
 /** The newest answer about a login. The page's states come from its accounts, `found` from the last look at the login. */
@@ -34,16 +37,20 @@ function schwabRead(status) {
   schwab.value = status
 }
 
-async function act(provider, step, work, done) {
+async function act(provider, step, work, done, words) {
   if (busy.value || props.disabled) return
   busy.value = provider + ':' + step
   errors[provider] = notes[provider] = ''
   emit('busy', true)
-  await scope.run(work, done, cause => {
+  await scope.run(work, result => { done(result); notes[provider] ||= handOverNote(words, result) }, cause => {
     if (cause.status === 401) return emit('session-lost')
+    handOver.value = handOverAsked(cause)
+    if (handOver.value) return
     const owned = props.providers.find(item => item.provider === provider)?.owned
     const problem = loginProblem(cause, { provider, step, owned })
     errors[provider] = problem.message
+    notes[provider] = handOverNote(words, null, cause)
+    if (notes[provider] && !problem.reload) emit('reload')
     if (!problem.reload) return
     delete found[provider]        // that list belongs to the earlier connection
     emit('reload')                // reads only: the owner presses again
@@ -85,16 +92,17 @@ function add(provider) {
     emit('reload')
   })
 }
-const disconnect = provider => act(provider, 'disconnect', () => postJson(`${LIVE_BROKERS_URL}/${provider}/disconnect`, {}), result => {
+const disconnect = (provider, words) => act(provider, 'disconnect', () => postJson(`${LIVE_BROKERS_URL}/${provider}/disconnect`, { hand_over: words }), result => {
   asking.value = ''
+  handOver.value = null
   delete found[provider]
   emit('changed', result)
-})
+}, words)
 const release = provider => act(provider, 'release', () => postJson(`${LIVE_BROKERS_URL}/${provider}/release`, { confirm: true }), result => {
   asking.value = ''
   emit('changed', result)
 })
-const ask = what => { asking.value = asking.value === what ? '' : what }
+const ask = what => { handOver.value = null; asking.value = asking.value === what ? '' : what }
 onBeforeUnmount(() => { scope.dispose(); emit('busy', false) })
 </script>
 
@@ -139,8 +147,9 @@ onBeforeUnmount(() => { scope.dispose(); emit('busy', false) })
           <div v-if="connected && asking === 'disconnect:' + provider" class="live-form" role="group" :aria-label="'Confirm disconnecting ' + PROVIDER_NAMES[provider]">
             <p>Disconnect {{ PROVIDER_NAMES[provider] }}? Its accounts move to Archived and Bullward stops reading them.
               {{ provider === 'schwab' ? 'Schwab stays signed in, because Bullward’s market data uses the same sign-in.' : 'This profile keeps the login until you release it.' }}</p>
-            <button type="button" class="primary-action" :disabled="!!busy || disabled" @click="disconnect(provider)">Disconnect {{ PROVIDER_NAMES[provider] }}</button>
-            <button type="button" @click="asking = ''">Keep connected</button>
+            <LiveHandOver v-if="handOver" :key="handOver.confirm_text" :asked="handOver" :busy="!!busy || disabled" action="Take it over and disconnect" @repeat="disconnect(provider, $event)" @close="ask('')" />
+            <template v-else><button type="button" class="primary-action" :disabled="!!busy || disabled" @click="disconnect(provider)">Disconnect {{ PROVIDER_NAMES[provider] }}</button>
+              <button type="button" @click="asking = ''">Keep connected</button></template>
           </div>
           <div v-if="!connected && owned && asking === 'release:' + provider" class="live-form" role="group" :aria-label="'Confirm releasing ' + PROVIDER_NAMES[provider]">
             <p>Release the {{ PROVIDER_NAMES[provider] }} login? Another profile on this workstation can then connect it and see its accounts. Your archived accounts stay with this profile.</p>

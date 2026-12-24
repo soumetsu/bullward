@@ -28,8 +28,8 @@ class DatabaseMigrationTests(unittest.TestCase):
         with TemporaryDirectory(dir=Path.cwd()) as directory:
             root = Path(directory)
             for kind, version in ((database.PRIMARY, 9), (database.PRIMARY, 12), (database.PRIMARY, 13),
-                                  (database.PRIMARY, 14), (database.PRIMARY, 15), (BARS, 9), (BARS, 12), (BARS, 13),
-                                  (BARS, 14), (BARS, 15)):
+                                  (database.PRIMARY, 14), (database.PRIMARY, 15), (database.PRIMARY, 16), (BARS, 9),
+                                  (BARS, 12), (BARS, 13), (BARS, 14), (BARS, 15), (BARS, 16)):
                 with self.subTest(kind=kind, version=version):
                     fresh = root / f"{kind}-{version}-fresh.sqlite3"
                     upgrade = root / f"{kind}-{version}-upgrade.sqlite3"
@@ -93,6 +93,8 @@ class DatabaseMigrationTests(unittest.TestCase):
                     "live_intent_bound_once", "live_intent_kept", "live_event_kept", "live_event_fixed",
                     "live_activation_needs_taxable_insert", "live_activation_needs_taxable_update",
                     "live_activation_ends_with_execution", "live_activation_keeps_its_account", "live_intent_fills_only_grow",
+                    "live_automation_runs_kept", "live_automation_lots_kept", "live_automation_orders_kept",
+                    "live_automation_events_kept", "live_automation_events_fixed", "live_automation_ordered_jobs_kept",
                 })
                 indexes = {row[0] for row in connection.execute(
                     "SELECT name FROM sqlite_master WHERE type='index'"

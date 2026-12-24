@@ -486,11 +486,13 @@ def bind(path, profile, provider):
                    (_now(), provider))
 
 
-def unbind(path, profile, provider):
-    """Archive the provider's accounts. The login still belongs to this profile."""
+def unbind(path, profile, provider, leaving):
+    """Archive the provider's accounts. The login still belongs to this profile. ``leaving``: see ``set_class``."""
     now = _now()
     with transaction(path) as db:
         _require_connected(db, profile, provider)
+        leaving(db, [row["id"] for row in db.execute(
+            "SELECT id FROM live_accounts WHERE profile=? AND provider=? AND status='active' ORDER BY rowid", (profile, provider))])
         db.execute("""UPDATE live_accounts SET status='archived', archived_at=?
                       WHERE profile=? AND provider=? AND status='active'""", (now, profile, provider))
         db.execute("UPDATE broker_bindings SET connected_at=NULL, disconnected_at=? WHERE provider=?", (now, provider))
@@ -527,38 +529,49 @@ def _standing(account_class, account_type):
     return "taxable", account_type, "locked" if account_type in TRADABLE else "none"
 
 
-def set_class(path, profile, account, account_class):
-    """The owner says whether a brokerage account is taxable or a retirement account."""
+def _leaves(row, standing):
+    """Whether an account that can trade no longer can with this standing."""
+    return row["status"] == "active" and row["execution"] == "locked" and standing[2] != "locked"
+
+
+def set_class(path, profile, account, account_class, leaving):
+    """The owner says whether a brokerage account is taxable or a retirement account. ``leaving(db, accounts)`` raises
+    while something still needs one of them to trade."""
     with transaction(path) as db:
         row = _account(db, profile, account, change=True)
         if row["kind"] != "broker":
             raise HTTPException(409, "Only a brokerage account has a class.")
         # The type behind an earlier retirement mark is not known here; the next refresh asks the broker again.
         kind = "unknown" if row["account_type"] == "ira" else row["account_type"]
-        db.execute("UPDATE live_accounts SET account_class=?, account_type=?, execution=? WHERE id=?",
-                   (*_standing(account_class, kind), account))
+        standing = _standing(account_class, kind)
+        if _leaves(row, standing):
+            leaving(db, [account])
+        db.execute("UPDATE live_accounts SET account_class=?, account_type=?, execution=? WHERE id=?", (*standing, account))
         return _public(_account(db, profile, account))
 
 
-def claim(path, profile, provider, chosen):
+def claim(path, profile, provider, chosen, leaving):
     """Add accounts of the login: (``BrokerAccount``, class, capabilities) each. One this profile had before keeps its id,
-    and its retirement mark whatever class is given now."""
+    and its retirement mark whatever class is given now. ``leaving``: see ``set_class``."""
     now = _now()
     with transaction(path) as db:
         _require_connected(db, profile, provider)
-        rows = []
+        rows, ended = [], []
         for account, account_class, capabilities in chosen:
             key = (provider, account.fingerprint)
             if db.execute("""SELECT 1 FROM live_accounts WHERE provider=? AND fingerprint=? AND status='active'
                              AND profile<>?""", (*key, profile)).fetchone():
                 raise HTTPException(409, "Another profile has added this account.")
-            row = db.execute("""SELECT id, account_type FROM live_accounts WHERE provider=? AND fingerprint=? AND profile=?
+            row = db.execute("""SELECT id, account_type, status, execution FROM live_accounts WHERE provider=? AND fingerprint=? AND profile=?
                                 ORDER BY status, archived_at DESC LIMIT 1""", (*key, profile)).fetchone()
             kind = account.account_type
             if row and (kind == "unknown" or row["account_type"] == "ira"):
                 kind = row["account_type"]
-            values = (account.mask, json.dumps(capabilities), *_standing(account_class, kind))
+            standing = _standing(account_class, kind)
+            values = (account.mask, json.dumps(capabilities), *standing)
             if row:
+                if _leaves(row, standing):
+                    ended.append(row["id"])
                 db.execute("""UPDATE live_accounts SET status='active', archived_at=NULL, mask=?, capabilities=?,
                               account_class=?, account_type=?, execution=? WHERE id=?""", (*values, row["id"]))
             else:
@@ -569,6 +582,8 @@ def claim(path, profile, provider, chosen):
                             account.fingerprint, *values))
             rows.append(_public(db.execute("SELECT * FROM live_accounts WHERE provider=? AND fingerprint=? AND status='active'",
                                            key).fetchone()))
+        if ended:
+            leaving(db, ended)
         return rows
 
 

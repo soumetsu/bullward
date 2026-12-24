@@ -142,6 +142,48 @@ def test_omitted_fields_stay_unknown(broker):
     assert [getattr(balances, name) for name in ("equity", "cash", "buying_power", "unsettled_cash")] == [None] * 4
 
 
+EMPTY = dict.fromkeys(("longMarketValue", "shortMarketValue", "longOptionMarketValue", "shortOptionMarketValue",
+                       "mutualFundValue", "bondValue", "moneyMarketFund"), 0.0)
+CASH_ONLY = {**EMPTY, "liquidationValue": 1000, "cashBalance": 1000, "totalCash": 1000, "unsettledCash": 0,
+             "cashAvailableForTrading": 1000, "cashAvailableForWithdrawal": 1000}
+
+
+def read_account(broker, changed, **body):
+    """(balances, positions) of an account with these balances. A None takes a field away."""
+    now = {key: value for key, value in {**CASH_ONLY, **changed}.items() if value is not None}
+    b = broker({f"{ACCOUNTS}/{HASHES[MARGIN]}": {"securitiesAccount": {"type": "CASH", "currentBalances": now, **body}},
+                NUMBERS: [{"accountNumber": MARGIN, "hashValue": HASHES[MARGIN]}]})
+
+    async def read():
+        (found,) = await b.adapter.accounts()
+        return await b.adapter.balances(found.fingerprint), await b.adapter.positions(found.fingerprint)
+    return b.run(read())
+
+
+@pytest.mark.parametrize("value", [5, "unreadable"])
+def test_a_holding_that_schwab_values_under_another_name_is_not_an_empty_account(broker, value):
+    """The real answer also has ``longNonMarginableMarketValue`` (Gate D-RO)."""
+    assert read_account(broker, {"longNonMarginableMarketValue": 0})[1].rows == ()
+    for name in ("longNonMarginableMarketValue", "longStockValue"):
+        assert read_account(broker, {name: value})[1] is None
+
+
+def test_schwab_leaves_out_the_list_of_an_account_without_positions(broker):
+    """As measured on Dec 23, 2026. Only when every value of a holding is stated as zero does that mean "none"."""
+    assert read_account(broker, {})[1].rows == ()
+    for name in EMPTY:
+        assert read_account(broker, {name: 0.01})[1] is None and read_account(broker, {name: None})[1] is None, name
+
+
+@pytest.mark.parametrize("changed, settled", [
+    ({}, D(1000)), ({"unsettledCash": 400}, D(600)), ({"cashAvailableForTrading": 700}, D(700)),
+    ({"cashAvailableForWithdrawal": 250.5}, D("250.5")), ({"cashAvailableForWithdrawal": -5}, D(0)),
+    ({"unsettledCash": -300}, D(1000)), ({"cashBalance": 900}, D(900)), ({"unsettledCash": None}, None), ({"totalCash": None}, None),
+    ({"cashAvailableForTrading": None}, None), ({"cashAvailableForWithdrawal": None}, None)])
+def test_settled_cash_is_the_least_that_schwab_states(broker, changed, settled):
+    assert read_account(broker, changed)[0].settled_cash == settled
+
+
 @pytest.mark.parametrize("status, state", [(403, State.PERMISSION_UNAVAILABLE), (429, State.RATE_LIMITED),
                                            (500, State.PROVIDER_ERROR), (503, State.PROVIDER_ERROR),
                                            (404, State.PROVIDER_ERROR)])

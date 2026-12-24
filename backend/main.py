@@ -84,6 +84,7 @@ async def poll_order_quotes(application):
             wanted.update(symbol for symbol, paper in state.chart_feeds if not paper)
             # Live automation symbols are fed by the backend itself; no browser chart has to stay open.
             automated = await asyncio.to_thread(automation_symbols, state.feed.db_path)
+            automated |= await asyncio.to_thread(live_automation.symbols, state.feed.db_path)
             automated.discard(SYMBOL)
             wanted.update(automated)
             now = asyncio.get_running_loop().time()
@@ -143,6 +144,10 @@ async def lifespan(app):
         await asyncio.to_thread(live_execution.recover, database)
     except Exception:       # LIVE orders stay refused until this has run; paper trading does not depend on it
         logging.getLogger(__name__).exception("LIVE order recovery failed; LIVE orders stay blocked.")
+    try:
+        await asyncio.to_thread(live_automation.recover, database)
+    except Exception:       # an arming from before the start is void anyway: the gateway's recovery raised the epoch
+        logging.getLogger(__name__).exception("Live automation recovery failed.")
     tasks = []
     enabled = os.environ.get("INVEST_LIVE_FEED", "1") != "0"
     # Quote stream: Webull only when INVEST_WEBULL_STREAM=1 (opt-in, wins). Otherwise the Schwab stream is on by
@@ -193,6 +198,7 @@ async def lifespan(app):
             asyncio.create_task(quick_scanner.run(database)),
             asyncio.create_task(standing.supervise(database)),
             asyncio.create_task(news_watch.run(database)),
+            asyncio.create_task(live_automation.Engine(database).run()),
         ])
         if stream_venue == "schwab" or os.environ.get("INVEST_SCHWAB_STREAM") == "1":
             # Keep the 30-minute Schwab access token ahead of expiry while streaming (no-op until authorized).
@@ -297,15 +303,17 @@ from . import imports, standing_routes  # noqa: E402
 app.include_router(standing_routes.router)
 app.include_router(imports.router)
 from . import live_execution, live_order_routes, live_routes  # noqa: E402  Prompt 87 C-be and E-be: LIVE accounts, locked orders
+from . import live_automation, live_automation_routes  # noqa: E402  Prompt 87 F: live automation, locked
 app.include_router(live_routes.router)
 app.include_router(live_order_routes.router)
+app.include_router(live_automation_routes.router)
 app.include_router(broker_routes.router)
 app.dependency_overrides[broker_routes.get_live_scope] = live_routes.live_scope
 app.add_middleware(live_routes.EnvironmentGuard)
 
 # Prompt 87 (G20): bump when the browser/backend contract changes, together with frontend/src/apiRevision.js, so a
 # page served by a newer or older Vite build than the running backend says so instead of failing confusingly.
-API_REVISION = 89
+API_REVISION = 90
 
 
 @app.get("/api/health")
@@ -705,6 +713,7 @@ def sign_in_account(settings: auth.SignIn, request: Request, response: Response)
 
 @app.post("/api/auth/sign-out", status_code=204)
 def sign_out_account(request: Request):
+    require_local_dashboard(request)
     auth.sign_out(app.state.feed.db_path, request.cookies.get(auth.COOKIE_NAME))
     response = Response(status_code=204)
     response.delete_cookie(auth.COOKIE_NAME, path="/", httponly=True, samesite="lax")
@@ -1157,7 +1166,8 @@ def require_local_dashboard(request: Request):
     """Reject requests that a non-local web page could make (cross-site requests and DNS rebinding).
 
     - Origin, when present, must be a bare loopback origin (no userinfo, path, query or fragment).
-    - Without Origin, a Referer, when present, must be a loopback URL.
+    - Without Origin, a Referer, when present, must be a loopback URL. Without both, the browser must not say that
+      another site asked (Sec-Fetch-Site).
     - A browser-made request (one carrying Origin, Referer or Sec-Fetch-* headers) must also name a loopback Host
       (any port: the Vite dev proxy forwards the original localhost:5175 Host). Non-browser local clients that send
       none of those headers are not a cross-site vector and keep working.
@@ -1169,6 +1179,8 @@ def require_local_dashboard(request: Request):
         allowed = _loopback_url(origin, origin=True)
     elif referer is not None:
         allowed = _loopback_url(referer, origin=False)
+    elif headers.get("sec-fetch-site") in ("cross-site", "same-site"):
+        allowed = False     # a link or form on another page that hides where it came from
     browser = origin is not None or referer is not None or any(h in headers for h in BROWSER_FETCH_HEADERS)
     if allowed and browser:
         allowed = _loopback_host(headers.get("host") or "")

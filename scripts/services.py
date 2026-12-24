@@ -214,7 +214,7 @@ _systemd_runner: str | None | bool = False  # False = not probed yet.
 PASS_ENV_PREFIXES = ("INVEST_", "BULLWARD_", "VITE_", "WEBULL_OPENAPI_")
 PASS_ENV_NAMES = ("PATH", "PYTHONPATH", "LANG", "LC_ALL", "TZ", "NODE_OPTIONS", "SCHWAB_KILL_SWITCH")
 # LIVE execution is switched on in .env only; the backend ignores a process variable as well. A kill switch does pass.
-NEVER_PASS_ENV = ("BULLWARD_LIVE_EXECUTION",)
+NEVER_PASS_ENV = ("BULLWARD_LIVE_EXECUTION", "BULLWARD_LIVE_AUTOMATION")
 
 
 def _systemd() -> str | None:

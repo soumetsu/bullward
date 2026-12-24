@@ -269,3 +269,10 @@ def test_scanner_membership_setting_is_scoped_to_authenticated_portfolio_run(htt
     assert http.put(url, json={"run_id": row["id"], "enabled": False}).status_code == 403
     assert http.put(f"/api/ai/scanner/{other}/portfolios/live",
                     json={"run_id": row["id"], "enabled": False}).status_code == 403
+
+
+def test_another_site_cannot_sign_the_owner_out(http):
+    """A form on another page may post here (Prompt 87 G, L6): the answer must not delete the cookie."""
+    answer = http.post("/api/auth/sign-out", headers={"Origin": "https://evil.example"})
+    assert answer.status_code == 403 and "set-cookie" not in answer.headers
+    assert http.post("/api/auth/sign-out", headers={"Origin": "http://127.0.0.1:5175"}).status_code == 204

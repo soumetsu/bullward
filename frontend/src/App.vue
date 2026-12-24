@@ -16,6 +16,7 @@ import { explainInChatKey } from './explain'
 import { liveStatus } from './liveStatus'
 import EnvironmentSwitch from './components/EnvironmentSwitch.vue'
 import LiveAccounts from './components/LiveAccounts.vue'
+import LiveAutomation from './components/LiveAutomation.vue'
 import LiveBar from './components/LiveBar.vue'
 import LiveChartTrade from './components/LiveChartTrade.vue'
 import LiveExpiryAlerts from './components/LiveExpiryAlerts.vue'
@@ -105,7 +106,7 @@ const panelPopout = computed(() => Boolean(popout.value) && !CHART_POPOUTS.inclu
 const view = computed(() => route.value.view)
 // PAPER and LIVE (Prompt 87). A page keeps its environment while it is open; the switch loads the other one.
 const otherEnvironment = computed(() => [null, PAGE_ENVIRONMENT].includes(viewEnvironment(view.value)) ? '' : viewEnvironment(view.value))
-const pageLabel = computed(() => ({ dashboard: 'Dashboard', paper: 'Paper portfolios', accounts: 'Accounts' })[view.value] ??
+const pageLabel = computed(() => ({ dashboard: 'Dashboard', paper: 'Paper portfolios', accounts: 'Accounts', 'live-automation': 'Live Automation' })[view.value] ??
   [...PRIMARY_NAV_ITEMS, ...SETTINGS_NAV_ITEMS].find(item => item.view === view.value)?.label ?? 'This page')
 let environmentEnded = false
 function switchEnvironment(target) {
@@ -972,6 +973,9 @@ onBeforeUnmount(() => {
   <main v-else-if="view === 'accounts'">
     <p v-if="invalidRoute" class="notice route-notice" role="status">{{ invalidRoute }}</p>
     <LiveAccounts :key="account.id" :profile="profile" :session="liveSession" @order-busy="orderBusy = $event" @session-lost="refreshAccount" />
+  </main>
+  <main v-else-if="view === 'live-automation'">
+    <LiveAutomation :key="account.id" :profile="profile.id" @session-lost="refreshAccount" />
   </main>
   <main v-else-if="!authLoaded && profile?.has_credentials" role="status">Checking session…</main>
   <main v-else-if="desk || listsPage" :class="panelPopout ? `panel-popout popout-${popout}` : ''">

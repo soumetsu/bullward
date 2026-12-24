@@ -8,7 +8,7 @@ import time
 
 PRIMARY = "primary"
 BARS = "bars"
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 BUSY_TIMEOUT_MS = 30_000
 
 
@@ -959,6 +959,115 @@ def _migrate_bars_v16(connection):
     """LIVE orders live in the primary database only."""
 
 
+def _live_automation_tables(connection):
+    """LIVE automation (Prompt 87 F): runs, their decisions, lots, orders, days, audit trail and the engine's lease.
+
+    Nothing here allows an order: ``live_execution`` checks its code constants, and every order is also a row of
+    ``live_order_intents``. No table holds an account balance. ``epoch`` counts what ends an arming (a kill, a switch-off,
+    an activation, a restart). Of a lot, ``checked_at`` is the last complete read that fitted it, and ``left_behind`` the
+    warning that stays after automation let go of it."""
+    def key(prefix):
+        size = len(prefix) + 32
+        return (f"TEXT PRIMARY KEY NOT NULL CHECK (length(id)={size} AND substr(id,1,{len(prefix)})='{prefix}' "
+                f"AND substr(id,{len(prefix) + 1}) NOT GLOB '*[^0-9a-f]*')")
+
+    symbol = "symbol TEXT NOT NULL CHECK (symbol GLOB '[A-Z]*' AND symbol NOT GLOB '*[^A-Z]*')"
+    unfinished = "state IN ('opening', 'open', 'closing', 'lost_track')"
+    statements = (
+        "ALTER TABLE live_execution_state ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0",
+        f"""CREATE TABLE live_automation_runs (
+            id {key("la_")}, profile TEXT NOT NULL REFERENCES workstation_profiles(id),
+            account TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'broker' CHECK (kind='broker'),
+            mode TEXT NOT NULL DEFAULT 'observe' CHECK (mode IN ('observe', 'armed')),
+            state TEXT NOT NULL DEFAULT 'running' CHECK (state IN ('running', 'paused', 'stopped')), reason TEXT,
+            settings TEXT NOT NULL CHECK (json_valid(settings)), settings_hash TEXT NOT NULL CHECK (length(settings_hash)=64),
+            armed_at TEXT, armed_until TEXT, armed_hash TEXT CHECK (armed_hash IS NULL OR length(armed_hash)=64),
+            since TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            FOREIGN KEY (account, kind) REFERENCES live_accounts(id, kind),
+            CHECK ((mode='armed') = (armed_at IS NOT NULL) AND (mode='armed') = (armed_until IS NOT NULL)
+                AND (mode='armed') = (armed_hash IS NOT NULL)),
+            CHECK (mode='observe' OR state='running')
+        )""",
+        "CREATE UNIQUE INDEX live_automation_one_run ON live_automation_runs(account) WHERE state<>'stopped'",
+        # One completed candle of a ticker is decided once.
+        f"""CREATE TABLE live_automation_jobs (
+            id INTEGER PRIMARY KEY, run TEXT NOT NULL REFERENCES live_automation_runs(id), {symbol},
+            interval TEXT NOT NULL, candle TEXT NOT NULL, ended_at TEXT NOT NULL,
+            mode TEXT NOT NULL CHECK (mode IN ('observe', 'armed')), decision TEXT,
+            strategy TEXT, params TEXT CHECK (params IS NULL OR json_valid(params)), evidence TEXT,
+            facts TEXT NOT NULL DEFAULT '{{}}' CHECK (json_valid(facts)),
+            planned TEXT CHECK (planned IS NULL OR json_valid(planned)),
+            planned_risk TEXT CHECK (planned_risk IS NULL OR ({_decimal("planned_risk")})),
+            outcome TEXT NOT NULL DEFAULT 'none' CHECK (outcome IN ('none', 'refused', 'would_order', 'ordered')),
+            reason TEXT NOT NULL, created_at TEXT NOT NULL,
+            UNIQUE (run, symbol, interval, candle),
+            CHECK (outcome NOT IN ('would_order', 'ordered') OR (planned IS NOT NULL AND planned_risk IS NOT NULL))
+        )""",
+        "CREATE INDEX live_automation_jobs_age ON live_automation_jobs(created_at) WHERE outcome<>'ordered'",
+        f"""CREATE TABLE live_automation_signals (
+            run TEXT NOT NULL REFERENCES live_automation_runs(id), {symbol},
+            candle TEXT NOT NULL, record TEXT NOT NULL CHECK (json_valid(record)), updated_at TEXT NOT NULL,
+            PRIMARY KEY (run, symbol)
+        )""",
+        f"""CREATE TABLE live_automation_lots (
+            id {key("ll_")}, run TEXT NOT NULL REFERENCES live_automation_runs(id),
+            account TEXT NOT NULL REFERENCES live_accounts(id), {symbol}, interval TEXT NOT NULL, candle TEXT NOT NULL,
+            strategy TEXT NOT NULL, params TEXT NOT NULL CHECK (json_valid(params)), evidence TEXT NOT NULL,
+            ordered INTEGER NOT NULL CHECK (ordered>0), bought INTEGER NOT NULL DEFAULT 0 CHECK (bought BETWEEN 0 AND ordered),
+            remaining INTEGER NOT NULL DEFAULT 0 CHECK (remaining BETWEEN 0 AND bought),
+            average_price TEXT, stop_price TEXT NOT NULL,
+            exit_profile TEXT NOT NULL CHECK (json_valid(exit_profile)), exit_state TEXT NOT NULL CHECK (json_valid(exit_state)),
+            last_bar TEXT,
+            state TEXT NOT NULL DEFAULT 'opening'
+                CHECK (state IN ('opening', 'open', 'closing', 'closed', 'lost_track', 'handed_over')),
+            exit_reason TEXT, note TEXT, left_behind TEXT, checked_at TEXT, session TEXT NOT NULL, opened_at TEXT, closed_at TEXT,
+            realized TEXT, fees TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            CHECK ((state IN ('closed', 'handed_over')) = (closed_at IS NOT NULL))
+        )""",
+        f"CREATE UNIQUE INDEX live_automation_one_lot ON live_automation_lots(run) WHERE {unfinished}",
+        f"CREATE UNIQUE INDEX live_automation_one_ticker ON live_automation_lots(account, symbol) WHERE {unfinished}",
+        "CREATE INDEX live_automation_lots_recent ON live_automation_lots(account, symbol, closed_at)",
+        """CREATE TABLE live_automation_orders (
+            intent TEXT PRIMARY KEY NOT NULL REFERENCES live_order_intents(id),
+            run TEXT NOT NULL REFERENCES live_automation_runs(id), lot TEXT NOT NULL REFERENCES live_automation_lots(id),
+            job INTEGER REFERENCES live_automation_jobs(id),
+            purpose TEXT NOT NULL CHECK (purpose IN ('entry', 'protect', 'exit')), cancel_requested_at TEXT,
+            CHECK ((purpose='entry') = (job IS NOT NULL))
+        )""",
+        "CREATE UNIQUE INDEX live_automation_one_entry ON live_automation_orders(job) WHERE purpose='entry'",
+        "CREATE INDEX live_automation_orders_lot ON live_automation_orders(lot)",
+        """CREATE TABLE live_automation_days (
+            run TEXT NOT NULL REFERENCES live_automation_runs(id), session TEXT NOT NULL,
+            entries INTEGER NOT NULL DEFAULT 0 CHECK (entries>=0), realized TEXT NOT NULL DEFAULT '0',
+            losing INTEGER NOT NULL DEFAULT 0 CHECK (losing>=0), stopped TEXT, PRIMARY KEY (run, session)
+        )""",
+        """CREATE TABLE live_automation_events (
+            id INTEGER PRIMARY KEY, run TEXT NOT NULL REFERENCES live_automation_runs(id),
+            lot TEXT REFERENCES live_automation_lots(id), change TEXT NOT NULL, cause TEXT NOT NULL, at TEXT NOT NULL
+        )""",
+        "CREATE INDEX live_automation_events_run ON live_automation_events(run, id)",
+        """CREATE TABLE live_automation_lease (
+            id INTEGER PRIMARY KEY CHECK (id=1), holder TEXT NOT NULL, heartbeat TEXT NOT NULL
+        )""",
+        *(f"CREATE TRIGGER {table}_kept BEFORE DELETE ON {table} BEGIN SELECT RAISE(ABORT, 'LIVE automation records are kept.'); END"
+          for table in ("live_automation_runs", "live_automation_lots", "live_automation_orders", "live_automation_events")),
+        """CREATE TRIGGER live_automation_events_fixed BEFORE UPDATE ON live_automation_events
+           BEGIN SELECT RAISE(ABORT, 'LIVE automation events never change.'); END""",
+        """CREATE TRIGGER live_automation_ordered_jobs_kept BEFORE DELETE ON live_automation_jobs WHEN old.outcome='ordered'
+           BEGIN SELECT RAISE(ABORT, 'A decision with an order is kept.'); END""",
+    )
+    for statement in statements:
+        connection.execute(statement)
+
+
+def _migrate_primary_v17(connection):
+    _live_automation_tables(connection)
+
+
+def _migrate_bars_v17(connection):
+    """LIVE automation lives in the primary database only."""
+
+
 PRIMARY_MIGRATIONS = {
     1: _migrate_primary_v1,
     2: _migrate_primary_v2,
@@ -976,6 +1085,7 @@ PRIMARY_MIGRATIONS = {
     14: _migrate_primary_v14,
     15: _migrate_primary_v15,
     16: _migrate_primary_v16,
+    17: _migrate_primary_v17,
 }
 BARS_MIGRATIONS = {
     1: _migrate_bars_v1,
@@ -994,6 +1104,7 @@ BARS_MIGRATIONS = {
     14: _migrate_bars_v14,
     15: _migrate_bars_v15,
     16: _migrate_bars_v16,
+    17: _migrate_bars_v17,
 }
 
 

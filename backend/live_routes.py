@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Res
 from pydantic import BaseModel, Field, field_validator
 from starlette.responses import JSONResponse
 
-from . import auth, live_accounts as live, schwab_login
+from . import auth, live_accounts as live, live_execution, schwab_login
 from .brokers import routes as broker_routes
 from .brokers.service import get_service
 from .imports import Apply, Preview
@@ -100,7 +100,19 @@ class NewHolding(HoldingEdit):
 AccountClass = Literal["taxable", "retirement"]
 
 
-class ClassChange(BaseModel):
+class HandOver(BaseModel):
+    hand_over: str | None = Field(default=None, max_length=80)          # the words that take positions over from live automation
+
+    def leaving(self, cause="The account became read-only."):
+        """(what the registry calls before an account can no longer trade, what the answer then has to say)"""
+        handed = {}
+
+        def leave(db, accounts):
+            handed.update(live_execution.release_accounts(db, accounts, self.hand_over, cause))
+        return leave, handed
+
+
+class ClassChange(HandOver):
     account_class: AccountClass
 
 
@@ -109,7 +121,7 @@ class ClaimedAccount(BaseModel):
     account_class: AccountClass = "retirement"      # read-only unless the owner says taxable
 
 
-class Claim(BaseModel):
+class Claim(HandOver):
     accounts: list[ClaimedAccount] = Field(min_length=1, max_length=50)
 
     @field_validator("accounts")
@@ -158,7 +170,8 @@ def set_cash(account: Account, body: Cash, profile: Profile, path: Database):
 
 @router.put("/accounts/{account}/class")
 def set_class(account: Account, body: ClassChange, profile: Profile, path: Database):
-    return live.set_class(path, profile, account, body.account_class)
+    leaving, handed = body.leaving()
+    return {**live.set_class(path, profile, account, body.account_class, leaving), **handed}
 
 
 @router.get("/accounts/{account}/holdings")
@@ -296,7 +309,8 @@ async def claim(provider: Provider, body: Claim, profile: Profile, path: Databas
                   for account in snapshot.found if account.fingerprint in classes]
         if len(chosen) != len(classes):
             raise HTTPException(404, "The login does not share this account.")
-        return {"accounts": await asyncio.to_thread(live.claim, path, profile, provider, chosen)}
+        leaving, handed = body.leaving()
+        return {"accounts": await asyncio.to_thread(live.claim, path, profile, provider, chosen, leaving), **handed}
 
 
 @router.post("/brokers/{provider}/refresh")
@@ -314,14 +328,15 @@ async def refresh(provider: Provider, profile: Profile, path: Database):
 
 
 @router.post("/brokers/{provider}/disconnect")
-async def disconnect(provider: Provider, profile: Profile, path: Database):
+async def disconnect(provider: Provider, profile: Profile, path: Database, body: HandOver | None = None):
     """Archive its accounts and forget its identifiers. The login stays with this profile, and Schwab's keeps serving market
-    data."""
+    data. A position that live automation still manages has to be taken over with typed words first."""
     async with live.turns[provider]:
-        await asyncio.to_thread(live.unbind, path, profile, provider)
+        leaving, handed = (body or HandOver()).leaving("The brokerage was disconnected.")
+        await asyncio.to_thread(live.unbind, path, profile, provider, leaving)
         live.login_changed(provider)
         get_service().forget(provider)
-    return await asyncio.to_thread(live.accounts, path, profile)
+    return {**await asyncio.to_thread(live.accounts, path, profile), **handed}
 
 
 @router.post("/brokers/{provider}/release")

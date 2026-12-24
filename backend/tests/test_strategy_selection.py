@@ -496,6 +496,44 @@ class ClaimTests(ClaimBase):
             _, cross, decision = evaluate_claim(new, updated)
         self.assertEqual((cross, decision["position"]["id"]), ("down", "exact-position"))
 
+    def test_a_blocked_entry_says_why(self):
+        """Leftover shares stop every buy of a ticker. The run has to say so, not only "signalled up."."""
+        def refused(**change):
+            facts = dict({"symbol": "B", "market_data": "real", "account": {"shares": 0}, "close": None}, **change.get("facts", {}))
+            snapshot = {"id": "s", "facts": facts, "candles": [], "missing": change.get("missing", [])}
+            with patch.object(pa, "_freeze_entry_policy"), patch.object(pa, "_save_snapshot", create=True), \
+                    patch.object(pa, "_option_plan", return_value={"reason": "No contract passed the liquidity and freshness gates."}):
+                pa._finish_enrich(self.db, snapshot, {"allow_0dte": False, "risk_overrides": {}, "news_mode": "auto"}, {},
+                                  change.get("crossover", "up"), options=change.get("options", False), level="balanced",
+                                  basis=None, live=True, held=change.get("held", ()))
+            self.assertIsNone(facts["allowed_order"])
+            return facts.get("entry_blocked")
+        self.assertEqual(refused(facts={"account": {"shares": 4}}),
+                         "The account already holds 4 B shares that this run did not buy, so it buys nothing more in B.")
+        self.assertEqual(refused(facts={"account": {"shares": 1}}, options=True),
+                         "The account already holds 1 B share that this run did not buy, so it buys nothing more in B.")
+        self.assertEqual(refused(options=True), "No contract passed the liquidity and freshness gates.")
+        self.assertEqual(refused(facts={"sizing": {"quantity": 0, "reason": "Risk is smaller than one share."}}),
+                         "Risk is smaller than one share.")
+        self.assertEqual(refused(missing=["a current quote"]), "Missing: a current quote.")
+        self.assertIsNone(refused(crossover=None))
+        self.assertIsNone(refused(crossover="down"))
+
+    def test_leftover_shares_block_a_buy_and_the_run_says_so(self):
+        run_id = self.auto_run(["ema"])
+        self.states = {"ema_cross": 1}
+        original = pa._finish_enrich
+
+        def leftover(db, snapshot, *args, **kwargs):
+            snapshot["facts"]["account"]["shares"] = 6
+            return original(db, snapshot, *args, **kwargs)
+
+        with patch.object(pa, "_finish_enrich", leftover):
+            job = self.claim(run_id, 5)
+        self.assertEqual(job["status"], "no_order")
+        self.assertEqual(job["reason"], "EMA crossover signalled up. The account already holds 6 AAPL shares that this run did not "
+                                        "buy, so it buys nothing more in AAPL.")
+
     def test_two_active_strategies_enter_once_and_claims_stay_idempotent(self):
         run_id = self.auto_run(["ema", "macd"])
         self.states = {"ema_cross": 1, "macd": 1}

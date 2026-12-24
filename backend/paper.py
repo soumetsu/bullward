@@ -7,6 +7,7 @@ from itertools import groupby
 import sqlite3
 
 from . import costs
+from .bar_reads import last_trade as _last_trade, observation as _observation
 from .candles import load_observed_minutes
 from .database import BUSY_TIMEOUT_MS, migrate_database
 from .observations import SOURCE
@@ -123,25 +124,6 @@ def is_live_book(connection, book):
         "SELECT cursor_id FROM paper_accounts WHERE id = ?", (book,),
     ).fetchone() if _has_accounts(connection) else None
     return account is not None and account[0] is None
-
-
-def _observation(connection, row_id, symbol):
-    return connection.execute(
-        """SELECT id, source_time_ms, received_at_utc, source_message_json ->> '$.price' AS price
-           FROM observations WHERE id = ? AND ticker = ?""",
-        (row_id, symbol),
-    ).fetchone()
-
-
-def _last_trade(connection, symbol):
-    if not connection.execute("SELECT 1 FROM observations WHERE source=? AND ticker=? LIMIT 1",
-                              (SOURCE, symbol)).fetchone():
-        return None
-    row = connection.execute(
-        """SELECT id FROM observations WHERE ticker=? AND source=?
-           ORDER BY source_time_ms DESC, id DESC LIMIT 1""", (symbol, SOURCE)
-    ).fetchone()
-    return _observation(connection, row[0], symbol) if row else None
 
 
 def fill_manual(connection, book, symbol, order, cursor, quote_id):

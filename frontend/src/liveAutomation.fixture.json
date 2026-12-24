@@ -1,0 +1,321 @@
+{
+ "environment": "live",
+ "as_of": "2026-12-23T15:30:08.797815+00:00",
+ "intervals": [
+  "1m",
+  "5m",
+  "15m",
+  "1h"
+ ],
+ "max_tickers": 5,
+ "notice": "Live automation buys only when a strategy passes the full evidence bar for exactly this ticker and interval. When none does, it buys nothing.",
+ "engine": {
+  "running": true,
+  "text": "Bullward's engine is running."
+ },
+ "session": {
+  "open": "2026-12-23T14:30:00.000000+00:00",
+  "close": "2026-12-23T21:00:00.000000+00:00",
+  "buys_from": "2026-12-23T14:45:00.000000+00:00",
+  "buys_until": "2026-12-23T20:30:00.000000+00:00",
+  "flatten_at": "2026-12-23T20:45:00.000000+00:00",
+  "trading_now": true
+ },
+ "accounts": [
+  {
+   "id": "lv_6975e55fd52d4fd68101e341d890b0ce",
+   "name": "Schwab ••4321",
+   "mask": "••4321",
+   "provider": "schwab",
+   "supported": true,
+   "reason": null,
+   "run": "la_07dc1fc6b6e64cb08543b1356eda5a83",
+   "limits": {
+    "risk_pct": {
+     "label": "The risk per trade",
+     "default": "0.25",
+     "most": "1"
+    },
+    "position_pct": {
+     "label": "The size of a position",
+     "default": "10",
+     "most": "40"
+    },
+    "loss_pct": {
+     "label": "The loss limit per session",
+     "default": "1",
+     "most": "2"
+    },
+    "max_entries": {
+     "label": "The number of buys per session",
+     "default": "3",
+     "most": "10"
+    },
+    "max_losing": {
+     "label": "The number of losing trades in a row",
+     "default": "3",
+     "most": "10"
+    }
+   }
+  }
+ ],
+ "runs": [
+  {
+   "id": "la_07dc1fc6b6e64cb08543b1356eda5a83",
+   "account": "lv_6975e55fd52d4fd68101e341d890b0ce",
+   "name": "Schwab ••4321",
+   "mask": "••4321",
+   "state": "running",
+   "armed": true,
+   "sentence": "Managing 8 SPY.",
+   "reason": null,
+   "problem": null,
+   "settings": {
+    "tickers": [
+     {
+      "symbol": "SPY",
+      "interval": "15m"
+     }
+    ],
+    "risk_pct": "0.25",
+    "position_pct": "10",
+    "loss_pct": "1",
+    "max_entries": 3,
+    "max_losing": 3
+   },
+   "settings_hash": "4439c060c0fa3363b5f78412b86a9600d94a722371ba376adbb940fcad07de11",
+   "limits": {
+    "risk_pct": {
+     "label": "The risk per trade",
+     "default": "0.25",
+     "most": "1"
+    },
+    "position_pct": {
+     "label": "The size of a position",
+     "default": "10",
+     "most": "40"
+    },
+    "loss_pct": {
+     "label": "The loss limit per session",
+     "default": "1",
+     "most": "2"
+    },
+    "max_entries": {
+     "label": "The number of buys per session",
+     "default": "3",
+     "most": "10"
+    },
+    "max_losing": {
+     "label": "The number of losing trades in a row",
+     "default": "3",
+     "most": "10"
+    }
+   },
+   "armed_until": "2026-12-23T21:00:00.000000+00:00",
+   "arm_text": "ARM AUTOMATION 4321",
+   "can_arm": false,
+   "can_sell": true,
+   "locks": [
+    {
+     "id": "code",
+     "name": "Live execution in the code",
+     "open": true,
+     "detail": null,
+     "opens": null
+    },
+    {
+     "id": "setting",
+     "name": "BULLWARD_LIVE_EXECUTION in .env",
+     "open": true,
+     "detail": null,
+     "opens": null
+    },
+    {
+     "id": "account",
+     "name": "Account activation",
+     "open": true,
+     "detail": null,
+     "opens": null
+    },
+    {
+     "id": "kill",
+     "name": "Kill switch released",
+     "open": true,
+     "detail": null,
+     "opens": null
+    },
+    {
+     "id": "rearm",
+     "name": "Entries re-armed",
+     "open": true,
+     "detail": null,
+     "opens": null
+    },
+    {
+     "id": "automation_code",
+     "name": "Live automation in the code",
+     "open": true,
+     "detail": null,
+     "opens": null
+    },
+    {
+     "id": "automation_setting",
+     "name": "BULLWARD_LIVE_AUTOMATION in .env",
+     "open": true,
+     "detail": null,
+     "opens": null
+    },
+    {
+     "id": "lease",
+     "name": "Automation engine",
+     "open": true,
+     "detail": null,
+     "opens": null
+    },
+    {
+     "id": "run",
+     "name": "The run",
+     "open": true,
+     "detail": null,
+     "opens": null
+    },
+    {
+     "id": "arming",
+     "name": "Armed for this session",
+     "open": true,
+     "detail": null,
+     "opens": null
+    }
+   ],
+   "tickers": [
+    {
+     "symbol": "SPY",
+     "interval": "15m",
+     "qualifies": true,
+     "reason": null,
+     "strategy": "EMA crossover",
+     "evidence_id": "7:2026-12-22",
+     "numbers": {
+      "trades": 60
+     },
+     "last": {
+      "id": 2,
+      "symbol": "SPY",
+      "interval": "15m",
+      "candle": "2026-12-23T15:15:00Z",
+      "ended_at": "2026-12-23T15:30:00.000000+00:00",
+      "mode": "armed",
+      "decision": "buy",
+      "strategy": "ema",
+      "evidence": "7:2026-12-22",
+      "outcome": "ordered",
+      "reason": "The order was sent.",
+      "planned_risk": "14.88",
+      "order": {
+       "quantity": 8,
+       "limit": "600.32",
+       "stop": "598.46"
+      }
+     }
+    }
+   ],
+   "today": {
+    "entries": 1,
+    "max_entries": 3,
+    "realized": "0",
+    "losing": 0,
+    "max_losing": 3,
+    "stopped": null,
+    "would_order": []
+   },
+   "lot": {
+    "id": "ll_0fbb9f46cff6465d8b13b5a5fcc80d26",
+    "symbol": "SPY",
+    "interval": "15m",
+    "strategy": "ema",
+    "state": "open",
+    "ordered": 8,
+    "bought": 8,
+    "remaining": 8,
+    "average_price": "600.02",
+    "stop_price": "598.16",
+    "note": null,
+    "session": "2026-12-23",
+    "opened_at": "2026-12-23T15:30:00.606365+00:00",
+    "closed_at": null,
+    "realized": null,
+    "protected": true,
+    "checked_at": "2026-12-23T15:30:06.120000+00:00",
+    "can_still_fill": 0,
+    "software_stop": "598.16",
+    "target": null,
+    "exit_reason": null,
+    "hand_over_text": "HAND OVER SPY",
+    "hand_over_note": "A stop for 8 shares rests at Schwab at $598.16 and stays there. You cancel or replace it yourself.",
+    "orders": [
+     {
+      "intent": "2dd51ae48ee84e83ae92688b65e33c3c",
+      "purpose": "Buy",
+      "state": "filled",
+      "quantity": 8,
+      "order_type": "limit",
+      "price": "600.32",
+      "filled": "8",
+      "average_price": "600.02",
+      "sent_at": "2026-12-23T15:30:00.606365+00:00",
+      "last": "Schwab filled the order.",
+      "last_known": false
+     },
+     {
+      "intent": "231f946697fb4aac99f0f19f8ee1361c",
+      "purpose": "Stop at Schwab",
+      "state": "working",
+      "quantity": 8,
+      "order_type": "stop",
+      "price": "598.16",
+      "filled": "0",
+      "average_price": null,
+      "sent_at": "2026-12-23T15:30:01.696717+00:00",
+      "last": "Schwab reports the order as open.",
+      "last_known": false
+     }
+    ]
+   },
+   "lots": [],
+   "left_behind": [],
+   "alerts": [],
+   "events": [
+    {
+     "lot": "ll_0fbb9f46cff6465d8b13b5a5fcc80d26",
+     "change": "protect order",
+     "cause": "SELL 8 SPY stop 598.16",
+     "at": "2026-12-23T15:30:01.702961+00:00"
+    },
+    {
+     "lot": "ll_0fbb9f46cff6465d8b13b5a5fcc80d26",
+     "change": "opening -> open",
+     "cause": "8 of 8 bought at 600.02.",
+     "at": "2026-12-23T15:30:01.670248+00:00"
+    },
+    {
+     "lot": "ll_0fbb9f46cff6465d8b13b5a5fcc80d26",
+     "change": "entry order",
+     "cause": "BUY 8 SPY limit 600.32",
+     "at": "2026-12-23T15:30:00.612371+00:00"
+    },
+    {
+     "lot": null,
+     "change": "not armed -> armed",
+     "cause": "The owner armed the run until 4:00 PM ET.",
+     "at": "2026-12-23T15:00:00.409545+00:00"
+    },
+    {
+     "lot": null,
+     "change": "created -> running",
+     "cause": "The owner set up the run.",
+     "at": "2026-12-23T15:00:00.380319+00:00"
+    }
+   ]
+  }
+ ]
+}

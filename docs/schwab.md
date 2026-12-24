@@ -1,5 +1,7 @@
 # Charles Schwab Trader API Setup
 
+Live accounts, what is stored, the order locks and how to stop everything: `docs/brokerage.md`.
+
 ## Developer Portal App Configuration
 
 When creating an app on the Charles Schwab Developer Portal (`Production` environment):

@@ -138,6 +138,8 @@ const LOCKS = {
   code: 'Live trading is switched off in Bullward’s code. Only a code change that the owner approves turns it on.',
   setting: 'Live trading is not enabled in the backend settings (BULLWARD_LIVE_EXECUTION in the .env file).',
 }
+/** The locks that are closed until live trading is released. While one is, a refusal is no fault. */
+const SWITCHES = ['code', 'setting', 'automation_code', 'automation_setting']
 /** The closed locks in plain words. */
 export const closedLocks = locks => (locks ?? []).filter(lock => lock.open !== true).map(lock => LOCKS[lock.id] ?? lock.detail ?? lock.name)
 
@@ -147,13 +149,24 @@ export const closedLocks = locks => (locks ?? []).filter(lock => lock.open !== t
  */
 export function orderAnswer(cause) {
   const detail = typeof cause.detail === 'object' && cause.detail && !Array.isArray(cause.detail) ? cause.detail : {}
-  if (cause.status === 423) return { kind: 'locked', message: detail.message ?? cause.message, locks: closedLocks(detail.locks) }
+  if (cause.status === 423) return { kind: 'locked', message: detail.message ?? cause.message, locks: closedLocks(detail.locks), normal: (detail.locks ?? []).some(lock => lock.open !== true && SWITCHES.includes(lock.id)) }
   // The message names the failed checks already. A check that it leaves out is listed.
   if (cause.status >= 400 && cause.status < 500) {
     return { kind: 'refused', message: cause.message, gates: detail.gates ?? [],
       reasons: (detail.gates ?? []).filter(gate => !gate.ok && !cause.message.includes(gate.message)).map(gate => gate.message) }
   }
   return { kind: 'lost', message: cause.message }
+}
+
+/** The question of a request that needs live automation's position taken over first, or null. Repeat it with the typed words as `hand_over`. */
+export const handOverAsked = cause => cause.status === 409 && cause.detail?.hand_over && cause.detail.confirm_text ? cause.detail : null
+
+export const takenOver = symbol => `${symbol} ${symbol.includes(' and ') ? 'are' : 'is'} yours now. Nothing was sold.`
+/** What became of automation's position after a request that carried the typed words, whatever came of the rest of it, or ''. */
+export function handOverNote(words, result, cause) {
+  const symbol = (result ?? cause.detail)?.handed_over?.symbol
+  if (symbol) return takenOver(symbol)
+  return words && cause && orderAnswer(cause).kind === 'lost' ? 'The position may be yours now. Look at Live Automation before you repeat this.' : ''
 }
 
 /** An order that was sent, or that may have been: its answer stays on the ticket until the owner starts a new order. */

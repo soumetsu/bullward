@@ -213,6 +213,9 @@ def served(part):
             for method in methods]
 
 
+RUN = "la_" + "a" * 32
+
+
 def live_requests(account="lv_" + "a" * 32):
     """Every mounted LIVE route, with valid path values and, where it takes one, a valid body."""
     bodies = {"/accounts": {"name": "x"}, "/cash": {"amount": "1"}, "/holdings": {"instrument": "AAPL", "quantity": "1"},
@@ -224,11 +227,14 @@ def live_requests(account="lv_" + "a" * 32):
               "/execution/limits": dict(max_order_notional="1", max_market_notional="1", max_position_pct="1",
                                         max_open_orders=1, daily_loss_pct="1"),
               "/execution/kill": {}, "/execution/rearm": {}, "/execution/activate": {}, "/orders/cancel-all": {},
-              f"/orders/{'a' * 32}/confirm": {"consent": "a" * 64}, f"/orders/{'a' * 32}/resolve": {"resolution": "not_placed"}}
+              f"/orders/{'a' * 32}/confirm": {"consent": "a" * 64}, f"/orders/{'a' * 32}/resolve": {"resolution": "not_placed"},
+              "/automation/preview": {"account": account, "tickers": [{"symbol": "SPY"}]},
+              "/automation/runs": {"account": account, "tickers": [{"symbol": "SPY"}]},
+              f"/runs/{RUN}": {"tickers": [{"symbol": "SPY"}]}, f"/runs/{RUN}/arm": {"settings_hash": "a" * 64}, "/settle": {}}
     found = []
     for method, template in served("/api/live"):
         path = template.format(account=account, instrument="AAPL", provider="schwab", fingerprint="a" * 64,
-                               intent="a" * 32, ref="a" * 64)
+                               intent="a" * 32, ref="a" * 64, run=RUN, lot="ll_" + "a" * 32)
         body = next((body for end, body in sorted(bodies.items(), key=lambda b: -len(b[0])) if path.endswith(end)), None)
         found.append((method, path, body))
     return found
@@ -237,7 +243,7 @@ def live_requests(account="lv_" + "a" * 32):
 def test_every_live_route_is_covered_by_the_access_tests():
     requests = live_requests()
     assert len(requests) >= 42
-    assert {path.split("/")[3] for _, path, _ in requests} == {"accounts", "brokers", "execution", "orders"}
+    assert {path.split("/")[3] for _, path, _ in requests} == {"accounts", "automation", "brokers", "execution", "orders"}
 
 
 def test_every_live_route_refuses_no_session_and_a_passwordless_profile(db, brokers):

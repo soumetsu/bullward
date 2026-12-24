@@ -22,17 +22,15 @@ tasks call the AI router out of band and write the active set; ``claim_candle`` 
 import asyncio
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
-from itertools import groupby
 import json
 import logging
-import math
 import sqlite3
 
 from . import paper_automation as pa
+from .bar_reads import completed_minutes as _completed_minutes, due_buckets
 from .decisions import SnapshotRequest, request_decision
-from .observations import SOURCE
 from .paper import MAX_DECISION_AGE, has_automation, stamp
-from .timeframes import INTERVAL_MINUTES, aggregate_candles, trading_bounds
+from .timeframes import INTERVAL_MINUTES, trading_bounds
 from . import venues
 
 logger = logging.getLogger(__name__)
@@ -44,7 +42,6 @@ DAILY_WAIT, DAILY_LATEST = timedelta(minutes=1), timedelta(minutes=3)
 HEARTBEAT_INTERVAL = timedelta(seconds=30)
 SUPPORTED_INTERVALS = ("1m", "5m", "15m", "1h", "1d")
 _FORMAT = "%Y-%m-%dT%H:%M:%SZ"
-_MINUTE = timedelta(minutes=1)
 
 
 def _reader(db_path):
@@ -132,118 +129,24 @@ def symbol_interval(db_path, run, symbol):
     return run["interval"]
 
 
-def _bucket(minute, interval):
-    """(start, end) of the regular-session candle containing ``minute``, or None outside the session."""
-    if interval not in INTERVAL_MINUTES:
-        return None
-    session = trading_bounds(minute, "RTH")
-    if session is None or not session[0] <= minute < session[1]:
-        return None
-    opened, closed = session
-    if interval == "1d":
-        return opened, closed
-    duration = timedelta(minutes=INTERVAL_MINUTES[interval])
-    start = opened + ((minute - opened) // duration) * duration
-    return start, min(start + duration, closed)
-
-
-def _completed_minutes(reader, symbol, lower, now):
-    """Bounded index read of completed regular-session 1m bars in [lower, now). Never scans full history."""
-    now_utc = now.astimezone(UTC)
-    lower_utc = lower.astimezone(UTC).replace(second=0, microsecond=0)
-    cutoff_iso = stamp(now_utc)
-    # Only minutes whose 1m bar has fully closed by ``now`` (minute + 1m <= now).
-    latest_closed = now_utc.replace(second=0, microsecond=0)
-    if latest_closed <= lower_utc:
-        return []
-    combined = {}
-    rows = reader.execute(
-        """WITH windowed AS (
-               SELECT id, source_time_ms, received_at_utc, source_message_json, revision_of_id
-               FROM observations
-               WHERE ticker = ? AND source_time_ms >= ? AND source_time_ms < ?
-                 AND source = ? AND received_at_utc <= ?
-           )
-           SELECT source_time_ms, source_message_json FROM windowed
-           WHERE id NOT IN (SELECT revision_of_id FROM windowed WHERE revision_of_id IS NOT NULL)
-           ORDER BY source_time_ms, received_at_utc, id""",
-        (symbol, int(lower_utc.timestamp() * 1000), int(latest_closed.timestamp() * 1000), SOURCE, cutoff_iso),
-    )
-    for minute_index, group in groupby(rows, key=lambda row: row[0] // 60_000):
-        prices = []
-        for _, payload in group:
-            try:
-                price = float(json.loads(payload)["price"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            if math.isfinite(price) and price > 0:
-                prices.append(price)
-        if not prices:
-            continue
-        start = datetime.fromtimestamp(minute_index * 60, UTC)
-        if start + _MINUTE > now_utc:
-            continue
-        ts = start.strftime(_FORMAT)
-        combined[ts] = {
-            "session": "RTH", "ended": True,
-            "candle": {"timestamp": ts, "open": prices[0], "high": max(prices),
-                       "low": min(prices), "close": prices[-1], "volume": None},
-        }
-    if venues.exists(reader, "webull_bars"):
-        for row in reader.execute(
-            """SELECT minute, open, high, low, close, volume FROM webull_bars
-               WHERE symbol = ? AND session = 'RTH' AND minute >= ? AND minute < ? AND acquired <= ?
-               ORDER BY minute, acquired""",
-            (symbol, lower_utc.strftime(_FORMAT), latest_closed.strftime(_FORMAT), cutoff_iso),
-        ):
-            start = datetime.fromisoformat(row[0]).astimezone(UTC)
-            if start + _MINUTE > now_utc:
-                continue
-            ts = start.strftime(_FORMAT)
-            combined[ts] = {
-                "session": "RTH", "ended": True,
-                "candle": {"timestamp": ts, "open": row[1], "high": row[2],
-                           "low": row[3], "close": row[4], "volume": row[5]},
-            }
-    return [combined[key] for key in sorted(combined)]
-
-
 def due_candles(reader, run, symbol, now, *, interval=None):
-    """Completed aligned bucket starts in ET regular session that ended by ``now``, end after the run
-    started, are still within MAX_DECISION_AGE, and have no job yet. Bounded index range reads only."""
+    """Candle starts that are due (bar_reads.due_buckets) since the run started and have no job yet."""
     interval = interval or run["interval"]
     if interval not in INTERVAL_MINUTES:
         return []
     now_utc = now.astimezone(UTC)
     if interval == "1d":
         return _due_daily(reader, run, symbol, now_utc)
-    lower = (now_utc - MAX_DECISION_AGE - timedelta(minutes=INTERVAL_MINUTES[interval])).replace(
-        second=0, microsecond=0,
-    )
-    minutes = _completed_minutes(reader, symbol, lower, now_utc)
-    if not minutes:
+    # A resumed run never claims a candle that closed before the resume (missed candles are not replayed).
+    started = datetime.fromisoformat(max(run["started_at"], run.get("resumed_at") or "")).astimezone(UTC)
+    due = due_buckets(reader, symbol, interval, now_utc, since=started, max_age=MAX_DECISION_AGE)
+    if not due:
         return []
     handled = {row[0] for row in reader.execute(
         """SELECT candle FROM paper_automation_jobs WHERE book = ? AND strategy = ? AND symbol = ?
            AND interval = ? AND candle >= ?""",
-        (run["book"], run["strategy"], symbol, interval, lower.strftime(_FORMAT)))}
-    # A resumed run never claims a candle that closed before the resume (missed candles are not replayed).
-    started = datetime.fromisoformat(max(run["started_at"], run.get("resumed_at") or "")).astimezone(UTC)
-    due = []
-    for item in aggregate_candles(minutes, interval, now_utc):
-        if not item["ended"]:
-            continue
-        candle = item["candle"]["timestamp"]
-        if candle in handled:
-            continue
-        start = datetime.fromisoformat(candle).astimezone(UTC)
-        bounds = _bucket(start, interval)
-        if not bounds or bounds[0] != start:
-            continue
-        _, end = bounds
-        if end <= now_utc and end > started and now_utc - end <= MAX_DECISION_AGE:
-            due.append(start)
-    return due
+        (run["book"], run["strategy"], symbol, interval, due[0].strftime(_FORMAT)))}
+    return [start for start in due if start.strftime(_FORMAT) not in handled]
 
 
 def _due_daily(reader, run, symbol, now):

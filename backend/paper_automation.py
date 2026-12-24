@@ -594,6 +594,8 @@ def claim_candle(db_path, run_id, request, source):
             result = dict(_job(connection, run_id, job_id))
         elif row and "allowed_order" in snapshot["facts"] and not allowed:
             reason = decision["reason"] if decision else "No eligible deterministic order."
+            if blocked := snapshot["facts"].get("entry_blocked"):
+                reason = f"{reason} {blocked}"
             _skip(connection, job_id, reason, "no_order")
             result = dict(_job(connection, run_id, job_id))
         elif row and allowed and allowed["action"] == "sell":
@@ -1272,44 +1274,17 @@ def automation_state(db_path, run_id):
 from dataclasses import fields as _dc_fields, replace as _dc_replace
 from decimal import Decimal
 from functools import lru_cache
-from itertools import groupby as _groupby
 import math
 import threading
 import time as _time
 
-from . import indicators, risk as risk_rules
-from .observations import SOURCE as OBSERVATION_SOURCE
+from . import indicators, risk as risk_rules, signal_core
+from .bar_reads import EXIT_QUOTE_MAX_AGE_MS, fresh_trade, new_bars
+from .signal_core import (COMPONENT_LABELS, MODE_STRATEGIES, SIGNAL_STRATEGY_DESCRIPTIONS, auto_decision,
+                          edge_of as _edge, holds_overnight, is_combined, policy_covers, resolve_strategy,
+                          runnable_strategies, signal_strategies, strategy_spec)
 from .paper import _last_trade, holdings as paper_holdings
 from .timeframes import INTERVAL_MINUTES, session_bounds, trading_bounds
-
-MODE_STRATEGIES = {
-    "sma": ("SMA crossover", "Buys an upward and sells a downward crossover of two completed-candle SMAs."),
-    "ema": ("EMA crossover", "Buys and sells when the short EMA crosses the long EMA on completed candles."),
-    "rsi": ("RSI (14)", "Buys a cross back above 30 and sells a cross below 70 on completed candles."),
-    "macd": ("MACD histogram", "Buys and sells on MACD (12, 26, 9) histogram zero crossings."),
-    "ai": ("AI-reviewed SMA crossover", "Earlier runs: an AI analyst and reviewer checked the SMA crossover and the "
-                                        "account before each order."),
-}
-_COMPONENT_LABELS = {"rsi": "RSI", "ema_cross": "EMA cross", "vwap": "VWAP", "macd": "MACD", "orb": "Opening range",
-                     "adx": "ADX", "sma_cross": "SMA cross", "rsi_reversion": "RSI reversion"}
-_SIGNAL_STRATEGY_DESCRIPTIONS = {
-    "rsi_reversion": (
-        "RSI mean reversion (2-period + 200-SMA)",
-        "Buys deep 2-period RSI pullbacks (<10) above the 200-bar SMA trend filter and sells rebounds (>90).",
-    ),
-    "adx": (
-        "ADX directional trend",
-        "Trades +DI / -DI directional crossovers only when Wilder ADX confirms an active trend (≥22).",
-    ),
-    "orb": (
-        "Opening range breakout (ORB)",
-        "Buys breakouts above and sells breakdowns below the session's first 15-bar opening range.",
-    ),
-    "vwap": (
-        "Session VWAP crossover",
-        "Buys reclaims above and sells losses below the intraday volume-weighted average price.",
-    ),
-}
 
 _OPTION_LIMIT_KEYS = ("max_spread_abs", "max_spread_pct", "min_bid_size", "min_ask_size", "min_volume",
                       "min_open_interest", "max_quote_age_ms", "max_spot_skew_ms")
@@ -1318,6 +1293,7 @@ _OPTION_LIMIT_KEYS = ("max_spread_abs", "max_spread_pct", "min_bid_size", "min_a
 def _risk_bounds():
     """key -> (default, low, high, kind). Liquidity keys can only tighten the risk.py defaults."""
     ex, zx = option_strategy.EXIT_DEFAULTS, option_strategy.ZERO_DTE_EXIT_DEFAULTS
+    sizing = signal_core.SIZING_DEFAULTS
     bounds = {
         "risk_pct": (risk_rules.RISK_PCT["balanced"], 0.001, 0.05, "float"),
         "max_contracts": (0, 0, 100, "int"),
@@ -1328,14 +1304,14 @@ def _risk_bounds():
         "zero_dte_stop_pct": (zx["stop_pct"], 0.05, 0.9, "float"),
         "zero_dte_take_profit_pct": (zx["take_profit_pct"], 0.0, 5.0, "float"),
         "zero_dte_trail_pct": (zx["trail_pct"], 0.0, 0.9, "float"),
-        "stock_stop_atr_mult": (1.5, 0.25, 10.0, "float"),
-        "stock_stop_pct": (0.01, 0.001, 0.25, "float"),
+        "stock_stop_atr_mult": (sizing["stock_stop_atr_mult"], 0.25, 10.0, "float"),
+        "stock_stop_pct": (sizing["stock_stop_pct"], 0.001, 0.25, "float"),
         "stock_take_profit_r": (2.0, 0.0, 20.0, "float"),
-        "stock_slippage": (0.01, 0.0, 1.0, "float"),
+        "stock_slippage": (sizing["stock_slippage"], 0.0, 1.0, "float"),
         "max_position_pct": (risk_rules.DEFAULT_MAX_POSITION_PCT, 0.01, 1.0, "float"),
         "reduce_fraction": (risk_rules.DEFAULT_REDUCE_FRACTION, 0.05, 1.0, "float"),
-        "stock_trail_atr_mult": (1.0, 0.0, 10.0, "float"),
-        "atr_period": (14, 2, 100, "int"),
+        "stock_trail_atr_mult": (sizing["stock_trail_atr_mult"], 0.0, 10.0, "float"),
+        "atr_period": (sizing["atr_period"], 2, 100, "int"),
     }
     limits = risk_rules.OPTION_LIMITS
     for key in _OPTION_LIMIT_KEYS:
@@ -1383,54 +1359,6 @@ def effective_risk(overrides, level="balanced"):
     return merged
 
 
-def _combined_names():
-    return [item["name"] for item in indicators.list_strategies()]
-
-
-def _signal_strategies():
-    """Single registry signals that run as their own strategy (vwap, orb, adx). Signals that are also built-in
-    modes (rsi, macd) or aliases of them (ema_cross -> ema, sma_cross -> sma) keep the mode."""
-    from .recommend import live_strategy_name
-    return [name for name in indicators.list_signals() if live_strategy_name(name) not in MODE_STRATEGIES]
-
-
-def runnable_strategies():
-    """Every strategy name a live automation run accepts (modes, sweep aliases, single signals, combined)."""
-    from .recommend import LIVE_STRATEGY_NAMES
-    return [*MODE_STRATEGIES, *sorted(LIVE_STRATEGY_NAMES), *_signal_strategies(), *_combined_names()]
-
-
-def resolve_strategy(name):
-    """Canonical strategy name: a mode key (sma, ema, rsi, macd, ai), a single registry signal (vwap, orb, adx)
-    or a registered combined strategy. Sweep family names ema_cross / sma_cross resolve to the ema / sma modes
-    (recommend.live_strategy_name, the inverse of the gate lookup's recommend.strategy_key)."""
-    from .recommend import live_strategy_name
-    key = str(name).strip()
-    low = live_strategy_name(key.lower())
-    if low in ("ai", "openai"):
-        return "ai"
-    if low in MODE_STRATEGIES or low in _signal_strategies():
-        return low
-    compact = key.upper().replace(" ", "")
-    for registered in _combined_names():
-        if registered.replace(" ", "").upper() == compact:
-            return registered
-    raise ValueError(f"Unknown strategy: {key[:40]}. Live automation runs: {', '.join(runnable_strategies())}.")
-
-
-def is_combined(name):
-    """True for strategies evaluated through indicators.evaluate_strategy (combined and single signals)."""
-    return bool(name) and name not in MODE_STRATEGIES
-
-
-def strategy_spec(name):
-    """Argument for indicators.evaluate_strategy: a single signal becomes a one-component all-agree spec (the
-    same spec backtest.resolve_strategy builds), a registered combined strategy stays a name."""
-    if name in _signal_strategies():
-        return {"name": name, "components": [name], "agreement": "all_agree", "threshold": 1.0}
-    return name
-
-
 def apply_params(name, params):
     """Keep the legacy return contract for moving-average callers while validating every live family.
 
@@ -1449,13 +1377,13 @@ def strategy_options():
     from . import news
     strategies = [{"name": key, "label": label, "description": text, "kind": "ai" if key == "ai" else "indicator"}
                   for key, (label, text) in MODE_STRATEGIES.items()]
-    for name in _signal_strategies():
-        label, text = _SIGNAL_STRATEGY_DESCRIPTIONS.get(
-            name, (_COMPONENT_LABELS.get(name, name), f"Evaluates the {_COMPONENT_LABELS.get(name, name)} signal.")
+    for name in signal_strategies():
+        label, text = SIGNAL_STRATEGY_DESCRIPTIONS.get(
+            name, (COMPONENT_LABELS.get(name, name), f"Evaluates the {COMPONENT_LABELS.get(name, name)} signal.")
         )
         strategies.append({"name": name, "label": label, "description": text, "kind": "signal"})
     for item in indicators.list_strategies():
-        parts = [_COMPONENT_LABELS.get(c, c) for c in item["components"]]
+        parts = [COMPONENT_LABELS.get(c, c) for c in item["components"]]
         rule = "all components agree" if item["agreement"] == "all_agree" else \
             f"weighted vote reaches {item['threshold']:g}"
         text = f"Combines {', '.join(parts)}; trades when {rule}."
@@ -1540,15 +1468,6 @@ def _settings(connection, run_id):
 
 
 # --- Strategy signals -------------------------------------------------------
-
-def _edge(signal, previous):
-    """Combined strategies emit a state (+1/0/-1). Orders follow only a change into +1 or -1."""
-    if signal == 1 and previous != 1:
-        return "up"
-    if signal == -1 and previous != -1:
-        return "down"
-    return None
-
 
 def _signal_record(result, candle):
     votes = [{"name": name, "signal": vote.get("signal", 0), "weight": vote.get("weight"),
@@ -1699,6 +1618,23 @@ def _enrich(db_path, snapshot, cfg, *, mode, options, level, previous, basis=Non
     return record, crossover
 
 
+def _entry_blocked(snapshot, held, shares):
+    """Why a signal led to no order, for the owner: the first reason that applies, or None when none is known."""
+    facts = snapshot["facts"]
+    symbol = facts["symbol"]
+    if snapshot["missing"]:
+        return f"Missing: {', '.join(snapshot['missing'])}."
+    if facts["market_data"] == "constructed":
+        return "The price data is constructed, not real."
+    if held:
+        return f"This run already holds a position in {symbol}."
+    if shares:
+        return (f"The account already holds {shares} {symbol} share{'' if shares == 1 else 's'} that this run did not buy, "
+                f"so it buys nothing more in {symbol}.")
+    reasons = [plan.get("reason") for plan in (facts.get("option_plan") or {}, facts.get("sizing") or {})]
+    return " ".join(dict.fromkeys(reason for reason in reasons if reason)) or None
+
+
 def _finish_enrich(db_path, snapshot, cfg, record, crossover, *, options, level, basis, live,
                    held=(), exit_position=None, unmanaged_sell=False):
     """Run policy, risk sizing and the option plan on the frozen facts, then persist the snapshot."""
@@ -1739,6 +1675,8 @@ def _finish_enrich(db_path, snapshot, cfg, record, crossover, *, options, level,
                     allowed = dict(action="buy", instrument="stock", code=facts["symbol"], position_id=None,
                                    max_quantity=quantity)
         facts["allowed_order"] = allowed
+        if not allowed and not exit_position and not unmanaged_sell and (crossover == "up" or options and crossover == "down"):
+            facts["entry_blocked"] = _entry_blocked(snapshot, held, shares)
     if live and isinstance(facts.get("option_plan"), dict) and facts["option_plan"].get("sizing"):
         record["option_sizing"] = facts["option_plan"]["sizing"]
     if live and facts.get("sizing"):
@@ -1795,244 +1733,41 @@ def _columns(connection, table):
     return {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
 
 
-def _label(name):
-    from .strategy_selection import strategy_label
-    return strategy_label(name)
-
-
-def auto_decision(edges, active, *, managed=(), shares=0, options=False, states=None, regimes=None, risk_level=None):
-    """Pure Tier-1 combination of per-strategy edges for one ticker and candle.
-
-    ``edges`` maps every evaluated strategy to "up", "down" or None; ``active`` lists the selected strategies with
-    the primary (top-ranked) first; ``managed`` lists this run's open positions on the ticker with their entry
-    strategy. Optional ``states`` ({name: -1|0|1}) and ``risk_level`` enforce correlated-group awareness and the
-    level's entry criteria within hard limits. ``regimes`` is accepted for callers and not used as a gate.
-
-    Returns {direction, fired, reason, conflict, exit, groups_fired, opposing, skip_category}. Rules:
-    * a managed position never adds (no pyramiding); it exits only on its OWN entry strategy's opposite edge, even
-      when that strategy is no longer selected; exit-profile positions exit through the exit engine only;
-    * up and down edges among the active strategies on one candle are a conflict: no new entry and no sale of
-      shares this run did not open;
-    * shares this run did not open are sold only on the primary strategy's down edge;
-    * flat: up edges enter (subject to the risk-level opposition and confirmation gates when states are supplied);
-      down edges open a put in options mode and do nothing for shares.
-    A selection change never closes anything: closing is always a strategy or exit-engine decision."""
-    rp = risk_rules.risk_profile(risk_level) if risk_level else None
-    ups = [name for name in active if edges.get(name) == "up"]
-    downs = [name for name in active if edges.get(name) == "down"]
-    conflict = bool(ups and downs)
-    out = {"direction": None, "fired": [], "conflict": conflict, "exit": False,
-           "groups_fired": [], "opposing": [], "skip_category": None}
-    if managed:
-        primary = active[0] if active else None
-        for position in managed:
-            if position.get("profile") or position.get("status", "open") != "open":
-                continue
-            name = position.get("strategy") or primary
-            want = "down" if position.get("direction", "long") == "long" else "up"
-            if name and position.get("entry_edge", edges.get(name)) == want:
-                return dict(out, direction=want, fired=[name], exit=True, position=position,
-                            groups_fired=[indicators.strategy_group(name)],
-                            reason=f"{_label(name)} signalled {want}: the exit rule of the strategy that opened the "
-                                   "position.")
-        if all(position.get("profile") for position in managed):
-            return dict(out, skip_category="managed_holding",
-                        reason="Holding a position the exit engine manages under its exit profile. No new entry "
-                               "while holding.")
-        names = sorted({_label(p.get("strategy") or primary or "") for p in managed if not p.get("profile")})
-        return dict(out, skip_category="managed_holding",
-                    reason=f"Holding a position opened by {', '.join(n for n in names if n) or 'this run'}; no "
-                           "exit signal from it. No new entry while holding.")
-    if conflict:
-        return dict(out, skip_category="signal_conflict",
-                    reason="Conflicting signals: " + ", ".join(_label(n) for n in ups) + " up; "
-                           + ", ".join(_label(n) for n in downs) + " down. No new entry.")
-    if shares:
-        primary = active[0] if active else None
-        if primary and edges.get(primary) == "down":
-            return dict(out, direction="down", fired=[primary], exit=True,
-                        groups_fired=[indicators.strategy_group(primary)],
-                        reason=f"{_label(primary)} (primary) signalled down on shares this run did not open.")
-        if downs:
-            return dict(out, skip_category="non_primary_sell",
-                        reason=", ".join(_label(n) for n in downs) + " signalled down; only the primary "
-                               f"strategy ({_label(primary)}) sells shares this run did not open.")
-
-    def check_entry(direction, fired):
-        groups = list(dict.fromkeys(indicators.strategy_group(n) for n in fired))
-        want_state = 1 if direction == "up" else -1
-        opposing = []
-        if isinstance(states, dict) and rp is not None and rp.require_no_opposition:
-            fired_groups = set(groups)
-            # Mean-reversion pullbacks intentionally enter while a slower trend strategy may still be cooling;
-            # otherwise block entries when an active strategy in a distinct style group holds the opposite state.
-            pure_reversion = all(indicators.strategy_group(n) == "mean_reversion" for n in fired)
-            opposing = [
-                n for n in active
-                if n not in fired and states.get(n) == -want_state
-                and (not pure_reversion or indicators.strategy_group(n) == "mean_reversion")
-                and (indicators.strategy_group(n) not in fired_groups or rp.level == "conservative")
-            ]
-            if opposing:
-                return dict(out, groups_fired=groups, opposing=opposing, skip_category="opposing_active_state",
-                            reason=f"Skipped ({rp.level} risk): {', '.join(_label(n) for n in fired)} signalled "
-                                   f"{direction}, but active {', '.join(_label(n) for n in opposing)} remains "
-                                   f"{'bearish' if want_state > 0 else 'bullish'}.")
-        if rp is not None and rp.require_multi_confirm and len(active) >= 2:
-            active_groups = {indicators.strategy_group(n) for n in active}
-            primary = active[0]
-            if len(active_groups) >= 2 and primary not in fired and len(groups) < 2:
-                return dict(out, groups_fired=groups, skip_category="insufficient_confirmation",
-                            reason=f"Skipped ({rp.level} risk): secondary {', '.join(_label(n) for n in fired)} "
-                                   f"signalled {direction} without primary ({_label(primary)}) or multi-group confirmation.")
-        group_note = f" ({len(groups)} style group{'s' if len(groups) != 1 else ''}: {', '.join(groups)})" if len(fired) > 1 else ""
-        return dict(out, direction=direction, fired=fired, groups_fired=groups,
-                    reason=", ".join(_label(n) for n in fired) + f" signalled {direction}{group_note}.")
-
-    if ups:
-        return check_entry("up", ups)
-    if downs and options:
-        return check_entry("down", downs)
-    if downs:
-        return dict(out, skip_category="short_disabled_shares",
-                    reason=", ".join(_label(n) for n in downs) + " signalled down while flat. No order.")
-    if not active:
-        return dict(out, skip_category="watch_only",
-                    reason="Watch-only: no strategy is active for this ticker until the owner confirms one.")
-    return dict(out, skip_category="no_signal",
-                reason="No entry or exit signal from " + ", ".join(_label(n) for n in active) + ".")
-
-
-def _variant_state_key(interval, name, serialized):
-    """Canonical signal-state key scoped to both candle interval and strategy variant."""
-    return json.dumps((str(interval or ""), name, serialized), separators=(",", ":"))
-
-
 def _enrich_auto(db_path, snapshot, cfg, *, selection, held, previous, options, level, basis=None, live=False,
                  exited_at=None, reviewed=False):
-    """Evaluate every active strategy (plus the entry strategy of each open position) on completed bars, combine the
-    edges (auto_decision) and freeze the result as facts["authorizing"]. Pure Python, no model call.
-
-    Strategies selected from a scorecard use the entry rule it was validated with (``entry_rule`` "state"): while the
-    ticker is flat, a bullish completed bar enters even without a fresh crossover, as backtest.simulate_bars does. It
-    needs a state seeded on an earlier bar of this interval, never fires on a re-seeding candle, and waits out the
-    re-entry cooldown after ``exited_at``. ``reviewed`` runs pay for an AI review per offer, so a standing state is
-    offered once per session and strategy (a new crossover or a held position resets that). Bearish entries (puts)
-    still need a fresh down transition."""
-    from .strategy_selection import spec_for, variant_key
+    """Evaluate the selection and the run's open positions (signal_core.evaluate_strategies) and freeze the result as
+    facts["authorizing"]. Pure Python, no model call."""
     facts = snapshot["facts"]
-    candle = facts["candle_timestamp"]
     interval = str(facts.get("interval") or (selection or {}).get("interval") or "")
-    bars = [c for c in snapshot["candles"] if c["timestamp"] <= candle]
-    active_members = (selection or {}).get("active") or [] if (selection or {}).get("status") == "active" else []
-    active_variants = {m["strategy"]: variant_key(m["strategy"], m.get("params")) for m in active_members}
-    evaluated = dict.fromkeys(active_variants.values())
-    position_variants = {p["id"]: variant_key(p["strategy"], p.get("params")) for p in held or []
-                         if p.get("strategy")}
-    evaluated.update(dict.fromkeys(position_variants.values()))
-    prior_states = (previous or {}).get("variant_states") or {}
-    prior_interval = (previous or {}).get("interval")
-    interval_switched = bool(
-        previous is not None and interval and prior_interval and str(prior_interval) != interval
-    )
-    first = previous is None
-    # Resume, downtime-continue (Prompt 79 E2), or timeframe switch: every state re-seeds from current completed
-    # bars on this candle, so neither a missed paused edge nor a cross-timeframe state mismatch can fabricate an order.
-    reseed = bool((previous or {}).get("reseed"))
-    shares = int((facts.get("account") or {}).get("shares") or 0)
-    state_rule = {m["strategy"] for m in active_members if m.get("entry_rule") == "state"
-                  and _policy_covers(m.get("policy"), interval)} if not held and not shares else set()
-    started = datetime.fromisoformat(candle.replace("Z", "+00:00"))
-    cooling = exited_at is not None and not held and not shares and not risk_rules.reentry_ready(
-        exited_at, started, _candle_end(started, interval or "1m"))
-    session = risk_rules.to_eastern(started).date().isoformat()
-    offered = {} if held else dict((previous or {}).get("offered") or {})
-    from_state = set()
-    states, regimes, edges, signals, votes = {}, {}, {}, {}, []
-    variant_states, variant_regimes, variant_edges = {}, {}, {}
-    for name, serialized in evaluated:
-        params = json.loads(serialized)
-        variant = _variant_state_key(interval, name, serialized)
-        try:
-            result = indicators.evaluate_strategy(spec_for(name, params), bars)
-            state, ready, regime = int(result["signal"]), bool(result["ready"]), result.get("regime", "unknown")
-            reasons = list(result.get("reasons") or [])[:3]
-        except Exception as error:      # one broken strategy never blocks the others
-            state, ready, regime, reasons = 0, False, "unknown", [f"Evaluation failed ({type(error).__name__})."]
-        if reseed or interval_switched:
-            edge = None
-        elif first:
-            edge = _edge(state, None)
-        elif variant in prior_states:
-            edge = _edge(state, prior_states[variant])
-        else:
-            edge = None     # newly selected or new interval: seeded now, needs a fresh transition on this timeframe
-        edge = edge if ready else None
-        if (edge is None and state == 1 and ready and name in state_rule and active_variants[name] == (name, serialized)
-                and variant in prior_states and not (reseed or interval_switched)
-                and not (reviewed and offered.get(variant) == session)):
-            edge = "up"
-            from_state.add(name)
-        if edge == "up" and cooling:        # no offer and no paid review; _entry_refusal enforces the same rule
-            edge = None
-        if edge == "up":
-            offered[variant] = session
-        variant_states[variant], variant_regimes[variant], variant_edges[(name, serialized)] = state, regime, edge
-        if name in active_variants and active_variants[name] != (name, serialized):
-            continue
-        states[name], regimes[name], edges[name] = state, regime, edge
-        signals[name] = {"crossover": edges[name], "signal": state, "ready": ready, "regime": regime,
-                         "params": params, "label": _label(name)}
-        votes.append({"name": name, "signal": state, "ready": ready, "regime": regime, "edge": edges[name],
-                      "reason": "; ".join(str(r) for r in reasons)[:200]})
-    stock_allowed = not options or facts.get("mixed")
-    managed = [dict(p, entry_edge=variant_edges[position_variants[p["id"]]]) if p["id"] in position_variants
-               else p for p in held or []]
-    decision = auto_decision(edges, [m["strategy"] for m in active_members], managed=managed,
-                             shares=shares if stock_allowed else 0,
-                             options=options, states=states, regimes=regimes, risk_level=level)
-    if reseed:
-        decision["reason"] = ("Re-seeded after the pause: strategy states were recorded from current completed bars. "
-                              "Missed signals are not replayed; the next fresh transition can trade.")
-    elif interval_switched:
-        decision["reason"] = (
-            f"Re-seeded after timeframe switch ({prior_interval} -> {interval}): strategy states were recorded from "
-            f"current completed {interval} bars; the next fresh transition can trade."
-        )
-    elif cooling and not decision["direction"]:
-        decision["reason"] = f"{decision['reason']} Re-entry waits after the exit at " \
-                             f"{risk_rules.to_eastern(exited_at):%H:%M} ET."
-    fired = decision["fired"]
-    decision["label"] = " + ".join(_label(n) for n in fired) if fired else "Selected strategies"
-    crossover = decision["direction"]
+    active = (selection or {}).get("active") or [] if (selection or {}).get("status") == "active" else []
+    result = signal_core.evaluate_strategies(
+        bars=snapshot["candles"], candle=facts["candle_timestamp"], interval=interval, active=active,
+        positions=held or (), previous=previous, shares=int((facts.get("account") or {}).get("shares") or 0),
+        options=options, mixed=bool(facts.get("mixed")), risk_level=level, exited_at=exited_at, reviewed=reviewed,
+        # PAPER's own rules: a new run may enter on a state that already stands, and a candle without a price still
+        # updates the states.
+        first_is_edge=True, may_lack_candle=True)
+    decision, record, signals = result.decision, result.record, result.signals
+    fired, crossover = decision["fired"], decision["direction"]
     facts["signals"] = signals
     facts["authorizing"] = {
         "direction": crossover, "strategies": fired, "params": {n: signals[n]["params"] for n in fired},
         "groups": decision.get("groups_fired") or [], "opposing": decision.get("opposing") or [],
         "skip_category": decision.get("skip_category"),
         "label": decision["label"], "reason": decision["reason"], "conflict": decision["conflict"],
-        "exit": decision["exit"], "active": [m["strategy"] for m in active_members],
-        "entry_rule": "state" if fired and from_state.issuperset(fired) else "edge",
+        "exit": decision["exit"], "active": record["active"],
+        "entry_rule": "state" if fired and result.from_state.issuperset(fired) else "edge",
         # What the evidence behind the strategy that fired tested (strategy_selection._policy): the stock, not an option.
-        "policy": next((m.get("policy") for m in active_members if fired and m["strategy"] == fired[0]), None),
+        "policy": next((m.get("policy") for m in active if fired and m["strategy"] == fired[0]), None),
         "selection_source": (selection or {}).get("source"), "selection_status": (selection or {}).get("status"),
         "selection_id": (selection or {}).get("id"),
     }
-    value = 1 if crossover == "up" else -1 if crossover == "down" else 0
-    facts["strategy_signal"] = {"strategy": AUTO, "signal": value, "score": float(value),
-                                "regime": regimes.get(fired[0]) if fired else "unknown",
-                                "ready": any(v["ready"] for v in votes), "crossover": crossover}
+    facts["strategy_signal"] = {"strategy": AUTO, "signal": record["signal"], "score": record["score"],
+                                "regime": record["regime"] if fired else "unknown", "ready": record["ready"],
+                                "crossover": crossover}
     # The legacy SMA evidence is informational for auto runs; only the registry results above authorize.
     legacy_missing = (facts.get("signal") or {}).get("explanation")
     snapshot["missing"] = [m for m in snapshot["missing"] if m not in ("both completed-candle SMAs", legacy_missing)]
-    record = {"strategy": AUTO, "signal": value, "score": float(value), "interval": interval,
-              "regime": regimes.get(fired[0]) if fired else (next(iter(regimes.values()), "unknown")),
-              "ready": any(v["ready"] for v in votes), "votes": votes, "reasons": [decision["reason"]],
-              "candle": candle, "crossover": crossover, "states": states, "regimes": regimes,
-              "variant_states": variant_states, "variant_regimes": variant_regimes,
-              "offered": {key: day for key, day in offered.items() if key in variant_states},
-              "reseeded": bool(reseed or interval_switched),
-              "active": [m["strategy"] for m in active_members], "conflict": decision["conflict"]}
     cfg = _symbol_cfg(cfg, selection=selection, interval=interval or None, strategy=fired[0] if fired else None)
     _finish_enrich(db_path, snapshot, cfg, record, crossover, options=options, level=level, basis=basis, live=live,
                    held=held, exit_position=decision.get("position"),
@@ -2401,27 +2136,10 @@ def _remote_basis(account):
 def _stock_sizing(snapshot, cfg, level):
     """(sizing, distance, trail, atr) for a long stock entry at the candle close. Pure over frozen facts.
 
-    Stop: ATR multiple (percent fallback). Quantity: risk.size_entry from portfolio equity, risk percent, stop
-    distance and slippage, capped by cash and max_position_pct of equity. Never a fixed share count.
-    """
+    The rules are signal_core.stock_sizing; equity, cash and held value come from the portfolio basis or the account."""
     facts = snapshot["facts"]
     o = effective_risk(cfg["risk_overrides"], level)
     close = float(facts["close"])
-    candle = facts["candle_timestamp"]
-    bars = [c for c in snapshot["candles"] if c["timestamp"] <= candle]
-    atr = risk_rules.average_true_range([c["high"] for c in bars], [c["low"] for c in bars],
-                                        [c["close"] for c in bars], int(o["atr_period"]))
-    profile = _run_profile(cfg)
-    if profile:
-        profile = exits.risk_adjusted_profile(profile, level)
-    # With an exit profile the stop and trail come from the profile's ATR multiples: the same distance sizes the
-    # entry and places the stop (risk.atr_stop_distance), so dollars at risk match the stop that is managed.
-    stop_mult = profile.stop_atr if profile else o["stock_stop_atr_mult"]
-    trail_mult = (profile.trail_atr if profile else o["stock_trail_atr_mult"]) or None
-    distance, basis_kind = risk_rules.atr_stop_distance(atr, stop_mult), "atr"
-    if not distance or distance >= close:
-        distance, basis_kind = close * o["stock_stop_pct"], "pct"
-    trail = risk_rules.atr_stop_distance(atr, trail_mult) if atr and trail_mult else None
     account = facts["account"]
     basis = facts.get("sizing_basis") or {}
     cash = Decimal(str(basis.get("cash", account["cash"])))
@@ -2434,15 +2152,13 @@ def _stock_sizing(snapshot, cfg, level):
     held = (basis.get("held") or {}).get(facts.get("symbol"))
     if held is None:
         held = Decimal(int(account.get("shares") or 0)) * Decimal(str(close))
-    paid = close + costs.fill_friction(facts.get("symbol") or "", close) if cfg.get("size_with_friction") else close
-    sizing = risk_rules.size_entry(equity, o["risk_pct"], round(distance, 6), price=paid, cash=cash,
-                                   slippage=o["stock_slippage"], multiplier=risk_rules.STOCK_MULTIPLIER,
-                                   max_position_pct=o["max_position_pct"], held_notional=held)
-    sizing.update(instrument="stock", stop_basis=basis_kind, atr=None if atr is None else round(atr, 6),
-                  stop_distance=round(distance, 6), max_loss=sizing["dollars_at_risk"], risk_level=level,
-                  reduce_fraction=o["reduce_fraction"], held_notional=str(held),
+    friction = costs.fill_friction(facts.get("symbol") or "", close) if cfg.get("size_with_friction") else 0
+    sized = signal_core.stock_sizing(bars=snapshot["candles"], candle=facts["candle_timestamp"], close=close,
+                                     equity=equity, cash=cash, held_notional=held, settings=o,
+                                     profile=_run_profile(cfg), level=level, friction=friction)
+    sizing = dict(sized.detail, reduce_fraction=o["reduce_fraction"],
                   equity_source=basis.get("source") or "Snapshot account")
-    return sizing, distance, trail, atr
+    return sizing, sized.stop_distance, sized.trail, sized.atr
 
 
 def _stock_quote_gate(connection, symbol, now, interval=None):
@@ -2546,7 +2262,7 @@ def _stock_entry(snapshot, cfg, level, order_size=None, gates=None):
     if qty <= 0:
         return 0, sizing["reason"] or "Risk sizing allows no shares for this entry."
     policy = (snapshot["facts"].get("authorizing") or {}).get("policy")
-    if sizing["stop_basis"] != "atr" and policy and _policy_covers(policy, snapshot["facts"].get("interval")):
+    if sizing["stop_basis"] != "atr" and policy and policy_covers(policy, snapshot["facts"].get("interval")):
         # The backtest behind this strategy never entered without a usable ATR stop.
         return 0, "ATR is not ready yet, and this strategy was only tested with an ATR stop."
     o = effective_risk(cfg["risk_overrides"], level)
@@ -2757,18 +2473,12 @@ def overnight_permitted(cfg=None):
     return overnight_allowed()
 
 
-def _policy_covers(policy, interval):
-    """False when a scorecard of another interval stands behind the member: its entry rule and exit profile were not
-    tested on the bars being traded. Members without a policy (owner-picked or untested) carry their own defaults."""
-    return not policy or not interval or policy.get("interval") == interval
-
-
 def _selected_profile(selection, horizon, strategy=None, interval=None):
     """The ExitProfile validated with the fired strategy's scorecard (the primary's when none fired yet), or None when
     the selection carries none that is valid for ``horizon``."""
     members = (selection or {}).get("active") or []
     member = next((m for m in members if m["strategy"] == strategy), members[0] if members else None)
-    if member and not _policy_covers(member.get("policy"), interval):
+    if member and not policy_covers(member.get("policy"), interval):
         return None
     try:
         profile = exits.ExitProfile.from_dict(member["exit_profile"]) if member and member.get("exit_profile") else None
@@ -2882,10 +2592,6 @@ def _required_option_cutoff(cfg, expiry, now):
     )
 
 
-def _holds_overnight(profile):
-    return profile.horizon == "swing" or profile.flatten == "none"
-
-
 OVERNIGHT_REFUSAL = ("This exit profile holds positions overnight (swing horizon or no session flatten), and the "
                      "live engine stays flat at the close. Enable overnight holds on the run or set "
                      "INVEST_ALLOW_OVERNIGHT=1 (ensure INVEST_DISABLE_OVERNIGHT is not set).")
@@ -2895,7 +2601,7 @@ def _overnight_refusal(cfg):
     """OVERNIGHT_REFUSAL when the run's exit profile would hold overnight and overnight is not permitted, else None.
     Checked before any entry order is submitted (stock, Webull-routed and option entries); replay runs are exempt."""
     profile = _run_profile(cfg)
-    return OVERNIGHT_REFUSAL if profile and _holds_overnight(profile) and not overnight_permitted(cfg) else None
+    return OVERNIGHT_REFUSAL if profile and holds_overnight(profile) and not overnight_permitted(cfg) else None
 
 
 # No new live entry inside this lead before the profile's flatten time: a position opened later would be flattened
@@ -2911,7 +2617,7 @@ def entry_deadline(cfg, now):
     profile = _run_profile(cfg)
     if not profile:
         return None
-    flatten = "session_close" if _holds_overnight(profile) and not overnight_permitted(cfg) else profile.flatten
+    flatten = "session_close" if holds_overnight(profile) and not overnight_permitted(cfg) else profile.flatten
     if flatten not in ("session_close", "zero_dte"):
         return None
     now = now.astimezone(UTC)
@@ -2942,22 +2648,13 @@ def _entry_time_refusal(cfg, now):
 def _requantify(exit_state, quantity):
     if not exit_state or quantity is None:
         return exit_state
-    qty = float(quantity)
-    return dict(exit_state, state=dict(exit_state["state"], quantity=qty, remaining_quantity=qty))
+    return dict(exit_state, state=signal_core.requantify(exit_state["state"], quantity).to_dict())
 
 
 def _rebase_state(exit_state, fill):
-    """Shift a provisional ExitState to the actual stock fill (ATR distances are kept)."""
     if not exit_state or fill is None:
         return exit_state
-    state = exits.ExitState.from_dict(exit_state["state"])
-    delta = float(fill) - state.entry_price
-    if abs(delta) < 1e-9:
-        return exit_state
-    shift = lambda v: None if v is None else round(v + delta, 10)
-    moved = _dc_replace(state, entry_price=float(fill), stop=max(0.01, shift(state.stop)), target=shift(state.target),
-                        high_water=float(fill))
-    return dict(exit_state, state=moved.to_dict())
+    return dict(exit_state, state=signal_core.rebase_state(exit_state["state"], fill).to_dict())
 
 
 def _snapshot(connection, snapshot_id):
@@ -3135,7 +2832,7 @@ OPTION_POLL_SECONDS = 5.0
 EXIT_RETRY_SECONDS = 10.0
 MAX_EXIT_ATTEMPTS = 10
 ERROR_RETRY_SECONDS = 300.0       # an error position (exit failed MAX_EXIT_ATTEMPTS times) is retried this often
-EXIT_QUOTE_MAX_AGE_MS = 60_000   # older option quotes never move stops, targets, trails or the high-water mark
+
 # Exits that do not depend on a price. They must go out: without a live quote they use the last known bid, discounted.
 FORCED_EXITS = ("time_cutoff", "zero_dte_flatten", "session_flatten", "event_flatten", "max_hold", "signal_reversal")
 # Stock exits that act on time alone and may route while the last print is stale (price exits may not).
@@ -3701,87 +3398,10 @@ def _plan_of(row):
     return risk_rules.ExitPlan.from_dict(json.loads(row["exit_plan"]))
 
 
-_BAR_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
-
-
-def _completed_bars(reader, symbol, lower, now):
-    """Regular-session bars of ``_window_bars`` starting in [lower, now). Pre-market and after-hours prints never
-    trigger a stop or count as held time, and are not even read, so an overnight hold costs one empty check."""
-    from .run_pause import _sessions
-    now = now.astimezone(UTC)
-    return [bar for opened, closed in _sessions(lower, now) if opened < now and closed > lower
-            for bar in _window_bars(reader, symbol, max(lower.astimezone(UTC), opened), closed, now)]
-
-
-def _window_bars(reader, symbol, lower, upper, now):
-    """Completed one-minute trade bars starting in [lower, upper) built from prints received by ``now``, oldest first,
-    each as (candle, late). Prints that reached us more than EXIT_QUOTE_MAX_AGE_MS after their market time are left
-    out; ``late`` is True when a bar holds nothing else. The first bar starts at ``lower`` itself, so a bar opened
-    mid-minute holds only the prints since the entry. Bounded: one indexed range read on
-    observations(ticker, source_time_ms) from the position's last processed bar, never the symbol's whole history.
-    Same rows and revision rule as paper._live_candles (candles.load_observed_minutes)."""
-    latest_closed = min(upper, now.replace(second=0, microsecond=0))
-    if latest_closed <= lower:
-        return []
-    cutoff = stamp(now)
-    rows = reader.execute(
-        """SELECT o.source_time_ms, o.received_at_utc, o.source_message_json ->> '$.price' FROM observations AS o
-           WHERE o.ticker = ? AND o.source_time_ms >= ? AND o.source_time_ms < ? AND o.source = ?
-             AND o.received_at_utc <= ?
-             AND NOT EXISTS (
-                 SELECT 1 FROM observations AS r
-                 WHERE o.source_event_id IS NOT NULL AND r.source = o.source AND r.ticker = o.ticker
-                   AND r.source_event_id = o.source_event_id AND r.revision_of_id = o.id AND r.received_at_utc <= ?)
-           ORDER BY o.source_time_ms, o.received_at_utc, o.id""",
-        (symbol, math.ceil(lower.timestamp() * 1000), int(latest_closed.timestamp() * 1000), OBSERVATION_SOURCE,
-         cutoff, cutoff))
-    bars = []
-    for minute, group in _groupby(rows, key=lambda r: r[0] // 60_000):
-        prices, delayed = [], []
-        for source_ms, received, price in group:
-            try:
-                value = float(price)
-            except (TypeError, ValueError):
-                continue
-            late = datetime.fromisoformat(received).timestamp() * 1000 - source_ms > EXIT_QUOTE_MAX_AGE_MS
-            (delayed if late else prices).append(value)
-        late = not prices
-        prices = prices or delayed
-        if prices:
-            start = datetime.fromtimestamp(minute * 60, UTC)
-            bars.append(({"timestamp": start.strftime(_BAR_FORMAT), "open": prices[0], "high": max(prices),
-                          "low": min(prices), "close": prices[-1], "volume": None}, late))
-    return bars
-
-
-def _fresh_trade(reader, row, now, opened):
-    """The latest trade print when it may drive price-based exits (stamped after the entry, inside the regular session
-    and at most EXIT_QUOTE_MAX_AGE_MS old at ``now``), else None. Stale or late-delivered prints never trigger a stop, target,
-    trail or scale-out; only time, session, 0DTE and event flattens act without a fresh print."""
-    trade = _last_trade(reader, row["code"])
-    if not trade or trade["price"] is None or trade["source_time_ms"] < int(opened.timestamp() * 1000):
-        return None
-    printed = datetime.fromtimestamp(trade["source_time_ms"] / 1000, UTC)
-    bounds = trading_bounds(printed, "RTH")
-    if not bounds or not bounds[0] <= printed < bounds[1]:
-        return None
-    return trade if abs(now.timestamp() * 1000 - trade["source_time_ms"]) <= EXIT_QUOTE_MAX_AGE_MS else None
-
-
 def _new_bars(db_path, row, now, opened, last_bar):
-    """(fresh trade or None, new completed bars after ``last_bar`` as (candle, late)). Bars delivered on time are
-    always evaluated, including bars that closed while the engine was down or the position was exiting (catch-up);
-    a bar holding a late-delivered print (``late``) must never drive a price exit. Bounded per pass: the read starts
-    at the position's last processed bar. The entry minute counts from the fill on: earlier prints are not its own."""
-    first = opened.replace(second=0, microsecond=0)
-    latest_closed = now.replace(second=0, microsecond=0) - timedelta(minutes=1)
+    """bar_reads.new_bars for one position row, on a connection of its own."""
     with _reader(db_path) as reader:
-        trade = _fresh_trade(reader, row, now, opened)
-        if latest_closed < first or (last_bar and latest_closed.strftime(_BAR_FORMAT) <= last_bar):
-            return trade, []
-        lower = max(opened, datetime.strptime(last_bar, _BAR_FORMAT).replace(tzinfo=UTC) + timedelta(minutes=1)) \
-            if last_bar else opened
-        return trade, _completed_bars(reader, row["code"], lower, now)
+        return new_bars(reader, row["code"], now, opened, last_bar)
 
 
 def _same_day_deadline(reader, row, cfg, cutoff):
@@ -3936,10 +3556,7 @@ def _event_calendar():
 def _session_flatten_time(moment):
     """Live session-flatten time (regular close minus SESSION_FLATTEN_LEAD) for ``moment``'s trading day, or
     None before that day's open or on a non-trading day."""
-    bounds = trading_bounds(moment.astimezone(UTC), "RTH")
-    if not bounds or moment.astimezone(UTC) < bounds[0]:
-        return None
-    return bounds[1] - SESSION_FLATTEN_LEAD
+    return signal_core.session_flatten_time(moment, SESSION_FLATTEN_LEAD)
 
 
 def _profile_context(reader, row, data, now):
@@ -3950,32 +3567,10 @@ def _profile_context(reader, row, data, now):
                                (row["run"], row["symbol"])).fetchone()
         record = json.loads(found[0]) if found else None
     record = record or {}
-    after_entry = not record.get("reseeded") and str(record.get("candle") or "") > str(data.get("entry_candle") or "")
     entry = row["entry_strategy"] if "entry_strategy" in row.keys() else None
-    if entry and "variant_states" in record:
-        from .strategy_selection import variant_key
-        params = json.loads(row["entry_params"]) if row["entry_params"] else None
-        rec_interval = str(record.get("interval") or "")
-        name_key, ser_key = variant_key(entry, params)
-        variant = _variant_state_key(rec_interval, name_key, ser_key)
-        legacy_variant = json.dumps((name_key, ser_key), separators=(",", ":"))
-        state_val = record["variant_states"].get(variant)
-        if state_val is None and not rec_interval:
-            state_val = record["variant_states"].get(legacy_variant)
-        regime_val = (record.get("variant_regimes") or {}).get(variant)
-        if regime_val is None and not rec_interval:
-            regime_val = (record.get("variant_regimes") or {}).get(legacy_variant)
-        same_interval = not data.get("interval") or not rec_interval or str(data.get("interval")) == rec_interval
-        flipped = after_entry and same_interval and state_val == -1
-        regime = regime_val if (after_entry and same_interval) else None
-    elif entry and isinstance(record.get("states"), dict):
-        # Auto-selected runs: the position's own entry strategy decides a signal reversal, not the active set.
-        flipped = after_entry and record["states"].get(entry) == -1
-        regime = (record.get("regimes") or {}).get(entry) if after_entry else None
-    else:
-        flipped = after_entry and record.get("signal") == -1
-        regime = record.get("regime") if after_entry else None
-    regime_ok = False if regime == "range" else True if regime == "trend" else None
+    params = json.loads(row["entry_params"]) if entry and row["entry_params"] else None
+    flipped, regime_ok = signal_core.entry_signal(record, entry, params, interval=data.get("interval"),
+                                                  entry_candle=data.get("entry_candle") or "0")     # none: any candle
     # Tier 2 wrote the verdict to memory (news_watch.py). It acts for a limited time and only on a position opened
     # before its headlines came out; a run with news off or a replay never uses it.
     side = (data.get("state") or {}).get("side") or "long"
@@ -3987,110 +3582,29 @@ def _profile_context(reader, row, data, now):
 
 
 def _live_profile(data):
-    """The stored profile adapted to 1-minute evaluation: max hold in run bars becomes minutes, and a profile
-    that would hold overnight is flattened at the session close unless overnight is permitted for this position."""
-    profile = exits.ExitProfile.from_dict(data["profile"])
-    minutes = INTERVAL_MINUTES.get(data.get("interval") or "1m", 1)
-    changes = {}
-    if profile.max_hold_bars is not None and minutes > 1:
-        changes["max_hold_bars"] = profile.max_hold_bars * minutes
-    if _holds_overnight(profile) and (profile.horizon != "swing" or not overnight_permitted(data)):
-        changes["flatten"] = "session_close"
-    return _dc_replace(profile, **changes) if changes else profile
-
-
-def _first_exit(actions):
-    """(exit action or None, [reduce actions]) from one exits.evaluate result."""
-    exit_action = next((a for a in actions if a.kind == "exit"), None)
-    return exit_action, ([] if exit_action else [a for a in actions if a.kind == "reduce"])
+    """The stored profile as exit_step applies it, kept overnight only when permitted for this position."""
+    return signal_core.minute_profile(data["profile"], data.get("interval") or "1m", overnight=overnight_permitted(data))
 
 
 def _evaluate_profile(db_path, row, now):
-    """Exit-profile evaluation for a managed stock position over new completed 1m bars, then the latest fresh
-    trade. Stops, break-even, trail and scale-out prices are absolute, so 1m bars resolve the run-interval rule
-    more finely. Returns (decision or None, high_water, last_bar, exit_state JSON, (reduce qty, levels) or None).
+    """Exit-profile evaluation (signal_core.exit_step) for a managed stock position over new completed 1m bars, then the
+    latest fresh trade. Returns (decision or None, high_water, last_bar, exit_state JSON, (reduce qty, levels) or None).
     """
     data = json.loads(row["exit_state"])
-    profile = _live_profile(data)
-    state = _dc_replace(exits.ExitState.from_dict(data["state"]), remaining_quantity=float(row["quantity"]))
-    water, last_bar = row["high_water"], row["last_bar"]
-    with _reader(db_path) as reader:
-        base = _profile_context(reader, row, data, now)
-
-    def decide(action, reduces):
-        nonlocal state
-        if action is not None:
-            decision = risk_rules.ExitDecision("exit", action.reason, action.price, state.high_water, state.stop)
-            return decision, None
-        target_qty = sum(int(a.quantity) for a in reduces)
-        prior_partial = int(data.get("scale_out_partial") or 0)
-        qty = min(max(0, target_qty - prior_partial), int(state.remaining_quantity))
-        if qty == 0:
-            state = _dc_replace(state, scaled_levels_done=state.scaled_levels_done + len(reduces))
-            data["scale_out_partial"] = 0
-            return None, None
-        decision = risk_rules.ExitDecision("reduce", "scale_out", reduces[0].price, state.high_water, state.stop)
-        return decision, (qty, len(reduces))
-
-    def result(decision=None, reduce=None):
-        return (decision, state.high_water, last_bar, json.dumps(dict(data, state=state.to_dict())), reduce)
-
     opened = datetime.fromisoformat(row["opened_at"])
-    trade, bars = _new_bars(db_path, row, now, opened, last_bar)
-    entry_minute = opened.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:00Z")
-    # Between bars, and in the part-minute after the entry, nothing counts toward max hold.
-    tick_profile = _dc_replace(profile, max_hold_bars=None)
-    # An entry exactly on the minute holds that whole bar, as the backtest counts it (H2 parity); any later fill
-    # holds only part of it.
-    entered_mid_minute = bool(opened.second or opened.microsecond)
-    for candle, late in bars:
-        partial_minute = entered_mid_minute and candle["timestamp"] == entry_minute
-        if late:
-            # A bar holding a late-delivered print is consumed without acting on its prices (no stop move, no
-            # price exit); it still counts toward max hold.
-            state = _dc_replace(state, bars_held=state.bars_held + (not partial_minute))
-            last_bar = candle["timestamp"]
-            continue
-        end = datetime.fromisoformat(candle["timestamp"].replace("Z", "+00:00")) + timedelta(minutes=1)
-        ctx = dict(base, now=end, session_close=_session_flatten_time(end - timedelta(seconds=1)))
-        actions = exits.evaluate(tick_profile if partial_minute else profile, state, candle, ctx)
-        action, reduces = _first_exit(actions)
-        held = state.bars_held
-        # Stop moves apply for the next bar; quantities change only when the routed SELL fills.
-        state = exits.apply_actions(profile, state, candle, [a for a in actions if a.kind == "move_stop"])
-        if partial_minute:
-            state = _dc_replace(state, bars_held=held)
-        last_bar = candle["timestamp"]
-        if action is None and reduces and not sum(a.quantity for a in reduces):
-            # Levels too small to sell a whole share are booked without an order.
-            state = _dc_replace(state, scaled_levels_done=state.scaled_levels_done + len(reduces))
-            continue
-        if action is not None or reduces:
-            decision, reduce = decide(action, reduces)
-            if decision is not None:
-                return result(decision, reduce)
-            continue
-    # Between bars: the latest fresh trade can trigger stops, targets, scale-outs and state exits, and the session
-    # flatten fires on time alone. Ticks never move stops or count toward max hold.
-    ctx = dict(base, now=now, session_close=_session_flatten_time(now))
-    if risk_rules.to_eastern(opened).date() < risk_rules.to_eastern(now).date():
-        ctx["session_close"] = now          # carried past a session close: flatten unless the profile holds overnight
-    if trade is not None:
-        actions = exits.evaluate(tick_profile, state, {"close": float(trade["price"])}, ctx)
-        action, reduces = _first_exit(actions)
-        if action is not None or sum(a.quantity for a in reduces):
-            decision, reduce = decide(action, reduces)
-            return result(decision, reduce)
-        return result()
-    # No fresh trade: stale prices never trigger price exits, but time and event flattens still apply (the
-    # mandatory 15:30 ET zero-DTE flatten first, as in exits._close_reason).
-    if profile.flatten == "zero_dte" and now >= exits.zero_dte_flatten_time(now):
-        return result(risk_rules.ExitDecision("exit", "zero_dte_flatten", None, state.high_water, state.stop))
-    if profile.flatten != "none" and ctx["session_close"] is not None and now >= ctx["session_close"]:
-        return result(risk_rules.ExitDecision("exit", "session_flatten", None, state.high_water, state.stop))
-    if ctx["event"] == "flatten" and profile.event_exit == "flatten":
-        return result(risk_rules.ExitDecision("exit", "event_flatten", None, state.high_water, state.stop))
-    return result()
+    with _reader(db_path) as reader:
+        context = _profile_context(reader, row, data, now)
+    trade, bars = _new_bars(db_path, row, now, opened, row["last_bar"])
+    partial_sold = int(data.get("scale_out_partial") or 0)
+    step = signal_core.exit_step(
+        state=dict(data["state"], remaining_quantity=float(row["quantity"])), profile=data["profile"],
+        interval=data.get("interval") or "1m", overnight=overnight_permitted(data), bars=bars, trade=trade,
+        now=now, opened=opened, last_bar=row["last_bar"], session_close=_session_flatten_time,
+        cost_allowance=context.pop("cost_allowance_per_unit"), scale_out_partial=partial_sold, **context)
+    data["state"] = step.state.to_dict()
+    if step.scale_out_partial != partial_sold:
+        data["scale_out_partial"] = step.scale_out_partial
+    return step.decision, step.state.high_water, step.last_bar, json.dumps(data), step.reduce
 
 
 def _last_option_bid(db_path, row):
@@ -4433,7 +3947,7 @@ def monitor_exits(db_path, *, now=None, option_quotes=None, submit=None, dispatc
             with _reader(db_path) as reader:
                 held = _held(reader, row)
                 live = _live_option_quote(quotes.get(row["code"]), now) if row["instrument"] == "option" else \
-                    _fresh_trade(reader, row, now, datetime.fromisoformat(row["opened_at"])) is not None
+                    fresh_trade(reader, row["code"], now, datetime.fromisoformat(row["opened_at"])) is not None
             _watch_quote(db_path, row, now, live)
             if held is not None and held < row["quantity"]:
                 with transaction(db_path) as c:

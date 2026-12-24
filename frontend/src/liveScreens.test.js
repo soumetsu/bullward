@@ -669,6 +669,139 @@ describe('the LIVE screens', () => {
     }
   })
 
+  // ---------------------------------------------------------------- live automation still manages a position
+
+  const HAND_OVER = fail(409, { message: 'Live automation still manages SPY in this account.', confirm_text: 'HAND OVER SPY', hand_over: { lot: 'll_1', instrument: 'SPY', quantity: 8 } })
+  /** Presses `button`, takes the position over with the typed words, and returns the bodies that were sent. */
+  async function takeOver(button) {
+    await page.press(button)
+    assert.match(page.id('live-hand-over').text, /still manages SPY.*Nothing is sold by this/)
+    const again = page.button('Take it over')
+    assert.equal(again.disabled, true)
+    await page.type('Type “HAND OVER SPY”', 'hand over spy')
+    assert.equal(again.fire('keydown', { key: 'Enter' }), true, 'Enter does not press it')
+    await page.press('Take it over')
+    assert.equal(page.has('live-hand-over'), false)
+  }
+  const until = (sent, done) => body => { sent.push(body); return body.hand_over ? done : HAND_OVER }
+
+  test('limits, switching off, a ticket and a disconnect ask for the words and repeat the same request', async () => {
+    const LIMITS = { max_order_notional: '1000', max_market_notional: '1000', max_position_pct: '10', max_open_orders: 5, daily_loss_pct: '2', options_allowed: false }, account = status(A, 'Alpha', { limits: LIMITS })
+    for (const [end, button] of [['/execution/limits', 'Save limits'], ['/execution/deactivate', 'Switch this account off']]) {
+      const sent = []
+      backend(routes({ [end]: until(sent, account) }))
+      await open('LiveActivation', { account, execution: execution({ accounts: [account] }) })
+      if (button === 'Save limits') await page.type('Daily loss limit', '1.5')
+      await takeOver(button)
+      assert.deepEqual(sent, [sent[0], { ...sent[0], hand_over: 'hand over spy' }])
+      page.close()
+    }
+    const tickets = []
+    backend(routes({ '/prepare': until(tickets, review()) }))
+    await chart()
+    await page.type('Shares', '5')
+    await page.type('Limit price', '190.00')
+    await takeOver('Review buy')
+    assert.deepEqual(tickets.at(-1), { ...tickets.at(-2), hand_over: 'hand over spy' })
+    assert.ok(page.has('live-confirm'), 'live-confirm')
+    page.close()
+    const sent = []
+    backend(routes({ '/disconnect': until(sent, { accounts: [], providers: [] }) }))
+    await open('LiveConnect', { providers: [{ provider: 'webull', configured: true, connected: true, owned: true, available: true }], states: [] })
+    await page.press('Disconnect')
+    await takeOver('Disconnect Webull')
+    assert.deepEqual(sent, [{}, { hand_over: 'hand over spy' }])
+  })
+
+  test('M7: whoever takes the position over hears it, also when the rest of the request failed or no answer came', async () => {
+    const LIMITS = { max_order_notional: '1000', max_market_notional: '1000', max_position_pct: '10', max_open_orders: 5, daily_loss_pct: '2', options_allowed: false }, account = status(A, 'Alpha', { limits: LIMITS })
+    const handed_over = { symbol: 'SPY' }, YOURS = /SPY is yours now\. Nothing was sold/, UNSURE = /The position may be yours now/
+    const failed = fail(409, { message: 'A check failed.', handed_over })
+    for (const [done, ticketDone, says] of [[{ ...account, handed_over }, { ...review(), handed_over }, YOURS], [failed, failed, YOURS], [DOWN, DOWN, UNSURE]]) {
+      const { calls } = backend(routes({ '/execution/deactivate': until([], done), '/prepare': until([], ticketDone), '/disconnect': until([], done.failed || done === DOWN ? done : { accounts: [], providers: [], handed_over }) }))
+      await open('LiveActivation', { account, execution: execution({ accounts: [account] }) })
+      await takeOver('Switch this account off')
+      assert.match(page.id('live-taken-over').text, says)
+      if (done === DOWN) assert.ok(calls.includes('GET /api/live/execution'), 'the state is read again')
+      page.close()
+      await chart()
+      await page.type('Shares', '5')
+      await page.type('Limit price', '190.00')
+      await takeOver('Review buy')
+      assert.match(page.id('live-taken-over').text, says)
+      page.close()
+      let reads = 0
+      await open('LiveConnect', { providers: [{ provider: 'webull', configured: true, connected: true, owned: true, available: true }], states: [], onReload: () => { reads += 1 } })
+      await page.press('Disconnect')
+      await takeOver('Disconnect Webull')
+      assert.match(page.text(), says)
+      if (done === DOWN) assert.equal(reads, 1)
+      page.close()
+    }
+  })
+
+  test('M2, M6: the hand-over, Cancel all and Liquidate say what they end', async () => {
+    backend(routes({ '/liquidate/prepare': { batch: 'b', positions: [{ intent: INTENT, quantity: 8, instrument: 'SPY', value: '4800' }], total: '4800', skipped: [], cancels: [], warnings: [], locks: [], confirm_text: 'LIQUIDATE' }, '/prepare': HAND_OVER }))
+    await emergency()
+    assert.match(page.text(), /Cancel all orders ?Also cancels the orders that protect your positions, and ends automation’s management of its position here/)
+    await page.press('Liquidate')
+    assert.match(page.id('live-liquidate').text, /Confirming also ends automation’s management of its position here/)
+    page.close()
+    await chart()
+    await fill()
+    assert.match(page.id('live-hand-over').text, /If no stop rests at Schwab, the shares are then unprotected/)
+  })
+
+  test('M5: the bar names what live automation needs, in one line with a link', async () => {
+    const alert = text => ({ account: A, name: 'Alpha', text, action: null })
+    for (const [alerts, says] of [[[], null], [[alert('SPY has no stop.')], 'Live automation: 1 alert · Alpha: SPY has no stop.'], [[alert('SPY has no stop.'), alert('b'), alert('c')], 'Live automation: 3 alerts · Alpha: SPY has no stop.'],
+      [[{ account: null, name: 'Live Automation', text: 'Not read.', action: null }], 'Live automation: 1 alert · Not read.']]) {
+      backend(routes({ '/live/execution': execution({ automation: { alerts } }) }))
+      await open('LiveBar', { ready: true, profile: 'p' })
+      assert.equal(page.id('live-bar-automation')?.text ?? null, says)
+      page.close()
+    }
+  })
+
+  test('r3 L1: the alerts of live automation stay in the bar after a kill, whose answer has none, and go with a read that has none', async t => {
+    clock(t)
+    const alerts = [{ account: A, name: 'Alpha', text: 'SPY has no stop.', action: null }]
+    let answer = execution({ automation: { alerts } })
+    backend(routes({ '/live/execution': () => answer, '/execution/kill': killedNow(KILLED) }))
+    await open('LiveBar', { ready: true, profile: 'p' })
+    await page.press('live-kill')
+    assert.ok(page.has('live-kill-on'), 'live-kill-on')
+    assert.match(page.id('live-bar-automation')?.text ?? '', /SPY has no stop/)
+    answer = { ...KILLED, automation: { alerts: [] } }
+    await pass(t, 30_000)
+    assert.equal(page.has('live-bar-automation'), false)
+  })
+
+  test('r3 L6: a class change asks for the words of the position, repeats itself with them, and says whose it is now', async () => {
+    const row = { id: A, name: 'Alpha', kind: 'broker', provider: 'schwab', status: 'active', mask: '…1111', fingerprint: '1'.repeat(64), account_type: 'margin', account_class: 'taxable' }
+    for (const [done, says, changes] of [[{ ...row, account_class: 'retirement', handed_over: { symbol: 'SPY and QQQ' } }, /SPY and QQQ are yours now\. Nothing was sold/, 1], [DOWN, /The position may be yours now/, 0]]) {
+      const sent = [], changed = []
+      const { calls } = backend(routes({ '/class': until(sent, done), '/valuations': { valuations: [] }, '/balances': { state: 'connected', balances: {} }, '/positions': { state: 'connected', positions: [] } }))
+      await open('LiveBrokerAccount', { account: row, execution: execution(), onClassChanged: result => changed.push(result) })
+      await page.press('Change class')
+      await takeOver('Mark as retirement')
+      assert.deepEqual(sent, [{ account_class: 'retirement' }, { account_class: 'retirement', hand_over: 'hand over spy' }])
+      assert.match(page.id('live-taken-over').text, says)
+      assert.equal(changed.length, changes)
+      if (done === DOWN) assert.ok(calls.includes('GET /api/live/execution'), 'the state is read again')
+      page.close()
+    }
+  })
+
+  test('another change of the ticket ends the question about the position', async () => {
+    backend(routes({ '/prepare': HAND_OVER }))
+    await chart()
+    await fill()
+    assert.ok(page.has('live-hand-over'), 'live-hand-over')
+    await page.type('Shares', '6')
+    assert.equal(page.has('live-hand-over'), false)
+  })
+
   // ---------------------------------------------------------------- what nothing tested
 
   test('a status that a kill returned drops an older read on its way', async t => {
@@ -747,13 +880,25 @@ describe('the LIVE pages of the whole app', () => {
     return { page, ...calls }
   }
 
-  for (const address of ['/?env=live', '/?env=live&source=watchlists', '/?env=live&source=analyzer', '/?env=live&source=live', '/?env=live&source=live&panel=quote']) {
+  for (const address of ['/?env=live', '/?env=live&source=watchlists', '/?env=live&source=analyzer', '/?env=live&source=live', '/?env=live&source=live&panel=quote', '/?env=live&source=live-automation']) {
     test('the bar with its kill button is on ' + address, async () => {
       const { page } = await app(address)
       assert.match(page.id('live-bar').text, /Confirmed orders use real money/)
       assert.equal(page.id('live-kill').disabled, false)
     })
   }
+
+  test('Live Automation opens for the signed-in profile only, and PAPER offers to switch', async () => {
+    let session = await app('/?env=live&source=live-automation', { '/live/automation': { runs: [], accounts: [], session: {}, engine: { running: false } } })
+    assert.ok(session.page.has('live-automation-no-account'), 'live-automation-no-account')
+    session.page.close(); await closeAll(); kit.stop()
+    session = await app('/?env=live&source=live-automation', { '/auth/current': { account: null } })
+    assert.ok(session.page.has('live-gate'), 'live-gate')
+    assert.equal(session.calls.some(call => call.includes('/live/automation')), false, 'nothing is asked for')
+    session.page.close(); await closeAll(); kit.stop()
+    session = await app('/?source=live-automation')
+    assert.match(session.page.id('environment-note').text, /LIVE only\..*Live Automation/)
+  })
 
   test('N2: a kill whose sign-in ended leaves its message beside the sign-in page', async () => {
     const { page } = await app('/?env=live', { '/execution/kill': session => { session.account = null; return fail(401, 'Sign in.') } })

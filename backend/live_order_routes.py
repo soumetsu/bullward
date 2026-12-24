@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Path, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import auth, live_execution as execution
+from . import auth, live_automation, live_execution as execution
 from .live_routes import Account, Database, Fingerprint, Profile, live_session
 
 
@@ -41,6 +41,7 @@ class Ticket(Body):
     time_in_force: Literal["day", "gtc"] = "day"
     session: str = Field(default="normal", max_length=16)
     legs: list | None = None
+    hand_over: Typed = None         # the words that take a position over from live automation
 
 
 class Confirm(Body):
@@ -66,6 +67,11 @@ class Limits(Body):
     max_open_orders: int = Field(strict=True, ge=1, le=100)
     daily_loss_pct: Percent
     options_allowed: bool = False
+    hand_over: Typed = None
+
+
+class HandOver(Body):
+    hand_over: Typed = None
 
 
 class Kill(Body):
@@ -79,7 +85,8 @@ class Liquidation(Body):
 
 @router.get("/execution")
 def read_status(profile: Profile, path: Database):
-    return execution.status(path, profile)
+    """With the dangers of live automation, for the bar that every LIVE page has."""
+    return dict(execution.status(path, profile), automation=dict(alerts=live_automation.dangers(path, profile)))
 
 
 @router.post("/execution/kill")
@@ -96,7 +103,7 @@ def rearm(body: TypedText, profile: Profile, path: Database):
 def set_limits(account: Account, body: Limits, profile: Profile, path: Database):
     if body.max_market_notional > body.max_order_notional:
         raise HTTPException(422, "The limit for market orders must not be above the limit per order.")
-    return execution.set_limits(path, profile, account, body.model_dump())
+    return execution.set_limits(path, profile, account, body.model_dump(exclude={"hand_over"}), body.hand_over)
 
 
 @router.post("/accounts/{account}/execution/activate")
@@ -105,8 +112,8 @@ async def activate(account: Account, body: TypedText, profile: Profile, path: Da
 
 
 @router.post("/accounts/{account}/execution/deactivate")
-def deactivate(account: Account, profile: Profile, path: Database):
-    return execution.deactivate(path, profile, account)
+def deactivate(account: Account, profile: Profile, path: Database, body: HandOver | None = None):
+    return execution.deactivate(path, profile, account, body and body.hand_over)
 
 
 @router.post("/accounts/{account}/execution/rearm")
@@ -126,7 +133,7 @@ async def prepare(account: Account, body: Ticket, profile: Profile, session: Ses
                                  body.stop_price, body.time_in_force, body.session, body.legs)
     except ValueError as error:
         raise HTTPException(422, str(error)) from None
-    return await execution.prepare(path, profile, session, account, order)
+    return await execution.prepare(path, profile, session, account, order, body.hand_over)
 
 
 @router.post("/orders/{intent}/confirm")

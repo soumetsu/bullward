@@ -26,6 +26,8 @@ ACCOUNT_NUMBERS = ACCOUNTS + "/accountNumbers"
 ORDER_WINDOW = timedelta(days=59)       # one source allows at most 60 days per request
 MAX_ORDERS = 3000                       # the documented default page; a full page may hide more
 REUSE_SECONDS = 5.0                     # balances and positions of one snapshot come from one response
+HOLDING_VALUES = ("longMarketValue", "shortMarketValue", "longOptionMarketValue", "shortOptionMarketValue", "mutualFundValue",
+                  "bondValue", "moneyMarketFund")
 OPEN = re.compile(r"accepted|queued|working|new|unknown|(awaiting|pending)_\w+")     # not terminal
 
 
@@ -55,7 +57,7 @@ class SchwabAccounts:
         """The shared client belongs to market data and stays open."""
 
     def capabilities(self, fingerprint: str) -> Capabilities:
-        return Capabilities(fills="executions", settled_cash=False, positions_day_pnl=True)
+        return Capabilities(fills="executions", settled_cash=True, positions_day_pnl=True)
 
     # ----- requests
 
@@ -149,7 +151,7 @@ class SchwabAccounts:
             buying_power=first(now, "buyingPower", "cashAvailableForTrading"),
             option_buying_power=first(now, "optionBuyingPower"),
             day_trading_buying_power=first(now, "dayTradingBuyingPower"),
-            settled_cash=None,          # no such field is documented
+            settled_cash=_settled(now),
             unsettled_cash=first(now, "unsettledCash"),
             start_equity=first(opening, "liquidationValue", "accountValue"),
             in_call=any(stated) if stated else None,
@@ -157,12 +159,14 @@ class SchwabAccounts:
         return stated_balances(found, "Schwab")
 
     async def positions(self, fingerprint: str) -> Page | None:
-        """None when Schwab left the list out. Whether it does that for an account without positions is not known yet
-        (Gate D-RO); until then it is not read as an empty list."""
+        """Schwab leaves the list out for an account without positions (measured at Gate D-RO). That is an empty list only
+        when every value of a holding is stated as zero, else None: not known."""
         as_of, body = await self._payload(fingerprint)
         rows = _account(body).get("positions")
         if rows is None:
-            return None
+            now = _dict(_account(body).get("currentBalances"))
+            values = {*HOLDING_VALUES, *(name for name in now if name.endswith(("MarketValue", "StockValue")))}
+            return Page((), as_of=as_of) if all(first(now, name) == 0 for name in values) else None
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             raise BrokerError(State.PROVIDER_ERROR, "Schwab returned unexpected positions.")
         return Page(tuple(map(_position, rows)), as_of=as_of)
@@ -250,6 +254,14 @@ def _dict(value) -> dict:
 
 def _account(body: dict) -> dict:
     return _dict(body.get("securitiesAccount")) or body
+
+
+def _settled(now: dict) -> Decimal | None:
+    """What a cash account can spend without waiting for a sale to settle. Schwab has no field with that name, so this is the
+    least of every number that bounds it, and unknown when one of them is missing."""
+    cash, unsettled = [first(now, name) for name in ("cashBalance", "totalCash")], first(now, "unsettledCash")
+    stated = [*cash, first(now, "cashAvailableForTrading"), first(now, "cashAvailableForWithdrawal")]
+    return None if None in (*stated, unsettled) else max(min(*stated, min(cash) - unsettled), Decimal(0))
 
 
 def _account_type(body: dict) -> str:

@@ -22,7 +22,7 @@ import sqlite3
 from unittest.mock import patch
 from uuid import uuid4
 
-from backend import decisions, exits, paper, paper_automation as pa, risk
+from backend import bar_reads, decisions, exits, paper, paper_automation as pa, risk
 from backend.observations import record_observation
 from backend.paper import process_live_account, stamp, transaction
 from backend.tests.test_exit_engine import ProfileCase, custom
@@ -396,7 +396,7 @@ class BoundedScanTests(ProfileCase):
         full = {c["candle"]["timestamp"]: c["candle"] for c in paper._live_candles(self.db, "AAPL", now)
                 if c["ended"] and c["candle"]["timestamp"] >= lower.strftime("%Y-%m-%dT%H:%M:%SZ")}
         with pa._reader(self.db) as reader:
-            bounded = pa._completed_bars(reader, "AAPL", lower, now)
+            bounded = bar_reads.completed_bars(reader, "AAPL", lower, now)
         keys = ("timestamp", "open", "high", "low", "close")
         self.assertEqual([{k: c[k] for k in keys} for c, _ in bounded], [{k: c[k] for k in keys} for c in full.values()])
         self.assertNotEqual(full[(start + timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")]["high"], 120.0)
@@ -425,7 +425,7 @@ class BoundedScanTests(ProfileCase):
 
         trade(self.db, "AAPL", 100.0, CLOCK - timedelta(minutes=3))
         with pa._reader(self.db) as reader:
-            pa._completed_bars(Recording(reader), "AAPL", CLOCK - timedelta(minutes=5), CLOCK)
+            bar_reads.completed_bars(Recording(reader), "AAPL", CLOCK - timedelta(minutes=5), CLOCK)
         with patch.object(paper.sqlite3, "connect", lambda *a, **k: Recording(real_connect(*a, **k))):
             paper._live_candles(self.db, "AAPL", CLOCK, since=CLOCK - timedelta(minutes=5))
         bounded = [item for item in captured if "source_time_ms >= ?" in item[0]]

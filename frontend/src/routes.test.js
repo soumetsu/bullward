@@ -284,6 +284,7 @@ test('LIVE links carry the environment and paper links do not', () => {
   assert.equal(chartHref({ symbol: 'aapl' }), '/?source=live&symbol=AAPL')
   assert.deepEqual(LIVE_NAV_ITEMS.map(item => [item.label, item.href]), [
     ['Accounts', '/?source=accounts&env=live'],
+    ['Live Automation', '/?source=live-automation&env=live'],
     ['Chart', '/?source=live&env=live'],
     ['Watchlists', '/?source=watchlists&env=live'],
     ['Analyzer', '/?source=analyzer&env=live'],
@@ -305,7 +306,7 @@ test('LIVE opens on Accounts and never on a paper feed or the paper order ticket
 
 test('each page knows the environment it belongs to', () => {
   for (const view of ['dashboard', 'automation', 'replay', 'backtest', 'paper', 'technical', 'voice']) assert.equal(viewEnvironment(view), 'paper')
-  assert.equal(viewEnvironment('accounts'), 'live')
+  for (const view of ['accounts', 'live-automation']) assert.equal(viewEnvironment(view), 'live')
   for (const view of ['live', 'watchlists', 'analyzer', 'profile', 'signin', 'signup', 'onboarding']) assert.equal(viewEnvironment(view), null)
 })
 
@@ -317,6 +318,8 @@ test('switching keeps shared pages and otherwise opens the home of the environme
   assert.equal(switchHref('http://h/', 'live'), '/?source=accounts&env=live')
   assert.equal(switchHref('http://h/?source=automation&symbol=SPY', 'live'), '/?source=accounts&env=live')
   assert.equal(switchHref('http://h/?source=accounts&env=live', 'paper'), '/')
+  assert.equal(switchHref('http://h/?source=live-automation&env=live', 'paper'), '/')
+  assert.equal(switchHref('http://h/?source=live-automation', 'live'), '/?source=live-automation&env=live')
   // The "Paper only" note opens the same page in PAPER.
   assert.equal(switchHref('http://h/?source=automation&env=live', 'paper'), '/?source=automation')
 })

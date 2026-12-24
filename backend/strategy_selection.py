@@ -41,6 +41,9 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
+from .signal_core import (MODE_STRATEGIES, resolve_strategy, runnable_strategies, signal_strategies, spec_for,
+                          strategy_label, validated_params, variant_key)
+
 log = logging.getLogger(__name__)
 
 RECHECK_ENV = "BULLWARD_SELECTION_RECHECK_MINUTES"
@@ -304,11 +307,11 @@ def _context_fingerprint(payload):
 
 def candidate_names():
     """Canonical live strategy names (aliases folded, legacy AI and experimental signals excluded), in registry order."""
-    from . import indicators, paper_automation as pa
+    from . import indicators
     names = []
-    for raw in pa.runnable_strategies():
+    for raw in runnable_strategies():
         try:
-            name = pa.resolve_strategy(raw)
+            name = resolve_strategy(raw)
         except ValueError:
             continue
         if name != "ai" and not indicators.is_experimental(name) and name not in names:
@@ -316,59 +319,10 @@ def candidate_names():
     return names
 
 
-def strategy_label(name):
-    from . import paper_automation as pa
-    if name in pa.MODE_STRATEGIES:
-        return pa.MODE_STRATEGIES[name][0]
-    if name in pa._SIGNAL_STRATEGY_DESCRIPTIONS:
-        return pa._SIGNAL_STRATEGY_DESCRIPTIONS[name][0]
-    return pa._COMPONENT_LABELS.get(name, name)
-
-
 def _kind(name):
-    from . import paper_automation as pa
-    if name in pa.MODE_STRATEGIES:
+    if name in MODE_STRATEGIES:
         return "indicator"
-    return "signal" if name in pa._signal_strategies() else "combined"
-
-
-def _family(name):
-    from . import signal_params
-    try:
-        return signal_params.family_name(name)
-    except ValueError:
-        return None
-
-
-def validated_params(name, params):
-    """(flat params or None, ok). Families with fields get default-complete validated params; combined strategies
-    without a parameter family run with their registry settings (None). Invalid stored params -> ok False."""
-    from . import signal_params
-    family = _family(name)
-    if family is None or not signal_params.PARAM_FAMILIES[family]["fields"]:
-        return None, not params
-    try:
-        return signal_params.normalize(name, params or {}), True
-    except ValueError:
-        return None, False
-
-
-def spec_for(name, params):
-    """indicators.evaluate_strategy spec: the parameter family's registry spec (what the sweep scored), else the
-    registered combined strategy by name."""
-    from . import paper_automation as pa, signal_params
-    family = _family(name)
-    if family is not None:
-        return signal_params.to_spec(family, params or {})
-    return pa.strategy_spec(name)
-
-
-def variant_key(name, params):
-    """Canonical registry name and parameters, stable across reloads and JSON field order."""
-    from .paper_automation import resolve_strategy
-    name = resolve_strategy(name)
-    normalized, valid = validated_params(name, params)
-    return name, json.dumps(normalized if valid else params, sort_keys=True, separators=(",", ":"))
+    return "signal" if name in signal_strategies() else "combined"
 
 
 def _compact_card(card, generated_at=None, evidence=None):
@@ -645,12 +599,11 @@ def _check_payload(symbol, horizon, interval, candidates, features, news, now, g
 
 def _validate_check(output, candidates):
     """{strategy: {fit, reason}} for registered candidates only, plus regime, catalyst and summary."""
-    from . import paper_automation as pa
     known = {c["strategy"] for c in candidates if c["params_ok"]}
     fits = {}
     for item in getattr(output, "candidates", None) or []:
         try:
-            name = pa.resolve_strategy(item.strategy)
+            name = resolve_strategy(item.strategy)
         except ValueError:
             continue
         if name not in known or name in fits:
@@ -672,12 +625,11 @@ def top_set(ranked_passing, fits):
 
 
 def _validate_pick(output, shortlist):
-    from . import paper_automation as pa
     allowed = {c["strategy"]: c for c in shortlist}
     chosen = []
     for item in getattr(output, "strategies", None) or []:
         try:
-            name = pa.resolve_strategy(item.strategy)
+            name = resolve_strategy(item.strategy)
         except ValueError:
             continue
         if name in allowed and allowed[name] not in chosen:
@@ -1169,10 +1121,9 @@ def _warning(member):
 
 def confirm(db_path, run_id, symbol, strategy, now=None):
     """Owner confirmation of the current failing or untested proposal. Raises ValueError otherwise."""
-    from . import paper_automation as pa
     from .paper import transaction
     symbol = str(symbol).upper()
-    name = pa.resolve_strategy(strategy)
+    name = resolve_strategy(strategy)
     with transaction(db_path) as connection:
         run = connection.execute("SELECT enabled, paused_at FROM paper_automation_runs WHERE id = ?", (run_id,)).fetchone()
         if not run:
@@ -1233,9 +1184,8 @@ def start_results(db_path, symbols, *, horizon, interval, confirmed=None, now=No
         result["revision"] = revision
         wanted = confirmed.get(symbol)
         if wanted and result["status"] == "awaiting_confirmation":
-            from . import paper_automation as pa
             try:
-                wanted = pa.resolve_strategy(wanted)
+                wanted = resolve_strategy(wanted)
             except ValueError:
                 wanted = None
             member = next((m for m in result.get("proposal") or [] if m["strategy"] == wanted), None)

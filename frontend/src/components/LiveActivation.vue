@@ -4,7 +4,9 @@ import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { postJson, putJson } from '../api'
 import { createRequestScope } from '../environment'
 import { asOfText, liveAccountPath } from '../liveAccounts'
-import { closedLocks, emptyLimits, limitsBody, orderAnswer, typedMatches } from '../liveOrders'
+import { closedLocks, emptyLimits, handOverAsked, handOverNote, limitsBody, orderAnswer, typedMatches } from '../liveOrders'
+import { readLiveStatus } from '../liveStatus'
+import LiveHandOver from './LiveHandOver.vue'
 import ShowMore from './ShowMore.vue'
 
 const props = defineProps({ account: { type: Object, required: true }, execution: { type: Object, required: true } })
@@ -12,7 +14,7 @@ const emit = defineEmits(['changed', 'session-lost'])
 const scope = createRequestScope()
 const start = () => emptyLimits(props.account, props.execution.suggested_limits)
 const form = reactive(start().values)
-const typed = ref(''), busy = ref(''), problem = ref(''), note = ref('')
+const typed = ref(''), busy = ref(''), problem = ref(''), note = ref(''), taken = ref(''), asked = ref(null)          // asked: live automation's position comes first
 const saved = computed(() => Boolean(props.account.limits))
 const check = computed(() => limitsBody(form))
 const changed = computed(() => !saved.value || JSON.stringify(check.value.body) !== JSON.stringify(limitsBody(props.account.limits).body))
@@ -21,20 +23,27 @@ watch(() => JSON.stringify(props.account.limits), () => Object.assign(form, star
 const FIELDS = [['max_order_notional', 'Largest order (USD)'], ['max_market_notional', 'Largest market order (USD)'], ['max_position_pct', 'Largest position (% of equity)'],
   ['max_open_orders', 'Open orders at once'], ['daily_loss_pct', 'Daily loss limit (%)']]
 
-async function act(name, send, done) {
+async function act(name, send, done, words) {
   if (busy.value) return
   busy.value = name
-  problem.value = note.value = ''
-  await scope.run(send, result => { typed.value = ''; note.value = done; emit('changed', result) }, cause => {
+  problem.value = note.value = taken.value = ''
+  await scope.run(() => send(words), result => { typed.value = ''; asked.value = null; note.value = done; taken.value = handOverNote(words, result); emit('changed', result) }, cause => {
     if (cause.status === 401) emit('session-lost')
-    else problem.value = orderAnswer(cause).message
+    else if (handOverAsked(cause)) asked.value = { ...cause.detail, again: words => act(name, send, done, words) }
+    else {
+      asked.value = null
+      problem.value = orderAnswer(cause).message
+      taken.value = handOverNote(words, null, cause)
+      if (taken.value) readLiveStatus(() => emit('session-lost'))
+    }
   })
   busy.value = ''
 }
 const path = (...parts) => liveAccountPath(props.account.account, ...parts)
-const save = () => act('save', () => putJson(path('execution', 'limits'), check.value.body), 'Limits saved.')
+const save = () => act('save', hand_over => putJson(path('execution', 'limits'), { ...check.value.body, hand_over }), 'Limits saved.')
 const activate = () => act('activate', () => postJson(path('execution', 'activate'), { typed: typed.value }), 'Account activated.')
-const deactivate = () => act('deactivate', () => postJson(path('execution', 'deactivate'), {}), 'Account switched off.')
+const deactivate = () => act('deactivate', hand_over => postJson(path('execution', 'deactivate'), { hand_over }), 'Account switched off.')
+watch(form, () => { asked.value = null })
 onBeforeUnmount(scope.dispose)
 </script>
 
@@ -57,6 +66,8 @@ onBeforeUnmount(scope.dispose)
       <template v-else><p>{{ account.problem }} {{ changed ? 'Save the limits first.' : 'Bullward reads the balances, positions and orders first. They must all be readable.' }}</p>
         <div class="live-form" role="group" aria-label="Activate the account"><label>Type “{{ account.activation_text }}”<input v-model="typed" autocomplete="off" spellcheck="false" :disabled="!!busy || changed"></label>
           <button type="button" class="live-danger" :disabled="!!busy || changed || !typedMatches(typed, account.activation_text)" @keydown.enter.prevent @click="activate">{{ busy === 'activate' ? 'Checking the account…' : 'Activate for real orders' }}</button></div></template>
+      <LiveHandOver v-if="asked" :asked="asked" :busy="!!busy" @repeat="asked.again" @close="asked = null" />
+      <p v-if="taken" role="status" data-testid="live-taken-over">{{ taken }}</p>
       <p v-if="problem" class="live-message" role="alert">{{ problem }}</p>
       <p v-if="note" role="status">{{ note }}</p>
     </template>

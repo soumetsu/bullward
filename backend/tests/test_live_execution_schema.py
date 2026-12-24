@@ -223,7 +223,7 @@ def test_upgrades_reach_the_fresh_schema_and_keep_their_rows(tmp_path, version):
         database.migrate_database(path)
     assert schema(path) == schema(fresh) and TABLES <= {row[1] for row in schema(path)}
     with closing(sqlite3.connect(path)) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone() == (16,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (database.SCHEMA_VERSION,)
         assert connection.execute("SELECT cash FROM paper_accounts WHERE id='live'").fetchone() == ("3210",)
         assert connection.execute("SELECT count(*) FROM live_execution_state").fetchone() == (1,)
         assert version != 15 or connection.execute("SELECT id FROM live_accounts").fetchall() == [(key,)]

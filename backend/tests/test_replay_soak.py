@@ -30,7 +30,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from backend import costs, exits, option_chain, paper, paper_automation, replay_soak, risk
+from backend import bar_reads, costs, exits, option_chain, paper, paper_automation, replay_soak, risk
 from backend.observations import initialize_database
 from backend.replay_soak import (
     DEFAULT_SCENARIOS, INVARIANTS, InvariantChecker, MinuteBar, PassContext, Quote, SimClock, Tick,
@@ -548,12 +548,12 @@ class PlantedViolationTests(unittest.TestCase):
         self.assertIn("no_entry_after_flatten", names(result))
 
     def test_late_print_treated_as_on_time_is_detected(self):
-        real = paper_automation._completed_bars
+        real = bar_reads.completed_bars
 
         def on_time(*args, **kwargs):
             return [(candle, False) for candle, _ in real(*args, **kwargs)]
 
-        with patch.object(paper_automation, "_completed_bars", on_time):
+        with patch.object(bar_reads, "completed_bars", on_time):
             result = run_scenario("halt_stale", 3, horizon="scalp")
         self.assertIn("no_stale_price_exit", names(result))
 

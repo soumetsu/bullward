@@ -74,6 +74,7 @@ REFRESH_TTL = 7 * 86400.0
 REFRESH_MARGIN = 300.0  # refresh the access token when fewer than 5 minutes remain
 EXPIRING_WINDOW = 86400.0
 RATE_LIMIT = 120  # requests per rolling minute (Schwab app limit)
+RATE_RESERVE = 20  # of them that market data leaves for orders and account reads while live automation trades
 RATE_WINDOW = 60.0
 RATE_MAX_WAIT = 2.0
 TIMEOUT = httpx.Timeout(6.0, connect=3.0)
@@ -170,19 +171,21 @@ class RateLimiter:
 
     def __init__(self, limit: int = RATE_LIMIT, window: float = RATE_WINDOW, clock=time.monotonic):
         self.limit, self.window, self.clock = limit, window, clock
+        self.kept = 0       # requests that market data leaves free; the engine of live automation sets it
         self._hits: collections.deque[float] = collections.deque()
         self._lock = threading.Lock()
 
-    def reserve(self) -> float:
-        """Record a request and return 0, or return the seconds to wait without recording."""
+    def reserve(self, leave: int = 0) -> float:
+        """Record a request that leaves this many free, and return 0. Or return the seconds to wait without recording."""
         with self._lock:
             now = self.clock()
             while self._hits and now - self._hits[0] >= self.window:
                 self._hits.popleft()
-            if len(self._hits) < self.limit:
+            over = len(self._hits) - (self.limit - leave)
+            if over < 0:
                 self._hits.append(now)
                 return 0.0
-            return self.window - (now - self._hits[0])
+            return self.window - (now - self._hits[over])
 
     @property
     def remaining(self) -> int:
@@ -190,9 +193,9 @@ class RateLimiter:
             now = self.clock()
             return self.limit - sum(1 for t in self._hits if now - t < self.window)
 
-    async def acquire(self, max_wait: float = RATE_MAX_WAIT) -> None:
+    async def acquire(self, max_wait: float = RATE_MAX_WAIT, leave: int = 0) -> None:
         while True:
-            wait = self.reserve()
+            wait = self.reserve(leave)
             if wait <= 0:
                 return
             if wait > max_wait:
@@ -474,11 +477,11 @@ class SchwabClient:
 
     # ----- authenticated requests
 
-    async def request(self, method: str, path: str, *, params=None, json_body=None) -> httpx.Response:
+    async def request(self, method: str, path: str, *, params=None, json_body=None, for_order=False) -> httpx.Response:
         if method != "GET" or json_body is not None or not READ_PATHS.fullmatch(path):
             raise SchwabError("This Schwab client is read-only.", 403)
         token = await self.access_token()
-        await self.limiter.acquire()
+        await self.limiter.acquire(leave=0 if for_order or path.startswith("/trader/") else self.limiter.kept)
         try:
             response = await self._http_client().request(
                 method, path, params=params, json=json_body,
@@ -496,8 +499,8 @@ class SchwabClient:
             raise SchwabError(f"Schwab request failed ({response.status_code}).", 502 if response.status_code >= 500 else 400)
         return response
 
-    async def _get_json(self, path: str, params: dict) -> dict:
-        response = await self.request("GET", path, params=params)
+    async def _get_json(self, path: str, params: dict, for_order=False) -> dict:
+        response = await self.request("GET", path, params=params, for_order=for_order)
         try:
             body = response.json()
         except ValueError:
@@ -508,11 +511,11 @@ class SchwabClient:
 
     # ----- market data
 
-    async def quotes(self, symbols: list[str]) -> dict[str, dict]:
-        """Level 1 quotes keyed by repo-style symbol (options without OSI padding)."""
+    async def quotes(self, symbols: list[str], *, for_order=False) -> dict[str, dict]:
+        """Level 1 quotes keyed by repo-style symbol (options without OSI padding). ``for_order``: may use what market data leaves."""
         wanted = [to_schwab_symbol(s) for s in symbols]
         body = await self._get_json(QUOTES_PATH, {"symbols": ",".join(wanted), "fields": "quote,reference",
-                                                  "indicative": "false"})
+                                                  "indicative": "false"}, for_order)
         received = int(time.time() * 1000)
         return {compact_symbol(k): normalize_quote(v, received) for k, v in body.items()
                 if isinstance(v, dict) and isinstance(v.get("quote"), dict)}

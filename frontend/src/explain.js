@@ -8,6 +8,7 @@ const termsBySection = new Map([
   ['Standing automation settings', ['standing automation', 'horizon', 'overnight hold', 'daily loss limit', 'expectancy margin', 'fit margin']],
   ['Replay automation', ['SMA crossover', 'AI trade review']],
   ['LIVE orders', ['protective order', 'kill switch']],
+  ['Live Automation', ['observing', 'arming', 'evidence bar', 'risk per trade', 'software stop', 'hand-over']],
   ['LIVE accounts', ['buying power', 'settled cash', 'connection state', 'partial total', 'price source']],
   ['Strategy recommendations', ['evidence gate', 'base bar', 'walk-forward scorecards']],
 ])

@@ -6,6 +6,7 @@ from collections import Counter
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+import json
 from pathlib import Path
 import random
 import re
@@ -172,9 +173,10 @@ def http(linked, monkeypatch):
 
 # ------------------------------------------------------------------------------- lock 1 and the only door
 
-def test_lock_1_is_false_in_the_source_and_nothing_sets_it():
-    assert live.LIVE_EXECUTION_ACTIVATION_ALLOWED is False
-    name, sets = "LIVE_EXECUTION_ACTIVATION_ALLOWED", []
+@pytest.mark.parametrize("name", ["LIVE_EXECUTION_ACTIVATION_ALLOWED", "LIVE_AUTOMATION_ACTIVATION_ALLOWED"])
+def test_the_locks_in_the_code_are_false_and_nothing_sets_them(name):
+    assert getattr(live, name) is False
+    sets = []
     for path, text in product_sources():
         for node in ast.walk(ast.parse(text)):
             stored = isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Store)
@@ -191,17 +193,26 @@ WRITERS = {"backend/live_execution.py", "backend/brokers/schwab_orders.py", "bac
 SECRETS = ("schwab_orders", "webull_orders", "SchwabOrders", "WebullOrders", "_TRANSPORTS")
 GATEWAY_USE = {"recover", "ticket", "status", "kill", "rearm", "rearm_account", "set_limits", "activate", "deactivate", "orders",
                "prepare", "confirm", "discard", "cancel", "cancel_entries", "cancel_all", "reconcile", "resolve",
-               "prepare_liquidation", "confirm_liquidation"}
+               "prepare_liquidation", "confirm_liquidation", "release_accounts"}
+# The engine of live automation, and nobody else.
+RUN_USE = {"SIGNAL_AGE", "UNFINISHED_LOT", "POSITIONS_LAG", "FINAL", "STOCK_COMMISSION", "run_account", "limits_of", "words", "phrase",
+           "untradable", "lot_of", "hand_over_text", "note_run", "disarm", "take_over", "take_lease", "engine_running", "arming_hash",
+           "arming_problem", "run_locks", "kill_reason", "hand_over_note", "engine_read", "evaluate_only", "holding", "complete", "outside_orders", "not_flat", "lot_left",
+           "submit_for_run", "cancel_for_run", "ticket", "et", "UNREAD", "lot_orders", "alive", "covered", "can_still_fill", "read_lately",
+           "sale_problem", "never_settled"}
 # Dynamic imports that exist, word for word. Each takes its name from a table in the same file.
+ENGINE = "backend/live_automation.py"
 DYNAMIC = {"backend/feed_compare.py": {"import importlib", "importlib.import_module(f'{__package__}.{module_name}')"},
            "backend/live_feed.py": {"import importlib", "importlib.import_module(f'{__package__}.{STREAM_MODULES[venue]}')"},
            "backend/replay_soak.py": {"sys.modules"}}
 LOADERS = {"importlib", "runpy", "pkgutil", "imp", "zipimport"}
+# Modules that hold the gateway or the engine, and the names they hold them under.
+HOLDERS, HELD = {"live_order_routes", "live_automation_routes", "live_automation", "live_routes"}, {"execution", "automation", "live", "*"}
 
 
-def transport_problems(source, allowed=()):
+def transport_problems(source, allowed=(), use=GATEWAY_USE):
     """Every way in this source to reach a write transport other than through the public functions of the gateway."""
-    tree, found, modules, gateways = ast.parse(source), [], set(), set()
+    tree, found, modules, gateways, holders = ast.parse(source), [], set(), set(), set()
     docs = {id(node.body[0].value) for node in ast.walk(tree)
             if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
             and node.body and isinstance(node.body[0], ast.Expr)}
@@ -221,11 +232,16 @@ def transport_problems(source, allowed=()):
                 report(node)
             if origin.split(".")[-1] == "live_execution" or any(alias.name.endswith(".live_execution") for alias in node.names):
                 report(node)        # its names one by one, or all of them, or under a dotted path
+            if origin.split(".")[-1] in HOLDERS and any(alias.name in HELD for alias in node.names) or any(
+                    "." in alias.name and alias.name.split(".")[-1] in HOLDERS for alias in node.names):
+                report(node)
             for alias in node.names:
                 name = alias.asname or alias.name.split(".")[0]
                 modules.add(name)
                 if alias.name == "live_execution":
                     gateways.add(name)
+                if alias.name in HOLDERS:
+                    holders.add(name)
     for node in ast.walk(tree):
         text = {ast.Name: "id", ast.Attribute: "attr"}.get(type(node))
         text = getattr(node, text) if text else node.value if isinstance(node, ast.Constant) and id(node) not in docs else None
@@ -233,12 +249,14 @@ def transport_problems(source, allowed=()):
             report(node)
         if isinstance(node, ast.Name):
             parent = parents[id(node)]
-            if node.id in gateways and not (isinstance(parent, ast.Attribute) and parent.attr in GATEWAY_USE):
+            if node.id in gateways and not (isinstance(parent, ast.Attribute) and parent.attr in use):
                 report(parent)
             if node.id in ("__import__", "globals", "eval", "exec", "__builtins__", "__loader__", "__spec__"):
                 report(parent)
         if isinstance(node, ast.Attribute):
             if node.attr == "__getattribute__":
+                report(node)
+            if node.attr in HOLDERS or node.attr in HELD and isinstance(node.value, ast.Name) and node.value.id in holders:
                 report(node)
             if node.attr in ("modules", "import_module", "_transport") and isinstance(node.value, ast.Name) and node.value.id in modules:
                 whole = parents[id(node)]
@@ -265,10 +283,16 @@ def test_only_the_gateway_imports_the_write_transports():
     checked = dict(product_sources())
     assert WRITERS <= checked.keys() and len(checked) > 60
     assert {path: found for path, text in checked.items() if path not in WRITERS
-            and (found := transport_problems(text, DYNAMIC.get(path, ())))} == {}
+            and (found := transport_problems(text, DYNAMIC.get(path, ()), RUN_USE if path == ENGINE else GATEWAY_USE))} == {}
     users = {path for path, text in checked.items() for node in ast.walk(ast.parse(text)) if isinstance(node, (ast.Import, ast.ImportFrom))
              and "live_execution" in ast.unparse(node)}
-    assert users == {"backend/live_order_routes.py", "backend/main.py"}
+    assert users == {"backend/live_order_routes.py", "backend/live_routes.py", "backend/main.py", ENGINE}
+    engine = {path for path, text in checked.items() for node in ast.walk(ast.parse(text)) if isinstance(node, (ast.Import, ast.ImportFrom))
+              and re.search(r"\blive_automation\b", ast.unparse(node))}
+    assert engine == {"backend/live_automation_routes.py", "backend/live_order_routes.py", "backend/main.py"}
+    routes = {path for path, text in checked.items() for node in ast.walk(ast.parse(text)) if isinstance(node, (ast.Import, ast.ImportFrom))
+              and re.search(r"\blive_\w*routes\b", ast.unparse(node))}
+    assert routes == {"backend/main.py", "backend/live_order_routes.py", "backend/live_automation_routes.py"}
 
 
 @pytest.mark.parametrize("code", [
@@ -285,7 +309,13 @@ def test_only_the_gateway_imports_the_write_transports():
     "import sys\nsys.modules['backend.brokers.schwab' + '_orders']", "from .brokers import webull_live\nx = 'schwab_orders'",
     "from backend.brokers import *\nglobals()['schwab' + '_orders']", "from .brokers import *", "from . import x\nglobals()[name]",
     "import backend.brokers as b\nb.__getattribute__('schwab_' + 'orders')", "object.__getattribute__(brokers, name)",
-    "import backend\nbackend.live_execution", "import runpy", "exec(code)", "eval(code)", "from . import main\nmain.live_execution"])
+    "import backend\nbackend.live_execution", "import runpy", "exec(code)", "eval(code)", "from . import main\nmain.live_execution",
+    # Through the routes, which hold the gateway and the engine under other names (Prompt 87 G, M2).
+    "from . import live_order_routes\nlive_order_routes.execution.confirm(db)", "from .live_order_routes import execution as x",
+    "from . import live_automation_routes as r\nr.automation.live._transport(account)", "from .live_automation_routes import automation",
+    "from . import live_routes\nlive_routes.live_execution", "from . import main\nmain.live_order_routes.execution.cancel_all(db)",
+    "from . import main\nmain.live_automation.live", "import backend.live_order_routes", "from .live_automation import live",
+    "from .live_routes import *"])
 def test_the_static_rule_notices_every_way_around(code):
     assert transport_problems(code)
 
@@ -1122,12 +1152,12 @@ def test_nothing_that_fails_after_it_takes_the_kill_back(http, broker, monkeypat
     with monkeypatch.context() as patch:
         if failing == "void":
             patch.setattr(live, "_void", broken)
-        elif failing == "accounts":         # the read for the accounts is the only one that asks for all of them
+        elif failing == "accounts":         # the second read, after the one for live-ledger.json
             real = live._reading
 
             def reading(path, asked=[]):
                 asked.append(1)
-                return broken() if len(asked) == 1 else real(path)
+                return broken() if len(asked) == 2 else real(path)
             patch.setattr(live, "_reading", reading)
         elif failing == "broker reads":
             broker.broken |= {ACCOUNT, ACCOUNT + "/orders", "/trader/v1/accounts/accountNumbers"}
@@ -2100,7 +2130,7 @@ def test_no_order_of_events_frees_more_than_is_held(seed):
 
 @pytest.mark.parametrize("ticket, days, seconds, over", [
     (dict(STOP, time_in_force="gtc"), 58, 0, False), (dict(STOP, time_in_force="gtc"), 60, 0, True),
-    (STOP, 0, 6 * 3600, False), (STOP, 0, 6 * 3600 + 130, True), (BUY, 0, 6 * 3600, False), (BUY, 0, 6 * 3600 + 130, True)])
+    (STOP, 0, 6 * 3600, False), (STOP, 0, 6 * 3600 + 145, True), (BUY, 0, 6 * 3600, False), (BUY, 0, 6 * 3600 + 145, True)])
 def test_an_order_that_schwab_no_longer_lists_waits_for_the_owner(http, broker, clock, ticket, days, seconds, over):
     """N2: a stop older than Schwab's list, and a day order after its session. Its quantity stays reserved until the owner
     says what happened to it."""
@@ -2424,7 +2454,7 @@ def test_a_step_of_the_clock_during_a_read(account, jump):
     """The read began by the old clock and is taken in by the new one, and so may an even older one that arrives after it."""
     account.read(0, 100)
     sell = sale("o", 100, account.at(1))
-    late = live.Facts(account.at(3), positions=position(100), orders=(sell,), orders_complete=True)
+    late = live.Facts(account.at(3), positions=position(100), orders=(sell,), orders_complete=True, ahead=timedelta(0))
     account.now, account.jumped = 3 + jump, jump
     for _ in range(2):
         live._learn("a", late, {})
@@ -2466,8 +2496,8 @@ def test_a_wrong_clock_that_is_corrected_without_a_step(account):
 
 def test_a_step_of_the_clock_counts_for_each_account(account):
     sell = sale("o", 100, account.at(1))
-    late = lambda: live.Facts(account.at(160), positions=position(100), orders=(sell,), orders_complete=True)
-    live._learn("b", live.Facts(account.at(0), positions=position(100), orders=(), orders_complete=True), {})
+    late = lambda: live.Facts(account.at(160), positions=position(100), orders=(sell,), orders_complete=True, ahead=timedelta(0))
+    live._learn("b", live.Facts(account.at(0), positions=position(100), orders=(), orders_complete=True, ahead=timedelta(0)), {})
     account.read(0, 100)
     account.jumped = 150
     assert account.read(160, 100, sell) == 0
@@ -2475,9 +2505,10 @@ def test_a_step_of_the_clock_counts_for_each_account(account):
     assert live._free_to_sell(late(), "b", "AAPL", [], account.at(account.now)) == 0
 
 
-@pytest.mark.parametrize("ahead, ok", [(0, True), (1, True), (-1, True), (None, True), (30, False), (-30, False), (3600, False)])
+@pytest.mark.parametrize("ahead, ok", [(0, True), (1, True), (-1, True), (None, False), (30, False), (-30, False), (3600, False)])
 def test_no_exit_while_our_clock_differs_from_schwabs(http, broker, ahead, ok):
-    """R2: the fill times in Schwab's list mean nothing to a clock that is off, and nothing else would tell after a start."""
+    """R2, C1: the fill times in Schwab's list mean nothing to a clock that is off, and nothing else would tell after a start. An
+    answer without a time tells nothing either."""
     broker.ahead = ahead
     review = http.prepare(STOP)
     assert (failed(review) == set()) is ok and free(http) == ("100" if ok else None)
@@ -2485,7 +2516,8 @@ def test_no_exit_while_our_clock_differs_from_schwabs(http, broker, ahead, ok):
     assert plan.status_code == (200 if ok else 409)
     if not ok:
         for text in (held_gate(review), plan.json()["detail"]):
-            assert re.search(r"clock is \d+ seconds (ahead of|behind) Schwab's", text) and "at Schwab" in text, text
+            wanted = r"clock is \d+ seconds (ahead of|behind) Schwab's" if ahead else "does not say what time it is"
+            assert re.search(wanted, text) and "at Schwab" in text, text
 
 
 def test_a_clock_that_goes_wrong_after_the_review_stops_the_exit(http, broker):
@@ -2494,6 +2526,23 @@ def test_a_clock_that_goes_wrong_after_the_review_stops_the_exit(http, broker):
     assert "clock" in str(http.confirm(review, 409)) and broker.placed() == []
     broker.ahead = 0
     assert http.confirm(review)["state"] == "accepted"
+
+
+def test_a_clock_error_that_a_slow_answer_hides_does_not_shorten_the_wait(account):
+    """C2: our clock is 13 s ahead and no answer shows it. The sale of a moment ago carries a time 13 s before it."""
+    sell = sale("o", 100, account.at(-11))
+    assert account.read(5, 100, sell) == account.read(121, 100, sell) == 0
+    assert account.read(live.POSITIONS_LAG.total_seconds() - 10, 100, sell) == 100
+
+
+@pytest.mark.parametrize("ahead, reads", [(0, 1), (200, 2), (None, 2)])
+def test_a_buy_reads_twice_when_our_clock_cannot_date_a_fill(http, broker, clock, ahead, reads):
+    """C3: the fill looks old to a clock that is ahead."""
+    broker.accept(order("BUY", "SPY", 1), **broker.fill(1, 600.0, clock.text(400)))
+    broker.ahead = ahead
+    before = broker.reads.count(ACCOUNT + "/orders")
+    http.prepare(BUY)
+    assert broker.reads.count(ACCOUNT + "/orders") - before == reads
 
 
 @pytest.mark.parametrize("listed", ["late", "regressing"])
@@ -2507,3 +2556,113 @@ def test_a_buy_that_the_order_list_does_not_have_yet_is_not_counted_twice(accoun
     earlier = [sale("b", 100, account.at(1), side="BUY", filled=60)] if listed == "regressing" else []
     assert account.read(5, 200, *earlier) == 200
     assert account.read(8, 200, buy, sell) == 0
+
+
+# ------------------------------------------------------------------------------- a database that is older than the last live order
+
+def noted(http):
+    return json.loads(http.db.with_name("live-ledger.json").read_text(encoding="utf-8"))
+
+
+def copy_of(http, name="backup"):
+    """The database as it is now, as a backup makes it."""
+    target = http.db.with_name(name)
+    with closing(sqlite3.connect(http.db)) as source, closing(sqlite3.connect(target)) as saved:
+        source.backup(saved)
+    return target
+
+
+def put_back(http, saved):
+    with closing(sqlite3.connect(saved)) as source, closing(sqlite3.connect(http.db)) as target:
+        source.backup(target)
+    live._ready.clear()
+    live.recover(http.db)
+
+
+def switch(http):
+    return rows(http.db, "SELECT killed, kill_reason FROM live_execution_state WHERE scope='global'")[0]
+
+
+CHECK = "Check positions, orders and stops at Schwab, then release."
+
+
+def test_the_newest_order_is_noted_before_its_request(http, broker):
+    seen, place = [], broker.place
+    broker.place = lambda body: seen.append(noted(http)) or place(body)
+    first, second = http.send(), http.send(SELL, quantity=1)
+    assert [row["intent"] for row in seen] == [first["id"], second["id"]] and set(seen[0]) == {"intent", "at", "killed"}
+    assert seen[1]["at"] >= second["dispatched_at"] and seen[1]["killed"] is False
+    assert http.db.with_name("live-ledger.json").stat().st_mode & 0o777 == 0o600
+
+
+def test_without_the_note_nothing_is_bought_and_selling_goes_on(http, broker, monkeypatch):
+    def broken(*_):
+        raise OSError("read-only")
+    monkeypatch.setattr(schwab, "write_token_file", broken)
+    sent = http.send()
+    assert sent["state"] == "rejected" and "could not note this order" in sent["events"][-1]["reason"] and broker.placed() == []
+    assert http.send(SELL)["state"] == "accepted" and len(broker.placed()) == 1
+    assert http.ok("post", "/execution/kill")["killed"] and not http.ok("post", "/execution/rearm", typed="re-arm")["kill"]["on"]
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+def test_a_database_without_the_last_live_order_starts_with_the_kill_switch(http, broker, prepared):
+    """Also when the copy was made while the order waited for its confirmation."""
+    http.send(quantity=1)
+    review = http.prepare()
+    saved = copy_of(http) if prepared else None
+    if not prepared:
+        http.ok("post", f"/orders/{review['intent']}/discard")
+        saved, review = copy_of(http), http.prepare()
+    sent = http.confirm(review)
+    put_back(http, saved)
+    assert switch(http) == (1, f"The database is older than the last live order. {CHECK}")
+    status = http.ok("get", "/execution")
+    assert status["kill"]["on"] and status["kill"]["note"].endswith(CHECK) and "kill" in {row["id"] for row in http.prepare()["locks"]}
+    assert noted(http)["intent"] == sent["id"]
+    http.ok("post", "/execution/rearm", typed="re-arm")
+    assert noted(http)["intent"] != sent["id"] and noted(http)["killed"] is False
+    live.recover(http.db)
+    assert switch(http) == (0, None)
+
+
+def test_a_database_without_the_last_kill_starts_with_it(http):
+    http.send()
+    saved = copy_of(http)
+    http.ok("post", "/execution/kill")
+    assert noted(http)["killed"] is True
+    put_back(http, saved)
+    assert switch(http) == (1, f"The database does not have the last kill. {CHECK}")
+
+
+def test_a_copy_that_has_the_last_order_starts_as_it_was(http):
+    http.send()
+    put_back(http, copy_of(http))
+    assert switch(http) == (0, None)
+
+
+def test_nothing_happens_without_a_file_or_an_order(linked):
+    live.recover(linked.db)
+    assert switch(linked) == (0, None) and not linked.db.with_name("live-ledger.json").exists()
+
+
+def test_a_note_that_cannot_be_read_counts_as_a_kill(http):
+    http.send()
+    http.db.with_name("live-ledger.json").write_text("{", encoding="utf-8")
+    live.recover(http.db)
+    assert switch(http) == (1, f"The note of the last live order cannot be read. {CHECK}")
+
+
+def test_a_crash_before_the_note_of_a_kill_or_a_release_ends_killed(http, monkeypatch):
+    http.send()
+    with monkeypatch.context() as patch:
+        patch.setattr(live, "_note_ledger", lambda path: False)
+        http.ok("post", "/execution/kill", reason="Mine")
+    live.recover(http.db)
+    assert switch(http) == (1, "Mine")
+    http.ok("post", "/execution/kill")
+    with monkeypatch.context() as patch:
+        patch.setattr(live, "_note_ledger", lambda path: False)
+        http.ok("post", "/execution/rearm", typed="re-arm")
+    live.recover(http.db)
+    assert switch(http)[0] == 1

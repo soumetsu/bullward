@@ -341,6 +341,9 @@ def _allowed(headers) -> bool:
     {"host": "evil.example:8001", "referer": "http://evil.example:8001/"},
     {"host": "127.0.0.1:8001", "referer": "http://evil.com@localhost:5175/x"},
     {"host": "localhost@evil.example", "origin": "http://localhost:5175"},
+    # A link on another page that hides its Referer: only Sec-Fetch-Site tells (Prompt 87 G, L4).
+    {"host": "127.0.0.1:8001", "sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate"},
+    {"host": "127.0.0.1:8001", "sec-fetch-site": "same-site", "sec-fetch-mode": "navigate"},
 ])
 def test_guard_rejects_foreign_or_malformed_requests(headers):
     assert _allowed(headers) is False
@@ -352,6 +355,8 @@ def test_guard_rejects_foreign_or_malformed_requests(headers):
     {"host": "127.0.0.1:5175", "origin": "http://127.0.0.1:5175", "sec-fetch-site": "same-origin"},
     {"host": "[::1]:8001", "origin": "http://[::1]:8001"},
     {"host": "localhost:5175", "referer": "http://localhost:5175/analyzer?x=1", "sec-fetch-site": "same-origin"},
+    {"host": "127.0.0.1:8001", "origin": "http://localhost:5175", "sec-fetch-site": "cross-site"},     # the page, other loopback name
+    {"host": "127.0.0.1:5175", "sec-fetch-site": "none", "sec-fetch-mode": "navigate"},                # typed or bookmarked
     {"host": "127.0.0.1:8001"},                                                # curl / scripts
     {"host": "testserver"},                                                    # non-browser test client
     {},
