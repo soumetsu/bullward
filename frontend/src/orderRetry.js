@@ -53,8 +53,8 @@ export function ticketStorage(open = () => globalThis.localStorage) {
   } catch { return memoryStorage }
 }
 
-function ticketKey({ book, code, option, side, quantity, limit }) {
-  return TICKET + JSON.stringify([book, code, Boolean(option), side, Number(quantity), Number(limit)])
+function ticketKey({ book, code, option, side, quantity, limit, hours }) {
+  return TICKET + JSON.stringify([book, code, Boolean(option), side, Number(quantity), Number(limit), ...(hours && hours !== 'regular' ? [hours] : [])])
 }
 
 /** Orders of this portfolio that were sent without a final answer, oldest first. */

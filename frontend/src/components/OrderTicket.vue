@@ -1,6 +1,8 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import HoursPicker from './HoursPicker.vue'
 import PricePicks from './PricePicks.vue'
+import { hoursLabel } from '../orderHours'
 import {
   buildQuoteStrip,
   buildReviewSummary,
@@ -22,6 +24,7 @@ const props = defineProps({
   retry: Object,
   showBalances: Boolean,
   regularSession: Boolean,
+  market: String,
 })
 
 const emit = defineEmits(['submit', 'retry', 'pricing'])
@@ -30,6 +33,7 @@ const side = ref('buy')
 const quantity = ref(1)
 const orderType = ref('market')
 const target = ref('')
+const hours = ref('regular')
 const immediate = ref(!props.live)
 const confirmingAction = ref(null)
 const confirmBtn = ref(null)
@@ -54,6 +58,8 @@ watch(() => props.stockQuote, () => {
 
 const conditional = computed(() => orderType.value !== 'market')
 watch(conditional, on => emit('pricing', on))        // the page reads bid and ask more often meanwhile
+// Replay and market orders have no trading hours. A stop works in regular hours only, as at a broker.
+const orderHours = computed(() => props.live && conditional.value ? orderType.value === 'stop' ? 'regular' : hours.value : null)
 const useQuote = computed(() => !conditional.value && (immediate.value || props.finished))
 const quoteStrip = computed(() => buildQuoteStrip({
   symbol: props.symbol,
@@ -107,6 +113,7 @@ const reviewSummary = computed(() => {
     useQuote: useQuote.value,
     quotePrice: props.quote?.price ?? null,
     estimate: est,
+    hours: hoursLabel(orderHours.value),
   })
 })
 
@@ -120,7 +127,7 @@ watch([orderType, () => props.symbol], () => {
   confirmingAction.value = null
 })
 
-watch([side, quantity, target, immediate], () => {
+watch([side, quantity, target, immediate, hours], () => {
   confirmingAction.value = null
 })
 
@@ -157,6 +164,7 @@ function confirmSubmit() {
     quantity: quantity.value,
     triggerPrice: conditional.value ? String(target.value) : null,
     useQuote: useQuote.value,
+    hours: orderHours.value,
   })
 }
 </script>
@@ -330,6 +338,7 @@ function confirmSubmit() {
           :disabled="submitting || locked || Boolean(retry)"
           @pick="target = $event"
         />
+        <HoursPicker v-if="live && orderType === 'limit'" v-model="hours" :market="market" :disabled="submitting || locked || Boolean(retry)" />
 
         <label v-if="!conditional" class="term-field term-field-full">
           Execution
@@ -457,7 +466,7 @@ function confirmSubmit() {
       Limit: buys fill at or below price; sells/closes at or above. Checked on subsequent trades.
     </p>
     <p v-else-if="conditional" class="term-ticket-foot">
-      Stop: buys trigger at or above price; sells/closes at or below. Price gaps can fill past stop.
+      Stop: buys trigger at or above price; sells/closes at or below. Price gaps can fill past stop.<template v-if="live"> Stops work in regular hours only.</template>
     </p>
     <p v-if="live && !quote" class="term-ticket-foot">
       No recorded trade yet. Market orders can wait for the next eligible trade.

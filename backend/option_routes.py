@@ -1,6 +1,7 @@
 import asyncio
 from datetime import date
 from decimal import Decimal
+from functools import partial
 from uuid import uuid4
 from typing import Literal
 from uuid import UUID
@@ -215,6 +216,7 @@ class Ticket(BaseModel):
     side: Literal["BUY","SELL"]
     quantity: int=Field(strict=True,ge=1,le=10000)
     limit: Decimal=Field(gt=0,le=1000000,decimal_places=4)
+    hours: Literal["regular","extended","all_day"]="regular"
     request_id: UUID
 
 
@@ -223,8 +225,8 @@ def order(ticket:Ticket,request:Request):
     from .main import require_local_dashboard
     require_local_dashboard(request)
     _book_write(request,ticket.book)
-    status,message=checked(venues.submit,request.app.state.feed.db_path,str(ticket.book),ticket.code,ticket.option,
-                           ticket.side,ticket.quantity,ticket.limit,ticket.request_id.hex)
+    status,message=checked(partial(venues.submit,hours=ticket.hours),request.app.state.feed.db_path,str(ticket.book),ticket.code,
+                           ticket.option,ticket.side,ticket.quantity,ticket.limit,ticket.request_id.hex)
     return dict(status=status,message=message)
 
 

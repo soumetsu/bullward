@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation
 from itertools import groupby
 import sqlite3
 
-from . import costs
+from . import costs, order_hours
 from .bar_reads import last_trade as _last_trade, observation as _observation
 from .candles import load_observed_minutes
 from .database import BUSY_TIMEOUT_MS, migrate_database
@@ -176,7 +176,7 @@ def cancel_manual(db_path, book, order_id):
 
 
 def execute_action(db_path, book, symbol, action, request_id, quantity=None, cursor=None, quote_id=None,
-                   order_type="market", trigger_price=None):
+                   order_type="market", trigger_price=None, hours=None):
     """Manual orders can explicitly pin a price. Other orders wait for a later receipt."""
     if order_type == "market":
         if trigger_price is not None:
@@ -190,13 +190,14 @@ def execute_action(db_path, book, symbol, action, request_id, quantity=None, cur
         trigger_price = format(price.normalize(), "f")
     else:
         raise ValueError("Invalid order type or action.")
+    order_hours.check(hours, order_type, replay=cursor is not None)
     if action in ("hold", "wait"):
         return None
     if action not in ("buy", "sell", "close"):
         raise ValueError("Unknown paper action.")
     with transaction(db_path) as connection:
         order = submit_order(connection, book, symbol, action, request_id, quantity, cursor,
-                             order_type=order_type, trigger_price=trigger_price)
+                             order_type=order_type, trigger_price=trigger_price, hours=hours)
         if quote_id is not None:
             return fill_manual(connection, book, symbol, order, cursor, quote_id)
         return order
@@ -216,8 +217,8 @@ def ensure_account(connection, book, symbol, cursor):
 
 
 def submit_order(connection, book, symbol, action, request_id, quantity, cursor, *,
-                 order_type="market", trigger_price=None):
-    """Record an order in the caller's SQLite transaction."""
+                 order_type="market", trigger_price=None, hours=None):
+    """Record an order in the caller's SQLite transaction. Without ``hours`` it fills at any hour, as automation's do."""
     from .venues import linked
     if linked(connection,book):
         raise ValueError("Use the Webull paper ticket for this portfolio.")
@@ -229,8 +230,9 @@ def submit_order(connection, book, symbol, action, request_id, quantity, cursor,
         "SELECT * FROM paper_orders WHERE account_id = ? AND request_id = ?", (book, request_id)
     ).fetchone()
     if prior:
-        if (symbol, action, requested, order_type, trigger_price) != (
-                prior["symbol"], prior["action"], prior["requested_quantity"], prior["order_type"], prior["trigger_price"]):
+        if (symbol, action, requested, order_type, trigger_price, hours) != (
+                prior["symbol"], prior["action"], prior["requested_quantity"], prior["order_type"], prior["trigger_price"],
+                prior["hours"]):
             raise ValueError("That request ID belongs to a different order.")
         return _public_order(prior)
 
@@ -259,10 +261,10 @@ def submit_order(connection, book, symbol, action, request_id, quantity, cursor,
     order = connection.execute(
         """INSERT INTO paper_orders
            (account_id, request_id, symbol, action, side, requested_quantity, quantity,
-            submitted_at, after_id, status, reason, order_type, trigger_price)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *""",
+            submitted_at, after_id, status, reason, order_type, trigger_price, hours)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *""",
         (book, request_id, symbol, action, side, requested, quantity,
-         submitted, fence, "rejected" if reason else "pending", reason, order_type, trigger_price),
+         submitted, fence, "rejected" if reason else "pending", reason, order_type, trigger_price, hours),
     ).fetchone()
     return dict(order)
 
@@ -535,14 +537,16 @@ def _live_fills(connection, book):
                ORDER BY received_at_utc, id""",
             (SOURCE, order["symbol"], order["checked_id"] or order["after_id"], order["submitted_at"]),
         )
-        checked = 0
+        checked, submitted, hours = 0, datetime.fromisoformat(order["submitted_at"]), order["hours"]
         for row in rows:
             checked = max(checked, row["id"])
-            # The first snapshot after startup can still describe a much older trade.
-            if (row["kind"] == "stock_snapshot" and
-                    datetime.fromtimestamp(row["source_time_ms"] / 1000, UTC) < datetime.fromisoformat(order["submitted_at"])):
+            traded = datetime.fromtimestamp(row["source_time_ms"] / 1000, UTC)
+            # The first snapshot after startup can still describe a much older trade. An order with trading hours fills
+            # only on a trade made after it, inside those hours: at night the feed repeats the last trade of the evening.
+            if traded < submitted and (hours or row["kind"] == "stock_snapshot"):
                 continue
-            if (price := _price(row["price"])) is not None and _matches(order, price):
+            if (price := _price(row["price"])) is not None and _matches(order, price) and (
+                    not hours or order_hours.trades(hours, traded)):
                 matches.append((row["received_at_utc"], row["id"], order["id"], order, row, price))
                 break
         else:

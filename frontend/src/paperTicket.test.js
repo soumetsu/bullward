@@ -21,12 +21,12 @@ describe('the paper order window', () => {
     const next = path.includes('expiry=2027')
     return { spot: 740, dates: ['2026-12-31', '2027-01-08'], expiry: next ? '2027-01-08' : '2026-12-31', contracts: [next ? later : contract] }
   }
-  async function open(own = {}, others = [{ id: 'b', position_details: [{ symbol: 'SPY', shares: 3 }] }]) {
+  async function open(own = {}, others = [{ id: 'b', position_details: [{ symbol: 'SPY', shares: 3 }] }], market = 'RTH') {
     sent = []
     quote = { price: 740.39, bid: 740.38, ask: 740.41, source: 'schwab', delayed: false, quote_time_ms: 1_800_000_000_000 }
     const venue = { id: 'a', name: 'Default', cash: '9000', position_details: [{ symbol: 'SPY', shares: 2 }], ...own }
     const { calls } = backend(answer)
-    page = mount(PaperAccount, { live: true, ordersOnly: true, book: 'a', symbol: 'SPY', portfolioName: 'Default', venue, portfolios: [venue, ...others] })
+    page = mount(PaperAccount, { live: true, ordersOnly: true, book: 'a', symbol: 'SPY', portfolioName: 'Default', venue, portfolios: [venue, ...others], market })
     await settle()
     return calls
   }
@@ -172,7 +172,73 @@ describe('the paper order window', () => {
     await page.press('3.00')
     t.mock.timers.tick(30_000)
     await settle()
-    assert.match(page.text(), /CALL · 740 · 2027-01-08/)
+    assert.match(page.id('chosen-contract').text, /^CALL · 740 · Fri, Jan 8, 2027/)
     assert.ok(page.has('price-picks'))
+  })
+
+  const send = async () => { await page.press('Review Buy'); await page.press('order-confirm-submit'); return sent.at(-1) }
+
+  test('a limit order gets its trading hours, a stop stays in regular hours and a market order has none', async () => {
+    await open()
+    assert.equal(page.has('Trading hours'), false)
+    assert.equal('hours' in await send(), false)
+    await page.type('Order type', 'limit')
+    assert.deepEqual([page.field('Trading hours').value, page.has('hours-note')], ['regular', false])
+    await page.press('Ask')
+    assert.equal((await send()).hours, 'regular')
+    await page.type('Trading hours', 'all_day')
+    await page.press('Review Buy')
+    assert.match(page.id('order-confirm-box').text, /BUY 1 SPY · LIMIT @ \$740\.41 · 24 hours · Est\. cost/)
+    await page.type('Trading hours', 'extended')
+    assert.equal(page.has('order-confirm-box'), false, 'another choice needs another look')
+    assert.equal((await send()).hours, 'extended')
+    await page.type('Order type', 'stop')
+    assert.equal(page.has('Trading hours'), false)
+    assert.match(page.text(), /Stops work in regular hours only/)
+    await page.press('Ask')
+    assert.equal((await send()).hours, 'regular')
+  })
+
+  test('after hours, one press changes a waiting order to the hours that trade now', async () => {
+    await open({}, [], 'ATH')
+    await page.type('Order type', 'limit')
+    assert.match(page.id('hours-note').text, /waits for the next regular session/)
+    await page.press('Use extended hours')
+    assert.equal(page.field('Trading hours').value, 'extended')
+    assert.match(page.id('hours-note').text, /Spreads are wider/)
+    await page.press('Ask')
+    assert.equal((await send()).hours, 'extended')
+  })
+
+  test('Webull paper shares take trading hours, contracts and local shares in the chain do not', async () => {
+    await open({ webull: true }, [], 'OVN')
+    await page.press('Ask')
+    await page.press('BUY · Webull paper')
+    assert.equal('hours' in sent.at(-1), false, 'regular hours are the default')
+    await page.press('Use 24 hours')
+    assert.match(page.id('hours-note').text, /Check the price in Webull/)
+    assert.match(page.text(), /only for the stocks and ETFs that it trades overnight/)
+    await page.press('Ask')
+    await page.press('BUY · Webull paper')
+    assert.equal(sent.at(-1).hours, 'all_day')
+    await page.press('Options chain')
+    await page.press('2.00')
+    assert.deepEqual([page.has('Contracts'), page.has('Trading hours')], [true, false])
+    assert.match(page.text(), /Options trade in regular hours only/)
+    assert.doesNotMatch(page.text(), /24-hour orders/)
+    await page.press('BUY · Webull paper')
+    assert.deepEqual([sent.at(-1).option, 'hours' in sent.at(-1)], [true, false])
+  })
+
+  test('each expiration of the chain starts with its day and the days left', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-24T18:00:00Z') })
+    await open()
+    await page.press('Options chain')
+    assert.equal(page.id('chain-expiry').text, 'Thu, Dec 31, 2026 7 DTE Webull sandbox · 15 min delay')
+    assert.deepEqual(page.field('Expiration').options, ['Thu, Dec 31, 2026 · 7 DTE', 'Fri, Jan 8, 2027 · 15 DTE'])
+    assert.equal(page.field('Expiration').value, '2026-12-31')
+    assert.ok(page.button('Next expiration · Fri, Jan 8, 2027 · 15 DTE'))
+    await page.press('2.00')
+    assert.equal(page.id('chosen-contract').text, 'CALL · 740 · Thu, Dec 31, 2026 · 7 DTE')
   })
 })

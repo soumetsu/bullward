@@ -26,6 +26,7 @@ const props = defineProps({
   showReplayHistory: Boolean,
   locked: Boolean,
   regularSession: Boolean,
+  market: String,
 })
 
 const emit = defineEmits(['ordered', 'busy', 'select-symbol'])
@@ -187,6 +188,7 @@ async function submitOrder(spec) {
     trigger_price: spec.triggerPrice,
     action: spec.action,
     quantity: ['buy', 'sell'].includes(spec.action) ? spec.quantity : null,
+    ...(spec.hours ? { hours: spec.hours } : {}),
   }
   retry.value = payload
   if (props.live) keepRetry(sessionStorage, payload)
@@ -412,6 +414,7 @@ onBeforeUnmount(() => {
         :stock-quote="stockQuote"
         :remote="remote"
         :locked="locked"
+        :market="market"
         @ordered="emit('ordered')"
       />
     </div>
@@ -451,6 +454,7 @@ onBeforeUnmount(() => {
           :retry="retry"
           :show-balances="!portfolioSummary"
           :regular-session="regularSession"
+          :market="market"
           @submit="submitOrder"
           @retry="retryOrder"
           @pricing="pricing = $event"

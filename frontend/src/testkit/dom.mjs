@@ -45,8 +45,15 @@ class Element extends Node {
   hasAttribute(name) { return name in this.attrs }
   addEventListener(type, listener) { (this.listeners[type] ??= []).push(listener) }
   removeEventListener(type, listener) { this.listeners[type] = (this.listeners[type] ?? []).filter(item => item !== listener) }
-  get value() { return this.tag === 'option' && !this.typed ? this.textContent : this.typed }
-  set value(value) { this.typed = value }
+  /** Like a browser, a select has the value of its selected option. */
+  get value() {
+    if (this.tag === 'select') return this.options.find(option => option.selected)?.value ?? this.typed
+    return this.tag === 'option' && !this.typed ? this.textContent : this.typed
+  }
+  set value(value) {
+    this.typed = value
+    if (this.tag === 'select') for (const option of this.options) option.selected = option.value === String(value)
+  }
   get options() { return walk(this).filter(node => node.tag === 'option') }
   get selectedIndex() { return this.options.findIndex(option => option.selected) }
   set selectedIndex(index) { this.options.forEach((option, at) => { option.selected = at === index }) }

@@ -13,7 +13,8 @@ from threading import RLock
 from typing import NamedTuple
 from uuid import uuid4
 
-from . import option_chain as options, risk, webull
+from . import option_chain as options, order_hours, risk, webull
+from .brokers import redaction
 from .paper import transaction, MAX_DECISION_AGE, option_sale, option_sale_gain
 from .timeframes import INTERVAL_MINUTES
 
@@ -202,6 +203,7 @@ def identity():
     key=accounts[0]["account_id"]
     fp=sha256(key.encode()).hexdigest()
     _account_keys[fp]=key
+    redaction.register(key)
     return key,fp
 
 
@@ -284,6 +286,8 @@ def _orders(group,read_at):
             side=o.get("side") or next(iter(o.get("legs") or [{}])).get("side","Order"),qty=o.get("total_quantity"),
             price=o.get("filled_price"),filled_qty=o.get("filled_quantity"),filled_at=o.get("filled_time_at"),
             submitted=o.get("place_time_at"),status=ORDER_STATUS.get(status,status),read_at=read_at))
+        if hours:=order_hours.FROM_WEBULL.get(o.get("support_trading_session")):
+            rows[-1]["hours"]=hours     # beyond regular hours
     return rows
 
 
@@ -757,10 +761,10 @@ async def monitor(db):
     await asyncio.gather(_every(30, poll, db), _every(TRACK_SECONDS, track_orders, db))
 
 
-def payload(code,option,side,qty,price,ref):
+def payload(code,option,side,qty,price,ref,hours=order_hours.REGULAR):
     order=dict(client_order_id=ref,combo_type="NORMAL",order_type="LIMIT",limit_price=str(price),quantity=str(qty),
                side=side,time_in_force="DAY",entrust_type="QTY",instrument_type="EQUITY",market="US",symbol=code,
-               support_trading_session="CORE")
+               support_trading_session=order_hours.WEBULL[hours])
     if option:
         spec=options.contract(code)
         order.pop("support_trading_session")
@@ -919,11 +923,24 @@ def _same_underlying(code, ticker):
     return code == ticker or (code.startswith(ticker) and len(code) == len(ticker) + 15)
 
 
+def refusal(error):
+    """What Webull said about a paper order it clearly refused, without identifiers, or "" when it gave no reason."""
+    if error.http_status not in (400,403,417):
+        return ""
+    try:
+        body=json.loads(error.answer)
+    except (ValueError,RecursionError):
+        return ""
+    words=body.get("message") if isinstance(body,dict) else None
+    words=" ".join(redaction.redact(words).split())[:200] if isinstance(words,str) else ""
+    return f'Webull did not take this order. It says: "{words}"' if words else ""
+
+
 def submit(db,book,code,option,side,qty,limit,ref,job=None,bracket=None, *, protective=False,
-           position_id=None):
+           position_id=None,hours=order_hours.REGULAR):
     """Submit one paper order. Its Webull calls go ahead of routine reads, protective SELLs first."""
     with webull.priority(webull.PROTECTIVE if protective else webull.ORDER):
-        return _submit(db,book,code,option,side,qty,limit,ref,job,bracket,protective,position_id)
+        return _submit(db,book,code,option,side,qty,limit,ref,job,bracket,protective,position_id,hours)
 
 
 def _limit_text(limit):
@@ -948,9 +965,12 @@ def _resubmitted(ticket,book,code,option,side,qty,limit,remote,manual,bracket):
     return ticket["status"],f"Already received, not sent again · {side} {qty} {code} {price}"
 
 
-def _submit(db,book,code,option,side,qty,limit,ref,job,bracket,protective,position_id):
+def _submit(db,book,code,option,side,qty,limit,ref,job,bracket,protective,position_id,hours):
     if side not in ("BUY","SELL") or type(qty)!=int or qty<1 or not limit.is_finite() or limit<=0:
         raise ValueError("Invalid side, quantity or limit.")
+    if hours!=order_hours.REGULAR and (hours not in order_hours.WEBULL or option or job or protective or bracket is not None):
+        raise ValueError("Options trade in regular hours only." if option else
+                         "Only a stock order of your own can trade outside regular hours.")
     with (nullcontext() if protective else symbol_order_lock(book,code,option)):
         with transaction(db) as c:
             remote=bool(linked(c,book))
@@ -1046,16 +1066,21 @@ def _submit(db,book,code,option,side,qty,limit,ref,job,bracket,protective,positi
         if side=="BUY" and power<limit*qty*(100 if option else 1):
             raise ValueError("Insufficient Webull paper buying power.")
         order_body = (bracket_payload(code,option,side,qty,limit,ref,bracket)
-                      if bracket is not None else {"new_orders":[payload(code,option,side,qty,limit,ref)]})
+                      if bracket is not None else {"new_orders":[payload(code,option,side,qty,limit,ref,hours)]})
         body=json.dumps(dict(account_id=key,**order_body),separators=(",", ":")).encode()
-        preview=sandbox("orders/preview",{},body)
+        try:
+            preview=sandbox("orders/preview",{},body)
+        except webull.WebullError as e:
+            if manual and (words:=refusal(e)):      # a preview never places anything, so this order is certainly not sent
+                raise ValueError(words) from None
+            raise
         if not isinstance(preview,dict) or "estimated_cost" not in preview:
             raise ValueError("Webull preview did not confirm estimated cost.")
         if option and side == "BUY" and job:
             q = options.quotes(db, [code]).get(code)
             if not q or D(str(q.get("ask") or 0)) > limit:
                 raise ValueError("The current option ask does not cross the checked limit.")
-        dispatch = entry_dispatch_lock(db,book) if job and side == "BUY" else nullcontext()
+        dispatch, words = entry_dispatch_lock(db,book) if job and side == "BUY" else nullcontext(), ""
         with dispatch:
             if job and side == "BUY":
                 _standing_entry_check(db, book, job)
@@ -1112,12 +1137,14 @@ def _submit(db,book,code,option,side,qty,limit,ref,job,bracket,protective,positi
                 except webull.WebullError as e:
                     # Only an unsent request or a definite refusal frees the instrument.
                     status="rejected" if not e.sent or e.http_status in (400,401,403,417,429) else "unconfirmed"
+                    words=refusal(e) if manual else ""
                 with transaction(db) as c:
                     c.execute("UPDATE tickets SET status=? WHERE id=? AND status='unconfirmed'",(status,ref))
             finally:
                 _placing.discard(ref)
         label = " bracket" if bracket is not None else ""
-        return status,f"Webull paper · {side} {qty} {code}{label} limit {limit}. Check sandbox history."
+        when = "" if hours == order_hours.REGULAR else " · "+order_hours.NAMES[hours]
+        return status,f"Webull paper · {side} {qty} {code}{label} limit {limit}{when}. {words or 'Check sandbox history.'}"
 
 
 def _warm_entry_returns(db, book, job):

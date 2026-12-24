@@ -35,7 +35,7 @@ def job(db, owner, candle=NOW, **changes):
 
 
 @pytest.mark.parametrize("version", [13, 16])
-def test_an_upgrade_adds_only_the_epoch_to_what_exists(tmp_path, version):
+def test_an_upgrade_adds_only_the_epoch_and_the_order_hours_to_what_exists(tmp_path, version):
     fresh, path = tmp_path / "fresh.sqlite3", tmp_path / "old.sqlite3"
     database.migrate_database(fresh)
     with patch.object(database, "SCHEMA_VERSION", version):
@@ -48,12 +48,17 @@ def test_an_upgrade_adds_only_the_epoch_to_what_exists(tmp_path, version):
     before = schema(path)
     database.migrate_database(path)
     assert schema(path) == schema(fresh)
-    changed = [row[1] for row in before if row not in schema(path)]
-    assert version != 16 or changed == ["live_execution_state"]
+    changed = sorted(row[1] for row in before if row not in schema(path))
+    assert version != 16 or changed == ["live_execution_state", "paper_orders"]
     with closing(sqlite3.connect(path)) as connection:
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
         assert connection.execute("SELECT killed, epoch FROM live_execution_state").fetchall() == [(int(version == 16), 0)]
         assert version != 16 or connection.execute("SELECT id FROM live_order_intents").fetchall() == [(order,)]
+
+
+def test_handed_over_positions_are_found_by_an_index(db):
+    plan = db.execute("EXPLAIN QUERY PLAN SELECT * FROM live_automation_lots WHERE account=? AND state='handed_over' AND remaining>0", ("a",)).fetchall()
+    assert any("live_automation_handed_over" in str(row[-1]) for row in map(tuple, plan))
 
 
 def test_the_bars_database_gets_nothing(temp_bars_db):

@@ -358,6 +358,43 @@ async function link(name) {
   }, name)
 }
 
+/** Runs checks in the window whose address contains `part`, and returns to this one. */
+async function inWindow(part, work) {
+  const main = sessionId
+  let target
+  for (const deadline = Date.now() + 15_000; !target; await delay(100)) {
+    if (Date.now() > deadline) throw new Error('Timed out waiting for a window with ' + part)
+    target = (await send('Target.getTargets', {}, false)).targetInfos.find(item => item.type === 'page' && item.url.includes(part))
+  }
+  sessionId = (await send('Target.attachToTarget', { targetId: target.targetId, flatten: true }, false)).sessionId
+  try { await work() } finally { sessionId = main }
+  return () => send('Target.closeTarget', { targetId: target.targetId }, false)
+}
+
+async function checkListPopout() {
+  await button('Pop out holdings')
+  const marked = expected => wait('the pop-out marks ' + (expected || 'no ticker'), ticker =>
+    (document.querySelector('.viewer-row[aria-current]')?.querySelector('.viewer-name strong').innerText ?? '') === ticker &&
+      document.querySelectorAll('.viewer-row').length === 1, expected)
+  const close = await inWindow('panel=holdings', async () => {
+    await marked('SPY')
+    assert.deepEqual(await evaluate(() => [document.title, Boolean(document.querySelector('.chart-panel, #manual-order, .app-header')),
+      document.documentElement.scrollWidth > innerWidth]), ['Holdings · Bullward', false, false])
+  })
+  await field('#manual-order input[maxlength="16"]', 'AAPL')
+  await button('Show in chart')
+  await wait('the chart on AAPL', () => new URL(location.href).searchParams.get('symbol') === 'AAPL')
+  await inWindow('panel=holdings', async () => {
+    await marked('')
+    await evaluate(() => document.querySelector('.viewer-row').click())
+    await marked('SPY')
+  })
+  await wait('the chart back on SPY', () => new URL(location.href).searchParams.get('symbol') === 'SPY')
+  await text('.stock-summary', 'SPY')
+  await close()
+  console.log('Browser PASS: Holdings in their own window follow the chart and choose its ticker.')
+}
+
 async function labeledField(name, value = null, optionLabel = null) {
   return wait(optionLabel ?? name, (name, value, optionLabel) => {
     const label = [...document.querySelectorAll('label')].find(item => item.control && item.getClientRects().length &&
@@ -794,7 +831,17 @@ async function checkWorkstation() {
   assert.equal(await evaluate(()=>!!document.querySelector('[data-testid="limit-misses"]')),
     await evaluate(()=>/Local paper/.test(document.querySelector('.chain form').innerText)))
   assert.equal(await evaluate(()=>document.querySelectorAll('.chain svg').length),2)
-  await button('Next expiration · 2039-12-23')
+  const dated=await evaluate(()=>{
+    const head=document.querySelector('[data-testid="chain-expiry"]'),day=head.querySelector('strong')
+    return {text:head.innerText.replace(/\s+/g,' '),larger:parseFloat(getComputedStyle(day).fontSize)>=18}
+  })
+  assert.match(dated.text,/^[A-Z][a-z]{2}, [A-Z][a-z]{2} \d+, 20\d\d \d+ DTE /)
+  assert.ok(dated.larger)
+  await wait('the next expiration',()=>{
+    const next=[...document.querySelectorAll('.chain button')].find(item=>/^Next expiration · Fri, Dec 23, 2039 · \d+ DTE$/.test(item.innerText.trim()))
+    next?.click()
+    return Boolean(next)
+  })
   await wait('two expiration groups',()=>document.querySelectorAll('.chain tbody').length===2)
   await button('Shares')
   await checkVoiceHistory()
@@ -1258,14 +1305,17 @@ async function checkListsAndDesk() {
   await text('.stock-summary', 'SPY')
   await button('Holdings')
   console.log('Browser PASS: Chart holdings, position P&L, watchlist quote and chart selection.')
+  await checkListPopout()
   await field('#manual-order input[maxlength="16"]','SPY')
   await button('Show in chart')
   await text('#manual-order','You own 2 shares')
   for(const [kind,side] of [['limit','Buy'],['stop','Sell']]) {
     await labeledField('Order type',kind)
     await labeledField(kind==='limit'?'Limit price (USD)':'Stop price (USD)','45')
+    if(kind==='limit') await labeledField('Trading hours','extended')
     await submitManualOrder(side)
     await text('.pending-order',kind)
+    await text('.pending-order',kind==='limit'?'Extended hours':'Regular hours')
     await evaluate(()=>document.querySelector('.pending-order button').click())
     await text('#manual-order [role=status]','cancelled')
   }

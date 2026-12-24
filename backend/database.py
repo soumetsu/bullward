@@ -8,7 +8,7 @@ import time
 
 PRIMARY = "primary"
 BARS = "bars"
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 BUSY_TIMEOUT_MS = 30_000
 
 
@@ -1068,6 +1068,17 @@ def _migrate_bars_v17(connection):
     """LIVE automation lives in the primary database only."""
 
 
+def _migrate_primary_v18(connection):
+    """The trading hours of a manual paper stock order: without a value it fills at any hour, as every older one did. And an
+    index for the LIVE positions that automation handed over and the account still holds (kill switch, list of positions)."""
+    _add_column(connection, "paper_orders", "hours", "TEXT CHECK (hours IN ('regular', 'extended', 'all_day'))")
+    connection.execute("CREATE INDEX live_automation_handed_over ON live_automation_lots(account) WHERE state='handed_over' AND remaining>0")
+
+
+def _migrate_bars_v18(connection):
+    """Paper orders live in the primary database only."""
+
+
 PRIMARY_MIGRATIONS = {
     1: _migrate_primary_v1,
     2: _migrate_primary_v2,
@@ -1086,6 +1097,7 @@ PRIMARY_MIGRATIONS = {
     15: _migrate_primary_v15,
     16: _migrate_primary_v16,
     17: _migrate_primary_v17,
+    18: _migrate_primary_v18,
 }
 BARS_MIGRATIONS = {
     1: _migrate_bars_v1,
@@ -1105,6 +1117,7 @@ BARS_MIGRATIONS = {
     15: _migrate_bars_v15,
     16: _migrate_bars_v16,
     17: _migrate_bars_v17,
+    18: _migrate_bars_v18,
 }
 
 

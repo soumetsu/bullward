@@ -115,7 +115,6 @@ class Handle {
   }
   set(value) {
     this.#node.value = value
-    if (this.#node.tag === 'select') for (const option of this.#node.options) option.selected = option.value === String(value)
     this.fire('input')
     this.fire('change')
   }

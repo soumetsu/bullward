@@ -1,13 +1,16 @@
 <script setup>
 import {computed,ref,onBeforeUnmount,watch} from 'vue'
 import {requestJson,postJson} from '../api'
+import HoursPicker from './HoursPicker.vue'
 import PricePicks from './PricePicks.vue'
+import {expiryLabel} from '../contractLabel'
+import {hoursLabel} from '../orderHours'
 import {formatQuoteSource} from '../orderTicket'
 import {forgetTicket,sendTicket,ticketStorage,unansweredTickets} from '../orderRetry'
-const props=defineProps({book:String,symbol:String,remote:Boolean,positions:Array,stockQuote:Object,locked:Boolean,option:Boolean})
+const props=defineProps({book:String,symbol:String,remote:Boolean,positions:Array,stockQuote:Object,locked:Boolean,option:Boolean,market:String})
 const emit=defineEmits(['ordered'])
 const data=ref(null), expiry=ref(''), count=ref(10), center=ref(''), strategy=ref('Single'), legs=ref([])
-const busy=ref(false), sending=ref(false), message=ref(''), limit=ref(''), qty=ref(1), side=ref('BUY')
+const busy=ref(false), sending=ref(false), message=ref(''), limit=ref(''), qty=ref(1), side=ref('BUY'), hours=ref('regular')
 const fields=['Delta','IV','Open interest','Volume','Change','Last','Bid','Ask']
 const keys=['delta','imp_vol','open_interest','volume','change','price','bid','ask']
 const columns=[...fields,'Strike',...fields.slice().reverse()]
@@ -124,6 +127,8 @@ function spark(values){
   const lo=Math.min(...values),span=Math.max(...values)-lo
   return values.map((v,i)=>[2+54*i/(values.length-1),span?16-14*(v-lo)/span:9].join(',')).join(' ')
 }
+const dated=date=>{const {day,dte}=expiryLabel(date);return dte?day+' · '+dte:day}
+const feedOf=q=>[q?.source,(q?.delay??'?')+' min delay'].filter(Boolean).join(' · ')
 function fmt(q,k){
   if(q?.[k]==null)return '—'
   if(k==='imp_vol')return (100*q[k]).toFixed(2)+'%'
@@ -136,7 +141,8 @@ function dismiss(request){forgetTicket(storage,request);readUnanswered()}
 async function order(saved){
   if((!saved&&!held.value)||sending.value||props.locked)return
   sending.value=true;message.value=''
-  const intent=saved??{book:props.book,code:held.value,option:props.option,side:side.value,quantity:qty.value,limit:limit.value}
+  const intent=saved??{book:props.book,code:held.value,option:props.option,side:side.value,quantity:qty.value,limit:limit.value,
+    ...(!props.option&&hours.value!=='regular'?{hours:hours.value}:{})}
   try{
     const r=await sendTicket(storage,intent,request=>postJson('/api/paper/tickets',request))
     message.value=r.status+' · '+r.message;emit('ordered');if(!saved)limit.value=''
@@ -149,7 +155,7 @@ async function order(saved){
   <template v-if="option">
     <p v-if="owned.length">Open contracts <button v-for="p in owned" :key="p.symbol" @click="showHeld(p.symbol)">{{p.shares}} × {{p.symbol}} · View</button></p>
     <div class="tool-form">
-      <label>Expiration<select v-model="expiry" @change="load()"><option v-for="d in data?.dates??[]" :key="d">{{d}}</option></select></label>
+      <label>Expiration<select v-model="expiry" @change="load()"><option v-for="d in data?.dates??[]" :key="d" :value="d">{{dated(d)}}</option></select></label>
       <label>Exact date<input type="date" v-model="expiry" @change="load()"></label>
       <label>Strikes<select v-model="count" @change="load()"><option v-for="n in [5,10,20,40]" :key="n">{{n}}</option></select></label>
       <label>Center strike<input type="number" min="0" step="any" placeholder="Near spot" v-model="center" @change="load()"></label>
@@ -158,14 +164,14 @@ async function order(saved){
     </div>
     <p v-if="busy" role="status">Reading Webull contracts and quotes…</p>
     <template v-if="data">
-      <p><b>{{symbol}} · ${{data.spot}}</b> · {{expiry}} · {{sample?.source||'Quotes unavailable'}}
+      <p><b>{{symbol}} · ${{data.spot}}</b> · {{sample?.source||'Quotes unavailable'}}
         <strong v-if="sample"> · {{sample.delay==null?'Delay unknown':sample.delay+' min delay'}} · sample quote {{new Date(sample.time).toLocaleString()}}</strong></p>
       <small>Updates every 30 seconds. IV lines start after two distinct quotes. Bars compare visible contracts. Hover for quote time.</small>
       <div class="scroll" v-if="contracts.length" @scroll="scrollEnd">
         <table aria-label="Option chain">
           <thead><tr><th colspan="8">Calls</th><th>{{symbol}}</th><th colspan="8">Puts</th></tr>
             <tr><th v-for="(name,i) in columns" :key="i">{{name}}</th></tr></thead>
-          <tbody v-for="page in pages" :key="page.expiry"><tr><th colspan="17" class="expiry">{{page.expiry}} · {{page.contracts[0]?.source}} · {{page.contracts[0]?.delay??"?"}} min delay</th></tr><tr v-for="row in rows(page)" :key="row[8].strike">
+          <tbody v-for="page in pages" :key="page.expiry"><tr><th colspan="17" class="expiry" data-testid="chain-expiry"><div><strong>{{expiryLabel(page.expiry).day}}</strong> <b>{{expiryLabel(page.expiry).dte}}</b> <small>{{feedOf(page.contracts[0])}}</small></div></th></tr><tr v-for="row in rows(page)" :key="row[8].strike">
             <td v-for="({strike,q,key},i) in row" :key="i" :class="{strike,chosen:q&&legs.some(l=>l.symbol===q.symbol)}"
                 :title="q?.time?q.symbol+' · '+new Date(q.time).toLocaleString()+' · '+q.delay+' min delay':''">
               <b v-if="strike">{{strike}}</b>
@@ -180,11 +186,11 @@ async function order(saved){
             </td>
           </tr></tbody>
         </table>
-        <button v-if="nextDate" :disabled="more" @click="append">{{more?"Loading…":"Next expiration · "+nextDate}}</button>
+        <button v-if="nextDate" :disabled="more" @click="append">{{more?"Loading…":"Next expiration · "+dated(nextDate)}}</button>
       </div>
       <p v-else>No standard contracts returned for this expiry.</p>
       <p>{{strategies[strategy]}}</p>
-      <strong v-for="q in legs" :key="q.symbol">{{q.kind}} · {{q.strike}} · {{q.expiry}} &nbsp; </strong>
+      <strong v-for="q in legs" :key="q.symbol" data-testid="chosen-contract">{{q.kind}} · {{q.strike}} · {{dated(q.expiry)}} &nbsp; </strong>
       <p v-if="strategy!=='Single'">{{preview}} · Multi-leg submission disabled.</p>
     </template>
   </template>
@@ -193,13 +199,15 @@ async function order(saved){
     <label>{{option?'Contracts':'Shares'}}<input type="number" min="1" step="1" required v-model.number="qty"></label>
     <label>Limit (USD)<input type="number" min=".0001" step=".0001" required v-model="limit"></label>
     <PricePicks :bid="quoted?.bid" :ask="quoted?.ask" :side="side" :option="option" :value="limit" :note="quotedNote" :disabled="sending||locked" @pick="limit=$event"/>
+    <HoursPicker v-if="!option&&remote" v-model="hours" :market="market" remote :disabled="sending||locked"/>
     <strong>${{total.toFixed(2)}} at limit</strong>
     <button :class="side === 'BUY' ? 'action-buy' : 'action-sell'" :disabled="sending||locked||!limit">{{side}} · {{remote?'Webull paper':'Local paper'}}</button>
   </form>
   <p v-if="misses" class="term-warn-text" data-testid="limit-misses">{{misses}}</p>
   <small>{{remote?'Webull sandbox DAY limits. Manage resting orders in Webull PaperTrade.':'Local options fill immediately at the quoted ask or bid if within your limit. Otherwise the order is declined.'}}
-    <template v-if="option"> Standard contracts × 100. Long positions only. Close local contracts before expiry. No automatic exercise or settlement.</template></small>
-  <p v-for="t in unanswered" :key="t.request_id">No final answer yet: {{t.side}} {{t.quantity}} {{t.code}} at {{t.limit}}
+    <template v-if="!option&&remote"> A DAY order ends by 8 PM ET. Webull takes 24-hour orders only for the stocks and ETFs that it trades overnight.</template>
+    <template v-if="option"> Options trade in regular hours only. Standard contracts × 100. Long positions only. Close local contracts before expiry. No automatic exercise or settlement.</template></small>
+  <p v-for="t in unanswered" :key="t.request_id">No final answer yet: {{t.side}} {{t.quantity}} {{t.code}} at {{t.limit}}<template v-if="t.hours"> · {{hoursLabel(t.hours)}}</template>
     <button :disabled="sending||locked" title="Sends the same order with its original ID, so it cannot fill twice" @click="order(t)">Send again</button>
     <button :disabled="sending" title="Forget this order here. Check your order history first" @click="dismiss(t)">Dismiss</button></p>
   <p role="status">{{message}}</p>
@@ -212,9 +220,14 @@ table{width:100%;font-variant-numeric:tabular-nums;border-collapse:separate;bord
 td,th{text-align:center;padding:6px 5px;font-size:12px}
 thead{position:sticky;top:0;z-index:1;background:var(--term-surface)}
 thead tr:first-child th{font-size:13px;border-bottom:1px solid var(--term-border-strong)}
-.expiry{text-align:left;background:var(--term-surface-alt)}
+.expiry{text-align:left;background:var(--term-surface-alt);padding:10px 8px;border-top:1px solid var(--term-border-strong)}
+.expiry div{position:sticky;left:8px;display:inline-flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;color:var(--term-text)}
+.expiry strong{font-size:18px;line-height:1.2}
+.expiry b{padding:2px 8px;border:1px solid var(--term-border-strong);border-radius:var(--term-radius);font-size:14px}
+.expiry small{font-size:12px;font-weight:500;color:var(--term-text-muted)}
 .strike{background:#82959136;font-weight:700}
 .bar{display:block;padding:6px 3px;background:linear-gradient(90deg,#efb52e55 var(--width),transparent var(--width))}
 svg{display:block;width:52px;height:17px;margin:auto;color:#298fb4}
 input{max-width:145px}
+.chain>small{display:block;margin-top:10px}
 </style>

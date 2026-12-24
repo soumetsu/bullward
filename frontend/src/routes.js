@@ -20,13 +20,15 @@ export const TRADING_SESSIONS = Object.freeze({
   ALL: 'All sessions',
 })
 
-export const POPOUT_PANELS = Object.freeze(['chart', 'inspector', 'quote', 'order', 'setup', 'decisions', 'positions', 'blotter'])
+export const POPOUT_PANELS = Object.freeze(['chart', 'inspector', 'quote', 'order', 'setup', 'decisions', 'positions', 'blotter', 'holdings', 'watchlists'])
 // Chart pop-outs share the chart page and its sessionStorage snapshot; the rest are self-loading panels.
 export const CHART_POPOUTS = Object.freeze(['chart', 'inspector', 'quote'])
-// The other panels (order ticket, automation) are paper only.
+// The panel left of the chart: both tabs can be open in their own windows, side by side.
+export const LIST_POPOUTS = Object.freeze(['holdings', 'watchlists'])
+// The other panels (order ticket, holdings, watchlists, automation) are paper only.
 const LIVE_POPOUTS = Object.freeze({ live: new Set(CHART_POPOUTS) })
 const POPOUTS_BY_VIEW = Object.freeze({
-  live: new Set(['chart', 'inspector', 'quote', 'order']),
+  live: new Set(['chart', 'inspector', 'quote', 'order', ...LIST_POPOUTS]),
   replay: new Set(CHART_POPOUTS),
   automation: new Set(['setup', 'decisions', 'positions', 'blotter']),
 })
@@ -63,6 +65,7 @@ const VALID_POPOUTS = new Set(POPOUT_PANELS)
 const VALID_HORIZONS = new Set(['scalp', 'intraday', 'swing'])
 const VALID_AUTOMATION_INTERVALS = new Set(['1m', '5m', '15m', '1h', '1d'])
 const FALLBACK_ORIGIN = 'http://localhost'
+const LIST_ID = /^[\w-]{1,64}$/
 
 export const PRIMARY_NAV_ITEMS = Object.freeze([
   { view: 'dashboard', label: 'Dashboard', href: routeHref('dashboard', { env: PAPER }) },
@@ -134,6 +137,7 @@ export function parseRoute(input) {
       symbol: DEFAULT_SYMBOL,
       session: DEFAULT_SESSION,
       popout: null,
+      list: '',
       decision: '',
       symbolNotice: '',
       invalid: true,
@@ -158,6 +162,7 @@ export function parseRoute(input) {
       symbol: DEFAULT_SYMBOL,
       session: DEFAULT_SESSION,
       popout: null,
+      list: '',
       decision: '',
       symbolNotice: '',
       invalid: true,
@@ -191,6 +196,8 @@ export function parseRoute(input) {
 
   const rawPanel = params.get('panel')?.trim().toLowerCase() ?? ''
   const popout = popoutsOf(view, env)?.has(rawPanel) ? rawPanel : null
+  const rawList = params.get('list') ?? ''
+  const list = popout === 'watchlists' && LIST_ID.test(rawList) ? rawList : ''
   const decision = params.get('decision')?.trim() ?? ''
 
   return {
@@ -201,6 +208,7 @@ export function parseRoute(input) {
     symbol,
     session,
     popout,
+    list,
     decision,
     invalid,
     invalidReason,
@@ -297,7 +305,7 @@ export function switchHref(currentHref, target) {
   return '/' + url.search
 }
 
-export function popoutHref(currentHref, { replay = false, panel, session = DEFAULT_SESSION, symbol = DEFAULT_SYMBOL, sandbox = false } = {}) {
+export function popoutHref(currentHref, { replay = false, panel, session = DEFAULT_SESSION, symbol = DEFAULT_SYMBOL, sandbox = false, list = '' } = {}) {
   const url = toUrl(currentHref)
   if (!popoutsOf(replay ? 'replay' : 'live', replay ? PAPER : parseRoute(url.href).env)?.has(panel)) return null
   url.pathname = '/'
@@ -313,6 +321,8 @@ export function popoutHref(currentHref, { replay = false, panel, session = DEFAU
     else url.searchParams.delete('feed')
   }
   url.searchParams.set('panel', panel)
+  if (panel === 'watchlists' && LIST_ID.test(list)) url.searchParams.set('list', list)
+  else url.searchParams.delete('list')
   return url.href
 }
 

@@ -441,6 +441,10 @@ test('buildReviewSummary produces unambiguous one-line confirmations', () => {
     }),
     'SELL 1 SPY · STOP @ $45.00 · Est. proceeds $45.00',
   )
+  assert.equal(
+    buildReviewSummary({ symbol: 'SPY', orderType: 'limit', triggerPrice: 45, hours: 'Extended hours', estimate: { estimatedLabel: 'Est. cost', estimatedTotal: 45 } }),
+    'BUY 1 SPY · LIMIT @ $45.00 · Extended hours · Est. cost $45.00',
+  )
 })
 
 test('normalizePositionRow and normalizeClosedRow format equities, options, and percentages', () => {

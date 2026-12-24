@@ -82,6 +82,19 @@ test('another order in between keeps the first unanswered request ID', async () 
   assert.deepEqual(unansweredTickets(storage, 'b2', 3000), [])
 })
 
+test('the trading hours belong to the order, and a record from before them keeps its ID', async () => {
+  const storage = memory(), post = broker(), newId = ids()
+  post.lose = true
+  await assert.rejects(sendTicket(storage, order, post, { now: 1000, newId }))
+  await assert.rejects(sendTicket(storage, { ...order, hours: 'extended' }, post, { now: 1000, newId }))
+  post.lose = false
+  assert.deepEqual(unansweredTickets(storage, 'b1', 2000).map(row => [row.request_id, row.hours]), [['id1', undefined], ['id2', 'extended']])
+  await sendTicket(storage, { ...order, hours: 'regular' }, post, { now: 2000, newId })
+  assert.deepEqual(unansweredTickets(storage, 'b1', 2000).map(row => row.request_id), ['id2'])
+  await sendTicket(storage, { ...order, hours: 'extended' }, post, { now: 2000, newId })
+  assert.equal(post.fills.size, 2)
+})
+
 test('an unconfirmed answer or a refused sign-in keeps the ID and a clear refusal drops it', async () => {
   const storage = memory(), post = broker(), newId = ids()
   const refuse = status => async () => { throw Object.assign(new Error('no'), { status }) }

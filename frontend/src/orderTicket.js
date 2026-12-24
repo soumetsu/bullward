@@ -482,6 +482,7 @@ export function buildReviewSummary({
   useQuote = true,
   quotePrice = null,
   estimate = null,
+  hours = '',
 } = {}) {
   const ticker = String(symbol || '').toUpperCase()
   const verb = action === 'close' ? 'CLOSE' : action.toUpperCase()
@@ -500,7 +501,7 @@ export function buildReviewSummary({
   const estClause = estimate?.estimatedTotal != null
     ? ` · ${estimate.estimatedLabel} ${formatMoney(estimate.estimatedTotal)}`
     : ''
-  return `${verb} ${qtyText} · ${typeLabel}${priceClause}${estClause}`
+  return `${verb} ${qtyText} · ${typeLabel}${priceClause}${hours ? ' · ' + hours : ''}${estClause}`
 }
 
 export function normalizePositionRow(item, now = new Date()) {

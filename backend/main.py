@@ -61,6 +61,7 @@ TAPE_SYMBOL = re.compile(r"[A-Z][A-Z0-9.\-]{0,15}")
 class PaperOrderRequest(BaseModel):
     order_type: Literal["market", "limit", "stop"] = "market"
     trigger_price: str | int | float | None = None
+    hours: Literal["regular", "extended", "all_day"] | None = None
     quote_id: Annotated[int | None, Field(ge=1, le=2**63 - 1)] = None
     request_id: UUID
     action: Literal["buy", "sell", "close", "hold", "wait"]
@@ -313,7 +314,7 @@ app.add_middleware(live_routes.EnvironmentGuard)
 
 # Prompt 87 (G20): bump when the browser/backend contract changes, together with frontend/src/apiRevision.js, so a
 # page served by a newer or older Vite build than the running backend says so instead of failing confusingly.
-API_REVISION = 92
+API_REVISION = 93
 
 
 @app.get("/api/health")
@@ -892,7 +893,7 @@ def submit_paper_order(order: PaperOrderRequest, request: Request):
     try:
         return execute_action(app.state.feed.db_path, str(order.book), order.symbol.upper(),
                               order.action, str(order.request_id), order.quantity, order.cursor, order.quote_id,
-                              order.order_type, order.trigger_price)
+                              order.order_type, order.trigger_price, order.hours)
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 

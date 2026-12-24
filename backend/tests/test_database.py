@@ -28,8 +28,8 @@ class DatabaseMigrationTests(unittest.TestCase):
         with TemporaryDirectory(dir=Path.cwd()) as directory:
             root = Path(directory)
             for kind, version in ((database.PRIMARY, 9), (database.PRIMARY, 12), (database.PRIMARY, 13),
-                                  (database.PRIMARY, 14), (database.PRIMARY, 15), (database.PRIMARY, 16), (BARS, 9),
-                                  (BARS, 12), (BARS, 13), (BARS, 14), (BARS, 15), (BARS, 16)):
+                                  (database.PRIMARY, 14), (database.PRIMARY, 15), (database.PRIMARY, 16), (database.PRIMARY, 17),
+                                  (BARS, 9), (BARS, 12), (BARS, 13), (BARS, 14), (BARS, 15), (BARS, 16), (BARS, 17)):
                 with self.subTest(kind=kind, version=version):
                     fresh = root / f"{kind}-{version}-fresh.sqlite3"
                     upgrade = root / f"{kind}-{version}-upgrade.sqlite3"

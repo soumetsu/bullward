@@ -7,11 +7,12 @@ import { loadQuotes, positionRow, sparkline } from '../quoteView'
 import { routeHref } from '../routes'
 import StockIcon from './StockIcon.vue'
 
-const props = defineProps({ profile: Object, portfolio: Object, symbol: String, market: String, disabled: Boolean })
-defineEmits(['select'])
+const props = defineProps({ profile: Object, portfolio: Object, symbol: String, market: String, disabled: Boolean,
+  popped: Boolean, start: String, list: String })
+defineEmits(['select', 'pop'])
 const lists = ref([])
 const listId = ref('')
-const watching = ref(false)
+const watching = ref(props.start === 'watchlists')
 const range = ref('Day')
 const quotes = ref({})
 const page = ref(0)
@@ -54,7 +55,7 @@ async function loadLists() {
   listError.value = false
   try {
     lists.value = await requestJson('/api/profiles/' + props.profile.id + '/watchlists', { signal: listRequest.signal })
-    listId.value = lists.value.find(list => list.tag === props.portfolio.id)?.id ?? lists.value[0]?.id
+    listId.value = lists.value.find(list => list.id === props.list)?.id ?? lists.value.find(list => list.tag === props.portfolio.id)?.id ?? lists.value[0]?.id
   } catch { listError.value = true } finally { listsLoading.value = false }
 }
 watch([watching, listId, () => props.portfolio.id], () => { page.value = 0 })
@@ -93,16 +94,18 @@ onBeforeUnmount(() => listRequest.abort())
 </script>
 
 <template>
-  <aside class="panel chart-positions" aria-label="Holdings and watchlists">
+  <aside class="panel chart-positions" :class="{ popped }" aria-label="Holdings and watchlists">
     <div class="viewer-tabs">
       <button :aria-pressed="!watching" @click="watching = false">Holdings</button>
       <button :aria-pressed="watching" @click="watching = true">Watchlists</button>
+      <button v-if="!popped" class="viewer-pop" :aria-label="watching ? 'Pop out watchlists' : 'Pop out holdings'" :title="watching ? 'Pop out watchlists' : 'Pop out holdings'"
+              @click="$emit('pop', watching ? { panel: 'watchlists', list: listId } : { panel: 'holdings' })">↗</button>
     </div>
     <div class="viewer-context">
       <select v-if="watching && lists.length" v-model="listId" aria-label="Choose watchlist">
         <option v-for="list in lists" :key="list.id" :value="list.id">{{ list.name }}</option>
       </select>
-      <a v-if="watching" :href="routeHref('watchlists')">Manage</a>
+      <a v-if="watching" :href="routeHref('watchlists')" :target="popped ? '_blank' : undefined">Manage</a>
       <template v-else>
         <strong :title="portfolio.name">{{ portfolio.name }}</strong>
         <small>{{ positions.length }} open</small>
@@ -171,6 +174,8 @@ onBeforeUnmount(() => listRequest.abort())
 .viewer-tabs { gap:0; border-bottom:1px solid var(--term-border); }
 .viewer-tabs button { flex:1; padding:13px 4px; font-size:14px; }
 #app .viewer-tabs button { border:0; border-radius:0; background:transparent; color:var(--term-text-muted); }
+.viewer-tabs .viewer-pop { flex:0 0 38px; padding:13px 0; }
+#app .viewer-tabs .viewer-pop:hover { color:var(--term-text); background:var(--term-hover); }
 #app .viewer-tabs button[aria-pressed=true] { color:var(--term-text); box-shadow:inset 0 -3px var(--term-accent); }
 .viewer-context { padding:10px 12px; gap:10px; }
 .viewer-context strong, .viewer-name small { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -200,6 +205,7 @@ onBeforeUnmount(() => listRequest.abort())
 #app .viewer-price b.positive { background:#087960; color:white; }
 #app .viewer-price b.negative { background:#bf283c; color:white; }
 .chart-positions p, .chart-positions > small { margin:12px; color:var(--term-text-muted); }
-@media (min-width:951px) { .chart-positions { contain:size; min-height:300px; } }
-@media (max-width:950px) { .chart-positions { max-height:340px; grid-column:1/-1; } }
+@media (min-width:951px) { .chart-positions:not(.popped) { contain:size; min-height:300px; } }
+@media (max-width:950px) { .chart-positions:not(.popped) { max-height:340px; grid-column:1/-1; } }
+.popped { max-height:calc(100vh - 28px); }
 </style>

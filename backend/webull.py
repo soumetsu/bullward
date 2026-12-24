@@ -53,9 +53,11 @@ ERRORS = {
 
 
 class WebullError(Exception):
-    """``sent`` is False only when the request provably never left this process."""
+    """``sent`` is False only when the request provably never left this process. ``answer`` is the start of what the paper
+    account said about a refused request. It is unchecked text: never log it or show it as it is (venues.refusal)."""
 
-    def __init__(self, status, http_status=None, sent=True):
+    def __init__(self, status, http_status=None, sent=True, answer=b""):
+        self.answer = answer
         self.http_status = http_status
         self.sent = sent
         self.status = status
@@ -409,7 +411,7 @@ async def _market_request_in_pool(path, params, body=None, *, paper=False):
                 raise WebullError("subscription", 403)
             status = {401: "unauthorized", 403: "forbidden", 429: "limited"}.get(
                 response.status_code, "unavailable" if response.status_code >= 500 else "invalid")
-            raise WebullError(status, response.status_code)
+            raise WebullError(status, response.status_code, answer=response.content[:4096] if paper else b"")
         if len(response.content) > 1_000_000:
             raise WebullError("invalid")
         rows = response.json()

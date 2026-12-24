@@ -1,5 +1,5 @@
 // Prompt 87 (G20): the browser/backend contract revision. Keep equal to API_REVISION in backend/main.py.
-export const API_REVISION = 92
+export const API_REVISION = 93
 
 // Returns null when the running backend matches this page, otherwise a message for the owner. A backend that is
 // unreachable is not reported here (other requests already say "Backend unavailable").

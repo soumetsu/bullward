@@ -23,7 +23,9 @@ import LiveChartTrade from './components/LiveChartTrade.vue'
 import LiveExpiryAlerts from './components/LiveExpiryAlerts.vue'
 import LiveGate from './components/LiveGate.vue'
 import DecisionVoice from './components/DecisionVoice.vue'
+import ListPopout from './components/ListPopout.vue'
 import PaperAccount from './components/PaperAccount.vue'
+import { announceChart, answerPopout } from './chartLink'
 import PaperAutomation from './components/PaperAutomation.vue'
 import PaperPortfolios from './components/PaperPortfolios.vue'
 import ProfileSettings from './components/ProfileSettings.vue'
@@ -61,6 +63,7 @@ import {
   chartHref,
   isHashOnlyNavigation,
   liveSocketUrl,
+  LIST_POPOUTS,
   openPopoutWindow,
   parseRoute,
   popoutHref,
@@ -103,6 +106,7 @@ const paperHref = IS_LIVE ? '' : routeHref('paper')
 const profileHref = routeHref('profile')
 const popout = computed(() => route.value.popout)
 // Order ticket and automation sections load their own data; chart pop-outs reuse the opener's snapshot.
+const listPopout = computed(() => LIST_POPOUTS.includes(popout.value))
 const panelPopout = computed(() => Boolean(popout.value) && !CHART_POPOUTS.includes(popout.value))
 const view = computed(() => route.value.view)
 // PAPER and LIVE (Prompt 87). A page keeps its environment while it is open; the switch loads the other one.
@@ -159,6 +163,13 @@ function openPanel(panel) {
 }
 function openOrderPopout() {
   openPopoutWindow(popoutHref(location.href, { panel: 'order', symbol: orderSymbol.value, session: session.value }), 'order', { width: 1000, height: 860 })
+}
+function openListPopout({ panel, list }) {
+  openPopoutWindow(popoutHref(location.href, { panel, list, symbol: symbol.value, session: session.value }), panel, { width: 400, height: 780 })
+}
+// A list pop-out may ask this window's PAPER chart for another ticker, and marks the ticker the chart shows.
+function onWindowMessage(event) {
+  if (!IS_LIVE && liveView.value && !popout.value && !sandbox.value) answerPopout(event, selectSymbol, () => symbol.value)
 }
 const rows = ref([])
 const crossoversExpanded = ref(false)
@@ -613,6 +624,8 @@ function selectSymbol(next) {
   connect(true)
 }
 
+watch(symbol, next => { if (!IS_LIVE && !popout.value) announceChart(next, localStorage) })
+
 function handlePopstate() {
   const previousHref = lastRouteHref
   const currentHref = location.href
@@ -840,6 +853,7 @@ onMounted(() => {
   window.addEventListener('popstate', handlePopstate)
   window.addEventListener('keydown', chatAskShortcut)
   window.addEventListener('storage', onStorage)
+  window.addEventListener('message', onWindowMessage)
   window.addEventListener('focus', readMainWindow)
   window.addEventListener('pageshow', onPageShow)
   if (IS_LIVE) {
@@ -884,7 +898,7 @@ onMounted(() => {
       return
     }
   }
-  if (!liveView.value || popout.value === 'order') {
+  if (!liveView.value || popout.value === 'order' || listPopout.value) {
     loading.value = false
     if (!popout.value) clock = setInterval(() => { now.value = Date.now() }, 5000)
     return
@@ -895,6 +909,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('popstate', handlePopstate)
   window.removeEventListener('keydown', chatAskShortcut)
   window.removeEventListener('storage', onStorage)
+  window.removeEventListener('message', onWindowMessage)
   window.removeEventListener('focus', readMainWindow)
   window.removeEventListener('pageshow', onPageShow)
   document.removeEventListener('visibilitychange', onTelemetryVisibility)
@@ -1010,6 +1025,10 @@ onBeforeUnmount(() => {
     <p v-if="workspaceError" role="alert">{{ workspaceError }} <button @click="refreshWorkspace()">Retry</button></p>
     <p v-else-if="!profile || (paper && !portfolio)" role="status">Loading workspace…</p>
   </main>
+  <main v-else-if="listPopout" class="panel-popout">
+    <ListPopout v-if="profile && portfolio" :key="profile.id" :panel="popout" :list="route.list" :profile="profile" :portfolio="portfolio" :market="marketPhase" />
+    <p v-else role="status">{{ workspaceError || 'Loading workspace…' }}</p>
+  </main>
   <main v-else :class="popout === 'order' ? 'panel-popout popout-order' : popout ? `popout popout-${popout}` : ''">
     <p v-if="symbolNotice && !popout" class="notice route-notice" role="status">{{ symbolNotice }}</p>
     <div class="page-heading">
@@ -1060,7 +1079,7 @@ onBeforeUnmount(() => {
     <p v-if="!IS_LIVE && !sandbox && !popout && !rows.length && askBlocked" class="muted" data-testid="ask-blocked">Ask about chart · {{ askBlocked }}</p>
     <div class="analysis-grid" :class="{ 'has-viewer': showViewer }">
       <ChartPositions v-if="showViewer" :key="profile.id" :profile="profile" :portfolio="portfolio"
-                      :symbol="symbol" :disabled="portfolioLocked" :market="marketPhase" @select="selectSymbol" />
+                      :symbol="symbol" :disabled="portfolioLocked" :market="marketPhase" @select="selectSymbol" @pop="openListPopout" />
       <section v-if="loading || (!replay && !rows.length && !error && historyStatus === 'Checking Webull history')" class="notice" role="status">Loading candles…</section>
       <section v-else-if="error" class="notice error" role="alert"><h2>Unable to load history</h2><p>{{ error }}</p><p v-if="popout"><a :href="popoutReturnHref">Return to workstation</a></p><button @click="loadHistory">Retry</button></section>
       <section v-else-if="popout === 'quote' && (replay || sandbox)" class="notice" role="status"><h2>Live quote pop-out unavailable here</h2><p>The quote summary panel is available on the production chart.</p><p><a :href="popoutReturnHref">Return to {{ replay ? 'Replay' : 'PaperTrade chart' }}</a></p></section>
@@ -1189,7 +1208,7 @@ onBeforeUnmount(() => {
     <PaperAccount v-if="!IS_LIVE && !replay && !sandbox && (!popout || popout === 'order') && portfolio"
                   id="manual-order" :key="portfolio.id + orderSymbol" :locked="targetTicker !== orderSymbol" live orders-only :book="portfolio.id"
                   :venue="portfolio" :portfolios="portfolios" :portfolio-name="portfolio.name" :symbol="orderSymbol"
-                  :regular-session="(scheduled !== 'unknown' ? scheduled : workspace?.market?.session) === 'RTH'"
+                  :market="marketPhase" :regular-session="marketPhase === 'RTH'"
                   @busy="orderBusy = $event"
                   @ordered="refreshWorkspace()" @select-symbol="!portfolioLocked && (orderSymbol = draft = $event)">
       <template #actions>

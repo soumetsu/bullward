@@ -2,6 +2,7 @@
 import AutomationBadge from './AutomationBadge.vue'
 import { computed, nextTick, ref, watch } from 'vue'
 import { contractLabel } from '../contractLabel'
+import { hoursLabel } from '../orderHours'
 import {
   easternDateKey,
   formatMoney,
@@ -389,6 +390,7 @@ defineExpose({ setTab, resetFilters })
                   {{ (item.action || item.side).toUpperCase() }}
                 </span>
                 {{ item.order_type }}
+                <small v-if="item.hours" class="term-quote-meta">· {{ hoursLabel(item.hours) }}</small>
               </td>
               <td class="num">{{ item.quantity ?? '—' }}</td>
               <td class="num">{{ item.trigger_price ? formatPrice(item.trigger_price) : 'Market' }}</td>
@@ -427,6 +429,7 @@ defineExpose({ setTab, resetFilters })
                   {{ ticket.side }}
                 </span>
                 {{ ticket.status }}
+                <small v-if="ticket.hours" class="term-quote-meta">· {{ hoursLabel(ticket.hours) }}</small>
               </td>
               <td class="num">{{ ticket.qty }}</td>
               <td class="num">{{ ticket.price ? formatPrice(ticket.price) : '—' }}</td>
@@ -503,6 +506,7 @@ defineExpose({ setTab, resetFilters })
                 </span>
                 {{ o.order_type }}
                 <span v-if="o.trigger_price" class="term-mono">{{ formatPrice(o.trigger_price) }}</span>
+                <small v-if="o.hours" class="term-quote-meta">· {{ hoursLabel(o.hours) }}</small>
               </td>
               <td class="num">{{ o.quantity ?? '—' }}</td>
               <td class="col-left">
@@ -557,7 +561,7 @@ defineExpose({ setTab, resetFilters })
                   <span v-if="o.automated" class="term-tag term-tag-auto" style="margin-left: 4px;">AUTO</span>
                 </td>
                 <td class="num">{{ o.qty }}</td>
-                <td class="col-left">{{ o.status }}</td>
+                <td class="col-left">{{ o.status }} <small v-if="o.hours" class="term-quote-meta">· {{ hoursLabel(o.hours) }}</small></td>
                 <td class="num">{{ o.price ? formatPrice(o.price) : '—' }}</td>
                 <td class="col-left term-mono">{{ new Date(o.submitted).toLocaleString() }}</td>
               </tr>
