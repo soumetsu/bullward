@@ -16,8 +16,8 @@ from urllib.parse import quote
 
 from ..schwab import SchwabClient, SchwabError, get_client
 from .base import (TERMINAL, Balances, BrokerAccount, BrokerError, Capabilities, ConnectionState as State, Fill, Leg,
-                   Order, Page, Position, classify, dec, first, moment, option_fields, parse_json, rows_of, stamp,
-                   stated_balances, text, unreadable)
+                   Order, Page, Position, classify, dec, first, moment, newest, option_fields, parse_json, rows_of,
+                   stamp, stated_balances, text, unreadable)
 from . import redaction
 from .identity import Identities, mask
 
@@ -173,11 +173,16 @@ class SchwabAccounts:
 
     async def orders(self, fingerprint: str, since: datetime, until: datetime) -> Page:
         path, found, complete = self._path(fingerprint, "/orders"), {}, True
-        start = since
-        while start < until:
-            end = min(start + ORDER_WINDOW, until)
-            rows = await self._list(path, {"fromEnteredTime": stamp(start), "toEnteredTime": stamp(end),
-                                           "maxResults": str(MAX_ORDERS)})
+        start, last = since, newest(until, self._ahead)
+        while start < last:
+            end = min(start + ORDER_WINDOW, until if start < until else last)
+            try:
+                rows = await self._list(path, {"fromEnteredTime": stamp(start), "toEnteredTime": stamp(end),
+                                               "maxResults": str(MAX_ORDERS)})
+            except BrokerError as error:
+                if start < until or error.http_status != 400:
+                    raise
+                rows, complete = [], False      # it was never tried whether Schwab takes an end that is later than now
             complete = complete and len(rows) < MAX_ORDERS
             for row, group in _flatten(rows):
                 order_id = text(row.get("orderId"))

@@ -45,7 +45,7 @@ Schwab has no practice environment, so its order code is tested only against a s
 | Raw account numbers and hashes | Memory only | Until the backend stops |
 | Fingerprint key | `backend/data/broker-fingerprint.key` | Permanently; losing it means connecting again |
 | How often a broker refused a sign-in | `backend/data/broker-rejections.json` | Until a sign-in works |
-| The newest live order and the kill switch, to notice a restored backup | `backend/data/live-ledger.json` | Kept, replaced with each order |
+| The newest live order and the kill switch, to notice a restored backup | `backend/data/market-observations.live-ledger.json` | Kept, replaced with each order |
 | Chats on LIVE pages | This browser, apart from the PAPER chats | Until you delete them |
 | Account name, mask (`••1234`), fingerprint, class | Database | Archived, not deleted, on a disconnect |
 | Balances, positions, orders read from the broker | Memory, about 30 seconds | Not saved |
@@ -74,7 +74,7 @@ None of the files is in Git. Disconnecting Schwab removes the account links and 
 8. The run armed with typed words. That lasts one session and ends with a restart, a kill, a pause or a change of settings.
 9. A strategy that passes the full evidence bar for that ticker and interval. There is no override.
 
-**Selling** needs neither the re-arm nor a released kill switch, so a stop can still work and you can still sell after a kill. One exception for automation: when it has just taken a stop away to sell and you switch off number 7, it may put a stop back at the same price, for the shares it still holds. It sends nothing else then. If you want to sell at Schwab yourself, look for that stop first.
+**Selling** needs neither the re-arm nor a released kill switch, so a stop can still work and you can still sell after a kill. One exception for automation: when it has just taken a stop away to sell and you switch off number 7, it puts that one stop back at the same price, for no more shares than it covered. It sends nothing else then. If you want to sell at Schwab yourself, look for that stop first.
 
 The limits form suggests $1,000 per order, $500 per market order, 10% of equity per position, 5 open orders, a 2% daily loss and no options. Nothing applies until you save it. Live automation starts with 0.25% risk per trade, 10% per position, a 1% loss per session, 3 buys and 3 losing trades in a row.
 
@@ -97,14 +97,14 @@ If the app does not answer, act at Schwab directly, on its website or by phone. 
 - **Schwab's position list may lag behind its order list.** The delay is not measured yet. Bullward assumes up to 133 seconds and refuses a sale it cannot prove during that time.
 - **Automation's stop at Schwab is placed after the buy fills,** so there are some seconds without one. Only that first stop rests at Schwab. Trailing stops, targets and the exit before the close need Bullward to run.
 - **A stop is not a guaranteed price.** A gap or a halt can lose more than the planned risk.
-- **An order placed elsewhere in a ticker that automation holds** makes it lose track of the position on purpose, and it stops acting for it.
+- **An order placed elsewhere in a ticker that automation holds** makes it lose track of the position on purpose, and it stops acting for it. Its own stop may then still be open at Schwab: the alert names it, and you cancel it there if you hold fewer shares.
 - **Options that expire the same day** have no automatic live exit. The ticket warns and the app alerts, you close them.
-- **A stop can be missing for a moment.** Between taking a stop away and selling, a missing time stamp or a clock error can refuse both the sale and the put-back until Schwab is read cleanly again. An alert says so.
+- **A stop can be missing for a moment.** Automation has to cancel its stop before it can sell. When the sale is refused then, the stop goes back at once, also while a clock error blocks every sale. It cannot go back while Schwab does not answer, lists only a part of the orders, refuses it, or already trades below the stop price. An alert says so.
 - **Reviews:** the live code was written and reviewed by different Claude models while Codex and Gemini were out of quota. One review by another model family is recommended before any unlock.
 
 ## Restoring a backup of the database
 
-A backup does not know what happened after it was made: orders sent since then, the positions automation held, a kill switch pulled later. Bullward keeps the newest order it sent and the state of the kill switch in a small file beside the database, `backend/data/live-ledger.json` (no account data). When the database is older than that file, it starts with the **kill switch pulled** and says why. Then look at the positions, open orders and stops at Schwab, and release the switch when they are right. Automation no longer knows a position it held, so that position is yours. **Leave this file where it is when you put a backup back**; without it a restore is not noticed.
+A backup does not know what happened after it was made: orders sent since then, the positions automation held, a kill switch pulled later. Bullward keeps the newest order it sent and the state of the kill switch in a small file beside the database and named after it, `backend/data/market-observations.live-ledger.json` (no account data). When the database is older than that file, it starts with the **kill switch pulled** and says why. Then look at the positions, open orders and stops at Schwab, and release the switch when they are right. Automation no longer knows a position it held, so that position is yours. **Leave this file where it is and put the backup back under the database's own name**; otherwise a restore is not noticed.
 
 ## Before any unlock
 
@@ -112,5 +112,4 @@ A backup does not know what happened after it was made: orders sent since then, 
 2. Your decisions for manual and for automatic trading (Gates E and F, `docs/design-pipeline.md`).
 3. The rest of the read-only check at Schwab, after your next own trade there: the delay between fills and positions, times of fills, shapes of orders.
 4. A review by Codex or Gemini.
-5. The open points of the last review: that moment without a stop, the note file named after its database, "can sell" that also knows about the clock, and the put-back limited to exactly the stop that was taken away.
-6. A first real order in the smallest size, with you present.
+5. A first real order in the smallest size, with you present.

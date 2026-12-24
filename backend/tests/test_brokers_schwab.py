@@ -4,6 +4,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal as D
 import itertools
 from types import SimpleNamespace
+from unittest import mock
 
 import httpx2 as httpx
 import pytest
@@ -124,7 +125,7 @@ def test_later_reads_use_the_hash_never_the_number(broker, monkeypatch):
         await b.adapter.orders(margin.fingerprint, NOW - timedelta(days=1), NOW)
 
     b.run(read())
-    assert b.paths() == [NUMBERS, path, path + "/orders"]
+    assert b.paths() == [NUMBERS, path, path + "/orders", path + "/orders"]       # these answers have no Date, see ``newest``
     assert all(MARGIN not in str(request.url) and request.method == "GET" for request in b.mock.requests)
 
 
@@ -249,14 +250,16 @@ def order(status="WORKING", order_id=1000200030004, legs=None, executions=None, 
     return row
 
 
-def read_orders(broker, rows, days=1):
+def read_orders(broker, rows, days=1, ahead=0):
+    """``ahead``: what Schwab's answers say about our clock, in seconds."""
     b = broker({f"{ACCOUNTS}/{HASHES[MARGIN]}/orders": rows})
 
     async def read():
         margin, _ = await b.adapter.accounts()
         return await b.adapter.orders(margin.fingerprint, NOW - timedelta(days=days), NOW)
 
-    return b, b.run(read())
+    with mock.patch.object(schwab_accounts, "_ahead", lambda response: None if ahead is None else timedelta(seconds=ahead)):
+        return b, b.run(read())
 
 
 @pytest.mark.parametrize("row, outcome, filled", [
@@ -410,6 +413,28 @@ def test_long_ranges_are_read_in_windows_of_60_days_or_less(broker):
     assert times[0][0] == NOW - timedelta(days=150) and times[-1][1] == NOW
     assert all(left[1] == right[0] for left, right in itertools.pairwise(times))
     assert sent[0]["toEnteredTime"].endswith(".000Z") and len(page.rows) == 1     # the shared boundary is not doubled
+
+
+@pytest.mark.parametrize("ahead, late", [(0, False), (30, False), (-1, True), (None, True)])
+def test_a_list_does_not_end_at_a_now_that_may_be_too_early(broker, ahead, late):
+    """While our clock is behind Schwab's, or may be, there can be orders from what is still the future here."""
+    b, page = read_orders(broker, [order(filledQuantity=0.0)], ahead=ahead)
+    ends = [datetime.fromisoformat(r.url.params["toEnteredTime"]) for r in b.mock.requests if r.url.path.endswith("/orders")]
+    assert ends == [NOW, NOW + timedelta(days=1)][:1 + late] and page.complete and len(page.rows) == 1
+
+
+@pytest.mark.parametrize("status, kept", [(400, True), (500, False)])
+def test_schwab_may_refuse_an_end_that_is_later_than_now(broker, status, kept):
+    """Then the list is not complete, so nothing is sold by it, and the page still shows the rest."""
+    def answer(request):
+        late = datetime.fromisoformat(request.url.params["toEnteredTime"]) > NOW
+        return httpx.Response(status) if late else httpx.Response(200, json=[order(filledQuantity=0.0)])
+    if kept:
+        _, page = read_orders(broker, answer, ahead=None)
+        assert len(page.rows) == 1 and not page.complete
+    else:
+        with pytest.raises(BrokerError):
+            read_orders(broker, answer, ahead=None)
 
 
 def test_a_full_page_is_reported_as_incomplete(broker, monkeypatch):

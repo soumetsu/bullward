@@ -83,7 +83,7 @@ watch(() => lot.value?.id, () => { owner.value = 'keep'; taking.value = '' })
       <p v-if="lot?.state === 'lost_track'">It buys nothing more and sells nothing. Automation already lost track of the position in {{ lot.symbol }}: take it over below.</p>
       <template v-else-if="lot">
         <p>It buys nothing more. <template v-if="soldOut(lot)">It holds no {{ lot.symbol }} now. {{ lot.can_still_fill ? canStillFill(lot) + ' ' : '' }}What should happen with this position?</template><template v-else>What should happen with the {{ sharesText(lotShares(lot)) }} {{ lot.symbol }}?</template> Neither choice sells anything now.</p>
-        <fieldset><label><input v-model="owner" type="radio" value="keep"><span><strong>Automation keeps managing it</strong><br>{{ run.can_sell === true ? 'It sells by its rules, at the latest before the close.' : 'It cannot sell now, because a lock is closed. Only a stop that rests at Schwab still works.' }}</span></label>
+        <fieldset><label><input v-model="owner" type="radio" value="keep"><span><strong>Automation keeps managing it</strong><br>{{ run.can_sell === true ? 'It sells by its rules, at the latest before the close.' : 'It cannot sell now: the messages above say why. Only a stop that rests at Schwab still works.' }}</span></label>
           <label><input v-model="owner" type="radio" value="hand_over"><span><strong>I take it over</strong><br>Automation sends nothing more for it, and you decide when to sell. {{ handOverText(lot, old) }}</span></label></fieldset>
       </template>
       <p v-else>It decides nothing more. It holds no position, and nothing is sold.</p>

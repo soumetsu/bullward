@@ -1323,6 +1323,8 @@ def test_a_position_left_without_a_stop_for_certain_stays_an_alert(desk):
     desk.step(passes=2)
     assert desk.lot("state") == "closing"
     desk.step(21)
+    assert desk.lot("state") == "closing"           # Schwab may still answer the cancel
+    desk.step(10)
     warned = "could not sell it before the close. The stop at Schwab is being cancelled, so nothing may protect the 8 shares."
     assert desk.lot("state") == "handed_over" and warned in desk.alerts()
     assert warned in str(desk.http.ok("get", "/execution")["automation"])
@@ -1721,6 +1723,244 @@ def test_only_the_stop_that_was_taken_away_goes_back_without_the_setting(desk, m
     with pytest.raises(live.HTTPException) as refused:
         submit(desk, "exit", live.ticket("sell", "SPY", 8, "market", None, None, "day", "normal", None), lot=desk.lot("id"))
     assert "automation_setting" in {row["id"] for row in refused.value.detail["locks"]}
+
+
+# ------------------------------------------------------------------------------- the last review: the stop comes back, and only that one
+
+def stops(desk):
+    return [(row["status"], row["orderLegCollection"][0]["quantity"]) for row in desk.listed("STOP")]
+
+
+def later(desk, passes=3, price=605):
+    for _ in range(passes):
+        desk.clock.advance(6)
+        desk.trade(price)
+        desk.step()
+
+
+@pytest.mark.parametrize("doubt", ["date", "clock"])
+def test_a_doubt_that_begins_after_the_cancel_does_not_keep_the_stop_away(desk, monkeypatch, doubt):
+    """R4: the sale waits for a clean read, the stop does not. Once Schwab is certain again, the rest is sold."""
+    taken_away(desk)
+    with monkeypatch.context() as patch:
+        DOUBT[doubt](desk, patch)
+        later(desk)
+        assert stops(desk) == [("CANCELED", 8), ("WORKING", 8)] and desk.listed("MARKET") == [] and desk.lot("state") == "open"
+        old, new = desk.listed("STOP")
+        assert old["stopPrice"] == new["stopPrice"] and deletes(desk) == 1
+    desk.broker.ahead = 0
+    later(desk, 12)
+    assert desk.lot("state", "exit_reason") == ("closed", "trailing_stop") and desk.held() == 0
+
+
+def test_the_stop_waits_while_the_order_list_is_cut_off(desk, monkeypatch):
+    """A sale could be in the missing part, and nothing says so."""
+    taken_away(desk)
+    with monkeypatch.context() as patch:
+        DOUBT["orders"](desk, patch)
+        later(desk)
+        assert stops(desk) == [("CANCELED", 8)] and "Schwab listed only a part of the orders" in desk.alerts()
+    later(desk, 12)
+    assert desk.lot("state", "exit_reason") == ("closed", "trailing_stop")
+
+
+def by_hand(desk, filled, behind=0):
+    """The owner sells at Schwab in those seconds, by a clock that ours is ``behind``. The positions do not show it yet."""
+    row, at = order("SELL", "SPY", 8, price="604.00"), (desk.clock.now() + timedelta(seconds=behind)).strftime("%Y-%m-%dT%H:%M:%S+0000")
+    if filled:
+        row.update(desk.broker.fill(8, 604.0, at))
+    desk.broker.rest(row, enteredTime=at)
+
+
+@pytest.mark.parametrize("filled", [True, False])
+@pytest.mark.parametrize("ahead", [-10, None])
+def test_the_stop_does_not_come_back_for_shares_sold_while_our_clock_is_behind(desk, ahead, filled):
+    """Review 4, Q2: a list that ends at our own now leaves out an order from what is still the future here."""
+    taken_away(desk)
+    desk.broker.ahead = ahead
+    by_hand(desk, filled, behind=10)
+    later(desk)
+    assert stops(desk) == [("CANCELED", 8)] and desk.lot("state") == "lost_track"
+
+
+def test_a_lot_without_a_track_names_the_stop_that_still_rests(desk):
+    """Review 4, Q2: nothing cancels it, so the owner has to know about it."""
+    desk.bought()
+    desk.hold(0)
+    by_hand(desk, True)
+    later(desk)
+    assert desk.lot("state") == "lost_track" and stops(desk) == [("WORKING", 8)]
+    assert "Automation's stop for 8 SPY may still be open at Schwab. Cancel it there if you hold fewer." in desk.alerts()
+
+
+UNCERTAIN = dict(
+    fewer=lambda desk: desk.hold(5), gone=lambda desk: desk.hold(0), sold=lambda desk: by_hand(desk, True), selling=lambda desk: by_hand(desk, False),
+    unread=lambda desk: desk.broker.broken.add(ACCOUNT), unlisted=lambda desk: desk.broker.broken.add(ACCOUNT + "/orders"),
+    nameless=lambda desk: (desk.broker.rest(order("SELL", "AAPL", 1, price="250.00")), DOUBT["nameless"](desk, None)))
+
+
+@pytest.mark.parametrize("ahead", [None, 10])
+@pytest.mark.parametrize("why", list(UNCERTAIN))
+def test_the_stop_comes_back_only_for_shares_that_are_there(desk, why, ahead):
+    """Whatever the clock says, nothing may sell more than the account shows and no other order claims."""
+    taken_away(desk)
+    desk.broker.ahead, placed = ahead, len(desk.broker.placed())
+    UNCERTAIN[why](desk)
+    stop = live.ticket("sell", "SPY", 8, "stop", None, live.Decimal(desk.lot("stop_price")), "gtc", "normal", None)
+    with pytest.raises(live.HTTPException) as refused:
+        submit(desk, "protect", stop, lot=desk.lot("id"))
+    assert refused.value.status_code == 409 and len(desk.broker.placed()) == placed
+
+
+def test_a_stop_that_was_never_taken_away_waits_for_a_clean_read(desk):
+    desk.refuse("STOP")
+    desk.armed().candle()
+    desk.step(passes=2)
+    desk.step(6)
+    desk.broker.place, desk.broker.ahead = desk.market, None
+    placed = len(desk.broker.placed())
+    stop = live.ticket("sell", "SPY", 8, "stop", None, live.Decimal(desk.lot("stop_price")), "gtc", "normal", None)
+    with pytest.raises(live.HTTPException, match="what time it is there"):
+        submit(desk, "protect", stop, lot=desk.lot("id"))
+    assert len(desk.broker.placed()) == placed
+
+
+def replacing(desk):
+    """The stop for 3 is cancelled, so that one for all 8 can take its place."""
+    grown(desk)
+    desk.hold(8)
+    desk.step(6)
+    assert stops(desk) == [("CANCELED", 3)]
+
+
+@pytest.mark.parametrize("cause", ["setting", "clock"])
+def test_what_comes_back_covers_no_more_than_the_stop_did(desk, cause):
+    """R3: without the setting, or while the clock is wrong. One for all shares follows when everything is right again."""
+    replacing(desk)
+    set_env(BULLWARD_LIVE_AUTOMATION=0) if cause == "setting" else setattr(desk.broker, "ahead", 10)
+    later(desk, 21, price=600.0)
+    assert stops(desk) == [("CANCELED", 3), ("WORKING", 3)]
+    assert "8 SPY has no working stop for all of it there" in desk.alerts()
+    set_env()
+    desk.broker.ahead = 0
+    later(desk, 4, price=600.0)
+    assert stops(desk) == [("CANCELED", 3), ("CANCELED", 3), ("WORKING", 8)]
+
+
+def test_a_stop_that_ended_after_it_came_back_does_not_come_back_again(desk):
+    """R3: only the newest stop counts, not any stop that automation cancelled at some time."""
+    taken_away(desk)
+    set_env(BULLWARD_LIVE_AUTOMATION=0)
+    later(desk)
+    assert stops(desk) == [("CANCELED", 8), ("WORKING", 8)]
+    desk.listed("STOP")[1].update(status="EXPIRED", remainingQuantity=0)
+    later(desk, 20)
+    assert stops(desk) == [("CANCELED", 8), ("EXPIRED", 8)] and desk.lot("state") == "open"
+    assert "Not protected at Schwab: 8 SPY" in desk.alerts()
+
+
+def test_a_stop_that_schwab_refuses_to_put_back_is_tried_again(desk):
+    taken_away(desk)
+    set_env(BULLWARD_LIVE_AUTOMATION=0)
+    desk.refuse("STOP")
+    later(desk, 1)
+    assert stops(desk) == [("CANCELED", 8)]
+    desk.broker.place = desk.market
+    later(desk)
+    assert stops(desk) == [("CANCELED", 8), ("WORKING", 8)]
+
+
+@pytest.mark.parametrize("ahead", [None, 10])
+def test_can_sell_knows_that_schwabs_clock_would_refuse_every_sale(desk, ahead):
+    """R2: at once on the page, and in the bar of every LIVE page when it lasts."""
+    desk.bought()
+    desk.broker.ahead = ahead
+    words, bar = "Automation cannot sell 8 SPY: ", lambda: str(desk.http.ok("get", "/execution")["automation"])
+    later(desk, 1, 600.0)
+    view = desk.view()
+    assert view["can_sell"] is False and view["sentence"].endswith("Still manages 8 SPY but cannot sell it now.") and view["lot"]["protected"]
+    assert [row["level"] for row in view["alerts"] if row["text"].startswith(words)] == ["warning"] and words not in bar()
+    later(desk, 21, 600.0)
+    assert [row["level"] for row in desk.view()["alerts"] if row["text"].startswith(words)] == ["danger"] and words in bar()
+    desk.broker.ahead = 0
+    later(desk, 1, 600.0)
+    assert desk.view()["can_sell"] is True and desk.view()["sentence"] == "Managing 8 SPY." and words not in desk.alerts()
+
+
+def test_can_sell_is_false_while_a_due_sale_is_refused(desk):
+    """The page never says that automation can sell next to a message that it could not."""
+    desk.bought()
+    desk.rise()
+    desk.clock.advance(5)
+    desk.trade(605)
+    desk.broker.quotes["SPY"]["quoteTime"] = desk.clock.ms(300)
+    desk.step()
+    assert "should be sold now" in desk.alerts() and desk.view()["can_sell"] is False
+    desk.step(6)
+    assert desk.view()["can_sell"] is False
+    desk.clock.advance(31)
+    desk.trade(619)
+    desk.step(6)
+    assert desk.view()["can_sell"] is True and "should be sold now" not in desk.alerts()
+
+
+def last_call(desk, cancel=None):
+    """Two seconds before automation gives up, its stop is cancelled for the sale."""
+    desk.bought()
+    if cancel:
+        desk.broker.cancel = cancel
+    desk.clock.set(datetime(2026, 12, 23, 20, 57, 58, tzinfo=UTC))
+    desk.trade(600.0)
+    desk.step()
+    assert desk.lot("state") == "closing" and desk.listed("MARKET") == []
+
+
+RESTS = "could not sell it before the close. A stop for 8 shares rests at Schwab at $"
+
+
+def test_a_position_gets_its_stop_back_before_it_is_handed_over(desk):
+    """L-a: two minutes before the close the sale is over, but not the protection."""
+    last_call(desk)
+    desk.clock.advance(3)
+    desk.trade(600.0)
+    desk.step()
+    assert stops(desk) == [("CANCELED", 8), ("WORKING", 8)] and desk.listed("MARKET") == []
+    desk.step(1)
+    assert desk.lot("state") == "handed_over" and RESTS in desk.alerts() and desk.listed("MARKET") == []
+
+
+def test_the_hand_over_waits_for_the_answer_to_a_cancel(desk):
+    """L-a: the cancel is under way when automation gives up. It ends a moment later, and the stop comes back first."""
+    last_call(desk, lambda key: httpx.Response(200))
+    desk.step(3)
+    assert desk.lot("state") == "closing" and stops(desk) == [("WORKING", 8)]
+    desk.listed("STOP")[0].update(status="CANCELED", remainingQuantity=0)
+    desk.trade(600.0)
+    desk.step(6)
+    desk.step(1)
+    assert stops(desk) == [("CANCELED", 8), ("WORKING", 8)] and desk.lot("state") == "handed_over" and RESTS in desk.alerts()
+
+
+def test_a_position_that_gets_no_stop_back_is_handed_over_without_one(desk):
+    last_call(desk)
+    desk.refuse("STOP")
+    desk.clock.advance(3)
+    desk.trade(600.0)
+    desk.step()
+    assert desk.lot("state") == "handed_over" and "Nothing protects the 8 shares at Schwab." in desk.alerts()
+
+
+def test_a_refused_sale_keeps_how_high_the_price_was(desk):
+    """The minute that raised the trail and the price that ends the trade arrive in one pass, and Schwab refuses the sale."""
+    desk.bought()
+    desk.trade(620)
+    desk.clock.advance(60)
+    desk.trade(605)
+    desk.refuse("MARKET")
+    desk.step()
+    desk.step(1, 2)
+    assert desk.lot("state") == "open" and [row["status"] for row in desk.listed("STOP")] == ["CANCELED", "WORKING"]
+    assert json.loads(desk.lot("exit_state"))["state"]["high_water"] >= 620
 
 
 def test_a_disconnect_that_fails_hands_nothing_over(desk):

@@ -268,11 +268,12 @@ def _shown(db, row):
     return {**{name: row[name] for name in SHOWN}, "events": [dict(event) for event in events]}
 
 
-# A copy of the database put back does not know what was sent after it was made. ``live-ledger.json`` beside it does: the
-# newest order that was sent and the kill switch, as the database had them. It holds no account data.
+# A copy of the database put back does not know what was sent after it was made. ``<database>.live-ledger.json`` beside it
+# does: the newest order that was sent and the kill switch, as the database had them. It holds no account data.
 
 def _ledger(path):
-    return Path(path).with_name("live-ledger.json")
+    """Named after its database: another one in the same folder has a note of its own."""
+    return Path(path).with_name(f"{Path(path).stem}.live-ledger.json")
 
 
 def _note_ledger(path):
@@ -695,10 +696,11 @@ def _certain(facts, account, name, long, now):
     return certain, max(math.ceil(wait.total_seconds()), 1)
 
 
-def _free_to_sell(facts, account, name, hidden, now):
+def _free_to_sell(facts, account, name, hidden, now, put_back=False):
     """Whole units of a holding that an exit may sell: what is there for certain, minus what open sell orders claim, minus
-    our own orders Schwab does not show. None when Schwab does not state enough to know, or our clock is off."""
-    if facts.positions is None or facts.orders is None or not facts.orders_complete or _clock_problem(facts):
+    our own orders Schwab does not show. None when Schwab does not state enough to know, or our clock is off. A stop that
+    is put back does not wait for the clock: ``_certain`` then counts every known sell as just made."""
+    if facts.positions is None or facts.orders is None or _doubt(facts, name, put_back):
         return None
     held, claimed = _held(facts.positions, name), _working_sells(_claims(facts), name)
     if held is None or claimed is None:
@@ -779,8 +781,9 @@ def untradable(account):
     return "Schwab has not reported this as a cash or margin account. Refresh the account first."
 
 
-def _evaluate(db, account, order, facts, now, *, own=None):
-    """Every check of one order against fresh facts and the ledger. ``own`` is the order's intent, once it has one."""
+def _evaluate(db, account, order, facts, now, *, own=None, put_back=False):
+    """Every check of one order against fresh facts and the ledger. ``own`` is the order's intent, once it has one.
+    ``put_back``: a stop that automation took away a moment ago, see ``_puts_back``."""
     review = _Review()
     ledger = [row for row in _open_rows(db, account["id"]) if row["id"] != own]
     hidden = _hidden(ledger, facts)
@@ -795,18 +798,27 @@ def _evaluate(db, account, order, facts, now, *, own=None):
         review.value = review.price * order["quantity"] * _multiplier(order)
     review.fees = OPTION_FEE_PER_CONTRACT * order["quantity"] if order["asset_type"] == "option" else STOCK_COMMISSION
     if order["role"] == "exit":
-        _exit_gates(review, account, order, facts, hidden, now)
+        _exit_gates(review, account, order, facts, hidden, now, put_back)
     else:
         _entry_gates(review, db, account, order, facts, now, ledger, hidden)
     return review
 
 
-def _unsellable(facts, name):
-    """Why no sale of this instrument could pass, whatever is held of it, or None."""
+def _doubt(facts, name, put_back=False):
+    """Why a sale has to wait for a cleaner read, or None: the order list is cut off, or its times mean nothing."""
     if not facts.orders_complete:
         return f"Schwab listed only a part of the orders, so it is not certain how much of {name} is free to sell. Sell it at Schwab."
-    if problem := _clock_problem(facts):
-        return problem
+    return None if put_back else _clock_problem(facts)
+
+
+def unsellable(facts, name):
+    """Why nothing of this instrument could be sold on this read, whatever is held of it, or None."""
+    if facts.positions is None or facts.orders is None:
+        return f"Schwab's positions and orders could not be read just now. {facts.message}".strip()
+    return _doubt(facts, name) or _unlisted(facts, name)
+
+
+def _unlisted(facts, name):
     return _unstated(name) if _working_sells(_claims(facts), name) is None else None
 
 
@@ -815,14 +827,14 @@ def _unstated(name):
             "Sell it at Schwab.")
 
 
-def _exit_gates(review, account, order, facts, hidden, now):
+def _exit_gates(review, account, order, facts, hidden, now, put_back):
     """An exit only has to sell what is held and free: no switch, limit or balance may keep a position open."""
     name = order["instrument"]
     if facts.positions is not None and facts.orders is not None:
         long, short = _held(facts.positions, name) or (Decimal(0), Decimal(0))
-        free = _free_to_sell(facts, account["id"], name, hidden, now)
+        free = _free_to_sell(facts, account["id"], name, hidden, now, put_back)
         certain, seconds = _certain(facts, account["id"], name, long, now)
-        if problem := _unsellable(facts, name) or (_unstated(name) if free is None else None):
+        if problem := _doubt(facts, name, put_back) or _unlisted(facts, name) or (_unstated(name) if free is None else None):
             review.gate("held", False, "", problem)
         elif not long or short:
             review.gate("held", False, "", f"This account holds no {name} to sell. Short selling and writing options are "
@@ -1209,7 +1221,7 @@ async def _to_the_end(path, intent, claim):
 async def _send(path, account, row):
     service, ref = get_service(), None
     if not await asyncio.to_thread(_note_ledger, path) and row["role"] == "entry":
-        receipt = _schwab_orders.Receipt("unsent", "Nothing was bought: Bullward could not note this order in live-ledger.json.")
+        receipt = _schwab_orders.Receipt("unsent", f"Nothing was bought: Bullward could not note this order in {_ledger(path).name}.")
     else:
         try:
             receipt = await _transport(account).place(account["fingerprint"], _schwab_orders.order_json(row))
@@ -2287,7 +2299,7 @@ def not_flat(db, run, facts, symbol):
     """Why a run may not buy this ticker, or None: the whole holding has to be the lot."""
     if not complete(facts):
         return "Schwab's positions and orders could not be read completely."
-    if problem := _unsellable(facts, symbol):
+    if problem := unsellable(facts, symbol):
         return f"Nothing is bought that could not be sold again. {problem}"
     shares, _ = holding(facts, symbol)
     if shares is None or shares:
@@ -2324,10 +2336,17 @@ def sale_problem(db, account, lot, facts):
     return " ".join(_evaluate(db, account, order, facts, _now(), own=stop and stop["id"]).failed) or None
 
 
+def taken_away(orders):
+    """The stop that automation cancelled and that nothing has replaced yet, or None. One that Schwab refused replaced nothing."""
+    stop = next((row for row in reversed(orders) if row["purpose"] == "protect" and row["state"] not in ("void", "rejected")), None)
+    return stop if stop and stop["state"] in FINAL and stop["cancel_requested_at"] and left_to_fill(stop) > 0 else None
+
+
 def _puts_back(db, lot, order):
-    """Whether this is the stop of a lot whose stop automation itself took away."""
-    return order["stop_price"] is not None and Decimal(order["stop_price"]) == Decimal(lot["stop_price"]) and any(
-        row["purpose"] == "protect" and row["state"] in FINAL and row["cancel_requested_at"] for row in lot_orders(db, lot["id"]))
+    """Whether this is the very stop that automation took away: at its price, and for no more than it still covered."""
+    stop = taken_away(lot_orders(db, lot["id"]))
+    return bool(stop) and order["stop_price"] is not None and Decimal(order["stop_price"]) == Decimal(stop["stop_price"]) and (
+        order["quantity"] <= left_to_fill(stop))
 
 
 def _entry_problem(db, account, run, job, order, facts, now):
@@ -2395,8 +2414,8 @@ def _claim_for_run(path, run_id, purpose, lot_id, order, job_id, evidence, inten
         job = db.execute("SELECT * FROM live_automation_jobs WHERE id=?", (job_id,)).fetchone() if entry else None
         lot = None if entry else db.execute("SELECT * FROM live_automation_lots WHERE id=?", (lot_id,)).fetchone()
         locks = run_locks(path, db, account, run, evidence(db, run, now) if entry else None, entry=entry)
-        if purpose == "protect" and lot and _puts_back(db, lot, order) and not next(
-                lock["open"] for lock in locks if lock["id"] == "automation_setting"):
+        put_back = purpose == "protect" and lot is not None and _puts_back(db, lot, order)
+        if put_back and not next(lock["open"] for lock in locks if lock["id"] == "automation_setting"):
             # The owner switched automation off between the cancel of the stop and the sale: the stop goes back all the same.
             locks = [lock for lock in locks if lock["id"] not in ("automation_setting", "lease")]
         _require_open(locks)
@@ -2408,7 +2427,7 @@ def _claim_for_run(path, run_id, purpose, lot_id, order, job_id, evidence, inten
             raise Busy(409, "Another order of this account is being sent.")
         if _ended_unseen(db, account["id"], facts):
             raise Busy(409, "Another order of this account has just ended.")
-        review = _evaluate(db, account, order, facts, now)
+        review = _evaluate(db, account, order, facts, now, put_back=put_back)
         if review.failed:
             raise HTTPException(409, dict(message="The order does not pass every check. " + " ".join(review.failed),
                                           gates=review.gates))

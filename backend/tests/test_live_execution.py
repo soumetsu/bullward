@@ -21,6 +21,7 @@ from backend import auth, live_accounts, live_execution as live, live_order_rout
 from backend.brokers import schwab_accounts, schwab_orders, service as broker_service
 from backend.brokers.base import Fill, Leg, Order, Position
 from backend.brokers.identity import Identities, IdentityError
+from backend.observations import initialize_database
 from backend.tests import fake_schwab
 from backend.tests.fake_schwab import ACCOUNT, CALL, HASH, NUMBER, ORIGIN, TODAY, FakeSchwab, contract, order, stock
 
@@ -199,7 +200,7 @@ RUN_USE = {"SIGNAL_AGE", "UNFINISHED_LOT", "POSITIONS_LAG", "FINAL", "STOCK_COMM
            "untradable", "lot_of", "hand_over_text", "note_run", "disarm", "take_over", "take_lease", "engine_running", "arming_hash",
            "arming_problem", "run_locks", "kill_reason", "hand_over_note", "engine_read", "evaluate_only", "holding", "complete", "outside_orders", "not_flat", "lot_left",
            "submit_for_run", "cancel_for_run", "ticket", "et", "UNREAD", "lot_orders", "alive", "covered", "can_still_fill", "read_lately",
-           "sale_problem", "never_settled"}
+           "sale_problem", "never_settled", "unsellable", "taken_away", "left_to_fill"}
 # Dynamic imports that exist, word for word. Each takes its name from a table in the same file.
 ENGINE = "backend/live_automation.py"
 DYNAMIC = {"backend/feed_compare.py": {"import importlib", "importlib.import_module(f'{__package__}.{module_name}')"},
@@ -2535,14 +2536,14 @@ def test_a_clock_error_that_a_slow_answer_hides_does_not_shorten_the_wait(accoun
     assert account.read(live.POSITIONS_LAG.total_seconds() - 10, 100, sell) == 100
 
 
-@pytest.mark.parametrize("ahead, reads", [(0, 1), (200, 2), (None, 2)])
-def test_a_buy_reads_twice_when_our_clock_cannot_date_a_fill(http, broker, clock, ahead, reads):
-    """C3: the fill looks old to a clock that is ahead."""
+@pytest.mark.parametrize("ahead, lists", [(0, 1), (200, 2), (None, 4)])
+def test_a_buy_reads_twice_when_our_clock_cannot_date_a_fill(http, broker, clock, ahead, lists):
+    """C3: the fill looks old to a clock that is ahead. Without Schwab's time each read asks for two lists, see ``newest``."""
     broker.accept(order("BUY", "SPY", 1), **broker.fill(1, 600.0, clock.text(400)))
     broker.ahead = ahead
     before = broker.reads.count(ACCOUNT + "/orders")
     http.prepare(BUY)
-    assert broker.reads.count(ACCOUNT + "/orders") - before == reads
+    assert broker.reads.count(ACCOUNT + "/orders") - before == lists
 
 
 @pytest.mark.parametrize("listed", ["late", "regressing"])
@@ -2560,8 +2561,12 @@ def test_a_buy_that_the_order_list_does_not_have_yet_is_not_counted_twice(accoun
 
 # ------------------------------------------------------------------------------- a database that is older than the last live order
 
+def note_of(http):
+    return http.db.with_name(f"{http.db.stem}.live-ledger.json")
+
+
 def noted(http):
-    return json.loads(http.db.with_name("live-ledger.json").read_text(encoding="utf-8"))
+    return json.loads(note_of(http).read_text(encoding="utf-8"))
 
 
 def copy_of(http, name="backup"):
@@ -2592,7 +2597,7 @@ def test_the_newest_order_is_noted_before_its_request(http, broker):
     first, second = http.send(), http.send(SELL, quantity=1)
     assert [row["intent"] for row in seen] == [first["id"], second["id"]] and set(seen[0]) == {"intent", "at", "killed"}
     assert seen[1]["at"] >= second["dispatched_at"] and seen[1]["killed"] is False
-    assert http.db.with_name("live-ledger.json").stat().st_mode & 0o777 == 0o600
+    assert note_of(http).stat().st_mode & 0o777 == 0o600
 
 
 def test_without_the_note_nothing_is_bought_and_selling_goes_on(http, broker, monkeypatch):
@@ -2643,12 +2648,27 @@ def test_a_copy_that_has_the_last_order_starts_as_it_was(http):
 
 def test_nothing_happens_without_a_file_or_an_order(linked):
     live.recover(linked.db)
-    assert switch(linked) == (0, None) and not linked.db.with_name("live-ledger.json").exists()
+    assert switch(linked) == (0, None) and not note_of(linked).exists()
+
+
+def test_each_database_of_a_folder_has_a_note_of_its_own(http):
+    """R1: the note of another database neither kills this one nor hides that an older copy of it was put back."""
+    http.send()
+    saved = copy_of(http)
+    sent = http.send()
+    other = http.db.with_name("other.sqlite3")
+    initialize_database(other)
+    live.recover(other)
+    with closing(sqlite3.connect(other)) as c:
+        assert c.execute("SELECT killed FROM live_execution_state WHERE scope='global'").fetchone() == (0,)
+    assert live._note_ledger(other) and noted(http)["intent"] == sent["id"]
+    put_back(http, saved)
+    assert switch(http) == (1, f"The database is older than the last live order. {CHECK}")
 
 
 def test_a_note_that_cannot_be_read_counts_as_a_kill(http):
     http.send()
-    http.db.with_name("live-ledger.json").write_text("{", encoding="utf-8")
+    note_of(http).write_text("{", encoding="utf-8")
     live.recover(http.db)
     assert switch(http) == (1, f"The note of the last live order cannot be read. {CHECK}")
 

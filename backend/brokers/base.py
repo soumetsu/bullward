@@ -246,6 +246,12 @@ def option_fields(symbol: str | None) -> dict | None:
                 option_type="CALL" if side == "C" else "PUT")
 
 
+def newest(until: datetime, ahead: timedelta | None) -> datetime:
+    """The end to ask an order list for. While our clock is behind the broker's (``Page.ahead``), or may be, orders there are
+    from what is still the future here, and a list that ends at our own now leaves them out without a word."""
+    return until if ahead is not None and ahead >= timedelta(0) else until + timedelta(days=1)
+
+
 # --------------------------------------------------------------------------- order outcome
 
 TERMINAL = frozenset({"filled", "cancelled", "canceled", "rejected", "expired", "failed", "replaced"})

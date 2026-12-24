@@ -594,6 +594,12 @@ def _asked(row):
     return row["cancel_requested_at"] is not None and _now() - _time(row["cancel_requested_at"]) < CANCEL_AGAIN
 
 
+def _unanswered(row):
+    """Whether it was sent, or its cancel was asked for, so recently that the next reads still have to say what came of it."""
+    at = row["cancel_requested_at"] or (None if row["state"] in ("working", "partial") else row["dispatched_at"])
+    return at is not None and _now() - _time(at) < CANCEL_AGAIN
+
+
 def _filled(row):
     return Decimal(row["filled_quantity"] or 0)
 
@@ -737,7 +743,7 @@ def _watch_loss(db, run, lot, facts, now):
 
 
 def _judge(path, run, lot):
-    """What the exit rules say now. Saves how far they have looked."""
+    """(what the exit rules say now, the lot). Saves how far they have looked."""
     now, data = _now(), json.loads(lot["exit_state"])
     with _reading(path) as db:
         saved = db.execute("SELECT record FROM live_automation_signals WHERE run=? AND symbol=?", (run["id"], lot["symbol"])).fetchone()
@@ -753,8 +759,8 @@ def _judge(path, run, lot):
     data["state"] = step.state.to_dict()
     if step.last_bar != lot["last_bar"] or json.dumps(data) != lot["exit_state"]:
         with transaction(path) as db:
-            _set(db, lot, exit_state=json.dumps(data), last_bar=step.last_bar)
-    return step.decision
+            lot = _set(db, lot, exit_state=json.dumps(data), last_bar=step.last_bar)
+    return step.decision, lot
 
 
 # ------------------------------------------------------------------------------- the engine
@@ -768,11 +774,27 @@ class Memory:
     fits: bool = False                  # by the read of this pass
     below: datetime | None = None
     retry_at: datetime | None = None
+    doubt: tuple | None = None          # (why the last read lets nothing be sold, since when)
+    unsold: str | None = None           # why the sale that is due was refused
+
+
+_memories = {}          # database -> what the engine of this process remembers, by lot
+
+
+def _hindered(path, lot):
+    """Why the engine could not sell this lot right now, apart from the locks: (a doubt about the reads, whether it lasts, the
+    refusal of a sale that is due)."""
+    memory = _memories.get(str(path), {}).get(lot["id"]) if lot else None
+    if memory is None:
+        return None, False, None
+    why, since = memory.doubt or (None, 0)
+    return why, bool(why) and monotonic() - since > UNPROTECTED.total_seconds(), memory.unsold
 
 
 class Engine:
     def __init__(self, path):
         self.path, self.memory, self.pruned = path, {}, None
+        _memories[str(path)] = self.memory
 
     async def run(self):
         while True:
@@ -899,6 +921,8 @@ class Engine:
             account = await self._look(live.run_account, run)
             memory.facts = await live.engine_read(self.path, account)
             memory.read_at = monotonic()
+            why = live.unsellable(memory.facts, lot["symbol"])
+            memory.doubt = why and (why, memory.doubt[1] if memory.doubt else memory.read_at)
             lot, orders, memory.fits = await asyncio.to_thread(_follow, self.path, run, memory.facts)
             memory.matched |= memory.fits
         if lot is None or lot["state"] == "opening" or not lot["remaining"]:
@@ -909,7 +933,13 @@ class Engine:
         bounds = session_bounds(_day(now))
         trading = bool(bounds) and bounds[0] <= now < bounds[1]
         if trading and now >= bounds[1] - LAST_CALL and not _alive(orders, "exit"):
-            return await self._give_up(lot)
+            if not _alive(orders, "protect"):       # the sale is over, not the protection
+                await self._protect(run, lot, orders, memory)
+                orders = await self._look(_orders, lot["id"])
+            stop = _alive(orders, "protect")
+            if not stop or not _unanswered(stop):
+                await self._give_up(lot)
+            return
         if fresh and lot["state"] == "open" and not _alive(orders, "protect"):     # before anything that can fail
             await self._protect(run, lot, orders, memory)
             orders = await self._look(_orders, lot["id"])
@@ -928,7 +958,7 @@ class Engine:
     async def _watch(self, run, lot, orders, memory, now, flatten):
         """Ask the exit rules. Returns the lot, ``closing`` when it is to be sold now. When they fail, the time still counts."""
         try:
-            decision = await asyncio.to_thread(_judge, self.path, run, lot)
+            decision, lot = await asyncio.to_thread(_judge, self.path, run, lot)
         except Exception as error:
             log.exception("Live automation: the exit rules failed.")
             if now < flatten:
@@ -936,7 +966,7 @@ class Engine:
                 return lot
             decision = risk.ExitDecision("exit", "session_flatten", None, None, None)
         if decision is None or decision.action != "exit":
-            memory.below = None
+            memory.below = memory.unsold = None
             if _alive(orders, "protect"):
                 await self._say(lot, None)
             return lot
@@ -948,7 +978,8 @@ class Engine:
                 return lot
         if memory.retry_at and now < memory.retry_at:
             return lot
-        if problem := await self._cannot_sell(run, lot, memory, bid):
+        memory.unsold = problem = await self._cannot_sell(run, lot, memory, bid)
+        if problem:
             await self._say(lot, f"This position should be sold now ({_reason(decision.reason)}), but it cannot be. {problem}"
                                  f"{' The stop is not touched.' if stop else ''}")
             return lot
@@ -994,7 +1025,7 @@ class Engine:
 
     async def _refused(self, run, lot, orders, memory, why):
         """The position could not be sold: its stop goes back at once, and the exit is tried again a little later."""
-        memory.retry_at = _now() + RETRY
+        memory.retry_at, memory.unsold = _now() + RETRY, why
         lot = await self._db(lambda db: _set(db, lot, "open", why, state="open", exit_reason=None,
                                              note=f"The sale was refused and is tried again. {why}"))
         await self._protect(run, lot, orders, memory)
@@ -1009,11 +1040,15 @@ class Engine:
             return
         if sum(row["purpose"] == "protect" and row["state"] == "rejected" for row in orders) >= PROTECT_TRIES or _alive(orders, "exit"):
             return
-        order = live.ticket("sell", lot["symbol"], lot["remaining"], "stop", None, Decimal(lot["stop_price"]), "gtc", "normal", None)
-        try:
-            await self._submit(run, "protect", lot["id"], order)
-        except HTTPException as error:
-            await self._say(lot, f"The stop is not placed yet. {_message(error)}")
+        away, refused = live.taken_away(orders), None
+        # One for all of the lot. When that is refused, the stop that was taken away comes back for the part it covered.
+        for quantity in dict.fromkeys((lot["remaining"], min(lot["remaining"], live.left_to_fill(away)) if away else lot["remaining"])):
+            order = live.ticket("sell", lot["symbol"], quantity, "stop", None, Decimal(lot["stop_price"]), "gtc", "normal", None)
+            try:
+                return await self._submit(run, "protect", lot["id"], order)
+            except HTTPException as error:
+                refused = refused or error
+        await self._say(lot, f"The stop is not placed yet. {_message(refused)}")
 
     async def _cancel(self, run, order):
         """Ask once, and again when nothing came of it. The next reads say what happened."""
@@ -1111,7 +1146,7 @@ def _what(lot):
     return f"{number} {lot['symbol']}" if number else lot["symbol"]
 
 
-def _alerts(run, lot, orders, left_behind, never_settled, exit_locks, engine, day, ends, now):
+def _alerts(run, lot, orders, left_behind, never_settled, exit_locks, hindered, engine, day, ends, now):
     """What the owner has to know or do, the worst first."""
     found = []
 
@@ -1127,7 +1162,11 @@ def _alerts(run, lot, orders, left_behind, never_settled, exit_locks, engine, da
         unknown = next((row for row in orders if row["state"] == "unknown"), None)
         entry = orders[0]
         if lot["state"] == "lost_track":
-            alert("danger", f"Automation lost track of {lot['symbol']} and sends nothing more for it. {lot['note'] or ''}".strip(),
+            stop = _alive(orders, "protect")
+            rests = stop and (f"Automation's stop for {live.left_to_fill(stop)} {lot['symbol']} may still be open at Schwab. Cancel it there "
+                              "if you hold fewer.")
+            alert("danger", " ".join(filter(None, (f"Automation lost track of {lot['symbol']} and sends nothing more for it.",
+                                                   lot["note"], rests))),
                   "Look at the position at Schwab, then take the position over.")
         else:
             if not engine:
@@ -1154,6 +1193,11 @@ def _alerts(run, lot, orders, left_behind, never_settled, exit_locks, engine, da
         closed = [lock["detail"] for lock in exit_locks if not lock["open"] and lock["id"] != "lease"]
         if closed and lot["state"] != "lost_track" and (lot["remaining"] or lot["state"] == "opening"):
             alert("danger", f"Automation cannot sell {what}: {' '.join(closed)}", "Change what is named here, or take the position over.")
+        why, lasts, _ = hindered
+        if why and not closed and lot["state"] != "lost_track" and lot["remaining"] and live.read_lately(lot) and (
+                lasts or why not in (lot["note"] or "")):       # what cannot be read for longer has its own alert above
+            alert("danger" if lasts else "warning", f"Automation cannot sell {what}: {why}",
+                  "Correct what is named here, or take the position over." if lasts else None)
         if lot["state"] != "lost_track" and lot["note"]:
             alert("warning", lot["note"])
     if run["state"] == "paused":
@@ -1206,8 +1250,8 @@ def _alarms(path, db, run, now):
     """The alerts of a run, without a look at its evidence."""
     lot, exit_locks = _lot_in(db, run), _exit_locks(path, db, run)[0]
     left_behind, never_settled = ([row for row in rows if row["run"] == run["id"]] for rows in (_left_behind(db, now), live.never_settled(db)))
-    return _alerts(run, lot, _orders(db, lot["id"]) if lot else [], left_behind, never_settled, exit_locks, live.engine_running(db),
-                   _today(db, run, now), _sign_in_ends(), now)
+    return _alerts(run, lot, _orders(db, lot["id"]) if lot else [], left_behind, never_settled, exit_locks, _hindered(path, lot),
+                   live.engine_running(db), _today(db, run, now), _sign_in_ends(), now)
 
 
 def _let_go(db, now):
@@ -1239,7 +1283,8 @@ def _run_view(path, db, run):
     problem = None if connected else exit_locks[0]["detail"]
     opened = {lock["id"]: lock["open"] for lock in locks}
     armed, config = run["mode"] == "armed" and opened.get("arming", False), json.loads(run["settings"])
-    would, can_sell = _would_have(db, run, now), all(lock["open"] for lock in exit_locks)
+    why, _, unsold = _hindered(path, lot)
+    would, can_sell = _would_have(db, run, now), all(lock["open"] for lock in exit_locks) and not (why or unsold)
     last = {item["symbol"]: db.execute("""SELECT * FROM live_automation_jobs WHERE run=? AND symbol=? AND interval=?
                                           ORDER BY candle DESC LIMIT 1""", (run["id"], item["symbol"], item["interval"])).fetchone()
             for item, _ in found}

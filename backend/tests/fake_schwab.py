@@ -104,7 +104,9 @@ class FakeSchwab:
                 body["positions"] = self.positions
             return httpx.Response(200, json={"securitiesAccount": body})
         if path == ACCOUNT + "/orders":
-            return httpx.Response(200, json=self.orders)
+            until = datetime.fromisoformat(request.url.params["toEnteredTime"])
+            return httpx.Response(200, json=[       # an order entered later is left out; a group states no time of its own here
+                order for order in self.orders if datetime.fromisoformat(order.get("enteredTime", "2026-01-01T00:00:00Z")) <= until])
         if path == "/marketdata/v1/quotes":
             names = [schwab.compact_symbol(name) for name in request.url.params["symbols"].split(",")]
             return httpx.Response(200, json={name: self.quote(name) for name in names if name in self.quotes})
