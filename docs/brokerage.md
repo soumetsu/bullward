@@ -97,7 +97,7 @@ None of the files is in Git. Disconnecting Schwab removes the account links and 
 8. The run armed with typed words. That lasts one session and ends with a restart, a kill, a pause or a change of settings.
 9. A strategy that passes the full evidence bar for that ticker and interval. There is no override.
 
-**Selling** needs neither the re-arm nor a released kill switch, so a stop can still work and you can still sell after a kill. One exception for automation: when it has just taken a stop away to sell and you switch off number 7, it puts that one stop back at the same price, for no more shares than it covered. It sends nothing else then. If you want to sell at Schwab yourself, look for that stop first.
+**You can always sell**, without a re-arm and after a kill. **Automation can not:** the kill switch stops its sales too, and only its stops at Schwab go on. One more rule for automation: when it has just taken a stop away to sell and you switch off number 7, it puts that one stop back at the same price, for no more shares than it covered. It sends nothing else then. If you want to sell at Schwab yourself, look for that stop first.
 
 The limits form suggests $1,000 per order, $500 per market order, 10% of equity per position, 5 open orders, a 2% daily loss and no options. Nothing applies until you save it. Live automation starts with 0.25% risk per trade, 10% per position, a 1% loss per session, 3 buys and 3 losing trades in a row.
 
@@ -105,14 +105,16 @@ The limits form suggests $1,000 per order, $500 per market order, 10% of equity 
 
 | You want | Do this | Effect |
 | --- | --- | --- |
-| No more buys, now | **Pull the kill switch** in the bar of any LIVE page | Stops every live buy, ends every arming, and asks Schwab to cancel **every open buy order of every account that was ever activated here, also ones you placed at Schwab yourself**. Orders that sell what you hold stay, stops included. |
-| The same without the app | `BULLWARD_LIVE_KILL_SWITCH=1` in `.env` | Stops every live buy. Open buy orders stay at Schwab: cancel them there. |
+| No more buys, now | **Pull the kill switch** in the bar of any LIVE page | Stops every live buy **and all automatic trading**: automation buys nothing and sells nothing, also not before the close. Asks Schwab to cancel **every open buy order of every account that was ever activated here, also ones you placed at Schwab yourself**. Orders that sell what you hold stay, stops included. **Every position that automation made is listed and marked**, with what protects it, so you can decide about each one. |
+| The same without the app | `BULLWARD_LIVE_KILL_SWITCH=1` in `.env` | Stops every live buy and all automatic trading. Open buy orders stay at Schwab: cancel them there. |
 | Automation off, manual trading stays | **All live automation off** on the Live Automation page | Ends every arming. A position it holds is still sold by its rules. |
 | To take over one position | Type `HAND OVER` and the ticker | Automation sends nothing more for it. A stop that rests at Schwab stays there. |
 | Everything sold | **Liquidate** on the LIVE Accounts page | Lists the positions, asks for typed words, **cancels every open order of the account, stops included**, then sells. If a sale is refused after that, the position has no stop. |
 | The backend off | `python -m scripts.services stop` | Nothing is sent any more. **Orders at Schwab stay, software stops do not work.** |
 
-If the app does not answer, act at Schwab directly, on its website or by phone. While the code locks are closed, the kill switch is saved but cancels nothing at Schwab, not even your own orders there: cancel those at Schwab. Any profile of this computer that may use LIVE can pull the switch and release it; after a release each account stays blocked until its own profile re-arms it.
+If the app does not answer, act at Schwab directly, on its website or by phone. While the code locks are closed, the kill switch is saved but cancels nothing at Schwab, not even your own orders there: cancel those at Schwab. Any profile of this computer that may use LIVE can pull the switch and release it; after a release each account stays blocked for buys until its own profile re-arms it. **Automation sells by its rules again as soon as the switch is released.** To keep a position, take it over first.
+
+The switch is for LIVE only. Paper Automation goes on; pause it on its own page.
 
 ## Known limits and remaining risks
 

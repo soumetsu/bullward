@@ -104,7 +104,7 @@ onBeforeUnmount(() => { clearInterval(clock); scope.dispose() })
     <div class="live-controls">
       <p v-if="execution.locked" class="live-hint">Live execution is locked, so cancelling and selling are refused here. In an emergency, act at the broker. The kill switch works all the same.</p>
       <div class="live-control"><div><strong>Kill switch <ExplainButton term="kill switch" section="LIVE orders" /></strong>
-        <small>Stops new buy orders in every account, and asks the broker to cancel the open buy orders. Sell orders stay, also those that protect a position, and you can still sell.{{ kill.on && kill.reason ? ' ' + kill.reason : '' }}<template v-if="kill.on"> Release it at the top of the <a :href="routeHref('accounts')">Accounts page</a>.</template></small></div>
+        <small>Stops new buy orders in every account, and asks the broker to cancel the open buy orders. Stops all automation too: it buys nothing and sells nothing. Your sell orders stay, also every stop that protects a position, and you can still sell.{{ kill.on && kill.reason ? ' ' + kill.reason : '' }}<template v-if="kill.on"> Release it at the top of the <a :href="routeHref('accounts')">Accounts page</a>.</template></small></div>
         <button type="button" class="live-danger" :disabled="liveStatus.pulling" @click="pullKill(lost)">{{ liveStatus.pulling ? 'Stopping…' : kill.on ? 'Pull it again' : 'Pull the kill switch' }}</button></div>
       <div v-if="waiting" class="live-control" data-testid="live-rearm"><div><strong>Re-arm {{ account.name }}</strong>
         <small>Allows this account to buy again. Needed after an activation, a restart or a kill. Selling does not need it.{{ waiting.wait ? ' ' + waiting.wait : '' }}</small></div>

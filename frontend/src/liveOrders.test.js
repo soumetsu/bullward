@@ -218,7 +218,7 @@ test('a failed read keeps the last orders and positions and says how old they ar
 test('a kill names every account, and one without an answer should be repeated', () => {
   const accounts = body('status_new').accounts, [{ account, name }] = accounts
   const answers = killAnswers({ notes: ['Protective orders were left in place.'], accounts: [{ account, cancelled: [], open: [] }, { account, problem: { message: 'Locked.', locks: [] } }] }, accounts)
-  assert.deepEqual(answers.map(item => item.title), ['The kill switch is on. No new buy order can be sent.', name, name + ': Locked.'])
+  assert.deepEqual(answers.map(item => item.title), ['The kill switch is on. No new buy order can be sent, and automation has stopped.', name, name + ': Locked.'])
   assert.match(killAnswers({ notes: [], accounts: [] }, []).at(0).lines[0], /No activated account/)
   assert.match(killFailure(new Error('gone')).advice, /Pull it again/)
   // What is not known is said, and a switch that is known to be on is never called uncertain.

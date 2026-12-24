@@ -24,7 +24,7 @@ describe('the LIVE screens', () => {
   before(async () => {
     kit = await start()
     live = await kit.module('liveStatus.js')
-    for (const name of ['LiveAccounts', 'LiveActivation', 'LiveBar', 'LiveBrokerAccount', 'LiveChartTrade', 'LiveContracts', 'LiveEmergency', 'LiveExpiryAlerts', 'LiveTicket', 'LiveConnect', 'CsvImport']) parts[name] = await kit.component(name)
+    for (const name of ['LiveAccounts', 'LiveActivation', 'LiveBar', 'LiveBrokerAccount', 'LiveChartTrade', 'LiveContracts', 'LiveEmergency', 'LiveExecution', 'LiveExpiryAlerts', 'LiveTicket', 'LiveConnect', 'CsvImport']) parts[name] = await kit.component(name)
   })
   afterEach(async () => { await closeAll(); live.resetLiveStatus({}); live.keptAnswers.clear(); localStorage.removeItem('bullward-live-account-p') })
   after(() => kit.stop())
@@ -775,6 +775,71 @@ describe('the LIVE screens', () => {
     answer = { ...KILLED, automation: { alerts: [] } }
     await pass(t, 30_000)
     assert.equal(page.has('live-bar-automation'), false)
+  })
+
+  const MADE = [{ lot: 'll_1', account: A, name: 'Alpha', symbol: 'SPY', quantity: 8, automation: true, bought_at: '2026-12-23T15:30:00Z', text: 'A stop for 8 shares rests at Schwab at $590.10.' },
+    { lot: 'll_2', account: A, name: 'Alpha', symbol: 'QQQ', quantity: 3, automation: false, bought_at: '2026-12-22T15:30:00Z', text: 'It is yours, and automation has no order for it.' }]
+  const LOST = { ...MADE[0], automation: false, lost: true }
+
+  test('a kill names every position that automation made, and keeps the last list when its own answer has none', async t => {
+    clock(t)
+    const automation = { alerts: [], positions: MADE }
+    let answer = execution({ automation })
+    backend(routes({ '/live/execution': () => answer, '/execution/kill': killedNow({ ...KILLED, automation }) }))
+    await open('LiveBar', { ready: true, profile: 'p' })
+    assert.equal(page.has('live-made'), false, 'nothing to say before a kill')
+    await page.press('live-kill')
+    const text = page.id('live-made').text
+    assert.match(text, /8 SPY.*Alpha.*Automation stopped.*A stop for 8 shares rests at Schwab at \$590\.10\. Automation does not sell it while the switch is on, also not before the close\./)
+    assert.match(text, /3 QQQ.*Yours now.*It is yours, and automation has no order for it\.$/)
+    page.close()
+    live.resetLiveStatus({})
+    answer = execution({ automation })
+    backend(routes({ '/live/execution': () => answer, '/execution/kill': () => { answer = DOWN; return killedNow(null) } }))
+    await open('LiveBar', { ready: true, profile: 'p' })
+    await page.press('live-kill')
+    assert.match(page.id('live-made').text, /8 SPY/)
+  })
+
+  test('positions that cannot be read are never shown as none, and an older backend says nothing', async () => {
+    for (const [positions, says] of [[[LOST], /8 SPY.*Automation lost track.*at \$590\.10\.$/], [null, /could not be read\. Look at your positions at the broker/], [[], /made by automation ?None\./], [undefined, null]]) {
+      backend(routes({ '/live/execution': execution({ kill: ON, automation: { alerts: [], positions } }), '/execution/kill': killedNow({ ...KILLED, automation: { alerts: [], positions } }) }))
+      await open('LiveBar', { ready: true, profile: 'p' })
+      await page.press('live-kill')
+      if (says) assert.match(page.id('live-made').text, says)
+      else assert.equal(page.has('live-made'), false)
+      page.close()
+      live.resetLiveStatus({})
+    }
+  })
+
+  test('the release says that automation sells again, only when it still has a position', async () => {
+    for (const [positions, again] of [[MADE, true], [MADE.slice(1), false], [[], false]]) {
+      await open('LiveExecution', { view: { ...KILLED, automation: { alerts: [], positions } }, at: 1 })
+      assert.equal(/sells the positions it still looks after by its rules again, at once and without a re-arm/.test(page.id('live-release').text), again)
+      assert.ok(page.has('live-made'))
+      page.close()
+    }
+    await open('LiveExecution', { view: execution({ automation: { alerts: [], positions: MADE } }), at: 1 })
+    assert.equal(page.has('live-made'), false)
+  })
+
+  test('the list of positions marks what automation made in this account, and only that', async () => {
+    const row = { id: A, name: 'Alpha', kind: 'broker', provider: 'schwab', status: 'active', mask: '…1111', fingerprint: '1'.repeat(64), account_type: 'margin', account_class: 'taxable' }
+    const hold = symbol => ({ symbol, legs: [], long_quantity: '10', short_quantity: null, average_price: '1', market_value: '10', day_pnl: null, open_pnl: null })
+    const positions = { state: 'connected', complete: true, as_of: '2026-12-23T15:00:00Z', positions: ['SPY', 'QQQ', 'AAPL', 'MSFT'].map(hold) }
+    const other = [...MADE, { ...MADE[0], lot: 'll_3', account: B, symbol: 'AAPL' }, { ...MADE[0], lot: 'll_4', symbol: 'MSFT', quantity: 0 }]
+    for (const [kill, chips] of [[{}, ['Automation · 8', 'Bought by automation · 3']], [{ kill: ON }, ['Automation stopped · 8', 'Bought by automation · 3']]]) {
+      backend(routes({ '/valuations': { valuations: [] }, '/balances': { state: 'connected', balances: {} }, '/positions': positions }))
+      await open('LiveBrokerAccount', { account: row, execution: execution({ ...kill, automation: { alerts: [], positions: other } }) })
+      const text = page.id('live-positions').text
+      for (const chip of chips) assert.ok(text.includes(chip), chip)
+      assert.equal(text.match(/utomation/g).length, 2, text)
+      page.close()
+    }
+    backend(routes({ '/valuations': { valuations: [] }, '/balances': { state: 'connected', balances: {} }, '/positions': positions }))
+    await open('LiveBrokerAccount', { account: row, execution: execution({ automation: { alerts: [], positions: null } }) })
+    assert.match(page.text(), /Which of these positions automation made could not be read/)
   })
 
   test('r3 L6: a class change asks for the words of the position, repeats itself with them, and says whose it is now', async () => {

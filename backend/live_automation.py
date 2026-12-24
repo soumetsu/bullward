@@ -262,6 +262,30 @@ def settle(path, profile, lot, typed):
     return _shown(path, profile, row["run"])
 
 
+def held(path, profile):
+    """Every position that automation made and that the account may still hold, for the kill switch and the list of positions, or
+    None when that cannot be read. ``automation``: it still looks after it. It never raises: the switch has to work."""
+    try:
+        with _reading(path) as db:
+            accounts = dict(db.execute("SELECT id, name FROM live_accounts WHERE profile=?", (profile,)).fetchall())
+            found, coming = [], live.unsettled_buys(db)
+            for lot in db.execute(f"""SELECT * FROM live_automation_lots WHERE account IN ({','.join('?' * len(accounts))})
+                                      AND ({live.UNFINISHED_LOT} OR state='handed_over' AND remaining>0 OR id IN ({','.join('?' * len(coming))}))
+                                      ORDER BY created_at DESC""", (*accounts, *coming)).fetchall():
+                orders, automation = _orders(db, lot["id"]), lot["state"] in ("opening", "open", "closing")
+                shares = lot["remaining"] if lot["state"] == "handed_over" else live.shares_of(lot, orders)
+                if not shares and not live.can_still_fill(lot, orders):
+                    continue
+                text = ("It is yours, and automation has no order for it." if lot["state"] == "handed_over" and all(
+                    row["state"] in live.FINAL for row in orders) else live.hand_over_note(db, lot, given=not automation))
+                found.append(dict(lot=lot["id"], account=lot["account"], name=accounts[lot["account"]], symbol=lot["symbol"],
+                                  quantity=shares, automation=automation, lost=lot["state"] == "lost_track", bought_at=lot["opened_at"] or lot["created_at"], text=text))
+            return found
+    except Exception:
+        log.exception("The positions that automation made could not be read.")
+        return None
+
+
 def _left_behind(db, now):
     """The lots that automation let go of and that still have a warning, until the next session starts."""
     return [lot for lot in db.execute("SELECT * FROM live_automation_lots WHERE state='handed_over' AND left_behind IS NOT NULL")
@@ -988,11 +1012,13 @@ class Engine:
         return await self._db(lambda db: _set(db, lot, "closing", _reason(decision.reason), state="closing", exit_reason=decision.reason,
                                               exit_state=json.dumps(state), note=None))
 
-    async def _cannot_sell(self, run, lot, memory, bid):
-        """Checked before the stop is taken away: a sale that cannot follow must not cost the protection."""
+    async def _cannot_sell(self, run, lot, memory, bid, *, selling=True):
+        """Checked before the stop is taken away: a sale that cannot follow must not cost the protection. ``selling`` False: a
+        stop for more shares follows, which a kill does not forbid."""
         def look(db):
             account = live.run_account(db, run)
-            closed = [lock["detail"] for lock in live.run_locks(self.path, db, account, run, None, entry=False) if not lock["open"]]
+            closed = [lock["detail"] for lock in live.run_locks(self.path, db, account, run, None, entry=False, selling=selling)
+                      if not lock["open"]]
             return f"Live orders are locked: {' '.join(closed)}" if closed else live.sale_problem(db, account, lot, memory.facts)
         return await self._look(look) or (None if bid is not None else "There is no fresh quote: the ticker may be halted.")
 
@@ -1002,6 +1028,8 @@ class Engine:
         stop, sale = _alive(orders, "protect"), _alive(orders, "exit")
         if "unknown" in [order["state"] for order in (stop, sale) if order]:
             return await self._say(lot, "Schwab's answer to a sell order was lost. Nothing else is sold until it is resolved.")
+        if sale and await self._look(live.kill_reason):        # it waits at Schwab, as in a halt: a kill ends it, and the stop goes back
+            return await self._cancel(run, sale)
         if sale or stop and _asked(stop):
             return
         if stop:
@@ -1026,8 +1054,9 @@ class Engine:
     async def _refused(self, run, lot, orders, memory, why):
         """The position could not be sold: its stop goes back at once, and the exit is tried again a little later."""
         memory.retry_at, memory.unsold = _now() + RETRY, why
-        lot = await self._db(lambda db: _set(db, lot, "open", why, state="open", exit_reason=None,
-                                             note=f"The sale was refused and is tried again. {why}"))
+        killed = await self._look(live.kill_reason)
+        note = f"{killed} This position is not sold." if killed else f"The sale was refused and is tried again. {why}"
+        lot = await self._db(lambda db: _set(db, lot, "open", why, state="open", exit_reason=None, note=note))
         await self._protect(run, lot, orders, memory)
 
     async def _protect(self, run, lot, orders, memory):
@@ -1035,8 +1064,8 @@ class Engine:
         the buy filled after it, one for all of it takes its place, once Schwab's positions show exactly the shares of the lot."""
         if stop := _alive(orders, "protect"):
             if stop["state"] in RESTING and stop["quantity"] - _filled(stop) < lot["remaining"] and orders[0]["state"] in live.FINAL and (
-                    memory.fits and not await self._cannot_sell(run, lot, memory, _bid(await _quote(lot["symbol"]), _now()))):
-                await self._cancel(run, stop)
+                    memory.fits and not await self._cannot_sell(run, lot, memory, _bid(await _quote(lot["symbol"]), _now()), selling=False)):
+                await self._cancel(run, stop, selling=False)
             return
         if sum(row["purpose"] == "protect" and row["state"] == "rejected" for row in orders) >= PROTECT_TRIES or _alive(orders, "exit"):
             return
@@ -1050,17 +1079,19 @@ class Engine:
                 refused = refused or error
         await self._say(lot, f"The stop is not placed yet. {_message(refused)}")
 
-    async def _cancel(self, run, order):
+    async def _cancel(self, run, order, *, selling=True):
         """Ask once, and again when nothing came of it. The next reads say what happened."""
         if order["state"] in RESTING and not _asked(order):
-            await live.cancel_for_run(self.path, run["id"], order["id"])
+            await live.cancel_for_run(self.path, run["id"], order["id"], selling=selling)
             for memory in self.memory.values():
                 memory.read_at = float("-inf")
 
     async def _give_up(self, lot):
         """Two minutes before the close and still not sold: the owner has it, and a warning says so."""
         def give(db):
-            text = f"{lot['symbol']} is yours now: automation could not sell it before the close. {live.hand_over_note(db, lot)}"
+            why = ("it was not sold before the close, and the kill switch is on" if live.kill_reason(db)
+                   else "automation could not sell it before the close")
+            text = f"{lot['symbol']} is yours now: {why}. {live.hand_over_note(db, lot)}"
             _set(db, lot, "handed_over", text, state="handed_over", closed_at=stamp(_now()), note=text, left_behind=text, exit_reason="not_sold")
         await self._db(give)
 
@@ -1121,7 +1152,7 @@ def _lot_view(db, lot, orders):
                                               "checked_at")},
                 protected=lot["state"] in ("open", "closing") and lot["remaining"] > 0 and recent and live.engine_running(db)
                 and _covered(lot, orders), can_still_fill=live.can_still_fill(lot, orders),
-                software_stop=f"{state['stop']:.2f}" if held else None, target=state["target"] and f"{state['target']:.2f}",
+                software_stop=f"{state['stop']:.2f}" if held else None, halted=live.kill_reason(db) is not None, target=state["target"] and f"{state['target']:.2f}",
                 exit_reason=lot["exit_reason"] and _reason(lot["exit_reason"]), hand_over_text=live.hand_over_text(lot),
                 hand_over_note=None if lot["state"] == "closed" else live.hand_over_note(db, lot),
                 orders=[dict(intent=row["id"], purpose=PURPOSES[row["purpose"]], state=row["state"], quantity=row["quantity"],
@@ -1158,7 +1189,7 @@ def _alerts(run, lot, orders, left_behind, never_settled, exit_locks, hindered, 
         alert("danger", f"The buy of {row['quantity']} {row['symbol']} never got a final answer from Schwab. More shares can still arrive, and "
                         "nothing protects or sells them.", "Look at Schwab, then resolve the order on LIVE Accounts.")
     if lot:
-        what = _what(lot)
+        what, killed = _what(lot), next((lock["detail"] for lock in exit_locks if lock["id"] == "kill" and not lock["open"]), None)
         unknown = next((row for row in orders if row["state"] == "unknown"), None)
         entry = orders[0]
         if lot["state"] == "lost_track":
@@ -1188,13 +1219,16 @@ def _alerts(run, lot, orders, left_behind, never_settled, exit_locks, hindered, 
             stop = _alive(orders, "protect")
             alert("danger", f"Not protected at Schwab: {what} has no working stop for all of it there"
                             f"{', or its stop is being cancelled' if stop and stop['cancel_requested_at'] else ''}. The software stop at "
-                            f"${lot['stop_price']} acts only while Bullward runs.",
+                            f"${lot['stop_price']} {'does not act under a kill' if killed else 'acts only while Bullward runs'}.",
                   "Place a stop at Schwab after you take the position over, or sell it.")
-        closed = [lock["detail"] for lock in exit_locks if not lock["open"] and lock["id"] != "lease"]
+        closed = [lock["detail"] for lock in exit_locks if not lock["open"] and lock["id"] not in ("lease", "kill")]
         if closed and lot["state"] != "lost_track" and (lot["remaining"] or lot["state"] == "opening"):
             alert("danger", f"Automation cannot sell {what}: {' '.join(closed)}", "Change what is named here, or take the position over.")
+        if killed and lot["state"] != "lost_track" and (lot["remaining"] or lot["state"] == "opening"):
+            alert("danger", f"{killed} Automation does not sell {what} by its rules, also not before the close.",
+                  "Sell it yourself, or release the switch on LIVE Accounts.")
         why, lasts, _ = hindered
-        if why and not closed and lot["state"] != "lost_track" and lot["remaining"] and live.read_lately(lot) and (
+        if why and not closed and not killed and lot["state"] != "lost_track" and lot["remaining"] and live.read_lately(lot) and (
                 lasts or why not in (lot["note"] or "")):       # what cannot be read for longer has its own alert above
             alert("danger" if lasts else "warning", f"Automation cannot sell {what}: {why}",
                   "Correct what is named here, or take the position over." if lasts else None)

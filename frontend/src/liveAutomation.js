@@ -183,8 +183,14 @@ export const soldOut = lot => ['open', 'closing'].includes(lot.state) && lot.rem
 const shares = count => `${sharesText(count)} ${Number(count) === 1 ? 'share' : 'shares'}`
 export const canStillFill = lot => `${shares(lot.can_still_fill)} can still be bought.`
 
+/** A position that automation made: shares and ticker, or the ticker alone while its buy has not filled. */
+export const madeText = row => Number(row.quantity) ? `${row.quantity} ${row.symbol}` : `${row.symbol}, buy not filled yet`
+/** What automation made in one row of an account's positions, or null. `made` is the status's list: null when it cannot be read. */
+export const madeIn = (made, account, symbol) => made?.find(row => row.account === account && row.symbol === symbol && Number(row.quantity) > 0) ?? null
+
 /** What stands behind an open position, in one sentence. Only `protected` of an answer that is not old counts as protection. */
 export function protection(lot, old = false) {
+  const acts = lot.halted ? 'does not act while the kill switch is on' : 'acts only while Bullward runs'
   if (lot.state === 'lost_track') return { tone: 'bad', text: 'Automation no longer follows this position. The stop it placed may be gone or may not fit the shares you hold. Check at Schwab.' }
   const stop = lot.orders.findLast(order => order.purpose === 'Stop at Schwab' && ['working', 'partial'].includes(order.state))
   if (lot.protected === true && !old) return { tone: 'good', text: `A stop rests at Schwab at ${levelText(stop?.price)}. It also works while Bullward is off.` }
@@ -195,9 +201,9 @@ export function protection(lot, old = false) {
       : { tone: '', text: `Nothing to protect until shares are bought. The stop is planned at ${levelText(lot.stop_price)}.` }
   }
   const covers = stop && Number(stop.quantity) - Number(stop.filled ?? 0)
-  if (covers < Number(lot.remaining)) return { tone: 'bad', text: `The stop at Schwab covers only ${covers} of ${shares(lot.remaining)}. The software stop at ${levelText(lot.software_stop)} acts only while Bullward runs.` }
+  if (covers < Number(lot.remaining)) return { tone: 'bad', text: `The stop at Schwab covers only ${covers} of ${shares(lot.remaining)}. The software stop at ${levelText(lot.software_stop)} ${acts}.` }
   if (stop) return { tone: old || stop.last_known ? '' : 'bad', text: `${lot.checked_at ? `When Schwab was last read, ${asOfText(lot.checked_at)}, a` : 'A'} stop rested there at ${levelText(stop.price)}. Check at Schwab whether it is still there.` }
-  return { tone: 'bad', text: `No stop is working at Schwab. The software stop at ${levelText(lot.software_stop)} acts only while Bullward runs.` }
+  return { tone: 'bad', text: `No stop is working at Schwab. The software stop at ${levelText(lot.software_stop)} ${acts}.` }
 }
 /** What holds after a take-over, in the backend's words. */
 export const handOverText = (lot, old = false) => (old ? 'Last known: ' : '') + (lot.hand_over_note ?? 'It is not known what protects the shares after that.')

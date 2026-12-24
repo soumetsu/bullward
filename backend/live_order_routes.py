@@ -1,6 +1,7 @@
 """LIVE order routes (Prompt 87 E-be), locked: see ``live_execution``. Every request needs a signed-in session on a
 password-protected profile and the LIVE environment header. No route takes an account hash, a broker id or a host: an
 order at the broker is named by its keyed ``ref``. Unknown fields are refused."""
+import asyncio
 from decimal import Decimal
 from typing import Annotated, Literal
 
@@ -83,15 +84,20 @@ class Liquidation(Body):
     typed: Typed = None
 
 
+def _with_automation(status, path, profile):
+    """The status with the dangers of live automation and the positions it made, for the bar that every LIVE page has."""
+    return status and dict(status, automation=dict(alerts=live_automation.dangers(path, profile), positions=live_automation.held(path, profile)))
+
+
 @router.get("/execution")
 def read_status(profile: Profile, path: Database):
-    """With the dangers of live automation, for the bar that every LIVE page has."""
-    return dict(execution.status(path, profile), automation=dict(alerts=live_automation.dangers(path, profile)))
+    return _with_automation(execution.status(path, profile), path, profile)
 
 
 @router.post("/execution/kill")
 async def kill(body: Kill, profile: Profile, path: Database):
-    return await execution.kill(path, profile, body.reason)
+    done = await execution.kill(path, profile, body.reason)
+    return dict(done, status=await asyncio.to_thread(_with_automation, done["status"], path, profile))
 
 
 @router.post("/execution/rearm")

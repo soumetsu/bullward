@@ -313,7 +313,7 @@ app.add_middleware(live_routes.EnvironmentGuard)
 
 # Prompt 87 (G20): bump when the browser/backend contract changes, together with frontend/src/apiRevision.js, so a
 # page served by a newer or older Vite build than the running backend says so instead of failing confusingly.
-API_REVISION = 90
+API_REVISION = 91
 
 
 @app.get("/api/health")

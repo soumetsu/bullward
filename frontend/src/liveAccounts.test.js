@@ -183,7 +183,7 @@ test('the bar says nothing about orders before the backend does, and a kill befo
   for (const unknown of [null, undefined, {}, { locked: 'no' }]) assert.deepEqual(barStatus(unknown), { kill: false, text: '' })
   assert.deepEqual(barStatus({ locked: true, kill: { on: false } }), { kill: false, text: 'Bullward reads balances and positions only' })
   assert.deepEqual(barStatus({ locked: false, kill: { on: false } }), { kill: false, text: 'Confirmed orders use real money' })
-  for (const locked of [true, false]) assert.deepEqual(barStatus({ locked, kill: { on: true } }), { kill: true, text: 'No new buy order can be sent' })
+  for (const locked of [true, false]) assert.deepEqual(barStatus({ locked, kill: { on: true } }), { kill: true, text: 'No new buys, and automation has stopped' })
 })
 
 test('orders split into open ones and the rest', () => {

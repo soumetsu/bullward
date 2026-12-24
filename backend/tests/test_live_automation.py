@@ -1263,15 +1263,252 @@ def test_cancel_all_and_a_liquidation_take_the_lot_over(desk, act):
     assert len(desk.broker.placed()) == placed
 
 
-def test_a_kill_ends_the_arming_and_exits_go_on(desk):
+def pull(desk, patch, how="button"):
+    """The kill switch, by its button or as a setting. Returns what takes it back."""
+    if how == "button":
+        desk.http.ok("post", "/execution/kill")
+        return lambda: desk.http.ok("post", "/execution/rearm", typed="re-arm")
+    patch.setenv("BULLWARD_LIVE_KILL_SWITCH", "1")
+    return lambda: patch.delenv("BULLWARD_LIVE_KILL_SWITCH")
+
+
+@pytest.mark.parametrize("how", ["button", "setting"])
+def test_a_kill_stops_every_automatic_trade_and_keeps_the_stop(desk, monkeypatch, how):
+    """Owner, December 24: it stops ALL automatic trades. The trail says sell, then the end of the session does."""
+    desk.bought()
+    release, writes = pull(desk, monkeypatch, how), len(desk.broker.writes)
+    desk.rise()
+    assert not desk.view()["armed"] and desk.view()["can_sell"] is False
+    desk.clock.advance(5)
+    desk.trade(605)
+    desk.step(passes=3)
+    assert len(desk.broker.writes) == writes and desk.lot("state", "remaining") == ("open", 8)
+    assert desk.listed("STOP")[0]["status"] == "WORKING" and desk.view()["lot"]["protected"] and desk.view()["lot"]["halted"]
+    assert "Automation does not sell 8 SPY by its rules, also not before the close." in desk.alerts()
+    assert "cannot sell 8 SPY" not in desk.alerts() and "The stop is not touched." in desk.view()["lot"]["note"]
+    desk.clock.set(datetime(2026, 12, 23, 20, 46, tzinfo=UTC))
+    desk.trade(605)
+    desk.step(passes=3)
+    assert len(desk.broker.writes) == writes
+    release()                       # and no more than that: a sale needs no re-arm of the account
+    desk.trade(605)
+    desk.step(31, 3)
+    assert desk.lot("state") == "closed" and desk.held() == 0 and not desk.view()["armed"]
+
+
+def test_a_kill_until_the_close_hands_the_position_over_with_its_stop(desk):
     desk.bought()
     desk.http.ok("post", "/execution/kill")
-    assert desk.listed("STOP")[0]["status"] == "WORKING" and not desk.view()["armed"]
+    desk.clock.set(datetime(2026, 12, 23, 20, 58, tzinfo=UTC))
+    desk.trade(605)
+    desk.step(passes=2)
+    assert desk.lot("state") == "handed_over" and desk.listed("MARKET") == [] and desk.listed("STOP")[0]["status"] == "WORKING"
+    assert left(desk)[0].startswith("SPY is yours now: it was not sold before the close, and the kill switch is on. A stop for 8 shares")
+
+
+def test_a_kill_between_the_stop_and_the_sale_puts_the_stop_back(desk):
+    """The stop is cancelled for a sale, and the switch is pulled before that sale is sent."""
+    desk.bought()
+    cancel = desk.broker.cancel
+
+    def pulled(key):
+        change(desk, "UPDATE live_execution_state SET killed=1, killed_at='x' WHERE scope='global'")
+        return cancel(key)
+    desk.broker.cancel = pulled
+    desk.rise()
+    desk.clock.advance(5)
+    desk.trade(605)
+    desk.step(passes=4)
+    assert desk.listed("MARKET") == [] and [row["status"] for row in desk.listed("STOP")] == ["CANCELED", "WORKING"]
+    assert desk.lot("state") == "open" and desk.view()["lot"]["protected"] and desk.held() == 8
+
+
+def test_a_kill_ends_a_sale_that_still_waits_at_schwab(desk):
+    """The market sale rests, as in a halt, with 3 of 8 sold. It is cancelled, and a stop protects the other 5."""
+    desk.bought()
+    desk.broker.place = lambda body: desk.broker.accept(body)
     desk.rise()
     desk.clock.advance(5)
     desk.trade(605)
     desk.step(passes=3)
-    closed(desk, "trailing_stop", "39.84")
+    sale, = desk.listed("MARKET")
+    desk.fills(sale, 3, 605)
+    desk.step(6)
+    assert desk.lot("state", "remaining") == ("closing", 5) and sale["status"] == "WORKING"
+    desk.http.ok("post", "/execution/kill")
+    assert sale["status"] == "WORKING"          # the switch itself cancels buys only
+    desk.step(1, 4)
+    assert sale["status"] == "CANCELED" and len(desk.listed("MARKET")) == 1
+    stop = desk.listed("STOP")[-1]
+    assert (stop["status"], stop["orderLegCollection"][0]["quantity"]) == ("WORKING", 5) and desk.lot("state") == "open"
+
+
+def test_a_kill_during_a_buy_still_protects_what_it_bought(desk):
+    """3 of 8 are bought. The kill cancels the rest, and the 3 get their stop."""
+    desk.broker.place = desk.broker.accept
+    desk.armed().candle()
+    desk.step()
+    buy, = desk.listed("LIMIT")
+    desk.fills(buy, 3)
+    desk.http.ok("post", "/execution/kill")
+    assert buy["status"] == "CANCELED"
+    desk.step(6, 3)
+    stop, = desk.listed("STOP")
+    assert (stop["status"], stop["orderLegCollection"][0]["quantity"]) == ("WORKING", 3)
+    assert desk.lot("state", "remaining") == ("open", 3) and desk.view()["lot"]["protected"] and desk.listed("MARKET") == []
+
+
+def test_a_kill_does_not_keep_a_late_part_of_a_buy_from_its_stop(desk):
+    """The buy filled in full after its first part got a stop: one for all of it takes the place of the first, also now."""
+    buy = partly(desk)
+    desk.step(31, 3)
+    first, = desk.listed("STOP")
+    desk.http.ok("post", "/execution/kill")
+    buy.update(filledQuantity=0)
+    desk.fills(buy, 8)
+    desk.hold(8)
+    desk.broker.cancel = desk.broker.cancelled
+    for wait in (6, 1, 1, 1):
+        desk.trade(600.0)
+        desk.step(wait)
+    assert first["status"] == "CANCELED" and desk.listed("MARKET") == [] and desk.lot("bought", "remaining") == (8, 8)
+    assert [row["orderLegCollection"][0]["quantity"] for row in desk.listed("STOP") if row["status"] == "WORKING"] == [8]
+
+
+def made(desk):
+    return desk.http.ok("get", "/execution")["automation"]["positions"]
+
+
+def test_every_position_that_automation_made_is_named(desk):
+    assert made(desk) == []
+    desk.bought()
+    row, = made(desk)
+    assert (row["account"], row["symbol"], row["quantity"], row["automation"]) == (desk.http.account, "SPY", 8, True)
+    assert row["text"] == f"A stop for 8 shares rests at Schwab at ${desk.lot('stop_price')}."
+    answer = desk.http.ok("post", "/execution/kill")
+    assert answer["status"]["automation"]["positions"] == made(desk) == [row]
+    assert "does not sell 8 SPY" in answer["status"]["automation"]["alerts"][0]["text"] and "sells nothing" in answer["notes"][0]
+
+
+def test_another_profile_stops_automation_but_is_not_told_its_positions(desk):
+    desk.bought()
+    other = Http(desk.db, "other@example.test")
+    assert other.ok("get", "/execution")["automation"]["positions"] == []
+    assert other.ok("post", "/execution/kill")["status"]["automation"] == dict(alerts=[], positions=[])
+    assert desk.view()["can_sell"] is False and made(desk)[0]["symbol"] == "SPY"
+
+
+def test_a_position_that_was_handed_over_is_named_while_the_account_holds_it(desk):
+    desk.bought()
+    desk.http.ok("post", f"/automation/runs/{desk.run}/stop", lot="hand_over")
+    row, = made(desk)
+    assert (row["quantity"], row["automation"]) == (8, False) and row["text"].startswith("A stop for 8 shares rests at Schwab at $")
+    desk.clock.advance(live.UNREAD.total_seconds() + 1)
+    assert made(desk)[0]["text"].endswith("Look whether it is still there.")
+    desk.clock.advance(-live.UNREAD.total_seconds() - 1)
+    desk.hold(0)
+    desk.http.ok("get", "/accounts/{a}/orders")
+    assert made(desk)[0]["quantity"] == 8           # Schwab's positions can be late, so an early read says nothing
+    desk.hold(8)
+    desk.clock.advance(live.POSITIONS_LAG.total_seconds() + 5)
+    desk.http.ok("get", "/accounts/{a}/orders")
+    assert made(desk)[0]["quantity"] == 8
+    desk.hold(5)
+    desk.http.ok("get", "/accounts/{a}/orders")
+    assert made(desk)[0]["quantity"] == 5
+    desk.hold(0)
+    desk.http.ok("get", "/accounts/{a}/orders")
+    assert made(desk) == []
+    desk.hold(20)                                   # bought by hand later
+    desk.http.ok("get", "/accounts/{a}/orders")
+    assert made(desk) == []
+
+
+def test_a_position_taken_over_while_its_buy_rests_is_named_with_all_it_gets(desk):
+    """Review M1: 3 of 8 are bought when the owner takes it over, and the other 5 arrive later."""
+    buy = partly(desk)
+    desk.http.ok("get", "/accounts/{a}/orders")
+    desk.http.ok("post", f"/automation/lots/{desk.lot('id')}/settle", typed="hand over spy")
+    assert [(row["quantity"], row["automation"]) for row in made(desk)] == [(3, False)]
+    assert "5 more shares can still be bought" in made(desk)[0]["text"]
+    desk.clock.advance(live.POSITIONS_LAG.total_seconds() + 5)
+    buy.update(filledQuantity=0)
+    desk.fills(buy, 8)
+    desk.hold(3)                                    # Schwab's positions follow later
+    desk.http.ok("get", "/accounts/{a}/orders")
+    assert [row["quantity"] for row in made(desk)] == [8] and desk.lot("bought", "remaining") == (8, 8)
+    desk.http.ok("get", "/accounts/{a}/orders")
+    assert made(desk)[0]["quantity"] == 8           # counted once
+    desk.hold(6)
+    desk.clock.advance(live.POSITIONS_LAG.total_seconds() + 5)
+    desk.http.ok("get", "/accounts/{a}/orders")
+    assert made(desk)[0]["quantity"] == 6
+
+
+def test_a_position_taken_over_before_its_buy_filled_is_named(desk):
+    desk.broker.place = desk.broker.accept
+    desk.armed().candle()
+    desk.step()
+    desk.http.ok("post", f"/automation/lots/{desk.lot('id')}/settle", typed="hand over spy")
+    row, = made(desk)
+    assert (row["quantity"], row["automation"]) == (0, False) and "8 shares can still be bought" in row["text"]
+    desk.fills(desk.listed("LIMIT")[0], 8)
+    desk.http.ok("get", "/accounts/{a}/orders")
+    assert made(desk)[0]["quantity"] == 8
+
+
+def test_a_buy_that_never_got_a_final_answer_is_named(desk):
+    desk.broker.place = desk.broker.accept
+    desk.armed().candle()
+    desk.step()
+    change(desk, "UPDATE live_order_intents SET state='unknown' WHERE role='entry'")
+    change(desk, "UPDATE live_automation_lots SET state='closed', closed_at=?", desk.clock.now().isoformat())
+    row, = made(desk)
+    assert (row["quantity"], row["automation"]) == (0, False) and "8 shares can still be bought" in row["text"]
+
+
+def test_a_mistake_in_the_list_never_stops_an_order_or_the_kill(desk, monkeypatch):
+    """Review M2: the list is for the display only."""
+    desk.bought()
+    desk.http.ok("post", f"/automation/runs/{desk.run}/stop", lot="hand_over")
+    monkeypatch.setattr(live, "_still_held", lambda *_: 1 / 0)
+    answer = desk.http.ok("post", "/execution/kill")["accounts"][0]
+    assert "problem" not in answer and answer["read"]
+    desk.http.ok("get", "/accounts/{a}/orders")
+
+
+def test_a_sale_claimed_just_before_the_kill_is_not_sent(desk, monkeypatch):
+    """Review L1: the kill comes between the claim and the request. The stop goes back."""
+    desk.bought()
+    claim = live._claim_for_run
+
+    def claimed(*args):
+        out = claim(*args)
+        if args[2] == "exit":
+            change(desk, "UPDATE live_execution_state SET killed=1, killed_at='x' WHERE scope='global'")
+        return out
+    monkeypatch.setattr(live, "_claim_for_run", claimed)
+    desk.rise()
+    desk.clock.advance(5)
+    desk.trade(605)
+    desk.step(passes=4)
+    assert desk.listed("MARKET") == [] and [row["status"] for row in desk.listed("STOP")] == ["CANCELED", "WORKING"]
+    assert desk.lot("state", "remaining") == ("open", 8) and "is tried again" not in desk.view()["lot"]["note"]
+
+
+def test_a_lost_position_is_named_as_lost(desk):
+    desk.bought()
+    desk.hold(12)
+    desk.step(6)
+    assert desk.lot("state") == "lost_track"
+    row, = made(desk)
+    assert (row["automation"], row["lost"]) == (False, True)
+
+
+def test_positions_that_cannot_be_read_are_not_shown_as_none(desk):
+    desk.bought()
+    change(desk, "ALTER TABLE live_automation_lots RENAME TO gone")
+    assert made(desk) is None and desk.http.ok("post", "/execution/kill")["status"]["automation"]["positions"] is None
 
 
 def test_a_kill_works_whatever_state_automation_is_in(desk):
@@ -1433,6 +1670,8 @@ def test_can_sell_follows_the_locks_of_a_sale(desk):
     desk.bought()
     assert desk.view()["can_sell"] is True
     desk.http.ok("post", "/execution/kill")
+    assert desk.view()["can_sell"] is False
+    desk.http.ok("post", "/execution/rearm", typed="re-arm")
     assert desk.view()["can_sell"] is True
     set_env(BULLWARD_LIVE_AUTOMATION=0)
     assert desk.view()["can_sell"] is False

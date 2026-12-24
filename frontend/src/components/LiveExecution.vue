@@ -5,6 +5,7 @@ import { computed, ref, watch } from 'vue'
 import { asOfText, executionSummary, killOn } from '../liveAccounts'
 import { accountRearm, orderAnswer, typedMatches } from '../liveOrders'
 import { readLiveStatus, releaseKill } from '../liveStatus'
+import LiveAutomationMade from './LiveAutomationMade.vue'
 import ShowMore from './ShowMore.vue'
 
 const props = defineProps({ view: Object, loading: Boolean, error: String, at: Number })       // at: when `view` was read
@@ -12,8 +13,10 @@ const emit = defineEmits(['session-lost'])
 const summary = computed(() => executionSummary(props.view))
 const old = computed(() => Boolean(props.error && props.view))
 const note = computed(() => !props.view ? props.error : props.view.locked === true ? 'You can prepare and review an order. Nothing can be sent.'
-  : summary.value.tone === 'bad' ? 'No new buy order can be sent. You can still sell.' : props.view.locked === false ? 'Confirmed orders use real money.' : '')
+  : summary.value.tone === 'bad' ? 'No new buy order can be sent, and automation has stopped. You can still sell.' : props.view.locked === false ? 'Confirmed orders use real money.' : '')
 const killed = computed(() => killOn(props.view))
+const made = computed(() => props.view?.automation?.positions)
+const resumes = computed(() => made.value?.some(row => row.automation))
 const typed = ref(''), busy = ref(false), released = ref(false), problem = ref('')
 const lost = () => emit('session-lost')
 async function release() {
@@ -49,12 +52,13 @@ const after = computed(() => {
     <p><span class="live-chip" :data-tone="loading && !view ? '' : summary.tone">{{ loading && !view ? 'Checking the order locks…' : summary.label }}</span>
       <span class="live-execution-note">{{ note }}</span></p>
     <div v-if="killed" class="term-shell live-form" role="group" aria-label="Release the kill switch" data-testid="live-release">
-      <p>{{ view.kill.by_setting?.length ? view.kill.by_setting.join(' and ') + ' is set in the backend. Remove it there to release the kill switch.' : 'Releasing it is for every account. Each account also needs its own re-arm before it can buy.' }}</p>
+      <p>{{ view.kill.by_setting?.length ? view.kill.by_setting.join(' and ') + ' is set in the backend. Remove it there to release the kill switch.' : 'Releasing it is for every account. Each account also needs its own re-arm before it can buy.' }}{{ resumes ? ' Automation then sells the positions it still looks after by its rules again, at once and without a re-arm. To keep one, take it over first on Live Automation.' : '' }}</p>
       <template v-if="!view.kill.by_setting?.length"><label>Type “{{ view.kill.rearm_text }}”<input v-model="typed" autocomplete="off" spellcheck="false" :disabled="busy"></label>
         <!-- Enter does not press it, like every other button after typed words. -->
         <button type="button" :disabled="busy || !view.kill.rearm_text || !typedMatches(typed, view.kill.rearm_text)" @keydown.enter.prevent @click="release">Release the kill switch</button></template>
       <p v-if="problem" role="alert">{{ problem }}</p>
     </div>
+    <LiveAutomationMade v-if="killed" :rows="made" killed />
     <p v-if="after" role="status" data-testid="live-released">{{ after }}</p>
     <ShowMore v-if="summary.rows.length" storage-key="live-locks" label="Order locks">
       <ul><li v-for="row in summary.rows" :key="row.name"><span class="live-chip" :data-tone="row.open ? 'warn' : ''">{{ row.open ? 'Open' : 'Closed' }}</span> {{ row.name }}<small v-if="row.detail"> {{ row.detail }}</small></li></ul>

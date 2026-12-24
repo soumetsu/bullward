@@ -157,7 +157,7 @@ export const killOn = view => Boolean(view?.kill) && view.kill.on !== false
 /** What the bar of a LIVE page says about orders. Nothing until the backend has said it. */
 export function barStatus(view) {
   if (typeof view?.locked !== 'boolean') return { kill: false, text: '' }
-  return { kill: killOn(view), text: killOn(view) ? 'No new buy order can be sent' : view.locked ? 'Bullward reads balances and positions only' : 'Confirmed orders use real money' }
+  return { kill: killOn(view), text: killOn(view) ? 'No new buys, and automation has stopped' : view.locked ? 'Bullward reads balances and positions only' : 'Confirmed orders use real money' }
 }
 
 /** What live automation needs the owner for, in one line, or ''. The number comes first: the end can be cut off. */

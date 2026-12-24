@@ -64,6 +64,12 @@ describe('live automation logic', () => {
     assert.deepEqual([null, undefined, false].map(value => logic.protection({ ...LOT, protected: value }).tone), ['bad', 'bad', 'bad'])
   })
 
+  test('under a kill the software stop is not said to act', () => {
+    const lot = { state: 'open', remaining: 8, software_stop: '590.00', protected: false, orders: [] }
+    assert.match(logic.protection(lot).text, /acts only while Bullward runs/)
+    assert.match(logic.protection({ ...lot, halted: true }).text, /does not act while the kill switch is on/)
+  })
+
   test('H4: a position that automation lost track of is never protected, and neither is one on an old page', () => {
     for (const lot of [lost, { ...lost, protected: true }]) {
       const { tone, text } = logic.protection(lot)

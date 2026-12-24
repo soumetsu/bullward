@@ -8,6 +8,7 @@ import {
   PROVIDER_NAMES, accountTypeText, asOfText, brokerAccountPath, connectionState, hasAmount, isConnected, killOn, liveAccountPath, moneyText, priceText,
   quantityText, signedMoneyText, splitOrders, tone,
 } from '../liveAccounts'
+import { madeIn } from '../liveAutomation'
 import { handOverAsked, handOverNote, orderAnswer } from '../liveOrders'
 import { readLiveStatus } from '../liveStatus'
 import ExplainButton from './ExplainButton.vue'
@@ -42,6 +43,9 @@ const note = name => {
   return read(name) ? 'As of ' + asOfText(section.as_of) : `Unavailable · ${label}. ${message} (${asOfText(section.as_of)})`
 }
 const positions = computed(() => sections.positions?.positions ?? null)
+// What automation made is marked in the list, and stands out more once the kill switch has stopped it.
+const made = computed(() => props.execution?.automation?.positions)
+const madeOf = row => madeIn(made.value, props.account.id, row.symbol)
 const orders = computed(() => splitOrders(sections.orders?.orders))
 const recentPages = computed(() => [orders.value.recent.slice(0, RECENT), orders.value.recent.slice(RECENT)].filter(page => page.length))
 const name = row => row.symbol ? contractLabel(row.symbol) : row.legs?.length ? 'Multi-leg position' : 'Unknown'
@@ -127,11 +131,12 @@ onBeforeUnmount(() => { scope.dispose(); emit('busy', false) })
       <p v-else-if="positions && !positions.length" class="live-empty">No positions.</p>
       <div v-else-if="positions" class="table-scroll"><table class="live-table" data-testid="live-positions">
         <thead><tr><th scope="col">Position</th><th scope="col">Quantity</th><th scope="col">Average price</th><th scope="col">Market value</th><th scope="col">Day P&amp;L</th><th scope="col">Open P&amp;L</th><th v-if="status?.orders_available" scope="col"><span class="sr-only">Actions</span></th></tr></thead>
-        <tbody><tr v-for="(row, index) in positions" :key="index"><th scope="row" :title="row.symbol || ''">{{ name(row) }}<small v-for="(leg, i) in row.legs" :key="i">{{ words(leg.side) }} {{ quantityText(leg.quantity) }} {{ leg.symbol ? contractLabel(leg.symbol) : words(leg.asset_type) }}</small></th>
+        <tbody><tr v-for="(row, index) in positions" :key="index" :data-made="madeOf(row) ? '' : null"><th scope="row" :title="row.symbol || ''">{{ name(row) }}<template v-for="mine in [madeOf(row)].filter(Boolean)" :key="mine.lot">&nbsp;<span class="live-chip" :data-tone="mine.automation && killOn(execution) ? 'bad' : 'warn'" :title="mine.text" data-testid="live-made-chip">{{ mine.automation ? killOn(execution) ? 'Automation stopped' : 'Automation' : 'Bought by automation' }} · {{ mine.quantity }}</span></template><small v-for="(leg, i) in row.legs" :key="i">{{ words(leg.side) }} {{ quantityText(leg.quantity) }} {{ leg.symbol ? contractLabel(leg.symbol) : words(leg.asset_type) }}</small></th>
           <td>{{ held(row) }}</td><td>{{ priceText(row.average_price) }}</td>
           <td>{{ moneyText(row.market_value) }}<small v-if="row.market_value != null && row.market_value_estimated" title="Quantity × last price. The broker states no value."> est.</small></td>
           <td :data-trend="tone(row.day_pnl)">{{ signedMoneyText(row.day_pnl) }}</td><td :data-trend="tone(row.open_pnl)">{{ signedMoneyText(row.open_pnl) }}</td><td v-if="status?.orders_available"><button v-if="sellable(row)" type="button" class="quiet" :aria-label="'Sell or protect ' + name(row)" @click="trade?.sell(row.symbol)">Sell…</button></td></tr></tbody>
       </table></div>
+      <p v-if="positions?.length && made === null" class="live-message">Which of these positions automation made could not be read.</p>
       <p v-if="positions && !sections.positions.complete" class="live-message">The broker holds more positions than were read, so this list is incomplete.</p>
 
       <template v-if="!trades">

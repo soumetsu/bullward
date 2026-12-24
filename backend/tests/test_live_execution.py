@@ -200,7 +200,7 @@ RUN_USE = {"SIGNAL_AGE", "UNFINISHED_LOT", "POSITIONS_LAG", "FINAL", "STOCK_COMM
            "untradable", "lot_of", "hand_over_text", "note_run", "disarm", "take_over", "take_lease", "engine_running", "arming_hash",
            "arming_problem", "run_locks", "kill_reason", "hand_over_note", "engine_read", "evaluate_only", "holding", "complete", "outside_orders", "not_flat", "lot_left",
            "submit_for_run", "cancel_for_run", "ticket", "et", "UNREAD", "lot_orders", "alive", "covered", "can_still_fill", "read_lately",
-           "sale_problem", "never_settled", "unsellable", "taken_away", "left_to_fill"}
+           "sale_problem", "shares_of", "unsettled_buys", "never_settled", "unsellable", "taken_away", "left_to_fill"}
 # Dynamic imports that exist, word for word. Each takes its name from a table in the same file.
 ENGINE = "backend/live_automation.py"
 DYNAMIC = {"backend/feed_compare.py": {"import importlib", "importlib.import_module(f'{__package__}.{module_name}')"},

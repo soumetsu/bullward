@@ -6,6 +6,7 @@ import { killFailure } from '../liveOrders'
 import { liveStatus, pullKill, readLiveStatus, resetLiveStatus } from '../liveStatus'
 import { routeHref } from '../routes'
 import LiveAnswer from './LiveAnswer.vue'
+import LiveAutomationMade from './LiveAutomationMade.vue'
 
 const READ_MS = 30_000
 const props = defineProps({ ready: Boolean, profile: String })         // ready: the signed-in profile's own LIVE page
@@ -34,12 +35,13 @@ onBeforeUnmount(() => { clearInterval(timer); document.removeEventListener('visi
   <div class="env-bar" data-testid="live-bar"><strong>LIVE · real accounts</strong>
     <b v-if="status.kill" class="env-kill" role="alert" data-testid="live-kill-on"><a :href="routeHref('accounts')" title="Release it on the Accounts page">Kill switch on</a></b>
     <span v-if="status.text" role="status">{{ status.text }}{{ liveStatus.error ? ' · old, from ' + asOfText(liveStatus.at) : '' }}</span>
-    <button v-if="ready" type="button" :disabled="liveStatus.pulling" title="Stops new buy orders in every account and cancels the open ones" data-testid="live-kill" @click="pullKill(lost)">{{ liveStatus.pulling ? 'Stopping…' : status.kill ? 'Pull it again' : 'Pull the kill switch' }}</button>
+    <button v-if="ready" type="button" :disabled="liveStatus.pulling" title="Stops every new buy and all automation, and cancels the open buy orders" data-testid="live-kill" @click="pullKill(lost)">{{ liveStatus.pulling ? 'Stopping…' : status.kill ? 'Pull it again' : 'Pull the kill switch' }}</button>
   </div>
   <p v-if="needs" class="env-needs" role="alert" data-testid="live-bar-automation"><a :href="routeHref('live-automation')" :title="needs">{{ needs }}</a></p>
   <!-- What came of a kill from any button. It stays beside the sign-in page. -->
   <section v-if="answers.length" class="env-answers" aria-label="Kill switch" data-testid="live-kill-answer">
-    <LiveAnswer v-for="(item, index) in answers" :key="index" :answer="item" />
+    <template v-for="(item, index) in answers" :key="index"><LiveAnswer :answer="item" />
+      <LiveAutomationMade v-if="!index && status.kill" :rows="liveStatus.view.automation?.positions" killed /></template>
     <button type="button" @click="liveStatus.kill = null">Close</button>
   </section>
 </template>
