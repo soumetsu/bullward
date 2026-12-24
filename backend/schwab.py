@@ -52,6 +52,7 @@ CHAINS_PATH = "/marketdata/v1/chains"
 EXPIRATIONS_PATH = "/marketdata/v1/expirationchain"
 QUOTES_PATH = "/marketdata/v1/quotes"
 PRICE_HISTORY_PATH = "/marketdata/v1/pricehistory"
+MARKET_HOURS_PATH = "/marketdata/v1/markets/equity"
 # pricehistory: frequencyType=minute takes frequency 1, 5, 10, 15 or 30; daily/weekly/monthly take 1.
 # Measured live 2026-12-16 (AAPL): 1-minute bars reach back about 48 calendar days, 5/30-minute bars
 # about 260 days, daily bars to 1985 (split-adjusted). One request returns the whole available depth;
@@ -60,7 +61,7 @@ PRICE_HISTORY_MINUTES = (1, 5, 10, 15, 30)
 PRICE_HISTORY_FREQUENCY_TYPES = ("minute", "daily", "weekly", "monthly")
 USER_PREFERENCE_PATH = "/trader/v1/userPreference"
 # Every path SchwabClient.request may read. Nothing else is ever asked with it, and nothing is ever written with it.
-READ_PATHS = re.compile(r"/marketdata/v1/(?:chains|expirationchain|quotes|pricehistory)|/trader/v1/userPreference"
+READ_PATHS = re.compile(r"/marketdata/v1/(?:chains|expirationchain|quotes|pricehistory|markets/equity)|/trader/v1/userPreference"
                         r"|/trader/v1/accounts/(?:accountNumbers|(?:[A-Za-z0-9_=-]|%3D)+(?:/orders)?)")
 STREAMER_KEYS = ("streamerSocketUrl", "schwabClientCustomerId", "schwabClientCorrelId",
                  "schwabClientChannel", "schwabClientFunctionId")
@@ -586,6 +587,10 @@ class SchwabClient:
         if not isinstance(candles, list):
             raise SchwabError("Schwab returned unexpected price history.", 502)
         return normalize_price_history(candles)
+
+    async def market_hours(self, day: date) -> dict:
+        """GET /marketdata/v1/markets/equity: Schwab's own hours of the stock market on one day, as it states them."""
+        return await self._get_json(MARKET_HOURS_PATH, {"date": day.isoformat()})
 
     async def expirations(self, symbol: str) -> list[str]:
         cached = self._expirations.get(symbol)

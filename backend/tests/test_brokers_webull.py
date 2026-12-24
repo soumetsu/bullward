@@ -139,7 +139,7 @@ def test_no_token_file_and_no_keys(broker, token_file, monkeypatch):
     b = broker()
     with pytest.raises(BrokerError) as error:
         b.orders()
-    assert error.value.state is State.NOT_CONFIGURED and "access token" in str(error.value)
+    assert error.value.state is State.NOT_CONFIGURED and "Sign in to Webull" in str(error.value)
     monkeypatch.setenv("WEBULL_LIVE_APP_KEY", "")
     with pytest.raises(BrokerError) as error:
         b.orders()

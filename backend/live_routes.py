@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Res
 from pydantic import BaseModel, Field, field_validator
 from starlette.responses import JSONResponse
 
-from . import auth, live_accounts as live, live_execution, schwab_login
+from . import auth, live_accounts as live, live_execution, schwab_login, webull_login
 from .brokers import routes as broker_routes
 from .brokers.service import get_service
 from .imports import Apply, Preview
@@ -267,6 +267,17 @@ async def _discover(provider, profile, path):
     return await _answer(provider, asked), asked
 
 
+@router.post("/brokers/webull/sign-in")
+async def webull_sign_in(profile: Profile, path: Database):
+    """Ask Webull for access. The owner approves it in the Webull app on their phone within 5 minutes."""
+    return await webull_login.start(path, profile)
+
+
+@router.post("/brokers/webull/sign-in/check")
+async def webull_sign_in_check(profile: Profile, path: Database):
+    return await webull_login.check(path, profile)
+
+
 @router.post("/brokers/{provider}/connect")
 async def connect(provider: Provider, profile: Profile, path: Database):
     """Connected only once the login has listed its accounts. A failed attempt holds nothing and changes no earlier
@@ -335,6 +346,8 @@ async def disconnect(provider: Provider, profile: Profile, path: Database, body:
         leaving, handed = (body or HandOver()).leaving("The brokerage was disconnected.")
         await asyncio.to_thread(live.unbind, path, profile, provider, leaving)
         live.login_changed(provider)
+        if provider == "webull":
+            webull_login.cancel(profile)
         get_service().forget(provider)
     return {**await asyncio.to_thread(live.accounts, path, profile), **handed}
 
@@ -345,5 +358,7 @@ async def release(provider: Provider, body: Release, profile: Profile, path: Dat
     async with live.turns[provider]:
         await asyncio.to_thread(live.release, path, profile, provider)
         live.login_changed(provider)
+        if provider == "webull":
+            webull_login.cancel(profile)
         get_service().forget(provider)          # a connect may have been under way
     return await asyncio.to_thread(live.accounts, path, profile)

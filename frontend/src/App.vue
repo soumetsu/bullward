@@ -18,6 +18,7 @@ import EnvironmentSwitch from './components/EnvironmentSwitch.vue'
 import LiveAccounts from './components/LiveAccounts.vue'
 import LiveAutomation from './components/LiveAutomation.vue'
 import LiveBar from './components/LiveBar.vue'
+import MarketNotice from './components/MarketNotice.vue'
 import LiveChartTrade from './components/LiveChartTrade.vue'
 import LiveExpiryAlerts from './components/LiveExpiryAlerts.vue'
 import LiveGate from './components/LiveGate.vue'
@@ -950,6 +951,7 @@ onBeforeUnmount(() => {
       </div>
     </nav>
   </header>
+  <MarketNotice v-if="!popout" />
   <NavDrawer v-if="!popout && !accountScreen" :open="drawerOpen" :view="view" :invalid-route="invalidRoute" :nav-items="navItems" :settings-items="settingsItems"
              :profile="profile" :profiles="workspace?.profiles ?? []" :account="account" :portfolio="portfolio" :portfolios="portfolios" :portfolio-locked="portfolioLocked"
              :profile-href="profileHref" :paper-href="paperHref" :dark="dark" :tape="tapeOn"

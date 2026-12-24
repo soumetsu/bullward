@@ -575,7 +575,8 @@ class ReadOnlyTests(SchwabCase):
             self.assertEqual(refused.exception.status, 403, path)
         self.assertEqual(handler.requests, [])
         for path in (f"{base}/accountNumbers", f"{base}/AB12%3D%3D", f"{base}/AB12/orders", schwab.USER_PREFERENCE_PATH,
-                     schwab.QUOTES_PATH, schwab.CHAINS_PATH, schwab.EXPIRATIONS_PATH, schwab.PRICE_HISTORY_PATH):
+                     schwab.QUOTES_PATH, schwab.CHAINS_PATH, schwab.EXPIRATIONS_PATH, schwab.PRICE_HISTORY_PATH,
+                     schwab.MARKET_HOURS_PATH):
             self.assertTrue(schwab.READ_PATHS.fullmatch(path), path)
 
     def test_preview_has_no_network_and_warns(self):

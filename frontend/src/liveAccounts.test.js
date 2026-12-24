@@ -53,8 +53,7 @@ test('every connection state has its own label', () => {
   assert.equal(connectionState(undefined).label, 'Checking…')
   assert.equal(connectionState('something_new').label, 'Unknown')
   assert.notEqual(connectionState('something_new').tone, 'good')
-  assert.match(connectionState('not_configured', { provider: 'webull', message: 'x' }).message, /Webull production key/)
-  assert.equal(connectionState('auth_expired', { provider: 'schwab', message: 'Sign in again.' }).message, 'Sign in again.')
+  assert.equal(connectionState('auth_expired', { message: 'Sign in again.' }).message, 'Sign in again.')
 })
 
 test('an account shows its own state, not the worst one of its login', () => {
@@ -137,8 +136,11 @@ test('what stands before Connect is said before it is pressed', () => {
   const ready = { available: true, authorized: true, state: 'ok' }
   const free = { provider: 'schwab', configured: true, available: true, owned: true }
   assert.equal(connectBlock(free, ready), '')
-  assert.equal(connectBlock({ ...free, provider: 'webull', owned: false }, null), '')
-  assert.match(connectBlock({ ...free, provider: 'webull', configured: false }, null), /WEBULL_LIVE_READ_ENABLED/)
+  const webull = { ...free, provider: 'webull', owned: false }
+  assert.equal(connectBlock(webull, { state: 'none', signed_in: true }), '')
+  assert.match(connectBlock(webull, { state: 'waiting', signed_in: false }), /Sign in to Webull first/)
+  assert.match(connectBlock(webull, null), /Checking/)
+  assert.match(connectBlock({ ...webull, configured: false }, null), /WEBULL_LIVE_READ_ENABLED=1, WEBULL_LIVE_APP_KEY.*WEBULL_LIVE_APP_SECRET/)
   assert.match(connectBlock({ ...free, configured: false }, ready), /not configured/i)
   // Not known yet, unreachable, signed out, and signed in by someone else all keep Connect closed.
   assert.match(connectBlock(free, null), /Checking/)
@@ -210,16 +212,25 @@ test('price sources and times are readable', () => {
   assert.equal(asOfText('2025-12-23T20:45:00Z', new Date('2026-12-23T21:00:00Z')), 'Dec 23, 2025, 3:45 PM ET')
 })
 
-test('connecting a brokerage happens only when the owner presses Connect or Reconnect', () => {
+test('connecting a brokerage happens only when the owner presses Connect or Reconnect, or approves the Webull sign-in on the phone', () => {
   const components = new URL('./components/', import.meta.url)
   const sources = readdirSync(components).map(name => [name, readFileSync(new URL(name, components), 'utf8')])
   sources.push(['App.vue', readFileSync(new URL('./App.vue', import.meta.url), 'utf8')])
   const callers = sources.flatMap(([name, source]) => [...source.matchAll(/\/connect[`'"]/g)].map(() => name))
   assert.deepEqual(callers, ['LiveConnect.vue'])
-  // Defined once and used once, as a click handler: never on load, refresh or retry.
+  // Defined once and used twice, as a click handler and for an approval: never on load, refresh or retry.
   const source = sources.find(([name]) => name === 'LiveConnect.vue')[1]
-  assert.deepEqual(source.match(/\bconnect\(.*?\)|const connect = \S+/g), ['const connect = provider', 'connect(provider)'])
+  assert.deepEqual(source.match(/\bconnect\(.*?\)|const connect = \S+/g), ['const connect = provider', 'connect(provider)', 'connect(provider)'])
+  assert.match(source, /const approved = provider => \{ if \(busy\.value \|\| props\.disabled\) .*; else connect\(provider\) \}/)
+  assert.equal(source.match(/\bapproved\(/g).length, 1)
   assert.match(source, /@click="connect\(provider\)"/)
+  assert.match(source, /<WebullSignIn [^>]*@approved="approved\(provider\)"/)
+  // Asking Webull for access can send a request to the phone, so only a press does it. An approval is said once.
+  const signIn = sources.find(([name]) => name === 'WebullSignIn.vue')[1]
+  assert.equal(sources.flatMap(([, text]) => text.match(/\/webull\/sign-in`/g) ?? []).length, 1)
+  assert.deepEqual(signIn.match(/\bstart\b\(?/g), ['start(', 'start'])
+  assert.match(signIn, /@click="start"/)
+  assert.deepEqual(signIn.match(/emit\('approved'\)/g), ["emit('approved')"])
   // While the sign-in is expired the button stays, as Reconnect: only Connect clears a stopped Webull login.
   assert.match(source, /v-if="!connected \|\| expired\(provider\)"/)
   assert.match(source, /'Reconnect '/)

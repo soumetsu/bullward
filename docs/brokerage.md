@@ -22,7 +22,7 @@ What exists, what it stores, how it would be switched on and how to stop it. The
 
 | | Charles Schwab | Webull | Tracked by hand |
 | --- | --- | --- | --- |
-| Balances, positions, orders | Yes | Built, off; needs Webull's approval of production access | You enter them, or import a CSV |
+| Balances, positions, orders | Yes | Built, never tried at Webull yet; needs its approval of production access | You enter them, or import a CSV |
 | Manual orders | Built, locked: buy stocks and single calls or puts, sell what is held, protective stops | The requests are built, but Webull accounts are still refused | Never |
 | Automation | Built, locked: stocks and ETFs, long, whole shares, in and out on the same day | No | Never |
 | Not supported | Short selling, writing options, spreads, fractional shares, orders outside regular hours, retirement accounts | Live orders | Orders |
@@ -32,7 +32,7 @@ Schwab has no practice environment, so its order code is tested only against a s
 ## Signing in
 
 - **Schwab:** `SCHWAB_CLIENT_ID` and `SCHWAB_CLIENT_SECRET` in `.env`, then **Connect Schwab** in the app. Schwab ends the sign-in after 7 days; sign in again before that. Signing in again keeps the activations. **Disconnect** and then **Connect** ends them.
-- **Webull production accounts:** `WEBULL_LIVE_READ_ENABLED=1`, `WEBULL_LIVE_APP_KEY`, `WEBULL_LIVE_APP_SECRET`, and an access token you approve in the Webull app. Bullward never creates that token. The sandbox keys are separate and are never used here.
+- **Webull production accounts:** three lines in `.env` (`WEBULL_LIVE_READ_ENABLED=1`, `WEBULL_LIVE_APP_KEY`, `WEBULL_LIVE_APP_SECRET`), then **LIVE → Accounts → Sign in to Webull**. Webull sends a request to your phone; approve it within 5 minutes (Menu → Messages → OpenAPI Notifications → Check Now → Authorize). Bullward then connects and lists the accounts. Only your press sends a request, because Webull locks sign-ins for 24 hours after 100 that were not approved. A sign-in lasts at least 15 days; when it ends, the same button is there again. The sandbox keys are separate and are never used here.
 - When you add an account you say whether it is taxable or a retirement account. Bullward cannot verify that. Retirement accounts stay read-only.
 
 ## Getting each broker ready
@@ -52,11 +52,11 @@ Your steps. None of them unlocks an order.
 1. The account needs a value of at least $100.
 2. On webull.com, not in the app, apply for the API service. The review takes 1 to 2 business days or more. Read the agreement for limits on automated orders.
 3. Register one app with **Market Data** and **Trading**, with two-factor sign-in on. If a production key exists already, check whether it is this app before you make a new one: a reset ends the old key.
-4. Put the key into `.env` yourself (`WEBULL_LIVE_APP_KEY`, `WEBULL_LIVE_APP_SECRET`). Do not paste it into a chat.
+4. Put the key into `.env` yourself: `WEBULL_LIVE_READ_ENABLED=1`, `WEBULL_LIVE_APP_KEY=…`, `WEBULL_LIVE_APP_SECRET=…`. Webull allows one production key per user, so these are the same values as `WEBULL_API_KEY` and `WEBULL_API_SECRET` if those are set. Do not paste them into a chat. No restart is needed.
 5. Decide whether to buy the OpenAPI market data. Subscriptions of the Webull app do not count for it.
 6. Check whether the account is cash or margin, and which options level it has.
 
-The first access token needs a tap in the Webull app within 5 minutes. Do that together with the first read-only check, when the rest is ready.
+Then sign in on the LIVE page, as described above. "Webull denied access" after that means that the app has no Trading permission or is not approved yet. Webull does not say whether a new sign-in ends an older token of the same key; the older one is only used for Webull's market data (`WEBULL_ACCESS_TOKEN`).
 
 ## What is stored on this computer
 

@@ -1002,6 +1002,12 @@ async function checkWelcomeBack() {
   assert.equal(shown.cards, 5)
   assert.ok(shown.notes.length && shown.notes.every(name => /welcome-note (good|warn|bad|info)/.test(name)), JSON.stringify(shown))
   assert.equal((await fixture('presence/' + profile)).last_seen_at, stale, 'no heartbeat while the window is open')
+  // The market notice follows the real calendar: on a usual day there is none, in the top bar and in the window alike.
+  await wait('market notice of the server in both places', async () => {
+    const wanted = (await (await fetch('/api/market/days')).json()).notices.map(item => item.text).join('|')
+    const shown = id => [...document.querySelectorAll(`[data-testid="${id}"] span`)].map(item => item.textContent).join('|')
+    return shown('market-notice') === wanted && shown('welcome-market') === wanted
+  })
   await evaluate(() => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
   await wait('welcome back dismissed', selector => !document.querySelector(selector), dialog)
   let state = {}

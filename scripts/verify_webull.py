@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from backend.settings import ENV_FILE, setting
 from backend.webull import HOST, signed_headers
+from backend.webull_login import lock_left, note_lock
 from backend.webull_token import configure_sdk_token_dir, save_verified_sdk_token
 
 
@@ -27,6 +28,9 @@ def token_request(token=None):
     try:
         connection.request("POST", path, body, headers)
         response = connection.getresponse()
+        if response.status == 417 and b"VERIFY_FAILURE_EXCEED_LIMIT" in response.read(65536):
+            note_lock()
+            raise SystemExit("Webull has locked sign-ins for this account for 24 hours. Do not try again before that.")
         if response.status != 200:
             raise SystemExit(f"Webull verification request failed (HTTP {response.status}).")
         data = json.loads(response.read(65536))
@@ -62,6 +66,8 @@ def save_token(token, path=ENV_FILE):
 
 def main():
     configure_sdk_token_dir()
+    if hours := lock_left():
+        raise SystemExit(f"Webull has locked sign-ins for this account. Another try would extend that; wait {hours} h.")
     print("This explicit verification will create a Webull OpenAPI token and trigger a phone approval request.",
           flush=True)
     print("Continue only if you intentionally started `python -m scripts.verify_webull`.", flush=True)

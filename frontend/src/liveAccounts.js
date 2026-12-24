@@ -66,7 +66,7 @@ export function asOfText(value, now = new Date()) {
 
 // ---------------------------------------------------------------- connections
 
-const WEBULL_SETUP = 'Read-only access needs the Webull production key and WEBULL_LIVE_READ_ENABLED=1 in the backend.'
+const WEBULL_SETUP = 'Webull needs three lines in .env: WEBULL_LIVE_READ_ENABLED=1, WEBULL_LIVE_APP_KEY=… and WEBULL_LIVE_APP_SECRET=…, with the production key of an app that has the Trading permission. Then reload this page.'
 const STATES = {
   connected: ['Connected', 'good'],
   connected_empty: ['Connected · empty', 'good'],
@@ -78,11 +78,10 @@ const STATES = {
   unavailable: ['Unavailable', 'bad'],       // this page's own state: the workstation did not answer
 }
 
-export function connectionState(state, { provider = '', message = '' } = {}) {
+export function connectionState(state, { message = '' } = {}) {
   if (!state) return { label: 'Checking…', tone: 'neutral', message: '' }
   const [label, tone] = STATES[state] ?? ['Unknown', 'neutral']
-  return { label, tone, message: state === 'not_configured' && provider === 'webull'
-    ? WEBULL_SETUP : message }
+  return { label, tone, message }
 }
 
 export const isConnected = state => state === 'connected' || state === 'connected_empty'
@@ -112,13 +111,16 @@ export function loginSummary(provider) {
 export const SCHWAB_ONCE = 'After this upgrade that is needed once, even if Schwab is signed in already.'
 const SCHWAB_OWNER = 'Schwab connects only for the profile that signed in to it. Sign in to Schwab with this profile. ' + SCHWAB_ONCE
 
-/** Why Connect cannot be pressed yet, or ''. `schwab` is the Schwab sign-in status, null while it is being read. */
-export function connectBlock({ provider, configured, owned }, schwab) {
-  if (provider === 'webull') return configured ? '' : WEBULL_SETUP
+/** Why Connect cannot be pressed yet, or ''. `login` is the status of that provider's sign-in, null while it is being read. */
+export function connectBlock({ provider, configured, owned }, login) {
+  if (provider === 'webull') {
+    if (!configured) return WEBULL_SETUP
+    return !login ? 'Checking the Webull sign-in…' : login.signed_in ? '' : 'Sign in to Webull first.'
+  }
   if (!configured) return 'Schwab is not configured in the backend.'
-  if (!schwab) return 'Checking the Schwab sign-in…'
-  if (!schwab.available) return 'The Schwab sign-in could not be checked.'
-  if (!schwab.authorized || !['ok', 'expiring'].includes(schwab.state)) return 'Sign in to Schwab first.'
+  if (!login) return 'Checking the Schwab sign-in…'
+  if (!login.available) return 'The Schwab sign-in could not be checked.'
+  if (!login.authorized || !['ok', 'expiring'].includes(login.state)) return 'Sign in to Schwab first.'
   return owned ? '' : SCHWAB_OWNER
 }
 

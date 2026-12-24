@@ -713,6 +713,50 @@ describe('the LIVE screens', () => {
     assert.deepEqual(sent, [{}, { hand_over: 'hand over spy' }])
   })
 
+  test('Webull: a press asks for access, the approval on the phone goes on to Connect, and a refused login can be signed in again', async t => {
+    clock(t)
+    const none = { state: 'none', message: '', seconds_left: null, signed_in: false }, waiting = { ...none, state: 'waiting', seconds_left: 200 }
+    let check = none, connect = { provider: 'webull', state: 'connected', connected: true, accounts: [] }
+    const { calls } = backend((method, path) => path.endsWith('/check') ? check : path.endsWith('/sign-in') ? check = waiting : path.endsWith('/connect') ? connect : {})
+    const count = end => calls.filter(call => call.endsWith(end)).length
+    const show = () => open('LiveConnect', { providers: [{ provider: 'webull', configured: true, connected: false, owned: false, available: true }], states: [] })
+    await show()
+    assert.ok(!page.button('Connect Webull'), 'only the next step is offered')
+    await pass(t, 60_000)
+    assert.deepEqual([count('/sign-in'), count('/check')], [0, 1], 'an open page asks nothing by itself')
+    await page.press('Sign in to Webull')
+    assert.match(page.text(), /Approve the request in the Webull app on your phone, about 4 minutes left/)
+    check = DOWN
+    await pass(t, 5000)
+    check = waiting
+    await pass(t, 5000)
+    assert.equal(count('/connect'), 0)
+    check = { ...none, state: 'approved', signed_in: true }
+    connect = { provider: 'webull', state: 'auth_expired', message: 'Webull rejected the live app key.', connected: false, accounts: [] }
+    await pass(t, 5000)
+    assert.deepEqual([count('/sign-in'), count('/connect')], [1, 1])
+    assert.match(page.text(), /Webull rejected the live app key/)
+    assert.ok(!page.button('Sign in to Webull').disabled && !page.button('Connect Webull').disabled)
+    await pass(t, 60_000)
+    assert.deepEqual([count('/sign-in'), count('/connect')], [1, 1], 'nothing is repeated without a press')
+    page.close()
+    check = waiting
+    await show()
+    assert.match(page.text(), /Approve the request/, 'a reload keeps a sign-in that is open')
+    check = { ...none, state: 'ended', message: 'The request was not approved in time.' }
+    await pass(t, 5000)
+    assert.match(page.text(), /not approved in time/)
+    assert.ok(page.button('Sign in to Webull'))
+    page.close()
+    // The first look fails for another reason: it is said, and looked at again.
+    check = fail(500, 'Broken.')
+    await show()
+    assert.match(page.text(), /Broken/)
+    check = none
+    await pass(t, 5000)
+    assert.ok(page.button('Sign in to Webull') && !/Broken/.test(page.text()), 'an error that is over is gone')
+  })
+
   test('M7: whoever takes the position over hears it, also when the rest of the request failed or no answer came', async () => {
     const LIMITS = { max_order_notional: '1000', max_market_notional: '1000', max_position_pct: '10', max_open_orders: 5, daily_loss_pct: '2', options_allowed: false }, account = status(A, 'Alpha', { limits: LIMITS })
     const handed_over = { symbol: 'SPY' }, YOURS = /SPY is yours now\. Nothing was sold/, UNSURE = /The position may be yours now/

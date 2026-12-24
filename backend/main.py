@@ -44,7 +44,7 @@ from .paper_automation import (
     run_exit_engine,
     start_automation, stop_automation, stop_previous_runs, strategy_options,
 )
-from . import data_source, feed_compare, horizons, news, news_watch, presence, recommend, schwab, webull
+from . import data_source, feed_compare, horizons, market_days, news, news_watch, presence, recommend, schwab, webull
 from .replay import recorded_symbols, replay_step
 from .timeframes import aggregate_candles
 from .voice import VoiceConnectionError, VoiceRequest, decision_voice_summary, exchange_voice_offer
@@ -313,12 +313,18 @@ app.add_middleware(live_routes.EnvironmentGuard)
 
 # Prompt 87 (G20): bump when the browser/backend contract changes, together with frontend/src/apiRevision.js, so a
 # page served by a newer or older Vite build than the running backend says so instead of failing confusingly.
-API_REVISION = 91
+API_REVISION = 92
 
 
 @app.get("/api/health")
 async def health() -> dict:
     return {"status": "ok", "api_revision": API_REVISION}
+
+
+@app.get("/api/market/days")
+async def special_market_days() -> dict:
+    """Notices when the market is closed or closes early today or on the next weekday."""
+    return await market_days.current()
 
 
 _feed_compare_lock = asyncio.Lock()

@@ -7,8 +7,9 @@ off until ``WEBULL_LIVE_READ_ENABLED=1``.
 Webull allows one production app key per user, so these credentials may be the very key other production code uses. All
 reads with one key therefore share one limiter, whatever the path or the reader instance.
 
-It never creates, checks or renews a Webull access token (that needs a phone approval). The owner-approved token is read
-from ``backend/data/webull-live-token.json`` (``WEBULL_LIVE_TOKEN_PATH``): ``{"token": "...", "expires_at": <ms>}``.
+It never creates, checks or renews a Webull access token (that needs a phone approval, see ``backend/webull_login.py``). The
+owner-approved token is read from ``backend/data/webull-live-token.json`` (``WEBULL_LIVE_TOKEN_PATH``):
+``{"token": "...", "expires_at": <ms>}``.
 """
 
 from __future__ import annotations
@@ -99,7 +100,7 @@ class WebullLiveReader:
         if settings.setting("WEBULL_LIVE_READ_ENABLED") != "1":
             return None
         key, secret = settings.setting("WEBULL_LIVE_APP_KEY"), settings.setting("WEBULL_LIVE_APP_SECRET")
-        token, _expires = _read_token(_token_path())
+        token, _expires = _read_token(token_path())
         return sha256(json.dumps([key, secret, token]).encode()).hexdigest() if key and secret and token else None
 
     async def aclose(self) -> None:
@@ -285,23 +286,29 @@ def credentials(now: float) -> tuple[str, str, str]:
     key, secret = settings.setting("WEBULL_LIVE_APP_KEY"), settings.setting("WEBULL_LIVE_APP_SECRET")
     if not key or not secret:
         raise BrokerError(State.NOT_CONFIGURED, "Webull live access is not configured.", sent=False)
-    path = _token_path()
+    path = token_path()
     token, expires = _read_token(path)
     if not token:       # no file: never set up, or removed. Otherwise the token is damaged or not approved yet
         raise BrokerError(State.AUTH_EXPIRED if path.exists() else State.NOT_CONFIGURED,
-                          "Webull live access needs an access token approved in the Webull app.", sent=False)
+                          "Sign in to Webull first.", sent=False)
     redaction.register(key, secret, token)
     if expires is not None and expires <= now * 1000:
-        raise BrokerError(State.AUTH_EXPIRED, "The Webull live access token expired. Approve a new one.", sent=False)
+        raise BrokerError(State.AUTH_EXPIRED, "The Webull sign-in has ended. Sign in to Webull again.", sent=False)
     return key, secret, token
 
 
-def _token_path() -> Path:
+def token_path() -> Path:
     path = Path(settings.setting("WEBULL_LIVE_TOKEN_PATH") or DEFAULT_TOKEN_PATH)
     return path if path.is_absolute() else settings.ENV_FILE.parent / path
 
 
-_TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]{8,2048}")      # nothing that could split or forge a header
+TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]{8,2048}")      # nothing that could split or forge a header
+
+
+def signed_in(now: float) -> bool:
+    """Whether an approved token is saved that has not ended by its own date. Webull may still refuse it."""
+    token, expires = _read_token(token_path())
+    return token is not None and (expires is None or expires > now * 1000)
 
 
 def _read_token(path: Path) -> tuple[str | None, int | None]:
@@ -311,7 +318,7 @@ def _read_token(path: Path) -> tuple[str | None, int | None]:
             os.chmod(path, 0o600)
         data = json.loads(path.read_text(encoding="utf-8"))
         token, status = data.get("token"), data.get("status") or "NORMAL"
-        if not isinstance(token, str) or not _TOKEN.fullmatch(token.strip()) or status != "NORMAL":
+        if not isinstance(token, str) or not TOKEN.fullmatch(token.strip()) or status != "NORMAL":
             return None, None
         expires = data.get("expires_at")
         return token.strip(), None if expires is None else int(expires)

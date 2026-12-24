@@ -3,6 +3,7 @@ import AutomationBadge from './AutomationBadge.vue'
 import { automationCounts } from '../accounts.js'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { postJson, requestJson } from '../api'
+import { marketDays } from '../marketDays'
 import { claimLease, releaseLease } from '../pollLease'
 import {
   HEARTBEAT_MS, SEVERITY_LABELS, THRESHOLD_EVENT, THRESHOLD_KEY, dueForCheck, exitItems, exitTotal, formatAway,
@@ -138,6 +139,10 @@ onBeforeUnmount(() => {
         </div>
         <button ref="closeButton" type="button" class="welcome-close" aria-label="Dismiss welcome back summary" @click="dismiss">✕</button>
       </header>
+
+      <div v-if="marketDays.notices.length" class="market-notice" data-testid="welcome-market">
+        <span v-for="notice in marketDays.notices" :key="notice.day">{{ notice.text }}</span>
+      </div>
 
       <div class="welcome-cards">
         <article class="welcome-card" data-testid="welcome-orders">

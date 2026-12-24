@@ -11,26 +11,28 @@ import { handOverAsked, handOverNote } from '../liveOrders'
 import ExplainButton from './ExplainButton.vue'
 import LiveHandOver from './LiveHandOver.vue'
 import SchwabStatus from './SchwabStatus.vue'
+import WebullSignIn from './WebullSignIn.vue'
 
 const props = defineProps({ providers: { type: Array, required: true }, states: Array, disabled: Boolean })
 const emit = defineEmits(['changed', 'reload', 'session-lost', 'busy'])
 const scope = createRequestScope()
 const found = reactive({}), picked = reactive({}), classes = reactive({}), errors = reactive({}), notes = reactive({})
+const refused = reactive({})                 // the broker refused the saved sign-in at the last Connect
 const busy = ref(''), asking = ref('')       // asking: "disconnect:schwab" or "release:webull"
 const handOver = ref(null)                   // what a disconnect needs first: live automation's position taken over
-const schwab = ref(null)                     // null until its sign-in was read
+const schwab = ref(null), webull = ref(null) // null until that sign-in was read
 
 /** The newest answer about a login. The page's states come from its accounts, `found` from the last look at the login. */
 function state(provider) {
   const seen = props.states?.find(item => item.provider === provider), looked = found[provider]
   const source = looked && !(seen && Date.parse(seen.as_of) > Date.parse(looked.as_of)) ? looked : seen
   if (!source) return null
-  const shown = connectionState(source.state, { provider, message: source.message })
+  const shown = connectionState(source.state, { message: source.message })
   const mixed = source === seen || isConnected(source.state) ? loginSummary(seen) : null
   return { ...shown, ...mixed, message: mixed ? '' : shown.message, as_of: source.as_of, state: source.state }
 }
 const expired = provider => state(provider)?.state === 'auth_expired'
-const block = item => connectBlock(item, schwab.value)
+const block = item => connectBlock(item, item.provider === 'webull' ? webull.value : schwab.value)
 function schwabRead(status) {
   // A second reading follows a sign-in, which may have made this profile the owner of the login.
   if (schwab.value) emit('reload')
@@ -63,17 +65,19 @@ function choose(provider, result) {
   picked[provider] = {}
   classes[provider] = Object.fromEntries((result.accounts ?? []).map(item => [item.fingerprint, 'retirement']))
 }
-// Only the owner's press on Connect or Reconnect may call this, never a page load, refresh or retry: connecting resets the
-// count of rejected Webull sign-ins that stops repeated failing logins against the shared key.
+// Only the owner's press on Connect or Reconnect, or their approval on the phone, may call this, never a page load, refresh
+// or retry: connecting resets the count of rejected Webull sign-ins that stops repeated failing logins against the shared key.
 const connect = provider => act(provider, 'connect', () => postJson(`${LIVE_BROKERS_URL}/${provider}/connect`, {}), result => {
+  refused[provider] = result.state === 'auth_expired'
   if (result.connected) choose(provider, result)
   else {
     delete found[provider]
-    const { label, message } = connectionState(result.state, { provider, message: result.message })
+    const { label, message } = connectionState(result.state, { message: result.message })
     errors[provider] = `Not connected · ${label}. ${message}`
   }
   emit('reload')
 })
+const approved = provider => { if (busy.value || props.disabled) notes[provider] = 'Signed in to Webull. Press Connect.'; else connect(provider) }
 const discover = provider => act(provider, 'discover', () => postJson(`${LIVE_BROKERS_URL}/${provider}/discover`, {}), result => choose(provider, result))
 const chosen = provider => claimBody(found[provider]?.accounts ?? [], picked[provider] ?? {}, classes[provider] ?? {})
 function add(provider) {
@@ -120,6 +124,7 @@ onBeforeUnmount(() => { scope.dispose(); emit('busy', false) })
         <p v-if="!available">Only that profile can see its accounts. It has to {{ provider === 'webull' ? 'disconnect and release the login' : 'disconnect' }} before this one can connect.</p>
         <template v-else>
           <SchwabStatus v-if="provider === 'schwab' && configured" mode="compact" :sign-in-again="!owned || expired(provider)" @status="schwabRead" />
+          <WebullSignIn v-if="provider === 'webull' && configured" :again="refused[provider] || (connected && expired(provider))" :disabled="!!busy || disabled" @status="webull = $event" @approved="approved(provider)" @session-lost="emit('session-lost')" />
           <p v-if="connected && state(provider)?.message && !isConnected(state(provider).state)">{{ state(provider).message }}</p>
           <p v-if="errors[provider]" role="alert">{{ errors[provider] }}</p>
           <p v-if="notes[provider]" role="status">{{ notes[provider] }}</p>
@@ -136,8 +141,9 @@ onBeforeUnmount(() => { scope.dispose(); emit('busy', false) })
             <button class="primary-action" :disabled="!!busy || disabled || !chosen(provider).accounts.length">{{ busy === provider + ':add' ? 'Adding…' : 'Add selected accounts' }}</button>
           </form>
           <div class="env-gate-actions">
+            <template v-if="provider !== 'webull' || !configured || webull?.signed_in">
             <button v-if="!connected || expired(provider)" type="button" class="primary-action" :disabled="!!busy || disabled || !!block(item)" @click="connect(provider)">{{ busy === provider + ':connect' ? 'Connecting…' : (connected ? 'Reconnect ' : 'Connect ') + PROVIDER_NAMES[provider] }}</button>
-            <small v-if="(!connected || expired(provider)) && block(item)">{{ block(item) }}</small>
+            <small v-if="(!connected || expired(provider)) && block(item)">{{ block(item) }}</small></template>
             <template v-if="connected">
               <button type="button" :disabled="!!busy || disabled" @click="discover(provider)">{{ busy === provider + ':discover' ? 'Looking…' : 'Choose accounts' }}</button>
               <button type="button" :disabled="!!busy || disabled" @click="ask('disconnect:' + provider)">Disconnect</button>

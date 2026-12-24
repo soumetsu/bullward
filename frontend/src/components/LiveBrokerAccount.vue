@@ -31,7 +31,7 @@ const sellable = row => status.value?.orders_available && row.symbol && !row.leg
 const access = computed(() => !trades.value || (status.value && !status.value.orders_available) ? 'Read-only' : !status.value ? '' : killOn(props.execution) ? 'Kill switch on' : props.execution.locked ? 'Orders locked' : !status.value.active ? 'Not activated' : status.value.rearm_needed ? 'Re-arm needed' : 'Orders on')
 const history = ref(null), historyError = ref('')
 const active = computed(() => props.account.status === 'active')
-const connection = computed(() => connectionState(props.state?.state, { provider: props.account.provider, message: props.state?.message }))
+const connection = computed(() => connectionState(props.state?.state, { message: props.state?.message }))
 const main = [['equity', 'Total'], ['cash', 'Cash'], ['buying_power', 'Buying power', 'buying power'], ['settled_cash', 'Settled cash', 'settled cash']]
 const more = [['option_buying_power', 'Option buying power'], ['day_trading_buying_power', 'Day-trading buying power'], ['unsettled_cash', 'Unsettled cash']]
 const read = name => isConnected(sections[name]?.state)
@@ -39,7 +39,7 @@ const figure = name => moneyText(sections.balances?.balances?.[name], read('bala
 const note = name => {
   const section = sections[name]
   if (!section) return 'Loading…'
-  const { label, message } = connectionState(section.state, { provider: props.account.provider, message: section.message })
+  const { label, message } = connectionState(section.state, { message: section.message })
   return read(name) ? 'As of ' + asOfText(section.as_of) : `Unavailable · ${label}. ${message} (${asOfText(section.as_of)})`
 }
 const positions = computed(() => sections.positions?.positions ?? null)

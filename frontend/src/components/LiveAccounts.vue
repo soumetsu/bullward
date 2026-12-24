@@ -31,7 +31,7 @@ const archived = computed(() => (accounts.value ?? []).filter(item => item.statu
 const selected = computed(() => accounts.value?.find(item => item.id === selectedId.value) ?? null)
 const connection = account => {
   const own = accountState(account, states.value)
-  return own && { ...own, ...connectionState(own.state, { provider: account.provider, message: own.message }) }
+  return own && { ...own, ...connectionState(own.state, { message: own.message }) }
 }
 const cards = computed(() => active.value.map(account => {
   const known = totals[account.id]
