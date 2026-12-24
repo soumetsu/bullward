@@ -9,14 +9,13 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from email.utils import parsedate_to_datetime
 import re
 import time
 from urllib.parse import quote
 
 from ..schwab import SchwabClient, SchwabError, get_client
 from .base import (TERMINAL, Balances, BrokerAccount, BrokerError, Capabilities, ConnectionState as State, Fill, Leg,
-                   Order, Page, Position, classify, dec, first, moment, newest, option_fields, parse_json, rows_of,
+                   Order, Page, Position, classify, clock_ahead, dec, first, moment, newest, option_fields, parse_json, rows_of,
                    stamp, stated_balances, text, unreadable)
 from . import redaction
 from .identity import Identities, mask
@@ -242,13 +241,7 @@ def _broker_error(status: int) -> BrokerError:
 
 
 def _ahead(response) -> timedelta | None:
-    """Schwab writes its time as whole seconds at some moment of the request. Only what neither explains is counted."""
-    received = datetime.now(UTC)
-    try:
-        since = received - parsedate_to_datetime(response.headers.get("Date", ""))
-    except (ValueError, TypeError, OverflowError):      # no date, no zone or no such day
-        return None
-    return max(since - response.elapsed - timedelta(seconds=1), timedelta(0)) + min(since, timedelta(0))
+    return clock_ahead(response, datetime.now(UTC))
 
 
 # --------------------------------------------------------------------------- parsing

@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, fields
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from email.utils import parsedate_to_datetime
 from enum import StrEnum
 import json
 import re
@@ -131,6 +132,7 @@ class Order:
     underlying: str | None = None       # of a single-leg option order, as the broker names it
     closed_at: datetime | None = None   # when the order was over, so no fill of it is later
     group: str | None = None            # shared by the orders of one OCO group, of which only one can fill
+    client_id: str | None = field(default=None, repr=False)     # memory only: the id the broker was given with the order
 
 
 @dataclass(frozen=True)
@@ -244,6 +246,16 @@ def option_fields(symbol: str | None) -> dict | None:
         return None
     return dict(symbol="".join(match.groups()), underlying=root, expiry=expires, strike=Decimal(strike) / 1000,
                 option_type="CALL" if side == "C" else "PUT")
+
+
+def clock_ahead(response, received: datetime) -> timedelta | None:
+    """How far our clock is ahead of the broker's (``Page.ahead``), by an answer that arrived at this time. A broker writes
+    its time as whole seconds at some moment of the request. Only what neither explains is counted."""
+    try:
+        since = received - parsedate_to_datetime(response.headers.get("Date", ""))
+    except (ValueError, TypeError, OverflowError):      # no date, no zone or no such day
+        return None
+    return max(since - response.elapsed - timedelta(seconds=1), timedelta(0)) + min(since, timedelta(0))
 
 
 def newest(until: datetime, ahead: timedelta | None) -> datetime:

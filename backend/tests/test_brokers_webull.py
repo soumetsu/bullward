@@ -335,7 +335,7 @@ def test_pagination_follows_the_key_to_the_last_page(broker):
     assert [r.url.params.get("pagination_key") for r in b.sent(OPEN_ORDERS)] == [None, "1", "2"]
     assert all(r.url.params["account_id"] == ACCOUNT for r in b.sent(OPEN_ORDERS))
     params = b.sent(ORDER_HISTORY)[1].url.params
-    assert (params["start_time"], params["end_time"]) == ("2026-12-16T15:00:00.000Z", "2026-12-23T15:00:00.000Z")
+    assert (params["start_time"], params["end_time"]) == ("2026-12-16T15:00:00.000Z", "2026-12-24T15:00:00.000Z")     # see ``newest``
 
 
 def test_a_repeated_key_or_too_many_pages_ends_as_incomplete(broker):
@@ -551,3 +551,65 @@ def test_unusual_order_ids_never_push_the_token_out_of_redaction(broker):
         b.identities.order_ref("webull", f"client.order:{index:04d}")
     for clean in (redaction.redact, ai_router.redact_personal):
         assert clean(f"sent {TOKEN} for {ACCOUNT}") == "sent [redacted] for [redacted]"
+
+
+# --- what live orders will need (Prompt 87): Webull is not traded yet ---------------------------------------------
+
+@pytest.mark.parametrize("date, ahead, end", [
+    ("Wed, 23 Dec 2026 15:00:00 GMT", 0, "2026-12-23"), ("Wed, 23 Dec 2026 14:59:30 GMT", 29, "2026-12-23"),
+    ("Wed, 23 Dec 2026 15:00:30 GMT", -30, "2026-12-24"), (None, None, "2026-12-24")])
+def test_a_list_says_how_far_our_clock_is_ahead_and_does_not_end_too_early(broker, date, ahead, end):
+    answer = lambda body: httpx.Response(200, json=body, headers={} if date is None else {"Date": date})
+    b = broker({ACCOUNTS: answer([LISTED]), OPEN_ORDERS: answer({"data": []}), ORDER_HISTORY: answer({"data": []})})
+    found = b.orders().ahead
+    assert found is None if ahead is None else abs(found - timedelta(seconds=ahead)) < timedelta(seconds=0.5)
+    assert b.sent(ORDER_HISTORY)[0].url.params["end_time"] == f"{end}T15:00:00.000Z"
+
+
+def test_an_order_says_what_the_gateway_has_to_know(broker):
+    leg = {"symbol": "SPY", "side": "SELL", "quantity": "1", "option_type": "CALL", "strike_price": "600",
+           "option_expire_date": "2027-01-15", "option_contract_multiplier": "100"}
+    over = dict(filled_quantity="100", filled_price="600", filled_time_at="2026-12-22T14:31:00.000Z")
+    b = broker(lists([order("RESTS", time_in_force="GTC", instrument_type="STOCK"), order("OPTION", instrument_type="OPTION", legs=[leg])],
+                     [order("DONE", "FILLED", **over)]))
+    stock, option, done = sorted(b.orders().rows, key=lambda row: ["RESTS", "OPTION", "DONE"].index(row.broker_order_id))
+    assert (stock.asset_type, stock.duration, stock.client_id, stock.closed_at) == ("equity", "GTC", "CLIENTRESTS", None)
+    assert (option.asset_type, option.symbol, option.underlying, option.multiplier) == ("option", "SPY270115C00600000", "SPY", D(100))
+    assert done.closed_at == datetime(2026, 12, 22, 14, 31, tzinfo=UTC) and "CLIENT" not in repr((stock, option, done))
+
+
+@pytest.mark.parametrize("extra, wanted", [
+    (dict(total_day_profit_loss="-120.50", open_margin_calls="0"), (D("10120.50"), False)),
+    (dict(total_day_profit_loss="20", open_margin_calls="350.00"), (D("9980"), True)), ({}, (None, None)),
+    (dict(total_day_profit_loss="n/a", open_margin_calls="none"), (None, None))])
+def test_the_start_of_the_day_and_margin_calls(broker, extra, wanted):
+    """What the daily loss limit and the restrictions are checked against. Anything not stated stays unknown, which blocks buying."""
+    b = broker({BALANCES: {"total_asset_currency": "USD", "total_net_liquidation_value": "10000", **extra}})
+    found = b.run(b.reader.balances)
+    assert (found.start_equity, found.in_call) == wanted and found.closing_only is None
+
+
+def one(b, client="CLIENTGONE"):
+    return b.run(lambda fingerprint: b.reader.order(fingerprint, client))
+
+
+def test_one_order_is_read_by_the_id_it_was_placed_with(broker):
+    b = broker({ORDER_DETAIL: order("GONE", "FILLED", filled_quantity="100", filled_price="600")})
+    found = one(b)
+    assert (found.outcome, found.filled, found.client_id, found.broker_order_id) == ("known", 100, "CLIENTGONE", "GONE")
+    (request,) = b.sent(ORDER_DETAIL)
+    assert dict(request.url.params) == {"account_id": ACCOUNT, "client_order_id": "CLIENTGONE"}
+
+
+def test_only_webulls_own_words_say_that_there_is_no_such_order(broker):
+    """Anything else leaves the outcome of a lost answer open."""
+    missing = (417, {"error_code": "OPENAPI_PARAM_ERR", "message": "Order not present."})
+    assert one(broker({ORDER_DETAIL: missing})) is None
+    other = lambda code, message: (417, {"error_code": code, "message": message})
+    nameless = order("GONE")
+    del nameless["orders"][0]["order_id"]       # its reference would not be the one the order has in the lists
+    for answer in (other("OPENAPI_PARAM_ERR", "Account not present."), other("OPENAPI_PARAM_ERR", "Bad account."),
+                   other("SOMETHING_NEW", "Order not present."), (417, "Order not present."), (417, [1]), (500, missing[1]), (404, {}),
+                   {}, {"orders": []}, order("OTHER"), nameless, httpx.ReadTimeout("x")):
+        with pytest.raises(BrokerError):
+            one(broker({ORDER_DETAIL: answer}))

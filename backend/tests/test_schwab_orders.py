@@ -1,14 +1,13 @@
 """The Schwab write transport (Prompt 87 E-be), mocked at the HTTP boundary and pointed at a host that does not exist."""
 import asyncio
 import json
-from pathlib import Path
 import sys
 
 import httpx2 as httpx
 import pytest
 
 from backend import schwab
-from backend.brokers import schwab_orders as orders, webull_orders
+from backend.brokers import schwab_orders as orders
 from backend.brokers.identity import Identities
 
 ORIGIN, HASH, NUMBER = "https://schwab.invalid", "A1B2C3D4E5F60718==", "87654321"
@@ -170,14 +169,6 @@ def test_there_is_no_instruction_that_opens_a_short_position():
      (["No reason given."], ["A", "B"]))])
 def test_preview_answers_of_any_shape_are_read(body, wanted):
     assert orders.preview_messages(body) == wanted
-
-
-def test_the_webull_stub_always_refuses():
-    for name in ("place", "cancel", "preview"):
-        with pytest.raises(PermissionError, match="Webull live trading is not available for this account"):
-            asyncio.run(getattr(webull_orders.WebullOrders(None), name)("fingerprint", {}))
-    text = Path(webull_orders.__file__).read_text(encoding="utf-8")
-    assert "import" not in text.split('"""')[2]
 
 
 @pytest.mark.parametrize("hashed", ["..", ".", "a/b", "a?b", "a%2e", "é", "a b"])

@@ -2,7 +2,7 @@
 
 What exists, what it stores, how it would be switched on and how to stop it. The design and its reasons are in `docs/design-pipeline.md` ("PAPER and LIVE environments"). Setup of the Schwab app is in `docs/schwab.md`, Webull market data and PaperTrade in `docs/webull.md`.
 
-**State on December 23, 2026: every live order path is locked in the code. Bullward has never sent a real order.** Unlocking is a separate decision of the owner, after the real-money checklist in `AGENTS.md`.
+**State on December 24, 2026: every live order path is locked in the code. Bullward has never sent a real order.** Unlocking is a separate decision of the owner, after the real-money checklist in `AGENTS.md`.
 
 ## Two environments
 
@@ -23,7 +23,7 @@ What exists, what it stores, how it would be switched on and how to stop it. The
 | | Charles Schwab | Webull | Tracked by hand |
 | --- | --- | --- | --- |
 | Balances, positions, orders | Yes | Built, off; needs Webull's approval of production access | You enter them, or import a CSV |
-| Manual orders | Built, locked: buy stocks and single calls or puts, sell what is held, protective stops | No | Never |
+| Manual orders | Built, locked: buy stocks and single calls or puts, sell what is held, protective stops | The requests are built, but Webull accounts are still refused | Never |
 | Automation | Built, locked: stocks and ETFs, long, whole shares, in and out on the same day | No | Never |
 | Not supported | Short selling, writing options, spreads, fractional shares, orders outside regular hours, retirement accounts | Live orders | Orders |
 
@@ -34,6 +34,29 @@ Schwab has no practice environment, so its order code is tested only against a s
 - **Schwab:** `SCHWAB_CLIENT_ID` and `SCHWAB_CLIENT_SECRET` in `.env`, then **Connect Schwab** in the app. Schwab ends the sign-in after 7 days; sign in again before that. Signing in again keeps the activations. **Disconnect** and then **Connect** ends them.
 - **Webull production accounts:** `WEBULL_LIVE_READ_ENABLED=1`, `WEBULL_LIVE_APP_KEY`, `WEBULL_LIVE_APP_SECRET`, and an access token you approve in the Webull app. Bullward never creates that token. The sandbox keys are separate and are never used here.
 - When you add an account you say whether it is taxable or a retirement account. Bullward cannot verify that. Retirement accounts stay read-only.
+
+## Getting each broker ready
+
+Your steps. None of them unlocks an order.
+
+**Schwab** (the order code is finished and locked)
+
+1. Sign in again before 7 days are over.
+2. In the Schwab developer portal, open your app. It has to show `Ready For Use`, and its **Order Limit** must not be 0 or very low, or Schwab refuses orders.
+3. In the same portal, save the "Accounts and Trading" specification of the individual Trader API, and read its terms. The order format here comes from other people's descriptions of it.
+4. Check whether the account is cash or margin, and which options level it has.
+5. After your next own trade there, say so: the rest of the read-only check needs one.
+
+**Webull** (needs Webull's approval)
+
+1. The account needs a value of at least $100.
+2. On webull.com, not in the app, apply for the API service. The review takes 1 to 2 business days or more. Read the agreement for limits on automated orders.
+3. Register one app with **Market Data** and **Trading**, with two-factor sign-in on. If a production key exists already, check whether it is this app before you make a new one: a reset ends the old key.
+4. Put the key into `.env` yourself (`WEBULL_LIVE_APP_KEY`, `WEBULL_LIVE_APP_SECRET`). Do not paste it into a chat.
+5. Decide whether to buy the OpenAPI market data. Subscriptions of the Webull app do not count for it.
+6. Check whether the account is cash or margin, and which options level it has.
+
+The first access token needs a tap in the Webull app within 5 minutes. Do that together with the first read-only check, when the rest is ready.
 
 ## What is stored on this computer
 

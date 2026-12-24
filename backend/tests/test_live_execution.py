@@ -18,7 +18,7 @@ import httpx2 as httpx
 import pytest
 
 from backend import auth, live_accounts, live_execution as live, live_order_routes, main, schwab, settings
-from backend.brokers import schwab_accounts, schwab_orders, service as broker_service
+from backend.brokers import schwab_accounts, schwab_orders, service as broker_service, webull_orders
 from backend.brokers.base import Fill, Leg, Order, Position
 from backend.brokers.identity import Identities, IdentityError
 from backend.observations import initialize_database
@@ -184,7 +184,7 @@ def test_the_locks_in_the_code_are_false_and_nothing_sets_them(name):
             if stored and getattr(node, "id", getattr(node, "attr", None)) == name:
                 sets.append(path)
             if isinstance(node, ast.Constant) and node.value == name:
-                assert path == "backend/brokers/schwab_orders.py", path     # it reads the lock
+                assert path in ("backend/brokers/schwab_orders.py", "backend/brokers/webull_orders.py"), path     # they read the lock
     assert sets == ["backend/live_execution.py"]
     assert f"\n{name} = False\n" in Path(live.__file__).read_text(encoding="utf-8")
 
@@ -338,6 +338,20 @@ def test_the_transport_itself_refuses_other_callers_and_a_closed_lock_1(tmp_path
     for request in (writer.place(fingerprint, {}), writer.preview(fingerprint, {}), writer.cancel(fingerprint, "1")):
         receipt = asyncio.run(request)
         assert receipt.outcome == "unsent" and "locked in the code" in receipt.message
+
+
+def test_a_webull_account_is_refused_with_every_lock_open(http, broker, monkeypatch):
+    """Its transport exists, but the gateway cannot read back, match or cancel Webull orders yet."""
+    monkeypatch.setattr(webull_orders, "_transport", httpx.MockTransport(lambda request: pytest.fail("sent")))
+    review = http.prepare(BUY)
+    with closing(sqlite3.connect(http.db)) as db, db:
+        for table in ("live_accounts", "broker_bindings"):
+            db.execute(f"UPDATE OR REPLACE {table} SET provider='webull' WHERE provider='schwab'")
+    writes = len(broker.writes)
+    for answer in (http.call("post", "/accounts/{a}/orders/prepare", **BUY), http.call("post", "/accounts/{a}/execution/activate", typed="x"),
+                   http.call("post", f"/orders/{review['intent']}/confirm", consent=review["consent"], typed=review["confirm_text"])):
+        assert answer.status_code == 409 and answer.json()["detail"] == webull_orders.UNAVAILABLE
+    assert len(broker.writes) == writes
 
 
 def test_with_lock_1_off_no_combination_reaches_a_transport(linked, broker, monkeypatch):

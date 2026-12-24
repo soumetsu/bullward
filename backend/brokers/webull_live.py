@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 import json
@@ -32,8 +32,8 @@ from .. import settings
 from ..schwab import RateLimiter
 from ..webull import HOST, signed_headers
 from .base import (TERMINAL, Balances, BrokerAccount, BrokerError, Capabilities, ConnectionState as State, Leg, Order,
-                   Page, Position, classify, day, dec, first, moment, option_fields, parse_json, rows_of, stamp,
-                   stated_balances, text, unreadable)
+                   Page, Position, classify, clock_ahead, day, dec, first, moment, newest, option_fields, parse_json,
+                   rows_of, stamp, stated_balances, text, unreadable)
 from . import redaction
 from .identity import Identities, mask
 
@@ -66,6 +66,7 @@ class WebullLiveReader:
                  new_limiter=lambda: RateLimiter(RATE, RATE_WINDOW)):
         self.identities, self.transport, self.clock, self.sleep = identities, transport, clock, sleep
         self.new_limiter = new_limiter
+        self._ahead: timedelta | None = None        # see ``Page.ahead``, of the last answer
         self._lock = threading.Lock()
         self._http: httpx.AsyncClient | None = None
         self._http_loop: asyncio.AbstractEventLoop | None = None
@@ -75,22 +76,6 @@ class WebullLiveReader:
         return Capabilities(fills="aggregate", settled_cash=True, positions_day_pnl=False)
 
     # ----- requests
-
-    def _credentials(self) -> tuple[str, str, str]:
-        if settings.setting("WEBULL_LIVE_READ_ENABLED") != "1":
-            raise BrokerError(State.NOT_CONFIGURED, "Webull live reading is switched off.", sent=False)
-        key, secret = settings.setting("WEBULL_LIVE_APP_KEY"), settings.setting("WEBULL_LIVE_APP_SECRET")
-        if not key or not secret:
-            raise BrokerError(State.NOT_CONFIGURED, "Webull live access is not configured.", sent=False)
-        path = _token_path()
-        token, expires = _read_token(path)
-        if not token:       # no file: never set up, or removed. Otherwise the token is damaged or not approved yet
-            raise BrokerError(State.AUTH_EXPIRED if path.exists() else State.NOT_CONFIGURED,
-                              "Webull live access needs an access token approved in the Webull app.", sent=False)
-        redaction.register(key, secret, token)
-        if expires is not None and expires <= self.clock() * 1000:
-            raise BrokerError(State.AUTH_EXPIRED, "The Webull live access token expired. Approve a new one.", sent=False)
-        return key, secret, token
 
     def _client(self) -> httpx.AsyncClient:
         loop = asyncio.get_running_loop()
@@ -136,7 +121,7 @@ class WebullLiveReader:
         if path not in READ_ROUTES:
             raise BrokerError(State.PROVIDER_ERROR, "This Webull path is not one of the read-only account paths.",
                               sent=False)
-        key, secret, token = self._credentials()
+        key, secret, token = credentials(self.clock())
         await self._pace(key)
         headers = signed_headers(path, params, key, secret,
                                  datetime.fromtimestamp(self.clock(), UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -146,6 +131,7 @@ class WebullLiveReader:
             response = await self._client().get(f"https://{HOST}{path}", params=params, headers=headers)
         except httpx.HTTPError as error:
             raise BrokerError(State.PROVIDER_ERROR, f"Webull could not be reached ({type(error).__name__}).") from None
+        self._ahead = clock_ahead(response, datetime.fromtimestamp(self.clock(), UTC))
         if response.status_code != 200:
             raise _broker_error(response)
         try:
@@ -200,9 +186,13 @@ class WebullLiveReader:
             value = first(totals, total)
             return value if value is not None else first(usd, field)
 
+        equity, today = stated("total_net_liquidation_value", "net_liquidation_value"), stated("total_day_profit_loss", "day_profit_loss")
+        calls = first(totals, "open_margin_calls")
         found = Balances(
             as_of=as_of,
-            equity=stated("total_net_liquidation_value", "net_liquidation_value"),
+            equity=equity,
+            start_equity=None if None in (equity, today) else equity - today,       # Webull states the day's result instead
+            in_call=None if calls is None else calls != 0,
             cash=stated("total_cash_balance", "cash_balance"),
             buying_power=first(usd, "buying_power"), option_buying_power=first(usd, "option_buying_power"),
             day_trading_buying_power=first(usd, "day_buying_power"),
@@ -220,7 +210,7 @@ class WebullLiveReader:
         params = self._params(fingerprint)
         opened, open_complete = await self._pages(OPEN_ORDERS, params, OPEN_PAGES)
         history, history_complete = await self._pages(
-            ORDER_HISTORY, {**params, "start_time": stamp(since), "end_time": stamp(until)}, HISTORY_PAGES)
+            ORDER_HISTORY, {**params, "start_time": stamp(since), "end_time": stamp(newest(until, self._ahead))}, HISTORY_PAGES)
         _register(history + opened)
         rows, reads = [], 0
         for order in _reports(history, opened):
@@ -230,8 +220,23 @@ class WebullLiveReader:
                 if (current := await self._detail(params, order)) and order.settles(current):
                     row, proven = current, True
             order_id = order.order_id or text(row.get("order_id"))
-            rows.append(self._order({**row, "order_id": order_id}, uncertain=not proven))
-        return Page(tuple(rows), open_complete and history_complete)
+            rows.append(self._order({**row, "order_id": order_id, "client_order_id": order.client}, uncertain=not proven))
+        return Page(tuple(rows), open_complete and history_complete, ahead=self._ahead)
+
+    async def order(self, fingerprint: str, client_id: str) -> Order | None:
+        """One order by the id it was placed with, which is Webull's own way to learn what became of a lost answer. None when
+        Webull says that it has no such order, which is no proof while the request may still be on its way."""
+        redaction.register(client_id, orders=True)
+        try:
+            body = await self._get(ORDER_DETAIL, {**self._params(fingerprint), "client_order_id": client_id})
+        except _NotPresent:
+            return None
+        groups = [body] if isinstance(body, dict) else []
+        _register(groups)
+        found = [row for row, client in _rows(groups) if client == client_id and text(row.get("order_id"))]
+        if len(found) != 1:
+            raise BrokerError(State.PROVIDER_ERROR, "Webull returned another order than the one that was asked for.")
+        return self._order({**found[0], "client_order_id": client_id}, uncertain=False)
 
     async def _detail(self, params: dict[str, str], order: _Reports) -> dict | None:
         try:
@@ -255,6 +260,8 @@ class WebullLiveReader:
                                    conflict=uncertain or unreadable(row, *AMOUNTS),
                                    whole="option" in (instrument["asset_type"], *(leg.asset_type for leg in legs)))
         side = text(row.get("position_intent")) or text(row.get("side")) or (legs[0].side if len(legs) == 1 else None)
+        single = len(legs) <= 1
+        ended = moment(row.get("filled_time_at")) or moment(row.get("filled_time")) if _over(row) else None    # its last fill
         return Order(
             broker_order_id=order_id, ref=self.identities.order_ref(self.provider, order_id), symbol=instrument["symbol"],
             side=side, quantity=quantity, filled=filled,
@@ -262,10 +269,32 @@ class WebullLiveReader:
             partial=0 < filled < quantity if None not in (quantity, filled) else None,
             limit_price=dec(row.get("limit_price")), stop_price=dec(row.get("stop_price")), raw_status=status,
             outcome=outcome, entered_at=moment(row.get("place_time_at")) or moment(row.get("place_time")),
-            order_type=text(row.get("order_type")), average_fill_price=price, legs=legs if len(legs) > 1 else ())
+            order_type=text(row.get("order_type")), average_fill_price=price, legs=() if single else legs,
+            asset_type=instrument["asset_type"] if single else None, duration=text(row.get("time_in_force")),
+            multiplier=instrument.get("multiplier") if single else None,
+            underlying=instrument.get("underlying") if single else None, closed_at=ended,
+            client_id=text(row.get("client_order_id")))
 
 
-# --------------------------------------------------------------------------- token file
+# --------------------------------------------------------------------------- login
+
+def credentials(now: float) -> tuple[str, str, str]:
+    """(app key, app secret, access token) for one request at this time in epoch seconds."""
+    if settings.setting("WEBULL_LIVE_READ_ENABLED") != "1":
+        raise BrokerError(State.NOT_CONFIGURED, "Webull live reading is switched off.", sent=False)
+    key, secret = settings.setting("WEBULL_LIVE_APP_KEY"), settings.setting("WEBULL_LIVE_APP_SECRET")
+    if not key or not secret:
+        raise BrokerError(State.NOT_CONFIGURED, "Webull live access is not configured.", sent=False)
+    path = _token_path()
+    token, expires = _read_token(path)
+    if not token:       # no file: never set up, or removed. Otherwise the token is damaged or not approved yet
+        raise BrokerError(State.AUTH_EXPIRED if path.exists() else State.NOT_CONFIGURED,
+                          "Webull live access needs an access token approved in the Webull app.", sent=False)
+    redaction.register(key, secret, token)
+    if expires is not None and expires <= now * 1000:
+        raise BrokerError(State.AUTH_EXPIRED, "The Webull live access token expired. Approve a new one.", sent=False)
+    return key, secret, token
+
 
 def _token_path() -> Path:
     path = Path(settings.setting("WEBULL_LIVE_TOKEN_PATH") or DEFAULT_TOKEN_PATH)
@@ -292,8 +321,24 @@ def _read_token(path: Path) -> tuple[str | None, int | None]:
 
 # --------------------------------------------------------------------------- errors
 
+class _NotPresent(BrokerError):
+    """Webull has no order with the id that was asked for."""
+
+
+def _says_no_such_order(response: httpx.Response) -> bool:
+    """Webull's documented answer to an unknown order id, word for word: the same code also stands for a wrong account."""
+    try:
+        body = parse_json(response.content)
+    except ValueError:
+        return False
+    return (isinstance(body, dict) and body.get("error_code") == "OPENAPI_PARAM_ERR"
+            and (text(body.get("message")) or "").rstrip(".").lower() == "order not present")
+
+
 def _broker_error(response: httpx.Response) -> BrokerError:
     status = response.status_code
+    if status == 417 and _says_no_such_order(response):
+        return _NotPresent(State.PROVIDER_ERROR, "Webull does not have this order.", http_status=417)
     if status == 401:
         return BrokerError(State.AUTH_EXPIRED, "Webull needs a newly approved access token."
                            if b"x-access-token" in response.content[:8192].lower() else
@@ -434,6 +479,7 @@ def _instrument(row: dict) -> tuple[dict, tuple[Leg, ...]]:
     legs = tuple(map(_leg, rows_of(row.get("legs"))))
     symbol = text(row.get("option_symbol")) or text(row.get("symbol"))
     asset = (text(row.get("instrument_type")) or ("option" if row.get("option_symbol") else "unknown")).lower()
+    asset = "equity" if asset == "stock" else asset         # the documentation uses both words
     if asset != "option" or len(legs) > 1:
         return dict(symbol=symbol, asset_type=asset), legs
     if legs and legs[0].asset_type == "option":

@@ -41,7 +41,7 @@ Fingerprint = Annotated[str, Path(pattern=r"^[0-9a-f]{64}$")]
 def public(value):
     """JSON-ready copy of adapter data without broker order ids."""
     if is_dataclass(value):
-        return {item.name: public(getattr(value, item.name)) for item in fields(value) if item.name != "broker_order_id"}
+        return {item.name: public(getattr(value, item.name)) for item in fields(value) if item.repr}       # the others are memory only
     if isinstance(value, dict):
         return {key: public(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
