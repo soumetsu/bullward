@@ -187,6 +187,10 @@ def test_a_refusal_while_waiting_ends_the_sign_in(http, webull):
 
 @pytest.mark.parametrize("reply, says", [
     (refused(417, "NO_AVAILABLE_DEVICE"), "trusted phone"), (refused(401, "UNAUTHORIZED"), "WEBULL_LIVE_APP_KEY"),
+    (refused(401, "UNAUTHORIZED", "Invalid credentials. Please verify your credentials and ensure you are connecting to the correct "
+                                  "environment."), r"does not know this app key.*WEBULL_LIVE_APP_KEY"),
+    (refused(401, "UNAUTHORIZED", "Header x-signature is invalid."), r"secret does not match.*WEBULL_LIVE_APP_SECRET.* Webull says: \"Header x-signature is invalid\.\"$"),
+    (refused(401, "UNAUTHORIZED", "Header x-timestamp is invalid."), "clock is wrong"),
     (refused(417, "INVALID_PARAMETER"), "HTTP 417, INVALID_PARAMETER"), (refused(403, "secret stuff"), r"HTTP 403\)"),
     (httpx.Response(429), "in a minute"), (httpx.ReadTimeout("x"), "ignore it"), (httpx.Response(200, text="<html>"), "unreadable"),
     (httpx.Response(200, json=[1]), "unreadable"), (httpx.Response(200, json={"token": "a\nb" * 8, "status": "PENDING"}), "unreadable"),
@@ -300,6 +304,20 @@ def test_a_token_that_needs_no_approval_is_saved_at_once(http, webull):
 def test_without_every_setting_webull_is_not_asked(http, webull, monkeypatch, name):
     monkeypatch.setenv("WEBULL_LIVE_" + name, "")
     assert http.post(URL).status_code == 409 and not webull.seen
+
+
+def test_webulls_own_words_are_shown_and_logged_without_the_key(http, webull, caplog):
+    webull.reply = refused(403, "FORBIDDEN", f"No permission\nfor {KEY} and {SECRET}. " + "x " * 300)
+    detail = http.post(URL).json()["detail"]
+    assert 'HTTP 403, FORBIDDEN). Webull says: "No permission for [redacted] and [redacted]. x x' in detail and len(detail) < 300
+    assert "No permission for [redacted]" in caplog.text
+    assert not any(secret in detail + caplog.text for secret in (KEY, SECRET))
+
+
+def test_the_key_of_the_paper_account_is_not_sent(http, webull, monkeypatch):
+    monkeypatch.setenv("WEBULL_PAPER_API_KEY", KEY)
+    answer = http.post(URL)
+    assert answer.status_code == 409 and "paper account" in answer.text and not webull.seen and KEY not in answer.text
 
 
 def test_only_a_signed_in_live_page_can_start_it(db, webull):

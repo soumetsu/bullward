@@ -34,6 +34,14 @@ LOCKED, LOCK_SECONDS = "VERIFY_FAILURE_EXCEED_LIMIT", 86400
 MAX_BYTES = 65536
 TIMEOUT = httpx.Timeout(10.0, connect=4.0)
 SETTINGS = ("WEBULL_LIVE_APP_KEY", "WEBULL_LIVE_APP_SECRET")
+# What a 401 means, by the words of Webull's FAQ (question 13).
+REJECTED = (
+    ("invalid credentials", "Webull does not know this app key for real accounts. A paper key does not work here, and a key that "
+                            "was reset on webull.com stops at once. Check WEBULL_LIVE_APP_KEY in .env."),
+    ("x-signature", "Webull knows the app key, but the secret does not match it. Check WEBULL_LIVE_APP_SECRET in .env for a "
+                    "missing or extra character, or the secret of another key."),
+    ("x-timestamp", "Webull says that this computer's clock is wrong. Set it to automatic time and try again."),
+)
 _transport = None           # test hook
 log = logging.getLogger(__name__)
 
@@ -103,6 +111,9 @@ async def start(path, profile):
     global _open
     if not live_accounts.configured("webull"):
         raise HTTPException(409, "Webull is not set up in the backend yet.")
+    if settings.setting(SETTINGS[0]) == settings.setting("WEBULL_PAPER_API_KEY"):
+        raise HTTPException(409, "WEBULL_LIVE_APP_KEY in .env is the key of your Webull paper account. The live sign-in needs the "
+                                 "production key.")
     await asyncio.to_thread(live_accounts.require_connectable, path, profile, "webull")
     now = time.monotonic()      # no await from here until the attempt is noted
     if _open and now - _open.started < OPEN_SECONDS:
@@ -196,9 +207,19 @@ async def _ask(path, body, attempt):
     return response.status_code, data
 
 
+def _words(body):
+    """Webull's own sentence about a refusal, without anything secret in it, or nothing."""
+    text = body.get("message")
+    text = " ".join(redaction.redact(text).split())[:200] if isinstance(text, str) else ""
+    return f' Webull says: "{text}"' if text else ""
+
+
 def _read(code, body):
     """(token, its end in epoch ms or None, status) of a good answer. Anything else is the error the owner should see."""
     reason = body.get("error_code") if isinstance(body.get("error_code"), str) else ""
+    words = "" if code == 200 else _words(body)
+    if code != 200:
+        log.warning("Webull refused the sign-in: HTTP %s.%s", code, words)
     if reason == LOCKED:
         raise HTTPException(502, _locked(24))
     if reason == "NO_AVAILABLE_DEVICE":
@@ -208,13 +229,14 @@ def _read(code, body):
         raise HTTPException(502, "Webull did not answer. If a request from this attempt still reaches your phone, ignore it "
                                  "and sign in again.")
     if code == 401:
-        raise HTTPException(502, f"Webull rejected the key, its signature or this computer's clock. Check "
-                                 f"{' and '.join(SETTINGS)} in .env.")
+        meaning = next((meaning for part, meaning in REJECTED if part in words.lower()),
+                       f"Webull rejected the key, its signature or this computer's clock. Check {' and '.join(SETTINGS)} in .env.")
+        raise HTTPException(502, meaning + words)
     if code == 429:
         raise HTTPException(502, "Webull asks to wait. Try again in a minute.")
     if code != 200:
         shown = f", {reason}" if re.fullmatch(r"[A-Z][A-Z_]{2,60}", reason) else ""
-        raise HTTPException(502, f"Webull refused the sign-in (HTTP {code}{shown}).")
+        raise HTTPException(502, f"Webull refused the sign-in (HTTP {code}{shown}).{words}")
     token, status = body.get("token"), body.get("status")
     if not isinstance(token, str) or not webull_live.TOKEN.fullmatch(token) or not isinstance(status, str):
         raise HTTPException(502, "Webull returned an unreadable answer. Try again.")
