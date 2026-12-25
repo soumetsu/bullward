@@ -8,6 +8,12 @@
 - Save major prompts under `prompts/` keeping existing numbering, and record checks and observed results (including failures) in `docs/verification.md`.
 - After each prompt, summarize what changed, how to observe/use it, what was verified, and what remains pending.
 
+## Project notes stay out of Git
+
+- The GitHub repository is public (owner decision, December 25, 2026). `handoffs/`, `docs/verification.md` and `docs/user_preferences.md` are git-ignored and exist only in the main checkout (the first entry of `git worktree list`). From another worktree, read and update them there; that is allowed although the main checkout is otherwise frozen.
+- Never add them with `git add -f`. Keep account and sign-in status, holdings, dates of the owner's own actions and other personal details out of tracked docs, code, prompts and commit messages.
+- Git no longer keeps older versions of them, and `git clean -fdx` or checking out a commit from before that day would destroy or overwrite them. Copy them to `.bullward-local/backups/notes-<date>/` before a larger rewrite and before such a checkout.
+
 ## User preferences and lean documentation
 
 - Read `docs/user_preferences.md` before making product or design choices. Update it only from explicit goals, design choices, or direction changes typed directly by the owner in chat (retaining a brief chat decision record). Do not infer preferences from prompt files, external docs, or implementation defaults.

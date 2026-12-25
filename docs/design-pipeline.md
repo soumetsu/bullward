@@ -498,9 +498,9 @@ AI assistance, options workflows, and automation may be added to Python applicat
 - `frontend/`: Vue app, user inputs, and presentation of research or workflow results. The Vite development server proxies `/api` to FastAPI.
 - `backend/`: Python application logic, market history, and FastAPI routes.
 - FastAPI: HTTP/JSON boundary between the browser and backend logic.
-- `docs/`: setup, architecture, verification records, and decisions.
+- `docs/`: setup and architecture. The verification log and the owner's preferences lie there too, on the workstation only.
 - `prompts/`: major prompts used to guide project work.
-- `handoffs/`: current state and instructions for resuming work.
+- `handoffs/`: current state and instructions for resuming work, on the workstation only (see `AGENTS.md`).
 
 ## What exists today (synced with `main` @ `28b72fe`)
 

@@ -6,7 +6,7 @@ Use **Paper portfolios → Link Webull Paper** to connect the sandbox Individual
 
 In **Live chart → Paper order → Options chain**, pick an expiration and strike range. Choose an ask to buy or a bid to sell an owned contract. Check the limit and total before submitting. Vertical, straddle and strangle show two-leg premium previews only. Scroll to the bottom for the next expiration or use the next expiration button. IV lines build from observed quotes. Check the delay beside the chain.
 
-In **Paper Trade automation → OpenAI + SMA**, choose Shares or Options next to risk. Review the destination before starting. Webull uses DAY limits. Stop prevents new submissions. Manage already submitted orders in Webull. Local options require an immediately executable limit. Close them before expiry because the simulator has no settlement engine. See [permissions and limits](docs/webull.md) and [verification](docs/verification.md).
+In **Paper Trade automation → OpenAI + SMA**, choose Shares or Options next to risk. Review the destination before starting. Webull uses DAY limits. Stop prevents new submissions. Manage already submitted orders in Webull. Local options require an immediately executable limit. Close them before expiry because the simulator has no settlement engine. See [permissions and limits](docs/webull.md).
 
 ### Watchlists, imports and automated trades
 
@@ -47,8 +47,7 @@ Bullward is a local stock workstation built with FastAPI, Vue, SQLite and Lightw
 
 - [Webull setup and permissions](docs/webull.md). Open **Live chart** and use **Trading session** to view regular, premarket, after-hours, overnight or combined candles. Saved Webull history remains visible when direct refresh fails. The December 6 connector import is local to this machine.
 - [Historical SMA results and assumptions](docs/backtesting.md)
-- [Observed verification results](docs/verification.md)
-- [Feature inventory](docs/feature-inventory.md) and [owner preferences](docs/user_preferences.md)
+- [Feature inventory](docs/feature-inventory.md)
 
 ## Dependencies
 
@@ -72,7 +71,7 @@ The launcher starts FastAPI first, waits for `/api/health`, then starts Vite. Ea
 Open the Vue app at `http://127.0.0.1:5175/`. The backend health route is at `http://127.0.0.1:8001/api/health`; the same route through Vite is `http://127.0.0.1:5175/api/health`. Use `--no-live` for an offline/local-data backend or `--backend-port` and `--frontend-port` for an isolated stack.
 
 
-Build the frontend from `frontend/` with `npm run build`. The exact checks and observed results are in `docs/verification.md`.
+Build the frontend from `frontend/` with `npm run build`. The checks that run on every push are in `.github/workflows/smoke-test.yml`.
 
 ## Dashboard and Technical
 
