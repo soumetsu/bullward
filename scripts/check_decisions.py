@@ -159,6 +159,8 @@ def serve(port, live, chart=False):
     with (
         patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-only"}),
         patch("backend.decisions.urlopen", transport),
+        # The fixture times out on purpose; the pause of a provider after a timeout has its own tests.
+        patch("backend.ai_router.trip"),
         patch.object(main, "request_decision", partial(request_decision, ask=ask_openai,
                                                       provider="Controlled fixture", model="gpt-6-luna")),
     ):

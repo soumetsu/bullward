@@ -50,6 +50,14 @@ def paper_snapshot(database):
                      for table in ('paper_orders', 'paper_fills', 'paper_pnl'))
 
 
+def stored_rows(database):
+    """Every table except profile_presence, which only notes that a page is open."""
+    with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True)) as connection:
+        names = [row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name <> 'profile_presence' ORDER BY name")]
+        return {name: connection.execute(f'SELECT * FROM "{name}"').fetchall() for name in names}
+
+
 def retry_first_order(database, frontend_url):
     with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True)) as connection:
         book, request_id, symbol, cursor = connection.execute(
@@ -213,7 +221,7 @@ def main():
                         from backend.workspace import initialize_workspace
 
                         initialize_workspace(database)
-                    snapshot = database.read_bytes()
+                    snapshot = stored_rows(database)
                     if chart:
                         backend_env['INVEST_PAPER_ORDER_SIZE'] = '1'
                         backend_env['INVEST_PAPER_SELL_SIZE'] = '1'
@@ -362,7 +370,7 @@ def main():
                     if options.fixture:
                         assert [json.loads(payload)['price'] for _, payload in stored] == [100, 102, 104, 101], stored
                 if options.replay:
-                    assert database.read_bytes() == snapshot, 'Replay changed the fixture database.'
+                    assert stored_rows(database) == snapshot, 'Replay changed the fixture database.'
                     with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True)) as connection:
                         count, = connection.execute('SELECT COUNT(*) FROM observations').fetchone()
                     assert count == 6, count
@@ -399,7 +407,7 @@ def main():
                     assert not failed['answered'] and failed['summary']['decision_id'] == decisions['vetoed']
                     assert failed['summary']['paper_outcome']['status'] == 'skipped'
                     assert failed['summary']['paper_outcome']['fill_price'] is None
-                    assert database.read_bytes() == snapshot, 'Voice changed the observation or paper database.'
+                    assert stored_rows(database) == snapshot, 'Voice changed the observation or paper database.'
                     print('Verified both voice summaries, the controlled connection failure, and an unchanged SQLite database.', flush=True)
                 print('PASS: HTTP checks and browser observation completed.', flush=True)
                 return 0

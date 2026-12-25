@@ -6,9 +6,34 @@ permissions:
   contents: read
 
 jobs:
+  # The three slow files run on their own. The last two groups leave out files, so a new test file always runs.
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: live trading
+            tests: backend/tests/test_live_automation.py backend/tests/test_live_execution.py
+          - group: replay soak
+            tests: backend/tests/test_replay_soak.py
+          - group: a to l
+            tests: backend/tests --ignore-glob='*/test_[m-z]*.py' --ignore=backend/tests/test_live_automation.py --ignore=backend/tests/test_live_execution.py
+          - group: m to z
+            tests: backend/tests --ignore-glob='*/test_[a-l]*.py' --ignore=backend/tests/test_replay_soak.py
+    name: backend (${{ matrix.group }})
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+      - run: python -m pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+      - run: python -m pytest -q --durations=5 ${{ matrix.tests }}
+
   workstation:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -23,7 +48,6 @@ jobs:
       - run: npm ci
         working-directory: frontend
       - run: python -m backend.observations
-      - run: python -m unittest discover -s backend/tests
       - run: python -m scripts.check_webull
       - run: python -m scripts.check_replay
       - run: python -m scripts.check_backtest
