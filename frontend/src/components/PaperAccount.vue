@@ -5,6 +5,7 @@ import { postJson, requestJson } from '../api'
 import { dayChange } from '../portfolioFormatting'
 import { dropRetry, keepRetry, orderRefused, savedRetry } from '../orderRetry'
 import { DEFAULT_SYMBOL } from '../routes'
+import { marketNote } from '../orderHours'
 import { easternDateKey, formatMoney, formatPrice, formatQty, formatUtcTimestamp, sharesHeld } from '../orderTicket'
 import OptionChain from './OptionChain.vue'
 import OrderTicket from './OrderTicket.vue'
@@ -203,7 +204,8 @@ async function submitOrder(spec) {
     if (result) {
       emit('ordered')
       const label = result.status === 'pending'
-        ? (result.trigger_price ? 'waiting for its ' + result.order_type + ' price' : 'pending the next eligible price')
+        ? (result.trigger_price ? 'waiting for its ' + result.order_type + ' price'
+          : props.live && marketNote(props.market).text ? 'waiting for the next regular open' : 'pending the next eligible price')
         : result.status
       notice.value = `Paper order #${result.id} ${label}.`
       if (result.status === 'rejected') error.value = result.reason

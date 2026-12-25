@@ -27,12 +27,15 @@ class LocalFillFrictionTests(unittest.TestCase):
                        "symbols": {"MSFT": {"half_spread_bps_p75": 1.4892, "samples": 58}}}
         path = Path(self.folder.name) / "spread_calibration.json"
         path.write_text(json.dumps(calibration))
-        patcher = mock.patch.object(costs, "CALIBRATION_PATH", path)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.clock = clock = mock.Mock(wraps=datetime, **{"now.side_effect": lambda tz=None: self.at})
+        self.at = datetime(2026, 12, 22, 16, 0, tzinfo=UTC)      # Tuesday 11:00 ET: market orders fill in regular hours
+        for patcher in (mock.patch.object(costs, "CALIBRATION_PATH", path), mock.patch.object(paper, "datetime", clock)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def tick(self, price, key):
-        now = datetime.now(UTC) + timedelta(milliseconds=5)
+        self.at += timedelta(milliseconds=5)
+        now = self.at
         record_observation(self.db, {"id": "MSFT", "time": int(now.timestamp() * 1000), "price": price,
                                      "kind": "stock_trade"}, now, source_event_id=key)
 

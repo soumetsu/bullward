@@ -10,6 +10,20 @@ const NOW = { PRE: 'It is premarket now.', ATH: 'It is after hours now.', OVN: '
 const FIRST_TRADE = 'the first new trade, usually after 3 AM ET on a trading day'
 const WAITS = { regular: 'the next regular session', extended: 'the next premarket at 4 AM ET', all_day: 'the next trading day, which starts at 8 PM ET the evening before' }
 
+/** The hours a new limit order starts with: the shortest ones that trade in this market phase. */
+export const hoursFor = phase => ORDER_HOURS.find(item => item.phases.includes(phase))?.id ?? 'regular'
+
+/**
+ * What to know about a simulated market order in the current market phase, and the hours of the limit order to use instead.
+ * Such an order fills in regular hours only, and so does a stop, which becomes a market order when it triggers.
+ */
+export function marketNote(phase, stop = false) {
+  if (phase !== 'closed' && !NOW[phase]) return { text: '', offer: null }
+  return { text: `${NOW[phase] ?? 'The market is closed now.'} ${stop ? 'A stop order works' : 'A market order fills'} in regular hours only, so this one waits for the next regular open.`,
+    // A limit order at the price of a stop would trade at once, so it is no replacement for one.
+    offer: stop ? null : ORDER_HOURS.find(item => item.id === (phase === 'closed' ? 'extended' : hoursFor(phase))) }
+}
+
 /** The name of an order's hours, or '' for an order without them. Webull also knows orders for the night only. */
 export const hoursLabel = id => ORDER_HOURS.find(item => item.id === id)?.label ?? (id === 'overnight' ? 'Overnight only' : '')
 

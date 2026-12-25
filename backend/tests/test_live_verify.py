@@ -16,7 +16,7 @@ import sqlite3
 import pytest
 
 from backend import live_verify as lv
-from backend import paper, paper_automation, replay_soak, risk, schwab, settings, venues
+from backend import order_hours, paper, paper_automation, replay_soak, risk, schwab, settings, venues
 from backend.observations import initialize_database, record_observation
 
 
@@ -333,6 +333,9 @@ def test_real_order_attempt_fails_the_run_with_exit_code_1(tmp_path, monkeypatch
 
 def test_clean_shutdown_flattens_open_paper_position_and_writes_report(tmp_path, monkeypatch):
     _closed_market(monkeypatch)
+    # The run uses the real clock. Local stock orders fill in regular hours only (test_order_hours), so let this one
+    # fill whenever the test runs.
+    monkeypatch.setattr(order_hours, "may_fill", lambda *order: True)
     fixture = _fixture(tmp_path / "fixture.json", age_ms=100, seconds=25, step=0.2, symbols=("SPY",))
     config = _config(tmp_path, fixture, symbols=("SPY",), minutes=1.0, keep_db=True)
     state = {}

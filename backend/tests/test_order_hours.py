@@ -11,7 +11,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 import pytest
 
-from backend import database, main, option_routes, order_hours, paper, venues, webull
+from backend import database, liquidation, main, option_routes, order_hours, paper, venues, webull
 from backend.observations import record_observation
 from backend.tests.fake_webull import FakeWebull
 
@@ -136,6 +136,106 @@ def test_a_stop_with_hours_triggers_in_regular_hours_only(desk):
     desk.order(order_type="stop", price="105", hours="regular")
     assert desk.trade(106, EVENING + timedelta(minutes=1)) == ["pending"]
     assert desk.trade(106, NOON + timedelta(days=1)) == ["filled"]
+
+
+@pytest.mark.parametrize("own", [dict(order_type="market", price=None), dict(order_type="stop", price="98")])
+def test_a_market_order_and_a_triggered_stop_wait_for_the_regular_open(desk, own):
+    desk.at = EVENING
+    desk.order(**own)
+    assert desk.trade(99, EVENING + timedelta(minutes=1)) == ["pending"]
+    assert desk.trade(99, NIGHT) == ["pending"]
+    assert desk.trade(99, MORNING + timedelta(days=1)) == ["pending"]
+    opened = datetime(2026, 12, 16, 14, 30, tzinfo=UTC)
+    assert desk.trade(99, opened - timedelta(milliseconds=1)) == ["pending"]
+    assert desk.trade(101, opened) == ["filled"]
+    with paper.transaction(desk.db) as c:
+        assert Decimal(c.execute("SELECT price FROM paper_fills").fetchone()[0]) > 101, "the price of the open, with the spread"
+
+
+def test_no_market_order_fills_on_a_weekend_or_a_holiday(desk):
+    desk.at = datetime(2026, 12, 24, 19, 0, tzinfo=UTC)         # Christmas Eve closes at 1 PM
+    desk.order(order_type="market", price=None)
+    for day in (24, 25, 26):
+        assert desk.trade(99, datetime(2026, 12, day, 19, 30, tzinfo=UTC)) == ["pending"]
+    assert desk.trade(99, datetime(2026, 12, 28, 15, 0, tzinfo=UTC)) == ["filled"]
+
+
+def test_a_print_that_arrives_late_fills_only_an_order_sent_before_the_close(desk):
+    close = datetime(2026, 12, 15, 21, 0, tzinfo=UTC)
+    desk.at = close - timedelta(seconds=1)
+    desk.order(order_type="market", price=None)
+    desk.at = close + timedelta(seconds=1)
+    desk.order(order_type="market", price=None)
+    assert desk.trade(99, close - timedelta(seconds=2), received=close + timedelta(seconds=3)) == ["filled", "pending"]
+
+
+def pinned(desk, **own):
+    with paper.transaction(desk.db) as c:
+        quote = paper._last_trade(c, "AAPL")
+    return desk.order(order_type="market", price=None, quote_id=quote["id"], **own)
+
+
+@pytest.mark.parametrize("traded, now", [
+    (EVENING, EVENING + timedelta(minutes=1)), (NOON, EVENING), (MORNING, NOON),
+    (NOON - timedelta(days=1), NOON), (SATURDAY - timedelta(days=1), SATURDAY)])
+def test_the_displayed_trade_is_no_fill_outside_its_own_session(desk, traded, now):
+    desk.trade(99, traded)
+    desk.at = now
+    assert paper.paper_state(desk.db, "live", "AAPL")["last_trade"]["in_session"] is False
+    with pytest.raises(ValueError, match="regular hours only"):
+        pinned(desk)
+    assert desk.status() == [], "a refused order leaves nothing behind"
+
+
+def test_the_displayed_trade_of_this_session_still_fills_at_once(desk):
+    desk.trade(99, NOON)
+    desk.at = NOON + timedelta(minutes=5)
+    assert paper.paper_state(desk.db, "live", "AAPL")["last_trade"]["in_session"] is True
+    filled = pinned(desk, key="again")
+    assert filled["status"] == "filled"
+    desk.at = EVENING
+    assert pinned(desk, key="again")["id"] == filled["id"], "a repeat after the close gets its answer, not a refusal"
+
+
+def test_closing_what_the_ai_bought_says_when_it_sells(desk, monkeypatch):
+    monkeypatch.setattr(liquidation, "datetime", paper.datetime)
+    monkeypatch.setattr(liquidation, "plan", lambda c, book: [dict(code="AAPL", qty=1, option=False)])
+    desk.order("buy", 2, "market", None)
+    desk.trade(99, NOON + timedelta(minutes=1))
+    desk.at = EVENING
+    assert liquidation.close(desk.db, "live", liquidation.preview(desk.db, "live")) == ["AAPL pending (sells at the next regular open)"]
+
+
+@pytest.mark.parametrize("side, decided, waits", [
+    ("sell", datetime(2026, 12, 15, 21, 0, tzinfo=UTC), True), ("sell", EVENING, True), ("sell", NOON, False),
+    ("sell", datetime(2026, 12, 15, 20, 59, 30, tzinfo=UTC), True), ("sell", datetime(2026, 12, 15, 20, 54, 59, tzinfo=UTC), False),
+    ("buy", datetime(2026, 12, 15, 20, 59, 30, tzinfo=UTC), False), ("buy", datetime(2026, 12, 15, 21, 0, tzinfo=UTC), False)])
+def test_only_a_sale_still_good_at_the_close_is_still_good_at_the_next_open(side, decided, waits):
+    opened = datetime(2026, 12, 16, 14, 30, tzinfo=UTC)
+    account = {"cursor_id": None}
+    assert paper._fillable_from({"side": side}, account, decided, opened) == (opened if waits else decided)
+    assert paper._fillable_from({"side": side}, {"cursor_id": 5}, decided, opened) == decided, "Replay keeps its rules"
+
+
+@pytest.mark.parametrize("decided, status", [
+    (datetime(2026, 12, 15, 20, 59, 30, tzinfo=UTC), "filled"), (datetime(2026, 12, 15, 20, 50, tzinfo=UTC), "rejected")])
+def test_an_automated_sale_that_found_no_trade_before_the_close_fills_at_the_open(desk, monkeypatch, decided, status):
+    """Review of Prompt 89: it was rejected as too old at the open, and the position stayed without its exit."""
+    desk.order("buy", 1, "market", None)
+    desk.trade(99, NOON + timedelta(minutes=1))
+    job = dict(id=1, run_id=1, status="pending", cutoff=decided.isoformat(), enabled=1, paused_at=None)
+    monkeypatch.setattr(paper, "_linked_job", lambda connection, order_id: job)
+    desk.at = decided + timedelta(seconds=15)
+    desk.order("sell", 1, "market", None)
+    desk.trade(98, datetime(2026, 12, 15, 21, 5, tzinfo=UTC))
+    assert desk.status()[-1] == "pending", "after hours is no time for a market order"
+    desk.trade(97, datetime(2026, 12, 16, 14, 30, 5, tzinfo=UTC))
+    assert desk.status()[-1] == status
+
+
+def test_the_time_of_a_sale_never_moves_within_its_session():
+    decided, traded = datetime(2026, 12, 15, 20, 58, tzinfo=UTC), datetime(2026, 12, 15, 20, 59, tzinfo=UTC)
+    assert paper._fillable_from({"side": "sell"}, {"cursor_id": None}, decided, traded) == decided
 
 
 @pytest.mark.parametrize("own, why", [

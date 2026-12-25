@@ -483,6 +483,7 @@ export function buildReviewSummary({
   quotePrice = null,
   estimate = null,
   hours = '',
+  waits = false,
 } = {}) {
   const ticker = String(symbol || '').toUpperCase()
   const verb = action === 'close' ? 'CLOSE' : action.toUpperCase()
@@ -496,7 +497,7 @@ export function buildReviewSummary({
   } else if (orderType === 'market') {
     priceClause = useQuote && parseFiniteNumber(quotePrice) !== null
       ? ` @ ${formatMoney(quotePrice)} (last)`
-      : ' (next eligible trade)'
+      : waits ? ' (next regular open)' : ' (next eligible trade)'
   }
   const estClause = estimate?.estimatedTotal != null
     ? ` · ${estimate.estimatedLabel} ${formatMoney(estimate.estimatedTotal)}`

@@ -11,7 +11,7 @@ from .bar_reads import last_trade as _last_trade, observation as _observation
 from .candles import load_observed_minutes
 from .database import BUSY_TIMEOUT_MS, migrate_database
 from .observations import SOURCE
-from .timeframes import EASTERN, aggregate_candles
+from .timeframes import EASTERN, aggregate_candles, trading_bounds
 
 STARTING_CASH = "1000"
 LIVE_BOOK = "live"
@@ -126,6 +126,14 @@ def is_live_book(connection, book):
     return account is not None and account[0] is None
 
 
+NOT_IN_SESSION = ("Market orders fill in regular hours only, at a trade of the same session. Send the order for the next "
+                  "eligible trade, or use a limit order with extended hours.")
+
+
+def _in_session(trade):
+    return order_hours.session_trade(datetime.fromtimestamp(trade["source_time_ms"] / 1000, UTC), datetime.now(UTC))
+
+
 def fill_manual(connection, book, symbol, order, cursor, quote_id):
     """Use only the pinned receipt. Never convert an automation order into an instant fill."""
     if order["order_type"] != "market" or order["symbol"] != symbol:
@@ -139,6 +147,8 @@ def fill_manual(connection, book, symbol, order, cursor, quote_id):
     quote = _observation(connection, cursor, symbol) if cursor else _last_trade(connection, symbol)
     if not quote or quote["id"] != quote_id or (price := _price(quote["price"])) is None:
         raise ValueError("The displayed trade changed or is unavailable. Check the price and try again.")
+    if cursor is None and not _in_session(quote):
+        raise ValueError(NOT_IN_SESSION)
     _fill(connection, account, order, quote, price, pinned=True)
     return dict(connection.execute("SELECT * FROM paper_orders WHERE id=?", (order["id"],)).fetchone())
 
@@ -218,7 +228,7 @@ def ensure_account(connection, book, symbol, cursor):
 
 def submit_order(connection, book, symbol, action, request_id, quantity, cursor, *,
                  order_type="market", trigger_price=None, hours=None):
-    """Record an order in the caller's SQLite transaction. Without ``hours`` it fills at any hour, as automation's do."""
+    """Record an order in the caller's SQLite transaction. order_hours.may_fill says when it fills."""
     from .venues import linked
     if linked(connection,book):
         raise ValueError("Use the Webull paper ticket for this portfolio.")
@@ -396,6 +406,18 @@ def _with_friction(order, price):
     return max(price + friction if order["side"] == "buy" else price - friction, Decimal("0.0001"))
 
 
+def _fillable_from(order, account, cutoff, traded):
+    """When this decision could first fill. A sale that was still good at the close, or was decided after it, waits for the
+    next open, so the night does not make it too old: dropping it would leave the position without its exit. An entry does
+    expire, and so does a sale that found no trade for longer than that during the day."""
+    decided = trading_bounds(cutoff)
+    if (order["side"] != "sell" or account["cursor_id"] is not None
+            or decided and decided[0] <= cutoff < decided[1] - MAX_DECISION_AGE):
+        return cutoff
+    opened = trading_bounds(traded)
+    return max(cutoff, opened[0]) if opened else cutoff
+
+
 def _fill(connection, account, order, observation, price, *, pinned=False):
     # Replay keeps its documented fill rules, and a manual order pinned to the displayed trade fills at that trade.
     if account["cursor_id"] is None and not pinned:
@@ -413,7 +435,7 @@ def _fill(connection, account, order, observation, price, *, pinned=False):
             reason = "Paper automation stopped before the fill."
         elif job["paused_at"] and order["side"] == "buy":
             reason = "Paper automation paused before the entry fill."
-        elif clock - cutoff > MAX_DECISION_AGE:
+        elif clock - _fillable_from(order, account, cutoff, market_time) > MAX_DECISION_AGE:
             reason = "The decision expired before the fill."
         elif market_time < cutoff:
             reason = "The next receipt carried a market price from before the decision cutoff."
@@ -543,10 +565,10 @@ def _live_fills(connection, book):
             traded = datetime.fromtimestamp(row["source_time_ms"] / 1000, UTC)
             # The first snapshot after startup can still describe a much older trade. An order with trading hours fills
             # only on a trade made after it, inside those hours: at night the feed repeats the last trade of the evening.
-            if traded < submitted and (hours or row["kind"] == "stock_snapshot"):
+            if traded < submitted and row["kind"] == "stock_snapshot":
                 continue
-            if (price := _price(row["price"])) is not None and _matches(order, price) and (
-                    not hours or order_hours.trades(hours, traded)):
+            if (price := _price(row["price"])) is not None and _matches(order, price) and order_hours.may_fill(
+                    order["order_type"], hours, traded, submitted):
                 matches.append((row["received_at_utc"], row["id"], order["id"], order, row, price))
                 break
         else:
@@ -677,7 +699,8 @@ def paper_state(db_path, book, symbol):
             if order["status"] == "pending":
                 order["manual"] = order["id"] not in automated
     return {"account": account, "orders": orders, "pnl": pnl, "replays": books,
-            "last_trade": dict(quote) if quote and _price(quote["price"]) else None}
+            # in_session: a market order may fill at this trade now
+            "last_trade": dict(quote, in_session=_in_session(quote)) if quote and _price(quote["price"]) else None}
 
 
 CLOSED_PERIOD_DAYS = {"daily": 0, "weekly": 6, "monthly": 29, "all": None}

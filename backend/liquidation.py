@@ -1,7 +1,8 @@
 """Close only remaining local OpenAI quantities. Sales consume AI inventory first."""
+from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import uuid4
-from . import paper, paper_automation, venues
+from . import order_hours, paper, paper_automation, venues
 
 
 def plan(c,book):
@@ -62,7 +63,8 @@ def close(db,book,expected):
                     results.append(code+" skipped (pending sale)")
                     continue
                 order=paper.submit_order(c,book,code,"sell",uuid4().hex,item["qty"],None)
-                results.append(code+" "+order["status"])
+                waits=order["status"]=="pending" and not order_hours.trades(order_hours.REGULAR,datetime.now(UTC))
+                results.append(code+" "+order["status"]+(" (sells at the next regular open)" if waits else ""))
         for item in expected:
             if item["option"]:
                 code=item["code"]

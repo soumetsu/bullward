@@ -390,7 +390,7 @@ defineExpose({ setTab, resetFilters })
                   {{ (item.action || item.side).toUpperCase() }}
                 </span>
                 {{ item.order_type }}
-                <small v-if="item.hours" class="term-quote-meta">· {{ hoursLabel(item.hours) }}</small>
+                <small v-if="item.hours || (live && item.order_type === 'market')" class="term-quote-meta">· {{ hoursLabel(item.hours ?? 'regular') }}</small>
               </td>
               <td class="num">{{ item.quantity ?? '—' }}</td>
               <td class="num">{{ item.trigger_price ? formatPrice(item.trigger_price) : 'Market' }}</td>

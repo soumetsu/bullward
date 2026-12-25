@@ -9,6 +9,7 @@ import ChartPositions from './components/ChartPositions.vue'
 import { sessionIcons } from './quoteView'
 import StockSummary from './components/StockSummary.vue'
 import CandleChart from './components/CandleChart.vue'
+import ComparePanel from './components/ComparePanel.vue'
 import ChartTimeControls from './components/ChartTimeControls.vue'
 import ChartDecision from './components/ChartDecision.vue'
 import ChartAgentChat from './components/ChartAgentChat.vue'
@@ -790,6 +791,7 @@ provide(explainInChatKey, async question => {
 })
 const askKeyMissing = ref(false)
 const assessmentScope = computed(() => `${profileId.value || 'default'}:${replay.value ? 'replay' : 'live'}`)
+const comparing = ref(false)
 const askBlocked = computed(() => IS_LIVE ? 'Chart questions are available in PAPER.' : askBlockedReason({ busy: decisionBusy.value, replay: replay.value,
   replayContext: replayContext.value, portfolio: portfolio.value, candle: chatCandle.value, keyMissing: askKeyMissing.value }))
 async function discussInChat(decision, summary) {
@@ -1101,8 +1103,10 @@ onBeforeUnmount(() => {
               <button v-if="!sandbox && !IS_LIVE" :disabled="!!askBlocked" aria-controls="chart-decision" aria-keyshortcuts="Alt+A"
                       :title="askBlocked || 'Ask about chart (Alt+A)'" @click="askAboutChart"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Ask about chart</button>
               <small v-if="!sandbox && !IS_LIVE && askBlocked" data-testid="ask-blocked">{{ askBlocked }}</small>
+              <button v-if="!replay && !sandbox" type="button" data-testid="compare-toggle" title="Compare with the S&amp;P 500 and other indexes" :aria-pressed="comparing" @click="comparing = !comparing">Compare</button>
               <span class="interval">{{ intervals[interval] }} · UTC</span><button class="quiet" aria-label="Pop out chart" title="Pop out chart" @click="openPanel('chart')">↗</button><button class="quiet" @click="chart?.resetView()">Reset view</button></div>
           </div>
+          <ComparePanel v-if="comparing && !replay && !sandbox" :symbol="symbol" :profile="profile" @close="comparing = false" />
           <ChartTimeControls position="above" :presets="ranges" :range="range" :intervals="intervals"
                              :interval="interval" :interval-locked="intervalLocked"
                              @range="changeRange" @interval="changeInterval">

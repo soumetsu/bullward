@@ -17,7 +17,7 @@ from backend.observations import record_observation
 
 PROFILE = workspace.DEFAULT_PROFILE_ID
 HEAD = "Symbol,Quantity,Price,Cost Basis\n"
-MODULES = ("backend.imports", "backend.workspace", "backend.lists", "backend.paper")
+MODULES = ("backend.imports", "backend.workspace", "backend.lists", "backend.paper", "backend.liquidation")
 
 
 class Clock(datetime):
@@ -32,6 +32,8 @@ class Clock(datetime):
 def clock():
     Clock.current = datetime(2026, 12, 22, 16, 0, tzinfo=UTC)
     patches = [patch(f"{module}.datetime", Clock) for module in MODULES]
+    # These tests are about the books after a fill on an older trade, which test_order_hours keeps out of a new order.
+    patches.append(patch("backend.paper._in_session", return_value=True))
     for item in patches:
         item.start()
     yield Clock
@@ -1133,7 +1135,7 @@ def test_bulk_close_sells_only_what_the_automation_still_owns(http, temp_db, ord
     ai_orders(temp_db, book, buy["id"], sale["id"])
     planned = liquidation.preview(temp_db, book)
     assert planned == [dict(code="AAPL", qty=6, option=False)]
-    assert liquidation.close(temp_db, book, planned) == ["AAPL pending"]
+    assert liquidation.close(temp_db, book, planned) == ["AAPL pending (sells at the next regular open)"]     # 8 AM ET
     with paper.transaction(temp_db) as c:
         [closing_order] = c.execute(paper.PENDING_ORDERS, (book,)).fetchall()
         paper.fill_manual(c, book, "AAPL", closing_order, None, paper._last_trade(c, "AAPL")["id"])

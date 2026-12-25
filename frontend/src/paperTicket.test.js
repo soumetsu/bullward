@@ -8,7 +8,7 @@ const contract = { symbol: CODE, kind: 'CALL', strike: 740, expiry: '2026-12-31'
 const later = { ...contract, symbol: 'SPY270108C00740000', expiry: '2027-01-08', ask: '3.00' }
 
 describe('the paper order window', () => {
-  let kit, PaperAccount, page, quote, sent
+  let kit, PaperAccount, page, quote, sent, inSession
   before(async () => { kit = await start('/?env=paper'); PaperAccount = await kit.component('PaperAccount') })
   afterEach(closeAll)
   after(() => kit.stop())
@@ -16,13 +16,14 @@ describe('the paper order window', () => {
   function answer(method, path, body) {
     if (method === 'POST') { sent.push(body); return { id: 7, status: 'pending', trigger_price: body.trigger_price, order_type: body.order_type, message: 'ok' } }
     if (path.startsWith('/api/paper/closed')) return { positions: [] }
-    if (path.startsWith('/api/paper')) return { account: { symbol: 'SPY', cash: '9000', shares: 2 }, orders: [], pnl: [], replays: [], last_trade: { id: 1, price: 740.4 } }
+    if (path.startsWith('/api/paper')) return { account: { symbol: 'SPY', cash: '9000', shares: 2 }, orders: [], pnl: [], replays: [], last_trade: { id: 1, price: 740.4, in_session: inSession } }
     if (path.startsWith('/api/stocks/details')) return { quote }
     const next = path.includes('expiry=2027')
     return { spot: 740, dates: ['2026-12-31', '2027-01-08'], expiry: next ? '2027-01-08' : '2026-12-31', contracts: [next ? later : contract] }
   }
   async function open(own = {}, others = [{ id: 'b', position_details: [{ symbol: 'SPY', shares: 3 }] }], market = 'RTH') {
     sent = []
+    inSession = market === 'RTH'
     quote = { price: 740.39, bid: 740.38, ask: 740.41, source: 'schwab', delayed: false, quote_time_ms: 1_800_000_000_000 }
     const venue = { id: 'a', name: 'Default', cash: '9000', position_details: [{ symbol: 'SPY', shares: 2 }], ...own }
     const { calls } = backend(answer)
@@ -199,9 +200,76 @@ describe('the paper order window', () => {
     assert.equal((await send()).hours, 'regular')
   })
 
+  test('a market order takes the displayed trade in regular hours only', async () => {
+    await open()
+    assert.equal(page.has('market-note'), false)
+    await page.type('Execution', 'now')
+    await page.press('Review Buy')
+    assert.match(page.id('order-confirm-box').text, /BUY 1 SPY · MARKET @ \$740\.40 \(last\)/)
+    await page.press('order-confirm-submit')
+    assert.equal(sent.at(-1).quote_id, 1)
+    page.close()
+    await open({}, [], 'ATH')
+    assert.match(page.id('market-note').text, /^It is after hours now\. A market order fills in regular hours only, so this one waits for the next regular open\./)
+    assert.deepEqual(page.field('Execution').options, ['Last recorded trade unavailable', 'First trade after the next regular open'])
+    await page.press('Review Buy')
+    assert.match(page.id('order-confirm-box').text, /MARKET \(next regular open\)/)
+    await page.press('order-confirm-submit')
+    assert.deepEqual([sent.at(-1).order_type, sent.at(-1).quote_id, 'hours' in sent.at(-1)], ['market', null, false])
+  })
+
+  for (const [phase, hours, label] of [['PRE', 'extended', 'extended hours'], ['ATH', 'extended', 'extended hours'], ['OVN', 'all_day', '24 hours'], ['closed', 'extended', 'extended hours']]) {
+    test(`market phase ${phase}: one press turns the market order into a limit order that can trade`, async () => {
+      await open({}, [], phase)
+      await page.press(`Use a limit order in ${label}`)
+      assert.deepEqual([page.field('Order type').value, page.field('Trading hours').value, page.has('market-note')], ['limit', hours, false])
+      await page.press('Ask')
+      const order = await send()
+      assert.deepEqual([order.order_type, order.hours, order.trigger_price], ['limit', hours, '740.41'])
+    })
+  }
+
+  test('a limit order starts with the hours that trade now until another choice is made', async () => {
+    for (const [phase, hours] of [['RTH', 'regular'], ['PRE', 'extended'], ['ATH', 'extended'], ['OVN', 'all_day'], ['closed', 'regular'], [undefined, 'regular']]) {
+      await open({}, [], phase)
+      await page.type('Order type', 'limit')
+      assert.equal(page.field('Trading hours').value, hours, String(phase))
+      page.close()
+    }
+  })
+
+  test('the hours of a limit order never change by themselves while it is written', async () => {
+    await open()
+    const { h, reactive } = globalThis[Symbol.for('testkit:vue')]
+    const venue = { id: 'a', name: 'Default', cash: '9000', position_details: [] }
+    const shown = reactive({ live: true, ordersOnly: true, book: 'a', symbol: 'SPY', portfolioName: 'Default', venue, portfolios: [venue], market: undefined })
+    page.close()
+    page = mount({ render: () => h(PaperAccount, shown) })
+    await settle()
+    const phase = async name => { shown.market = name; await settle(); return page.field('Trading hours')?.value }
+    await page.type('Order type', 'limit')
+    assert.equal(await phase('RTH'), 'regular', 'the phase was not known before')
+    assert.equal(await phase('ATH'), 'regular', 'the market closed meanwhile')
+    await page.type('Order type', 'market')
+    await page.type('Order type', 'limit')
+    assert.equal(page.field('Trading hours').value, 'extended', 'a new limit order starts with the hours of now')
+    await page.type('Trading hours', 'all_day')
+    assert.equal(await phase('RTH'), 'all_day')
+  })
+
+  test('a stop outside regular hours says that it waits and offers no limit order at its price', async () => {
+    await open({}, [], 'ATH')
+    await page.type('Order type', 'stop')
+    assert.match(page.id('market-note').text, /A stop order works in regular hours only, so this one waits for the next regular open\.$/)
+    assert.doesNotMatch(page.text(), /Use a limit order/)
+    await page.press('Bid')
+    assert.equal((await send()).hours, 'regular')
+  })
+
   test('after hours, one press changes a waiting order to the hours that trade now', async () => {
     await open({}, [], 'ATH')
     await page.type('Order type', 'limit')
+    await page.type('Trading hours', 'regular')
     assert.match(page.id('hours-note').text, /waits for the next regular session/)
     await page.press('Use extended hours')
     assert.equal(page.field('Trading hours').value, 'extended')

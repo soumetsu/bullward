@@ -1,5 +1,6 @@
 <script setup>
 import AutomationBadge from './AutomationBadge.vue'
+import ComparePanel from './ComparePanel.vue'
 import { automationCounts } from '../accounts.js'
 import NewsPanel from './NewsPanel.vue'
 import SchwabStatus from './SchwabStatus.vue'
@@ -279,6 +280,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
         </div>
         <small>Stock cards use the existing Schwab quote service with Webull fallback. Portfolio cards use the latest paper-account valuation. Your selection is saved only in this browser.</small>
       </section>
+      <ComparePanel v-if="profile && portfolios?.length" :profile="profile" :portfolios="portfolios" />
       <NewsPanel :symbol="symbol || ranked[0]?.symbol || ''" :choices="[symbol, ...ranked.map(h => h.symbol)].filter(Boolean)" />
       <section class="panel holdings" aria-labelledby="holdings-heading">
         <div class="line"><h2 id="holdings-heading">Holdings across all paper portfolios <AutomationBadge :counts="automationCounts(portfolios)" /></h2>

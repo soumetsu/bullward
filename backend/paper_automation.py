@@ -2910,11 +2910,23 @@ def _watch_quote(db_path, row, now, live):
 
 
 def _venue_open(row, now):
-    """Webull takes CORE-session DAY orders only, so its SELLs wait for the regular session."""
-    if row["venue"] != "webull":
+    """Webull takes CORE-session DAY orders only, and a local market order fills in regular hours only (order_hours), so
+    their SELLs wait for the regular session. A local option needs a fresh quote instead."""
+    if row["venue"] != "webull" and row["instrument"] != "stock":
         return True
     bounds = trading_bounds(now.astimezone(UTC), "RTH")
     return bool(bounds and bounds[0] <= now < bounds[1])
+
+
+def _exit_waited(row, now):
+    """Seconds an exit order has gone without a result. A local market order rests while the market is closed."""
+    since = datetime.fromisoformat(row["exit_at"])
+    if row["exit_order"] is not None:
+        bounds = trading_bounds(now.astimezone(UTC), "RTH")
+        if not bounds or not bounds[0] <= now < bounds[1]:
+            return 0.0
+        since = max(since, bounds[0])
+    return (now - since).total_seconds()
 
 
 def _live_option_quote(q, now):
@@ -3927,8 +3939,7 @@ def monitor_exits(db_path, *, now=None, option_quotes=None, submit=None, dispatc
                                                       (row["id"],)).fetchone())
                         if row["status"] == "open" and _chase(row):
                             active.append(row)   # protect the remainder in this same pass
-                elif row["exit_at"] and (now - datetime.fromisoformat(row["exit_at"])).total_seconds() \
-                        >= STALE_ALERT_SECONDS:
+                elif row["exit_at"] and _exit_waited(row, now) >= STALE_ALERT_SECONDS:
                     with transaction(db_path) as c:
                         said = c.execute("SELECT json_extract(sizing,'$.exit_alert.code') FROM automation_positions WHERE id=?",
                                          (row["id"],)).fetchone()[0]

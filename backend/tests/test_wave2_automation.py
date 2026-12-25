@@ -514,6 +514,35 @@ class ExitEngineStockTests(Case):
         self.assertAlmostEqual(float(closed["exits"][0]["exit_price"]), 97.9 - costs.fill_friction("AAPL", 97.9), places=5)
         self.assertEqual(self.rows("SELECT shares FROM paper_accounts WHERE id='live'")[0]["shares"], 0)
 
+    def test_a_local_exit_waits_for_the_regular_session(self):
+        """A local market order fills in regular hours only, so the exit is not sent, and not reported stuck, before."""
+        self.position()
+        self.hold_shares(5)
+        evening, opened = datetime(2026, 12, 15, 22, 0, tzinfo=UTC), datetime(2026, 12, 16, 14, 30, tzinfo=UTC)
+        trade(self.db, "AAPL", 90, evening)
+        pa.monitor_exits(self.db, now=evening + timedelta(seconds=1))
+        self.assertEqual(self.rows("SELECT * FROM paper_orders"), [])
+        self.assertEqual(self.rows("SELECT status FROM automation_positions"), [{"status": "open"}])
+        trade(self.db, "AAPL", 90, opened)
+        with patch(__name__ + ".CLOCK", opened + timedelta(seconds=1)):
+            pa.monitor_exits(self.db, now=opened + timedelta(seconds=1))
+            self.assertEqual(self.rows("SELECT side, status FROM paper_orders"), [{"side": "sell", "status": "pending"}])
+
+    def test_an_exit_order_that_rests_overnight_is_not_reported_stuck(self):
+        self.position()
+        self.hold_shares(5)
+        close, opened = datetime(2026, 12, 15, 21, 0, tzinfo=UTC), datetime(2026, 12, 16, 14, 30, tzinfo=UTC)
+        with transaction(self.db) as c:
+            order = paper.submit_order(c, "live", "AAPL", "sell", "last-candle", 5, None)
+            c.execute("UPDATE automation_positions SET status='exiting', exit_order=?, exit_at=?", (order["id"], close.isoformat()))
+
+        def alert(moment):
+            pa.monitor_exits(self.db, now=moment)
+            return self.rows("SELECT json_extract(sizing,'$.exit_alert.code') AS code FROM automation_positions")[0]["code"]
+        for moment in (close + timedelta(minutes=5), opened - timedelta(minutes=1), opened + timedelta(seconds=30)):
+            self.assertIsNone(alert(moment))
+        self.assertEqual(alert(opened + timedelta(minutes=3)), "exit_stuck")
+
     def test_trailing_stop_uses_stored_high_water(self):
         base = CLOCK.replace(second=0, microsecond=0) - timedelta(minutes=8)
         self.hold_shares(5)

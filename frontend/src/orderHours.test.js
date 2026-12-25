@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { contractParts, expiryLabel } from './contractLabel.js'
-import { ORDER_HOURS, hoursLabel, hoursNote } from './orderHours.js'
+import { ORDER_HOURS, hoursFor, hoursLabel, hoursNote, marketNote } from './orderHours.js'
 
 const text = (...args) => hoursNote(...args).text
 const offer = (...args) => hoursNote(...args).offer?.id ?? null
@@ -40,6 +40,14 @@ test('hours that trade now say what is different, and regular trading says nothi
   }
   assert.match(text('all_day', 'OVN'), /no overnight prices.*A simulated order waits for the first new trade/)
   assert.match(text('all_day', 'OVN', true), /no overnight prices.*Check the price in Webull/)
+})
+
+test('a market order says that it waits, and which limit order trades instead', () => {
+  assert.deepEqual(['RTH', undefined, 'unknown'].map(phase => marketNote(phase)), Array(3).fill({ text: '', offer: null }))
+  assert.deepEqual(['PRE', 'ATH', 'OVN', 'closed'].map(phase => marketNote(phase).offer.id), ['extended', 'extended', 'all_day', 'extended'])
+  assert.match(marketNote('closed').text, /^The market is closed now\. A market order fills in regular hours only/)
+  assert.deepEqual([marketNote('PRE', true).offer, /A stop order works in regular hours only/.test(marketNote('PRE', true).text)], [null, true])
+  assert.deepEqual(['RTH', 'PRE', 'ATH', 'OVN', 'closed', undefined].map(hoursFor), ['regular', 'extended', 'extended', 'all_day', 'regular', 'regular'])
 })
 
 test('names of hours, also of an order that Webull works at night only', () => {

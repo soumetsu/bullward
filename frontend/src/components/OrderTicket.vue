@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import HoursPicker from './HoursPicker.vue'
 import PricePicks from './PricePicks.vue'
-import { hoursLabel } from '../orderHours'
+import { hoursFor, hoursLabel, marketNote } from '../orderHours'
 import {
   buildQuoteStrip,
   buildReviewSummary,
@@ -33,11 +33,13 @@ const side = ref('buy')
 const quantity = ref(1)
 const orderType = ref('market')
 const target = ref('')
-const hours = ref('regular')
+const chosenHours = ref(null)
+const hours = computed({ get: () => chosenHours.value ?? hoursFor(props.market), set: id => { chosenHours.value = id } })
 const immediate = ref(!props.live)
 const confirmingAction = ref(null)
 const confirmBtn = ref(null)
 const reviewBtn = ref(null)
+const priceInput = ref(null)
 const nowMs = ref(Date.now())
 let ageTimer
 
@@ -58,9 +60,17 @@ watch(() => props.stockQuote, () => {
 
 const conditional = computed(() => orderType.value !== 'market')
 watch(conditional, on => emit('pricing', on))        // the page reads bid and ask more often meanwhile
+// The hours follow the market phase in which the limit order was begun. They never change by themselves after that.
+watch([orderType, () => props.market], ([type, phase]) => {
+  if (type !== 'limit') chosenHours.value = null
+  else if (phase) chosenHours.value ??= hoursFor(phase)
+})
 // Replay and market orders have no trading hours. A stop works in regular hours only, as at a broker.
 const orderHours = computed(() => props.live && conditional.value ? orderType.value === 'stop' ? 'regular' : hours.value : null)
-const useQuote = computed(() => !conditional.value && (immediate.value || props.finished))
+// A simulated market order fills in regular hours only: at once on a trade of this session, otherwise on the next one.
+const session = computed(() => !props.live || Boolean(props.quote?.in_session))
+const useQuote = computed(() => !conditional.value && (immediate.value || props.finished) && session.value)
+const waits = computed(() => props.live && orderType.value !== 'limit' ? marketNote(props.market, orderType.value === 'stop') : { text: '', offer: null })
 const quoteStrip = computed(() => buildQuoteStrip({
   symbol: props.symbol,
   quote: props.quote,
@@ -114,6 +124,7 @@ const reviewSummary = computed(() => {
     quotePrice: props.quote?.price ?? null,
     estimate: est,
     hours: hoursLabel(orderHours.value),
+    waits: Boolean(waits.value.text),
   })
 })
 
@@ -130,6 +141,13 @@ watch([orderType, () => props.symbol], () => {
 watch([side, quantity, target, immediate, hours], () => {
   confirmingAction.value = null
 })
+
+async function useLimit(id) {
+  orderType.value = 'limit'
+  hours.value = id
+  await nextTick()
+  priceInput.value?.focus()
+}
 
 function setSide(next) {
   if (props.submitting || props.locked || props.retry) return
@@ -317,6 +335,7 @@ function confirmSubmit() {
         <label v-if="conditional" class="term-field term-field-full">
           {{ orderType === 'limit' ? 'Limit' : 'Stop' }} price (USD)
           <input
+            ref="priceInput"
             v-model="target"
             type="number"
             min="0.000001"
@@ -347,12 +366,16 @@ function confirmSubmit() {
             :disabled="submitting || locked || Boolean(retry) || finished"
             @change="immediate = $event.target.value === 'now'"
           >
-            <option value="now">
-              {{ live ? 'Last recorded trade' : 'Current replay price' }}{{ quote ? ' · ' + formatMoney(quote.price) : ' unavailable' }}
+            <option value="now" :disabled="!session">
+              {{ live ? 'Last recorded trade' : 'Current replay price' }}{{ quote && session ? ' · ' + formatMoney(quote.price) : ' unavailable' }}
             </option>
-            <option v-if="!finished" value="next">Next eligible trade</option>
+            <option v-if="!finished" value="next">{{ waits.text ? 'First trade after the next regular open' : 'Next eligible trade' }}</option>
           </select>
         </label>
+        <div v-if="waits.text" class="term-hours">
+          <p data-testid="market-note">{{ waits.text }}
+            <button v-if="waits.offer" type="button" :disabled="submitting || locked || Boolean(retry)" @click="useLimit(waits.offer.id)">Use a limit order in {{ waits.offer.label.toLowerCase() }}</button></p>
+        </div>
       </div>
 
       <p v-if="sideEstimate.qtyHint" class="term-warn-text" data-testid="order-qty-hint">
@@ -466,7 +489,7 @@ function confirmSubmit() {
       Limit: buys fill at or below price; sells/closes at or above. Checked on subsequent trades.
     </p>
     <p v-else-if="conditional" class="term-ticket-foot">
-      Stop: buys trigger at or above price; sells/closes at or below. Price gaps can fill past stop.<template v-if="live"> Stops work in regular hours only.</template>
+      Stop: buys trigger at or above price; sells/closes at or below. Price gaps can fill past stop.<template v-if="live && !waits.text"> Stops work in regular hours only.</template>
     </p>
     <p v-if="live && !quote" class="term-ticket-foot">
       No recorded trade yet. Market orders can wait for the next eligible trade.

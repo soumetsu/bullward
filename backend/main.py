@@ -300,7 +300,8 @@ app.include_router(selection_routes.router)
 from . import pause_routes  # noqa: E402  Prompt 79 E2 pause and resume routes
 app.include_router(pause_routes.router)
 app.include_router(demo_router)
-from . import imports, standing_routes  # noqa: E402
+from . import compare, imports, standing_routes  # noqa: E402
+app.include_router(compare.router)
 app.include_router(standing_routes.router)
 app.include_router(imports.router)
 from . import live_execution, live_order_routes, live_routes  # noqa: E402  Prompt 87 C-be and E-be: LIVE accounts, locked orders
@@ -314,7 +315,7 @@ app.add_middleware(live_routes.EnvironmentGuard)
 
 # Prompt 87 (G20): bump when the browser/backend contract changes, together with frontend/src/apiRevision.js, so a
 # page served by a newer or older Vite build than the running backend says so instead of failing confusingly.
-API_REVISION = 93
+API_REVISION = 94
 
 
 @app.get("/api/health")

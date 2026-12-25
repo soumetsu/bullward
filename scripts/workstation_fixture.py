@@ -32,6 +32,7 @@ from backend.webull import WebullError
 from scripts.check_prompt9 import at, save
 from scripts.check_chart_agent import ScriptedModel
 from scripts.check_options import delayed_browser_chain as browser_chain
+from scripts import workstation_compare
 from scripts.workstation_wave78 import (
     AnalyzerFixture,
     check_wave78_sqlite,
@@ -71,6 +72,7 @@ def serve(port, database):
     for index in range(len(EVENTS)):
         row_id = record(database, index)
         assert row_id == index + 1
+    workstation_compare.seed_prices(database)
     calls = []
     agent_snapshots = set()
     automation_starts = []
@@ -266,9 +268,15 @@ def serve(port, database):
         }, datetime.now(UTC))
         # The browser checks exact ledger arithmetic ($950 cash after 2 x $125), so this one manual fill is taken
         # without the modeled spread; test_p87_paper_fills covers the friction itself.
-        with patch("backend.costs.fill_friction", return_value=0.0):
+        # The recorded trade is always on the same day, whatever the hour of this run, so it counts as one of the regular
+        # hours after the order. test_order_hours covers that rule.
+        with patch("backend.costs.fill_friction", return_value=0.0), patch("backend.order_hours.may_fill", return_value=True):
             process_live_account(database)
         return {"row_id": row_id}
+
+    @app.post("/api/workstation-smoke/compare/{stage}")
+    def compared_portfolio(stage: Literal["add", "remove"]):
+        return (workstation_compare.add_portfolio if stage == "add" else workstation_compare.remove_portfolio)(database)
 
     @app.post("/api/workstation-smoke/closed-history")
     def seed_closed_history():

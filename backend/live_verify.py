@@ -1364,7 +1364,7 @@ class LiveVerifier:
         if active:
             self.note("warn", "flatten_incomplete",
                       f"{len(active)} paper position(s) in the temporary ledger were still active at shutdown (no "
-                      "print to fill the flatten order); the ledger is discarded.")
+                      "print in regular hours to fill the flatten order); the ledger is discarded.")
 
     # -- main
     async def run(self) -> dict:

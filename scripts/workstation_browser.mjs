@@ -466,7 +466,9 @@ async function checkProfilesAndPortfolios() {
   await link('Chart')
   await field('[aria-labelledby="paper-heading"] input[type="number"]', '2')
   await submitManualOrder('Buy')
-  await text('[aria-labelledby="paper-heading"] [role="status"]', 'pending')
+  // Outside regular hours the notice says what the order waits for.
+  await wait('the order to be accepted', () => /pending|next regular open/.test(
+    document.querySelector('[aria-labelledby="paper-heading"] [role="status"]')?.innerText ?? ''))
   assert.ok(Number.isSafeInteger((await fixture('portfolio-price/fill', 'POST')).row_id))
   await text('[data-testid="paper-shares"]', '2', true)
   await text('[data-testid="paper-cash"]', '$950.00', true)
@@ -854,6 +856,7 @@ async function checkWorkstation() {
   await checkAnalyzerFlow()
   await checkSchwabAndNews()
   await checkWatchlistScanner()
+  await checkComparison()
   await checkAllPortfoliosPositions()
   await checkAccountsAndOnboarding()
   await checkStandingAutomation()
@@ -2695,6 +2698,84 @@ async function checkSchwabAndNews() {
   await text('h1', 'Technical', true)
   await text('[data-testid="schwab-panel"] [data-testid="schwab-status-chip"]', 'Schwab')
   console.log('Browser PASS: Schwab status chip (Dashboard & Technical) and offline News panel render cleanly.')
+}
+
+// Prompt 89. The prices and the "Compared desk" portfolio are constructed (scripts/workstation_compare.py). Every number
+// on the page must be the one of the route, and the portfolio's lead is recomputed here.
+async function checkComparison() {
+  const read = async path => {
+    const response = await fetch(base + path, { signal: AbortSignal.timeout(10000) })
+    assert.equal(response.status, 200, path)
+    return response.json()
+  }
+  const signed = (value, unit) => Number.isFinite(value) ? (value > 0 ? '+' : '') + value.toFixed(2) + unit : '—'
+  const press = (group, name) => wait('comparison choice ' + name, (group, name) => {
+    const target = [...document.querySelectorAll(`[data-testid="compare-panel"] ${group} button`)].find(b => b.innerText.trim() === name)
+    target?.click()
+    return Boolean(target)
+  }, group, name)
+  const shows = async (path, column) => {
+    const { lines } = await read(path)
+    assert.ok(lines.every(line => line.points.length > 1 && line.points[0][1] === 0), 'all lines start at 0')
+    for (const line of lines) {
+      await wait('comparison row ' + line.key, (key, cells) => {
+        const row = document.querySelector(`[data-testid="compare-table"] tr[data-line="${key}"]`)
+        return row && JSON.stringify([...row.querySelectorAll('td')].map(cell => cell.innerText)) === cells
+      }, line.key, JSON.stringify([signed(line.change, '%'), signed(line.versus, ' pts'), signed(line.drawdown, '%')]))
+    }
+    await text('[data-testid="compare-table"] thead', column)
+    return lines
+  }
+  const fits = async name => {
+    for (const theme of ['light', 'dark']) {
+      if (await evaluate(() => document.documentElement.dataset.theme) !== theme) await button(theme === 'dark' ? 'Dark mode' : 'Light mode')
+      for (const width of [1280, 390]) {
+        await send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false })
+        await wait(`${name} comparison fits ${width}px in ${theme}`, width => {
+          const panel = document.querySelector('[data-testid="compare-panel"]'), canvas = panel?.querySelector('.compare-canvas')
+          return innerWidth === width && canvas?.querySelector('canvas') && canvas.getBoundingClientRect().width > 200 &&
+            panel.scrollWidth <= panel.clientWidth + 1 && panel.getBoundingClientRect().right <= width + 1
+        }, width)
+      }
+    }
+    await send('Emulation.clearDeviceMetricsOverride')
+    await button('Light mode')
+  }
+
+  const { book, profile } = await fixture('compare/add', 'POST')
+  await evaluate(id => { localStorage.setItem('invest-workspace-profile', id); localStorage.removeItem('bullward-compare:portfolio:' + id) }, profile)
+  await send('Page.navigate', { url: base })
+  await text('h1', 'Dashboard', true)
+  await wait('comparison portfolio', book => {
+    const select = document.querySelector('[data-testid="compare-book"]')
+    if (![...select?.options ?? []].some(option => option.value === book)) return false
+    select.value = book
+    return select.dispatchEvent(new Event('change', { bubbles: true }))
+  }, book)
+  await press('.ranges', '1M')
+  await press('.chips', 'Nasdaq-100')
+  const path = `/api/compare/portfolio?book=${book}&profile=${profile}&range=1M&benchmarks=SPY,QQQ`
+  const [mine, spy] = await shows(path, 'Portfolio vs index')
+  assert.ok(Math.abs(mine.change - spy.change - spy.versus) < 0.001 && mine.change > 0, JSON.stringify([mine.change, spy.change, spy.versus]))
+  await text('[data-testid="compare-lead"]', signed(mine.change, '%'))
+  await text('[data-testid="compare-lead"]', `${Math.abs(spy.versus).toFixed(2)} points ${spy.versus > 0 ? 'ahead of' : 'behind'} the S&P 500`)
+  await fits('dashboard')
+  await send('Page.reload')
+  await shows(path, 'Portfolio vs index')
+  await fixture('compare/remove', 'POST')
+
+  await send('Page.navigate', { url: base + '/?source=live&symbol=SPY' })
+  await wait('Compare on the chart', () => { const b = document.querySelector('[data-testid="compare-toggle"]'); b?.click(); return Boolean(b) })
+  await press('.chips', 'Dow 30')
+  await field('[data-testid="compare-panel"] .extra input', 'AAPL')
+  await press('.extra', 'Add')
+  await shows('/api/compare?symbols=SPY,DIA,AAPL&range=3M', 'vs S&P 500')
+  await press('.ranges', '5D')
+  await shows('/api/compare?symbols=SPY,DIA,AAPL&range=5D', 'vs S&P 500')
+  await fits('chart')
+  await evaluate(() => document.querySelector('[data-testid="compare-panel"] button.close').click())
+  await wait('closed comparison', () => !document.querySelector('[data-testid="compare-panel"]'))
+  console.log('Browser PASS: a paper portfolio and the chart ticker against index funds match the API, keep the choices after reload and fit 1280px and 390px in both themes.')
 }
 
 async function checkWatchlistScanner() {
