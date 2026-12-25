@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { contractParts } from './contractLabel.js'
-import { positionRow, sessionSummary, sparkline, tapeTrade } from './quoteView.js'
+import { positionRow, rangeBars, sessionSummary, sparkline, tapeTrade } from './quoteView.js'
 
 const regular = { price: 155.07, previous: 137.5, time: Date.parse('2026-12-18T21:00:00Z') }
 const trade = { source: 'schwab', last: 151.04, time: Date.parse('2026-12-21T03:44:04Z') }
@@ -45,4 +45,20 @@ test('contracts keep root, date, strike, right and Eastern calendar days to expi
   assert.equal(contractParts('SPY270115P00700000', now).date, '01/15/2027')
   assert.equal(contractParts('SPY261220P00700000', now).days, 0)
   assert.equal(contractParts('SPY', now), null)
+})
+
+test('range bars place the price and leave out what is unknown', () => {
+  const quote = { ranges: { day: [98, 102], year: [60, 160] } }
+  assert.deepEqual(rangeBars(quote, 101), [
+    { key: 'day', label: 'Day range', low: 98, high: 102, at: 75 },
+    { key: 'year', label: '52-week range', low: 60, high: 160, at: 41 },
+  ])
+  // A new high of today is also the new high of the year, before the provider's year says so.
+  const [day, year] = rangeBars({ ranges: { day: [150, 165], year: [60, 160] } }, 170)
+  assert.deepEqual([day.high, day.at, year.high, year.at], [170, 100, 170, 100])
+  assert.equal(rangeBars({ ranges: { day: [150, 165], year: [60, 160] } }, 155)[1].high, 165)
+  assert.deepEqual(rangeBars({ ranges: { year: [60, 160] } }, 60).map(bar => [bar.key, bar.at]), [['year', 0]])
+  assert.equal(rangeBars({ ranges: { day: [100, 100] } }, 100)[0].at, 50)
+  for (const [found, price] of [[null, 100], [{}, 100], [quote, null], [quote, NaN], [quote, 0],
+    [{ ranges: { day: [0, 5], year: null } }, 3], [{ ranges: { day: [5, 4] } }, 4]]) assert.deepEqual(rangeBars(found, price), [])
 })

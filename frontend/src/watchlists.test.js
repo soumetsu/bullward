@@ -2,10 +2,15 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
+  announceWatchlists,
   buildWatchlistRows,
   chunkSymbols,
+  dayMovers,
   filterAndSortWatchlistRows,
+  hasHoldings,
+  onWatchlists,
   summarizeWatchlist,
+  watchlistSymbolUrl,
   watchlistToCsv,
 } from './watchlists.js'
 
@@ -92,4 +97,43 @@ test('summarizeWatchlist, filterAndSortWatchlistRows, and watchlistToCsv compute
   const csv = watchlistToCsv(sortedByWeight)
   assert.ok(csv.startsWith('Symbol,Shares,Price,Day Change %'))
   assert.ok(csv.includes('AVGO,10,320.00,3.23'))
+})
+
+test('the movers of the day leave out tickers that did not trade on the latest date', () => {
+  const friday = Date.parse('2026-12-18T21:00:00Z'), monday = Date.parse('2026-12-21T15:00:00Z')
+  const row = (symbol, percent, time = monday) => ({ symbol, percent, time })
+  const quotes = [row('A', 1), row('B', -2), row('C', 9, friday), row('D', 3), row('E', 0), row('F', -5), row('G', 3), row('H', null), row('I', 4, null)]
+  const found = dayMovers(quotes, 2)
+  assert.deepEqual([found.date, found.traded], ['2026-12-21', 6])
+  assert.deepEqual(found.rises.map(item => item.symbol), ['D', 'G'])
+  assert.deepEqual(found.falls.map(item => item.symbol), ['F', 'B'])
+  assert.deepEqual(dayMovers(quotes.filter(item => item.time === friday)).rises.map(item => item.symbol), ['C'])
+  assert.deepEqual(dayMovers(undefined), { date: null, traded: 0, rises: [], falls: [] })
+})
+
+test('a change reaches this page and the other windows until it is stopped', () => {
+  const page = new EventTarget(), stored = []
+  page.localStorage = { setItem: (key, value) => stored.push([key, value]) }
+  let calls = 0
+  const stop = onWatchlists(() => { calls += 1 }, page)
+  const storage = key => page.dispatchEvent(Object.assign(new Event('storage'), { key }))
+  announceWatchlists(page)
+  assert.equal(calls, 1)
+  storage(stored[0][0])
+  storage('something-else')
+  assert.equal(calls, 2)
+  stop()
+  announceWatchlists(page)
+  storage(stored[0][0])
+  assert.equal(calls, 2)
+  page.localStorage = { setItem: () => { throw new Error('blocked') } }
+  announceWatchlists(page)
+})
+
+test('the address of one ticker and the rows that carry holdings', () => {
+  assert.equal(watchlistSymbolUrl('p', 'l', 'BRK.B'), '/api/profiles/p/watchlists/l/symbols/BRK.B')
+  assert.equal(hasHoldings({ symbol: 'SPY', shares: '2', price: null }), true)
+  assert.equal(hasHoldings({ symbol: 'SPY', shares: null, price: null }), false)
+  assert.equal(hasHoldings({ symbol: 'SPY' }), false)
+  assert.equal(hasHoldings(undefined), false)
 })

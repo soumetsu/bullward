@@ -162,8 +162,22 @@ def extended_trade(regular, price, stamp, now, delayed=False):
                 source="schwab", delayed=delayed)
 
 
+def _ranges(level_one, row):
+    """{day, year: [low, high]} of a quote. The day comes from Webull's snapshot when it says one, because the price beside
+    it does too, else from Schwab. Only Schwab knows the year. Unknown pairs are left out (Schwab reports 0 before the open)."""
+    found = (level_one or {}).get("ranges") or {}
+    pairs = [("day", found.get("day")), ("year", found.get("year"))]
+    try:
+        pairs.append(("day", (float((row or {}).get("low") or 0), float((row or {}).get("high") or 0))))
+    except (TypeError, ValueError):
+        pass
+    return {key: list(pair) for key, pair in pairs
+            if pair and all(_finite(value) for value in pair) and 0 < pair[0] <= pair[1]}
+
+
 def details(symbol, paper):
     result = dict(symbol=symbol, name=listings().get(symbol), quote=None)
+    row = None
     try:
         rows = _market_request(SNAPSHOTS, {"category": "US_STOCK", "symbols": symbol}, paper=paper)
         trade = normalize_snapshot(rows, symbol)
@@ -189,6 +203,8 @@ def details(symbol, paper):
                                datetime.now(UTC), fields["delayed"])
         if extra:
             result["quote"]["extended"] = extra
+    if not paper and result["quote"] and (ranges := _ranges(level_one, row)):
+        result["quote"]["ranges"] = ranges
     return result
 
 

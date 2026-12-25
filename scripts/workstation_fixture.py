@@ -425,7 +425,7 @@ def serve(port, database):
               patch("backend.stocks._market_request", return_value=[
                   dict(symbol="MSFT", price="250", pre_close="200", last_trade_time=1794236400000),
                   dict(symbol="AAPL", price="150", pre_close="125", last_trade_time=1794236400000),
-                  dict(symbol="SPY", price="500", pre_close="495", last_trade_time=1794236400000),
+                  dict(symbol="SPY", price="500", pre_close="495", low="490", high="502.50", last_trade_time=1794236400000),
                   dict(symbol="QQQ", price="420", pre_close="415", last_trade_time=1794236400000),
                   dict(symbol="DIA", price="390", pre_close="392", last_trade_time=1794236400000),
                   dict(symbol="USO", price="75", pre_close="74", last_trade_time=1794236400000),

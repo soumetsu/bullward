@@ -1,4 +1,5 @@
-"""The notice of a day on which the stock market is closed or closes early, for today and the next weekday.
+"""The notice of a day on which the stock market is closed or closes early, for today and the next weekday, and the next
+two regular sessions for the countdown to the open or the close.
 
 Two sources. The calendar package knows the scheduled holidays and early closes of every year, with their names. Schwab's
 market hours are asked too, at most once an hour while a page is open, because a closure can be announced at short notice
@@ -8,6 +9,7 @@ answer from Schwab never hides a holiday. Display only: automation keeps to ``ti
 
 import asyncio
 from datetime import UTC, date, datetime, time, timedelta
+from functools import lru_cache
 import logging
 from time import monotonic
 
@@ -29,8 +31,9 @@ def _name(calendar, day):
     return None
 
 
+@lru_cache(maxsize=64)      # finding a name takes up to 50 ms, and every open page asks once a minute
 def scheduled(day):
-    """{closed, close, reason} of a weekday by the calendar package."""
+    """{closed, close, reason} of a weekday by the calendar package. Read it, never change it."""
     calendar, bounds = _calendar_for_year(day.year), session_bounds(day)
     if calendar is None:
         return {"closed": False, "close": None, "reason": None}
@@ -135,11 +138,28 @@ def notices(now, reports=None):
     return out
 
 
-async def current(now=None):
-    now = now or datetime.now(UTC)
+def sessions(now, reports=None):
+    """[open, close] in epoch milliseconds of the regular session that runs now or comes next, and of the one after it."""
+    reports, out = reports or {}, []
+    today = now.astimezone(EASTERN).date()
+    for day in (today + timedelta(days=ahead) for ahead in range(15)):
+        bounds = session_bounds(day)
+        if not bounds or (found := _both(day, reports.get(day)))["closed"]:
+            continue
+        end = datetime.combine(day, found["close"], EASTERN) if found["close"] else bounds[1]
+        if now < end:
+            out.append([int(moment.timestamp() * 1000) for moment in (bounds[0], end)])
+        if len(out) == 2:
+            break
+    return out
+
+
+async def current(clock=None):
+    now = clock or datetime.now(UTC)
     today = now.astimezone(EASTERN).date()
     days = [day for day in (today, _weekday(today + timedelta(days=1))) if day.weekday() < 5]
     reports = dict(zip(days, await asyncio.gather(*map(ask, days))))
     said = {day.isoformat(): found and ("closed" if found["closed"] else str(found["close"] or "usual"))
             for day, found in reports.items()}
-    return {"notices": notices(now, reports), "schwab": said}
+    return {"notices": notices(now, reports), "schwab": said, "sessions": sessions(now, reports),
+            "now": int((clock or datetime.now(UTC)).timestamp() * 1000)}      # read now: asking Schwab can take seconds

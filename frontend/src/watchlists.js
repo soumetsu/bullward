@@ -3,6 +3,8 @@
  * and CSV export helpers for the Watchlists workstation view.
  */
 
+import { marketDate } from './marketDays.js'
+
 export const TAPE_BATCH_SIZE = 40
 
 function finite(value) {
@@ -22,6 +24,49 @@ export function chunkSymbols(symbols, batchSize = TAPE_BATCH_SIZE) {
     chunks.push(clean.slice(i, i + size))
   }
   return chunks
+}
+
+const CHANGED = 'bullward-watchlists-changed'
+
+/** Say that a saved watchlist changed, to every part of this page and to the other open windows. */
+export function announceWatchlists(page = window) {
+  page.dispatchEvent(new Event(CHANGED))
+  try { page.localStorage.setItem(CHANGED, String(Date.now())) } catch { /* the other windows read it when they open again */ }
+}
+
+/** Call `changed` whenever a saved watchlist changed here or in another window. Returns the function that stops it. */
+export function onWatchlists(changed, page = window) {
+  const here = () => changed()
+  const elsewhere = event => { if (event.key === CHANGED) changed() }
+  page.addEventListener(CHANGED, here)
+  page.addEventListener('storage', elsewhere)
+  return () => {
+    page.removeEventListener(CHANGED, here)
+    page.removeEventListener('storage', elsewhere)
+  }
+}
+
+/** The address that adds (PUT) or removes (DELETE) one ticker of a saved watchlist. */
+export const watchlistSymbolUrl = (profile, list, symbol) =>
+  `/api/profiles/${profile}/watchlists/${encodeURIComponent(list)}/symbols/${encodeURIComponent(symbol)}`
+
+/** Whether a saved row carries holdings imported from a file, which would be lost with it. */
+export const hasHoldings = row => Object.entries(row ?? {}).some(([key, value]) => key !== 'symbol' && value != null)
+
+/**
+ * The largest rises and falls since the previous close. Only tickers that traded on the latest trading date of all count:
+ * the change of an older price is not today's.
+ */
+export function dayMovers(quotes, count = 5) {
+  const usable = (Array.isArray(quotes) ? quotes : []).filter(row => finite(row?.percent) != null && finite(row?.time) != null)
+  const latest = usable.map(row => marketDate(row.time)).sort().at(-1)
+  const today = usable.filter(row => marketDate(row.time) === latest)
+  const sorted = [...today].sort((a, b) => b.percent - a.percent || a.symbol.localeCompare(b.symbol))
+  return {
+    date: latest ?? null, traded: today.length,
+    rises: sorted.filter(row => row.percent > 0).slice(0, count),
+    falls: sorted.filter(row => row.percent < 0).reverse().slice(0, count),
+  }
 }
 
 /**

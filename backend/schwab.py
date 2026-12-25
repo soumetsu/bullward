@@ -762,6 +762,8 @@ def normalize_quote(entry: dict, received_ms: int) -> dict:
         quote_age_ms=(received_ms - quote_time) if quote_time else None, delayed=delayed,
         close=_num(q.get("closePrice")), net_change=_num(q.get("netChange")),
         net_percent=_num(q.get("netPercentChange")),
+        ranges=dict(day=(_num(q.get("lowPrice")), _num(q.get("highPrice"))),
+                    year=(_num(q.get("52WeekLow")), _num(q.get("52WeekHigh")))),
     )
     if entry.get("assetMainType") == "OPTION":
         out.update(delta=_num(q.get("delta")), gamma=_num(q.get("gamma")), theta=_num(q.get("theta")),
@@ -777,7 +779,7 @@ def level_one(quote: dict) -> dict:
     for key in ("bid_size", "ask_size"):
         out[key] = int(out[key]) if out[key] is not None else None
     out.update(source="Schwab", trade_time_ms=quote.get("trade_time_ms"), volume=quote.get("volume"),
-               delayed=bool(quote.get("delayed")), asset_type=quote.get("asset_type"))
+               delayed=bool(quote.get("delayed")), asset_type=quote.get("asset_type"), ranges=quote.get("ranges"))
     return out
 
 

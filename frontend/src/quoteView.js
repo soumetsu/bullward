@@ -74,6 +74,20 @@ export function positionRow(row, quote, range, market) {
     points: range === 'Day' && regular && quote?.points?.length >= 2 ? [...quote.points, regular.price] : null }
 }
 
+/** The day and 52-week range bars of a quote. A price outside a range widens it, and the year always contains the day. */
+export function rangeBars(quote, price) {
+  const bars = []
+  let low = price, high = price
+  for (const [key, label] of [['day', 'Day range'], ['year', '52-week range']]) {
+    const pair = quote?.ranges?.[key]
+    if (!(price > 0) || !Array.isArray(pair) || !(pair[0] > 0) || !(pair[1] >= pair[0])) continue
+    low = Math.min(low, pair[0])
+    high = Math.max(high, pair[1])
+    bars.push({ key, label, low, high, at: high > low ? (price - low) / (high - low) * 100 : 50 })
+  }
+  return bars
+}
+
 export function sparkline(points, base) {
   const low = Math.min(...points, base)
   const high = Math.max(...points, base)

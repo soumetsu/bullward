@@ -10,10 +10,13 @@ import HoldingsImport from './HoldingsImport.vue'
 import ShowMore from './ShowMore.vue'
 import StockIcon from './StockIcon.vue'
 import {
+  announceWatchlists,
   buildWatchlistRows,
   chunkSymbols,
   filterAndSortWatchlistRows,
+  onWatchlists,
   summarizeWatchlist,
+  watchlistSymbolUrl,
   watchlistToCsv,
 } from '../watchlists'
 
@@ -108,6 +111,7 @@ function edit(item) {
     name: item?.name || '',
     tag: item?.tag || null,
     text: item?.rows?.map(r => r.symbol).join(', ') || '',
+    base: item?.rows?.map(r => r.symbol),       // the server refuses to save over a change made meanwhile in another window
     data: '',
   }
 }
@@ -168,8 +172,10 @@ async function save() {
     draft.value = null
     await load()
     if (saved?.id) activeId.value = saved.id
+    announceWatchlists()
   } catch (e) {
     failed(e)
+    if (e.status === 409) await load()          // so that editing it again starts from the present list
   } finally {
     busy.value = false
   }
@@ -183,6 +189,7 @@ async function removeWatchlist(list) {
   try {
     await requestJson(path + '/' + encodeURIComponent(list.id), { method: 'DELETE' })
     await load()
+    announceWatchlists()
   } catch (e) {
     failed(e)
   } finally {
@@ -190,20 +197,16 @@ async function removeWatchlist(list) {
   }
 }
 
-async function mutateActiveSymbols(nextSymbols) {
+// One ticker at a time, never the whole list: another window may have changed it since this page read it.
+async function changeSymbol(method, symbol) {
   const list = activeList.value
-  if (!list || !nextSymbols.length) return
+  if (!list) return
   quickBusy.value = true
   error.value = ''
   try {
-    await postJson(path, {
-      id: list.id,
-      name: list.name,
-      tag: list.tag || null,
-      symbols: nextSymbols,
-      data: '',
-    })
+    await requestJson(watchlistSymbolUrl(props.profile.id, list.id, symbol), { method })
     await load()
+    announceWatchlists()
   } catch (e) {
     failed(e)
   } finally {
@@ -227,18 +230,17 @@ function quickAddSymbol(rawSym) {
   quickQuery.value = ''
   quickSuggestions.value = []
   quickIndex.value = -1
-  mutateActiveSymbols([...existing, sym])
+  changeSymbol('PUT', sym)
 }
 
 function removeSymbol(sym) {
   const list = activeList.value
   if (!list || quickBusy.value) return
-  const remaining = list.rows.map(r => r.symbol).filter(s => s !== sym)
-  if (!remaining.length) {
+  if (!list.rows.some(r => r.symbol !== sym)) {
     error.value = 'A watchlist needs at least one ticker. Use Delete watchlist to remove the whole list.'
     return
   }
-  mutateActiveSymbols(remaining)
+  changeSymbol('DELETE', sym)
 }
 
 function onQuickInput() {
@@ -255,11 +257,7 @@ function onQuickInput() {
     try {
       const data = await requestJson('/api/stocks/search?q=' + encodeURIComponent(q))
       if (seq !== searchSeq) return
-      const items = Array.isArray(data?.results) ? data.results : Array.isArray(data) ? data : []
-      quickSuggestions.value = items.slice(0, 6).map(item => ({
-        symbol: String(item.symbol || item.ticker || '').toUpperCase(),
-        name: item.name || item.company || '',
-      })).filter(item => item.symbol)
+      quickSuggestions.value = (data?.items ?? []).slice(0, 6)
     } catch {
       if (seq === searchSeq) quickSuggestions.value = []
     }
@@ -304,14 +302,17 @@ watch(activeId, () => {
   if (activeList.value) fetchQuotes(activeList.value)
 })
 
+let stop
 onMounted(() => {
   load()
+  stop = onWatchlists(() => { if (!busy.value && !quickBusy.value) load() })      // its own changes are read already
   quoteTimer = setInterval(() => {
     if (!document.hidden && activeList.value) fetchQuotes(activeList.value)
   }, 30000)
 })
 
 onBeforeUnmount(() => {
+  stop()
   clearInterval(quoteTimer)
   clearTimeout(searchTimer)
 })
@@ -653,7 +654,7 @@ onBeforeUnmount(() => {
         </div>
         <ShowMore v-if="!draft" storage-key="watchlist-import" label="Import from a CSV">
           <CsvImport :key="activeList.id" kind="watchlist" :base="'/api/watchlists/' + activeList.id + '/import'" :name="activeList.name"
-                     @applied="load" @busy="importing = $event" @session-lost="emit('session-lost')" />
+                     @applied="announceWatchlists()" @busy="importing = $event" @session-lost="emit('session-lost')" />
         </ShowMore>
       </section>
     </template>

@@ -857,6 +857,7 @@ async function checkWorkstation() {
   await checkSchwabAndNews()
   await checkWatchlistScanner()
   await checkComparison()
+  await checkSmallFeatures()
   await checkAllPortfoliosPositions()
   await checkAccountsAndOnboarding()
   await checkStandingAutomation()
@@ -2776,6 +2777,123 @@ async function checkComparison() {
   await evaluate(() => document.querySelector('[data-testid="compare-panel"] button.close').click())
   await wait('closed comparison', () => !document.querySelector('[data-testid="compare-panel"]'))
   console.log('Browser PASS: a paper portfolio and the chart ticker against index funds match the API, keep the choices after reload and fit 1280px and 390px in both themes.')
+}
+
+// Prompt 90: the countdown, the range bars, the Watch button, the movers and the key for the ticker search.
+async function checkSmallFeatures() {
+  const read = (path, options = {}) => evaluate(async (path, options) => {
+    const response = await fetch(path, { ...options, headers: { 'Content-Type': 'application/json' } })
+    return response.status === 204 ? null : response.json()
+  }, path, options)
+  const setTheme = async theme => {
+    if (await evaluate(() => document.documentElement.dataset.theme) !== theme) await button(theme === 'dark' ? 'Dark mode' : 'Light mode')
+  }
+  const countsDown = async () => {
+    const { sessions, now } = await read('/api/market/days')
+    const open = now >= sessions[0][0]
+    const change = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }).format(sessions[0][open ? 1 : 0])
+    await wait('countdown', (word, change) => {
+      const shown = document.querySelector('[data-testid="market-countdown"]')
+      return shown?.getClientRects().length && new RegExp(`${word} (\\w{3} )?${change} ET · in \\d+[dhm] \\d+[hms]`).test(shown.innerText)
+    }, open ? 'Closes' : 'Opens', change)
+  }
+
+  await send('Page.navigate', { url: base + '/?source=live&symbol=SPY' })
+  await wait('Watch on the chart', () => document.querySelector('[data-testid="watch-toggle"]'))
+  await countsDown()
+  await wait('day range of the quote', () => {
+    const bar = document.querySelector('[data-testid="range-bars"] [data-range="day"]')
+    return bar?.innerText.replace(/\s+/g, ' ').trim() === 'Day range 490.00 502.50' && Math.abs(parseFloat(bar.querySelector('b').style.left) - 80) < 0.01
+  })
+
+  await evaluate(() => { document.activeElement?.blur(); scrollTo(0, 0) })
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: '/', code: 'Slash', text: '/' })
+  await wait('ticker search after /', () => document.activeElement?.id === 'chart-ticker' && document.activeElement.value === 'SPY')
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: '/', code: 'Slash', text: '/' })
+  await wait('a typed / in the search', () => document.activeElement.value === '/')
+  await evaluate(() => document.activeElement.blur())
+
+  const lists = '/api/profiles/' + await evaluate(() => localStorage.getItem('invest-workspace-profile')) + '/watchlists'
+  const { id } = await read(lists, { method: 'POST', body: JSON.stringify({ name: 'Smoke funds', symbols: ['QQQ', 'DIA'] }) })
+  await send('Page.reload')
+  await wait('the list beside the chart', id => {
+    const tab = [...document.querySelectorAll('.viewer-tabs button')].find(item => item.innerText.trim() === 'Watchlists')
+    if (tab?.getAttribute('aria-pressed') === 'false') tab.click()
+    const select = document.querySelector('[aria-label="Choose watchlist"]')
+    if (![...select?.options ?? []].some(option => option.value === id)) return false
+    select.value = id
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+    return document.querySelectorAll('.viewer-row').length === 2
+  }, id)
+  const openMenu = () => wait('open watch menu', () => {
+    if (!document.querySelector('.watch-menu')) document.querySelector('[data-testid="watch-toggle"]')?.click()
+    return document.querySelector('.watch-row')
+  })
+  const pressRow = () => wait('press the list', () => {
+    const row = [...document.querySelectorAll('.watch-row')].find(item => item.innerText.includes('Smoke funds'))
+    row?.click()
+    return Boolean(row)
+  })
+  await openMenu()
+  await pressRow()
+  await text('[data-testid="watch-done"]', 'SPY added to Smoke funds.')
+  await text('[data-testid="watch-toggle"]', 'Watching')
+  await wait('the new ticker beside the chart', () => document.querySelector('.chart-positions').innerText.includes('SPY') && document.querySelectorAll('.viewer-row').length === 3)
+  assert.deepEqual((await read(lists)).find(item => item.id === id).rows.map(row => row.symbol), ['QQQ', 'DIA', 'SPY'])
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' })
+  for (const theme of ['light', 'dark']) {
+    await setTheme(theme)
+    for (const width of [1280, 800, 390]) {
+      await send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false })
+      await wait('width ' + width, width => innerWidth === width && !document.querySelector('.watch-menu'), width)
+      await openMenu()
+      const place = await evaluate(() => {
+        const menu = document.querySelector('.watch-menu'), { left, right } = menu.getBoundingClientRect()
+        const seen = document.elementFromPoint(left + 20, menu.querySelector('.watch-row').getBoundingClientRect().top + 8)
+        return { left, right, page: document.documentElement.clientWidth, scroll: document.documentElement.scrollWidth, onTop: menu.contains(seen) || seen === null }
+      })
+      assert.ok(place.left >= 0 && place.right <= place.page && place.scroll <= place.page + 1 && place.onTop, `watch menu at ${width}px in ${theme}: ${JSON.stringify(place)}`)
+      await evaluate(() => document.querySelector('[data-testid="watch-toggle"]').click())
+    }
+  }
+  await send('Emulation.clearDeviceMetricsOverride')
+
+  await link('Dashboard')
+  await text('h1', 'Dashboard', true)
+  await countsDown()
+  await wait('movers of the watchlists', () => {
+    const rows = [...document.querySelectorAll('[data-testid="watchlist-movers"] li')].map(row => row.innerText.replace(/\s+/g, ' ').trim())
+    const at = rows.findIndex(row => row.endsWith('QQQ $420.00 +1.20%'))
+    return at >= 0 && rows.findIndex(row => row.endsWith('SPY $500.00 +1.01%')) === at + 1 && rows.at(-1).endsWith('DIA $390.00 -0.51%')
+  })
+  for (const theme of ['dark', 'light']) {
+    await setTheme(theme)
+    for (const width of [1280, 390]) {
+      await send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false })
+      await wait(`movers fit ${width}px in ${theme}`, width => {
+        const panel = document.querySelector('[data-testid="watchlist-movers"]')
+        return innerWidth === width && panel.scrollWidth <= panel.clientWidth + 1 && panel.getBoundingClientRect().right <= width + 1
+      }, width)
+    }
+  }
+  await send('Emulation.clearDeviceMetricsOverride')
+
+  await link('Watchlists')
+  await wait('the list on its page', () => {
+    const tab = [...document.querySelectorAll('.wl-tab')].find(item => item.innerText.includes('Smoke funds'))
+    tab?.click()
+    return tab?.getAttribute('aria-selected') === 'true'
+  })
+  await field('[data-testid="watchlist-quick-add"]', 'micros')
+  await wait('a suggestion by company name', () => {
+    const found = [...document.querySelectorAll('.wl-suggest-menu button')].find(item => item.innerText.includes('Microsoft'))
+    return found?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })) === false
+  })
+  await text('[data-testid="watchlist-table"]', 'MSFT')
+  assert.deepEqual((await read(lists)).find(item => item.id === id).rows.map(row => row.symbol), ['QQQ', 'DIA', 'SPY', 'MSFT'])
+  await read(lists + '/' + id, { method: 'DELETE' })
+  await link('Dashboard')
+  console.log('Browser PASS: market countdown, day range, / for the ticker search, Watch button with the list beside the chart, watchlist movers and ticker suggestions match the API and fit narrow windows in both themes.')
 }
 
 async function checkWatchlistScanner() {

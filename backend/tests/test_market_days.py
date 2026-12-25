@@ -23,8 +23,10 @@ def answer(day, *, is_open=True, end="16:00:00-05:00", **extra):
 @pytest.fixture(autouse=True)
 def forget():
     market_days._reports.clear()
+    market_days.scheduled.cache_clear()
     yield
     market_days._reports.clear()
+    market_days.scheduled.cache_clear()
 
 
 def test_christmas_eve_names_the_early_close_and_the_closed_day():
@@ -160,3 +162,70 @@ def test_what_schwab_said_is_in_the_answer(monkeypatch):
     monkeypatch.setattr(schwab, "get_client", lambda: client)
     found = asyncio.run(market_days.current(datetime(2026, 12, 24, 9, tzinfo=ET)))
     assert found["schwab"] == {"2026-12-24": "13:00:00", "2026-12-25": "closed"} and len(found["notices"]) == 2
+
+
+def spans(*moment, reports=None):
+    """The next two regular sessions as New York times."""
+    found = market_days.sessions(datetime(*moment, tzinfo=ET), reports)
+    return [" ".join(f"{datetime.fromtimestamp(ms / 1000, ET):%a %d %H:%M}" for ms in pair) for pair in found]
+
+
+def test_the_running_session_and_the_next_one():
+    assert spans(2026, 12, 22, 11) == ["Tue 22 09:30 Tue 22 16:00", "Wed 23 09:30 Wed 23 16:00"]
+    assert spans(2026, 12, 22, 7) == spans(2026, 12, 22, 11)
+    assert spans(2026, 12, 22, 15, 59) == spans(2026, 12, 22, 11)
+    assert spans(2026, 12, 22, 16)[0] == "Wed 23 09:30 Wed 23 16:00"      # the close is outside the session
+
+
+def test_sessions_over_an_early_close_a_holiday_and_a_weekend():
+    assert spans(2026, 12, 24, 10) == ["Thu 24 09:30 Thu 24 13:00", "Mon 28 09:30 Mon 28 16:00"]
+    assert spans(2026, 12, 24, 13)[0] == "Mon 28 09:30 Mon 28 16:00"
+
+
+def test_sessions_follow_a_closure_that_only_schwab_reports():
+    day = date(2026, 12, 22)
+    closed = market_days.read_hours(answer(day, is_open=False, end=None), day)
+    assert spans(2026, 12, 22, 7, reports={day: closed})[0] == "Wed 23 09:30 Wed 23 16:00"
+    early = market_days.read_hours(answer(day, end="12:00:00-05:00"), day)
+    assert spans(2026, 12, 22, 7, reports={day: early})[0] == "Tue 22 09:30 Tue 22 12:00"
+    assert spans(2026, 12, 22, 12, reports={day: early})[0] == "Wed 23 09:30 Wed 23 16:00"
+
+
+def test_sessions_keep_new_york_time_over_the_clock_change():
+    assert spans(2027, 3, 12, 17) == ["Mon 15 09:30 Mon 15 16:00", "Tue 16 09:30 Tue 16 16:00"]
+
+
+def test_no_sessions_without_a_calendar(monkeypatch):
+    monkeypatch.setattr(market_days, "session_bounds", lambda day: None)
+    monkeypatch.setattr(market_days, "_calendar_for_year", lambda year: None)
+    assert spans(2026, 12, 22, 11) == []
+
+
+def test_the_answer_carries_the_sessions_and_the_server_time(monkeypatch):
+    async def silent(day, client=None):
+        return None
+    monkeypatch.setattr(market_days, "ask", silent)
+    now = datetime(2026, 12, 22, 11, tzinfo=ET)
+    found = asyncio.run(market_days.current(now))
+    assert found["now"] == int(now.timestamp() * 1000)
+    assert found["sessions"] == market_days.sessions(now) and len(found["sessions"]) == 2
+
+
+def test_a_day_is_looked_up_once_and_a_weekend_never(monkeypatch):
+    asked, name = [], market_days._name
+    monkeypatch.setattr(market_days, "_name", lambda calendar, day: asked.append(day) or name(calendar, day))
+    for _ in range(3):
+        assert spans(2026, 12, 24, 10)[1] == "Mon 28 09:30 Mon 28 16:00"
+        assert len(texts(2026, 12, 24)) == 2
+    assert asked == [date(2026, 12, 24), date(2026, 12, 25)]
+
+
+def test_the_server_time_is_read_after_schwab_answered(monkeypatch):
+    answered = []
+
+    async def slow(day, client=None):
+        await asyncio.sleep(0.05)
+        answered.append(datetime.now(ET).timestamp() * 1000)
+    monkeypatch.setattr(market_days, "ask", slow)
+    monkeypatch.setattr(market_days, "_weekday", lambda day: date(2026, 12, 22))        # so a weekend asks too
+    assert asyncio.run(market_days.current())["now"] >= int(max(answered))

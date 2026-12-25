@@ -5,6 +5,7 @@ import { contractParts } from '../contractLabel'
 import { formatMoney, formatPercent, parseFiniteNumber } from '../orderTicket'
 import { loadQuotes, positionRow, sparkline } from '../quoteView'
 import { routeHref } from '../routes'
+import { onWatchlists } from '../watchlists'
 import StockIcon from './StockIcon.vue'
 
 const props = defineProps({ profile: Object, portfolio: Object, symbol: String, market: String, disabled: Boolean,
@@ -51,11 +52,11 @@ function tooltip(row) {
   return lines.filter(Boolean).join('\n')
 }
 async function loadLists() {
-  listsLoading.value = true
+  listsLoading.value = !lists.value.length
   listError.value = false
   try {
     lists.value = await requestJson('/api/profiles/' + props.profile.id + '/watchlists', { signal: listRequest.signal })
-    listId.value = lists.value.find(list => list.id === props.list)?.id ?? lists.value.find(list => list.tag === props.portfolio.id)?.id ?? lists.value[0]?.id
+    listId.value = lists.value.find(list => list.id === listId.value)?.id ?? lists.value.find(list => list.id === props.list)?.id ?? lists.value.find(list => list.tag === props.portfolio.id)?.id ?? lists.value[0]?.id
   } catch { listError.value = true } finally { listsLoading.value = false }
 }
 watch([watching, listId, () => props.portfolio.id], () => { page.value = 0 })
@@ -89,8 +90,9 @@ watch([() => visible.value.map(row => row.code).join(','), () => props.market], 
   refresh()
   onCleanup(() => { controller.abort(); clearTimeout(timer) })
 }, { immediate: true })
-onMounted(loadLists)
-onBeforeUnmount(() => listRequest.abort())
+let stop
+onMounted(() => { loadLists(); stop = onWatchlists(loadLists) })
+onBeforeUnmount(() => { stop(); listRequest.abort() })
 </script>
 
 <template>

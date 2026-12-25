@@ -20,6 +20,7 @@ import LiveAccounts from './components/LiveAccounts.vue'
 import LiveAutomation from './components/LiveAutomation.vue'
 import LiveBar from './components/LiveBar.vue'
 import MarketNotice from './components/MarketNotice.vue'
+import WatchButton from './components/WatchButton.vue'
 import LiveChartTrade from './components/LiveChartTrade.vue'
 import LiveExpiryAlerts from './components/LiveExpiryAlerts.vue'
 import LiveGate from './components/LiveGate.vue'
@@ -49,7 +50,9 @@ import {
   IS_LIVE, LIVE, MAIN_ENVIRONMENT_KEY, PAGE_ENVIRONMENT, PAPER, announceEnvironment, chatAllowed, endEnvironment, liveAccess, mainEnvironment,
   paperRunning,
 } from './environment.js'
+import { marketClock, marketDays } from './marketDays'
 import { savedReplay } from './replaySession'
+import { focusTickerSearch } from './tickerKey'
 import { askBlockedReason } from './assessmentView'
 import { postJson, requestJson } from './api'
 import { candleIndex, indicatorColor, mergeCandleDelta, utcDate, utcTime } from './chartData'
@@ -423,6 +426,7 @@ const socketStatus = ref('Connecting')
 const scheduled = ref('unknown')
 const latestMinute = ref(null)
 const marketPhase = computed(() => scheduled.value !== 'unknown' ? scheduled.value : workspace.value?.market?.session)
+const countdown = computed(() => marketClock(marketDays, now.value))
 const showViewer = computed(() => !replay.value && !sandbox.value && !popout.value && profile.value && portfolio.value)
 const chartSessions = { ...sessions }
 for (const [key, icon] of Object.entries(sessionIcons)) chartSessions[key] = icon + ' ' + sessions[key]
@@ -854,6 +858,7 @@ watch(chatReady, ready => { if (!ready && side.value === 'chat') side.value = ''
 onMounted(() => {
   window.addEventListener('popstate', handlePopstate)
   window.addEventListener('keydown', chatAskShortcut)
+  window.addEventListener('keydown', focusTickerSearch)
   window.addEventListener('storage', onStorage)
   window.addEventListener('message', onWindowMessage)
   window.addEventListener('focus', readMainWindow)
@@ -910,6 +915,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('popstate', handlePopstate)
   window.removeEventListener('keydown', chatAskShortcut)
+  window.removeEventListener('keydown', focusTickerSearch)
   window.removeEventListener('storage', onStorage)
   window.removeEventListener('message', onWindowMessage)
   window.removeEventListener('focus', readMainWindow)
@@ -1059,6 +1065,7 @@ onBeforeUnmount(() => {
         <strong>{{ symbol }} · {{ source }}</strong>
         <span v-if="latest"> · {{ rows.length.toLocaleString() }} candles</span>
         · <span class="market-state" :class="chartStatus.state">{{ chartStatus.text }}</span>
+        <span v-if="!sandbox && countdown" aria-live="off" data-testid="market-countdown"> · {{ countdown.text }}</span>
         <span v-if="latest"> · Latest {{ utcDate(latest.timestamp) }} {{ utcTime(latest.timestamp) }} UTC</span>
         <small v-if="sandbox">{{ historyStatus }} · Completed minutes refresh about once a minute while open.</small>
         <small v-else>{{ historyStatus }}<template v-if="!sandbox"> · {{ feedStatus === 'live' ? 'Snapshot polling active' : 'Live snapshots unavailable' }}
@@ -1103,6 +1110,7 @@ onBeforeUnmount(() => {
               <button v-if="!sandbox && !IS_LIVE" :disabled="!!askBlocked" aria-controls="chart-decision" aria-keyshortcuts="Alt+A"
                       :title="askBlocked || 'Ask about chart (Alt+A)'" @click="askAboutChart"><span class="ai-star" role="img" aria-label="AI-powered" title="AI-powered"></span> Ask about chart</button>
               <small v-if="!sandbox && !IS_LIVE && askBlocked" data-testid="ask-blocked">{{ askBlocked }}</small>
+              <WatchButton v-if="!replay && !sandbox && !popout && profile" :key="profile.id" :profile="profile" :symbol="symbol" />
               <button v-if="!replay && !sandbox" type="button" data-testid="compare-toggle" title="Compare with the S&amp;P 500 and other indexes" :aria-pressed="comparing" @click="comparing = !comparing">Compare</button>
               <span class="interval">{{ intervals[interval] }} · UTC</span><button class="quiet" aria-label="Pop out chart" title="Pop out chart" @click="openPanel('chart')">↗</button><button class="quiet" @click="chart?.resetView()">Reset view</button></div>
           </div>

@@ -60,6 +60,8 @@ class Element extends Node {
   get type() { return this.attrs.type ?? (this.tag === 'select' ? 'select-one' : 'text') }
   set type(value) { this.attrs.type = value }
   focus() {}
+  /** There is no layout: everything is a point in the corner. */
+  getBoundingClientRect() { return { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 } }
   getRootNode() { return globalThis.document }
 }
 export const walk = node => node.childNodes.flatMap(child => child.nodeType === 1 ? [child, ...walk(child)] : [])
@@ -77,7 +79,8 @@ export function installDom(address) {
     createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag), createTextNode: value => new Text(value), createComment: () => new Comment(),
   }
   const window = { document, location, open: () => null, scrollTo() {}, listeners: events.listeners,
-    addEventListener: (...args) => events.addEventListener(...args), removeEventListener: (...args) => events.removeEventListener(...args) }
+    addEventListener: (...args) => events.addEventListener(...args), removeEventListener: (...args) => events.removeEventListener(...args),
+    dispatchEvent: event => { for (const listener of events.listeners[event.type] ?? []) listener(event) } }
   const globals = { document, window, location, localStorage: storage(), sessionStorage: storage(), Element, SVGElement: class {}, ShadowRoot: class {}, Document: class {}, fetch: undefined }
   const before = Object.keys(globals).map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)])
   for (const [name, value] of Object.entries(globals)) Object.defineProperty(globalThis, name, { value, configurable: true, writable: true, enumerable: true })

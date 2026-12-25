@@ -89,6 +89,7 @@ async function submit() {
            placeholder="Company or ticker" autocomplete="off" spellcheck="false" maxlength="100"
            aria-autocomplete="list" aria-controls="stock-results" :aria-expanded="open"
            :aria-activedescendant="active >= 0 ? 'stock-option-' + active : undefined"
+           title="Press / or Ctrl+K to search" aria-keyshortcuts="/ Control+K Meta+K"
            :disabled="disabled" @focus="$event.target.select()" @input="suggest"
            @keydown.down.prevent="move(1)" @keydown.up.prevent="move(-1)" @keydown.esc.prevent="close">
     <select aria-label="Trading session" :value="session" :disabled="disabled"

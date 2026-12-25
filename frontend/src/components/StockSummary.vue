@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
-import { loadDetails, sessionSummary } from '../quoteView'
+import { loadDetails, rangeBars, sessionSummary } from '../quoteView'
 import { normalizeStockSummary } from '../orderTicket'
 import StockIcon from './StockIcon.vue'
 
@@ -8,6 +8,8 @@ const props = defineProps({ symbol: String, paper: Boolean, market: String })
 const details = ref(null)
 const summary = computed(() => normalizeStockSummary(details.value?.quote, { paper: props.paper }))
 const extended = computed(() => sessionSummary(details.value?.quote?.extended, props.market))
+const bars = computed(() => rangeBars(details.value?.quote, summary.value?.price))
+const amount = value => value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: value < 1 ? 4 : 2 })
 const controller = new AbortController()
 let timer
 async function refresh() {
@@ -43,6 +45,13 @@ onBeforeUnmount(() => { clearTimeout(timer); controller.abort() })
         <div>{{ extended.priceText }} <strong :class="extended.changeTone">{{ extended.changeText }}</strong></div>
         <small v-if="extended.delayed">Delayed</small>
       </div>
+      <dl v-if="bars.length" class="range-bars" data-testid="range-bars">
+        <div v-for="bar in bars" :key="bar.key" :data-range="bar.key">
+          <dt>{{ bar.label }}</dt>
+          <dd role="img" :aria-label="`${bar.label}: ${amount(bar.low)} to ${amount(bar.high)}. The price of ${amount(summary.price)} is ${Math.round(bar.at)} percent of the way up.`">
+            <span>{{ amount(bar.low) }}</span><i><b :style="{ left: bar.at + '%' }"></b></i><span>{{ amount(bar.high) }}</span></dd>
+        </div>
+      </dl>
     </template>
     <small v-else>Day change unavailable</small>
   </section>
@@ -55,6 +64,12 @@ onBeforeUnmount(() => { clearTimeout(timer); controller.abort() })
 .symbol-row { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .last { font-size:26px; margin:12px 0 3px; }
 small { display:block; margin-top:5px; line-height:1.4; }
+.range-bars { display:grid; gap:9px; margin:14px 0 0; }
+.range-bars dt { font-size:12px; text-transform:none; }
+.range-bars dd { display:flex; align-items:center; gap:9px; margin:3px 0 0; font-size:13px; }
+#app .range-bars dt { color:var(--term-text-muted); }
+.range-bars i { position:relative; flex:1; min-width:40px; height:4px; border-radius:2px; background:var(--term-border-strong); }
+.range-bars b { position:absolute; top:-4px; width:3px; height:12px; margin-left:-1.5px; border-radius:1px; background:var(--term-text); }
 .gain { color:#087247; }
 .loss { color:#ab3434; }
 .extended-quote { margin-top:12px; padding-top:6px; border-top:1px solid var(--term-border); font-size:15px; }

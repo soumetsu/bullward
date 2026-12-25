@@ -197,3 +197,45 @@ def test_cached_failure_is_not_retried_within_ttl(env, monkeypatch):
     clock[0] += 0.9
     assert stocks.details("AAPL", False)["quote"]["source"] == "webull"
     assert len(client.calls) == 1
+
+
+def ranged(day=(98.0, 101.0), year=(60.0, 120.0)):
+    return l1_row(ranges={"day": day, "year": year})
+
+
+def test_day_and_year_ranges_of_the_quote(env):
+    env(FakeClient({"AAPL": ranged()}))
+    assert stocks.details("AAPL", False)["quote"]["ranges"] == {"day": [98.0, 101.0], "year": [60.0, 120.0]}
+
+
+def test_the_day_comes_from_the_snapshot_that_gives_the_price(env):
+    env(FakeClient({"AAPL": ranged()}), webull=[{**webull_rows()[0], "low": "99.10", "high": "100.70"}])
+    assert stocks.details("AAPL", False)["quote"]["ranges"] == {"day": [99.1, 100.7], "year": [60.0, 120.0]}
+
+
+def test_webull_alone_still_gives_the_day(env):
+    env(FakeClient(state="needs_login"), webull=[{**webull_rows()[0], "low": "99.10", "high": "100.70"}])
+    assert stocks.details("AAPL", False)["quote"]["ranges"] == {"day": [99.1, 100.7]}
+
+
+@pytest.mark.parametrize("pair", [(0.0, 0.0), (0.0, 101.0), (None, 101.0), (98.0, None), (101.0, 98.0),
+                                  (98.0, float("inf")), (float("nan"), 101.0)])
+def test_an_unknown_range_is_left_out(env, pair):
+    env(FakeClient({"AAPL": ranged(day=pair)}))
+    assert stocks.details("AAPL", False)["quote"]["ranges"] == {"year": [60.0, 120.0]}
+    stocks._l1_cache.clear()
+    env(FakeClient({"AAPL": ranged(day=pair, year=pair)}), webull=[{**webull_rows()[0], "low": "x", "high": "100"}])
+    assert "ranges" not in stocks.details("AAPL", False)["quote"]
+
+
+def test_sandbox_prices_get_no_production_range(env):
+    env(FakeClient({"AAPL": ranged()}))
+    assert "ranges" not in stocks.details("AAPL", True)["quote"]
+
+
+def test_schwab_quote_ranges_reach_level_one():
+    entry = {"symbol": "AAPL", "quote": {"lowPrice": 98.0, "highPrice": 101.0, "52WeekLow": 60.0, "52WeekHigh": 120.0}}
+    row = schwab.level_one(schwab.normalize_quote(entry, NOW_MS))
+    assert row["ranges"] == {"day": (98.0, 101.0), "year": (60.0, 120.0)}
+    assert schwab.level_one(schwab.normalize_quote({"symbol": "AAPL", "quote": {}}, NOW_MS))["ranges"] == {
+        "day": (None, None), "year": (None, None)}

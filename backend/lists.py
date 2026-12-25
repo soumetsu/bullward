@@ -151,6 +151,7 @@ class ListEdit(BaseModel):
     symbols: list[str] = Field(max_length=500)
     data: str = Field(default="", max_length=2_000_000)
     id: UUID | None = None
+    base: list[str] | None = Field(default=None, max_length=500)     # the tickers the editor started from
 
 
 @contextmanager
@@ -219,6 +220,8 @@ def save(profile: UUID, item: ListEdit, request: Request):
         if item.id and not previous:
             raise HTTPException(404, "Unknown watchlist.")
         old = {r["symbol"]: r for r in json.loads(previous[0])} if previous else {}
+        if previous and item.base is not None and set(item.base) != set(old):
+            raise HTTPException(409, "This watchlist was changed in another window. Press Cancel, then edit it again.")
         rows = {s: old.get(s, dict(symbol=s)) for s in item.symbols}
         if item.data:
             for row in preview(Upload(data=item.data))["rows"]:
@@ -229,6 +232,47 @@ def save(profile: UUID, item: ListEdit, request: Request):
                    "name=excluded.name,tag=excluded.tag,items=excluded.items",
                    (key, owner, item.name, item.tag and str(item.tag), json.dumps(list(rows.values()), default=str)))
     return {"id": key}
+
+
+@contextmanager
+def _rows(profile, watchlist_id, request):
+    """The rows of one watchlist to change in place. One transaction reads and writes them, so two windows that each
+    change a ticker cannot undo each other, as they would by sending the whole list."""
+    path = request.app.state.feed.db_path
+    key = (str(watchlist_id), str(profile))
+    try:
+        auth.require_profile_write(path, str(profile), request.cookies.get(auth.COOKIE_NAME))
+    except auth.AuthError as error:
+        raise HTTPException(error.status, str(error)) from error
+    with transaction(path) as db:
+        found = db.execute("SELECT items FROM watchlists WHERE id=? AND owner=?", key).fetchone()
+        if not found:
+            raise HTTPException(404, "Unknown watchlist.")
+        rows = json.loads(found[0])
+        yield rows
+        db.execute("UPDATE watchlists SET items=? WHERE id=? AND owner=?", (json.dumps(rows), *key))
+
+
+@router.put("/api/profiles/{profile}/watchlists/{watchlist_id}/symbols/{symbol}", status_code=204)
+def add_symbol(profile: UUID, watchlist_id: UUID, symbol: str, request: Request):
+    symbol = symbol.upper()
+    if not TICKER.fullmatch(symbol):
+        raise HTTPException(422, "Enter a valid stock or ETF ticker.")
+    with _rows(profile, watchlist_id, request) as rows:
+        if any(row["symbol"] == symbol for row in rows):
+            return
+        if len(rows) >= 500:
+            raise HTTPException(409, "This watchlist is full. It holds 500 tickers.")
+        rows.append({"symbol": symbol})
+
+
+@router.delete("/api/profiles/{profile}/watchlists/{watchlist_id}/symbols/{symbol}", status_code=204)
+def remove_symbol(profile: UUID, watchlist_id: UUID, symbol: str, request: Request):
+    with _rows(profile, watchlist_id, request) as rows:
+        kept = [row for row in rows if row["symbol"] != symbol.upper()]
+        if not kept:
+            raise HTTPException(409, "A watchlist needs at least one ticker. Delete the whole list on the Watchlists page.")
+        rows[:] = kept
 
 
 @router.delete("/api/profiles/{profile}/watchlists/{watchlist_id}", status_code=204)

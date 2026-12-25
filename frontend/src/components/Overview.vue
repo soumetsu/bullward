@@ -6,6 +6,7 @@ import NewsPanel from './NewsPanel.vue'
 import SchwabStatus from './SchwabStatus.vue'
 import StockIcon from './StockIcon.vue'
 import TickerTextarea from './TickerTextarea.vue'
+import WatchlistMovers from './WatchlistMovers.vue'
 import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { postJson, requestJson } from '../api'
 import { dayChange, money } from '../portfolioFormatting'
@@ -15,6 +16,7 @@ import {
   parseStockDraft, portfolioMarketKey, stockMarketKey,
 } from '../dashboardMarkets'
 import { accountKind } from '../accounts.js'
+import { marketClock, marketDays } from '../marketDays'
 
 const props = defineProps({
   technical: Boolean, market: Object, profile: Object, portfolios: Array, holdings: Array,
@@ -141,9 +143,13 @@ async function refreshMarkets() {
     if (!pending.signal.aborted) marketFailed.value = true
   } finally { if (marketPending === pending) marketPending = undefined }
 }
+const countdown = computed(() => marketClock(marketDays, now.value))
+// The countdown knows the minute of the open and the close, and closures that only Schwab reports.
+const regularOpen = computed(() => countdown.value?.open ?? props.market?.session === 'RTH')
 const sessionName = computed(() => {
   const key = props.market?.session
-  if (key === 'RTH') return 'Regular market open'
+  if (regularOpen.value) return 'Regular market open'
+  if (key === 'RTH') return 'Regular market closed'
   if (key === 'closed') return 'Market closed'
   return props.sessions[key] ? props.sessions[key] + ' · Regular market closed' : 'Schedule unavailable'
 })
@@ -207,7 +213,8 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
     <div class="heading">
       <div><p class="eyebrow">{{ technical ? 'SYSTEM STATUS' : 'PAPER TRADING' }}</p>
         <h1>{{ technical ? 'Technical' : 'Dashboard' }}</h1></div>
-      <div class="clock"><strong><i :class="{ open: market?.session === 'RTH' }"></i>{{ sessionName }}</strong>
+      <div class="clock"><strong><i :class="{ open: regularOpen }"></i>{{ sessionName }}</strong>
+        <span v-if="countdown" data-testid="market-countdown">{{ countdown.text }}</span>
         <small>{{ time(now) }} · US exchange schedule</small></div>
     </div>
     <p v-if="failed" role="alert">Unable to refresh this dashboard.<template v-if="statusError"> {{ statusError }}</template> <button @click="check">Retry</button></p>
@@ -280,6 +287,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
         </div>
         <small>Stock cards use the existing Schwab quote service with Webull fallback. Portfolio cards use the latest paper-account valuation. Your selection is saved only in this browser.</small>
       </section>
+      <WatchlistMovers v-if="profile" :key="profile.id" :profile="profile" />
       <ComparePanel v-if="profile && portfolios?.length" :profile="profile" :portfolios="portfolios" />
       <NewsPanel :symbol="symbol || ranked[0]?.symbol || ''" :choices="[symbol, ...ranked.map(h => h.symbol)].filter(Boolean)" />
       <section class="panel holdings" aria-labelledby="holdings-heading">
@@ -327,6 +335,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
 .heading, .line, dl div { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; }
 .heading { margin-bottom:22px; }
 .clock { text-align:right; }
+.clock span { display:block; margin-top:4px; font-size:14px; font-variant-numeric:tabular-nums; }
 i { display:inline-block; width:9px; height:9px; background:#829188; border-radius:50%; margin-right:8px; }
 i.open { background:#108354; }
 .panel { padding:24px; margin-bottom:22px; }
