@@ -22,3 +22,8 @@ __pycache__/
 /backend/data/invest-*/
 /backend/data/schwab-token.json*
 /backend/data/spread_calibration.json*
+
+# Project notes stay on this computer (the GitHub repository is public); see AGENTS.md
+/handoffs/
+/docs/verification.md
+/docs/user_preferences.md
