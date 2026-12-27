@@ -1302,6 +1302,7 @@ class ReplayHarness:
         settings = paper_automation.AutomationStart(
             symbol=self.scenario.symbol, book="live", mode="sma", interval=self.interval, short=2, long=3,
             horizon=self.horizon, exit_profile=profile.to_dict(), gate_acknowledged=True,
+            legacy_mode=self.horizon in ("scalp", "intraday") or self.scenario.option is not None,
             risk_overrides=RISK_OVERRIDES)
         state = paper_automation.start_automation(self.db_path, settings)
         self.run_id = state["run"]["id"]

@@ -340,6 +340,19 @@ def _regime_dead(profile, ctx):
     return adx is not None and floor is not None and adx < floor
 
 
+def regime_ok(label):
+    """Missing ADX cannot declare a range or force an exit."""
+    return {"trend": True, "range": False}.get(label)
+
+
+def signal_exit_reason(profile, ctx):
+    if profile.signal_reversal and ctx.signal_flipped:
+        return "signal_reversal"
+    if _regime_dead(profile, ctx):
+        return "regime_exit"
+    return None
+
+
 def _close_reason(profile, state, ctx):
     if profile.event_exit == "flatten" and ctx.event == "flatten":
         return "event_flatten"
@@ -352,10 +365,8 @@ def _close_reason(profile, state, ctx):
             return "session_flatten"
         if ctx.time_cutoff is not None and risk.to_ms(now) >= risk.to_ms(ctx.time_cutoff):
             return "time_cutoff"
-    if profile.signal_reversal and ctx.signal_flipped:
-        return "signal_reversal"
-    if _regime_dead(profile, ctx):
-        return "regime_exit"
+    if signal_reason := signal_exit_reason(profile, ctx):
+        return signal_reason
     if profile.max_hold_bars is not None and state.bars_held + 1 >= profile.max_hold_bars:
         return "max_hold"
     return None

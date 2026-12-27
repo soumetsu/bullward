@@ -2663,9 +2663,16 @@ async function checkAccountsAndOnboarding() {
     select.value = choice
     select.dispatchEvent(new Event('change'))
   }, value)
+  // The select is disabled while a save runs, and the page ignores a change made then.
+  const fallbackReady = () => wait('news fallback select enabled', () => {
+    const select = document.querySelector('[data-task="news_relevance"] select[aria-label$="fallback"]')
+    return Boolean(select) && !select.disabled
+  })
+  await fallbackReady()
   await pickFallback('none')
   await wait('news fallback saved', async () => (await (await fetch('/api/ai/providers')).json())
     .tasks.find(task => task.task === 'news_relevance').fallback === 'none')
+  await fallbackReady()
   await pickFallback('openai')
   await wait('news fallback restored', async () => (await (await fetch('/api/ai/providers')).json())
     .tasks.find(task => task.task === 'news_relevance').fallback === 'openai')

@@ -129,6 +129,7 @@ def test_scanner_membership_works_for_auto_runs_blocks_overlap_and_preserves_exi
 
     # Start a deterministic unified Auto run (ai_review=False -> mode='auto') holding QQQ!
     started = pa.start_automation(temp_db, pa.AutomationStart(
+        legacy_mode=True,
         book="live", symbol="QQQ", symbols=["QQQ"], selection="auto",
         horizon="intraday", interval="15m", ai_review=False,
     ))
@@ -256,6 +257,7 @@ def test_live_scanner_fetches_timestamped_option_snapshots_for_options_and_mixed
 
     monkeypatch.setattr(scanner_membership, "datetime", Clock)
     started = pa.start_automation(temp_db, pa.AutomationStart(
+        legacy_mode=True,
         book="live", symbol="SPY", symbols=["SPY"], selection="auto",
         horizon="intraday", interval="15m", ai_review=True, options=True, mixed=mixed,
     ))

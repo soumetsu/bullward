@@ -148,11 +148,11 @@ class WorkstationWave78Tests(unittest.TestCase):
         proposal = next(item for item in preview["items"] if item["symbol"] == "MSFT")["proposal"][0]["strategy"]
         start = dict(symbol="SPY", symbols=["SPY", "MSFT"], interval="15m", horizon="intraday", book="live",
                      selection="auto")
-        confirmed = pa.start_automation(self.db, pa.AutomationStart(**start, confirmed={"MSFT": proposal}))
+        confirmed = pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, **start, confirmed={"MSFT": proposal}))
         run_pause.pause(self.db, confirmed["run"]["id"], now=FIXED_NOW)
         run_pause.resume(self.db, confirmed["run"]["id"], now=FIXED_NOW)
         pa.stop_automation(self.db, confirmed["run"]["id"])
-        later = pa.start_automation(self.db, pa.AutomationStart(**start))
+        later = pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, **start))
         strategy_selection.confirm(self.db, later["run"]["id"], "MSFT", proposal)
         pa.stop_automation(self.db, later["run"]["id"])
         for run in (confirmed, later):

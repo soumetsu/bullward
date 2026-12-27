@@ -20,7 +20,7 @@ def db(tmp_path):
 
 
 def start(db, horizon="scalp", interval="1m", began=MONDAY - timedelta(days=5)):
-    run = pa.start_automation(db, pa.AutomationStart(symbol="SPY", book="live", mode="ema", horizon=horizon,
+    run = pa.start_automation(db, pa.AutomationStart(legacy_mode=True, symbol="SPY", book="live", mode="ema", horizon=horizon,
                                                      interval=interval, allow_overnight=horizon == "swing"))["run"]["id"]
     with transaction(db) as c:
         c.execute("UPDATE paper_automation_runs SET started_at=? WHERE id=?", (began.isoformat(), run))

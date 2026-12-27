@@ -16,7 +16,7 @@ PROFILE = workspace.DEFAULT_PROFILE_ID
 
 
 def start(db, book="live", **kwargs):
-    return pa.start_automation(db, pa.AutomationStart(symbol="SPY", book=book, mode="sma", **kwargs))["run"]["id"]
+    return pa.start_automation(db, pa.AutomationStart(legacy_mode=True, symbol="SPY", book=book, mode="sma", **kwargs))["run"]["id"]
 
 
 def prepare(db, monkeypatch, now=OPEN):

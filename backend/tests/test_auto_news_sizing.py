@@ -156,7 +156,7 @@ class ExitQuantityTests(Case):
     def test_sell_signal_closes_managed_quantity_or_whole_position(self):
         run_id = self.start(mode="sma")["run"]["id"]
         with transaction(self.db) as c:
-            self.assertEqual(pa._exit_quantity(c, run_id, "AAPL", 8), 8)
+            self.assertEqual(pa._exit_quantity(c, run_id, "AAPL", 8), 0)
             run = pa._run(c, run_id)
             job = {"id": "j1", "symbol": "AAPL"}
             c.execute("""INSERT INTO paper_automation_jobs (id, run_id, book, symbol, interval, strategy, candle, cutoff,

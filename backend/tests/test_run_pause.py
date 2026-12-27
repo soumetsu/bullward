@@ -184,7 +184,7 @@ class PauseTests(PauseBase):
             fresh = run_pause.start_fresh(self.db, run_id, webull_paper=False)
         self.assertNotEqual(fresh["run"]["id"], run_id)
         self.assertFalse(fresh["run"]["paused"])
-        for key in ("book", "interval", "horizon", "selection", "ai_review"):
+        for key in ("book", "interval", "horizon", "selection", "ai_review", "automation_mode", "legacy_mode"):
             self.assertEqual(fresh["run"][key], paused["run"][key])
         self.assertEqual([r["symbol"] for r in fresh["symbols"]], [r["symbol"] for r in paused["symbols"]])
         self.assertFalse(self.run_row(run_id)["enabled"])
@@ -330,7 +330,7 @@ class PauseTests(PauseBase):
         self.assertEqual(entered["status"], "pending", entered)                # a fresh transition trades
 
     def test_registry_run_reseeds_too(self):
-        state = pa.start_automation(self.db, pa.AutomationStart(symbol="AAPL", book="live", strategy="MACD+RSI"))
+        state = pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", book="live", strategy="MACD+RSI"))
         run_id = state["run"]["id"]
         with transaction(self.db) as c:
             c.execute("UPDATE paper_automation_runs SET started_at=? WHERE id=?", (self.start_at.isoformat(), run_id))
@@ -597,7 +597,7 @@ def test_pause_and_resume_routes_are_guarded_like_stop(http):
                                                    "password": "Rudder!Lake7"}).json()["account"]["id"]
     with closing(sqlite3.connect(path)) as connection:
         book = connection.execute("SELECT id FROM paper_portfolios WHERE profile_id=?", (owner,)).fetchone()[0]
-    run_id = pa.start_automation(path, pa.AutomationStart(symbol="SPY", book=book, mode="sma"))["run"]["id"]
+    run_id = pa.start_automation(path, pa.AutomationStart(legacy_mode=True, symbol="SPY", book=book, mode="sma"))["run"]["id"]
     client.post("/api/auth/sign-out")
     for route in ("pause", "resume", "stop"):
         assert client.post(f"/api/paper/automation/{run_id}/{route}", json={}).status_code == 401, route

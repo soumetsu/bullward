@@ -35,7 +35,7 @@ def job(db, owner, candle=NOW, **changes):
 
 
 @pytest.mark.parametrize("version", [13, 16])
-def test_an_upgrade_adds_only_the_epoch_and_the_order_hours_to_what_exists(tmp_path, version):
+def test_an_upgrade_changes_only_the_expected_existing_schema_objects(tmp_path, version):
     fresh, path = tmp_path / "fresh.sqlite3", tmp_path / "old.sqlite3"
     database.migrate_database(fresh)
     with patch.object(database, "SCHEMA_VERSION", version):
@@ -49,10 +49,12 @@ def test_an_upgrade_adds_only_the_epoch_and_the_order_hours_to_what_exists(tmp_p
     database.migrate_database(path)
     assert schema(path) == schema(fresh)
     changed = sorted(row[1] for row in before if row not in schema(path))
-    assert version != 16 or changed == ["live_execution_state", "paper_orders"]
+    assert version != 16 or changed == ["automation_positions", "automation_run_settings", "live_execution_state",
+                                        "paper_orders", "strategy_scorecards"]
     with closing(sqlite3.connect(path)) as connection:
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert connection.execute("SELECT killed, epoch FROM live_execution_state").fetchall() == [(int(version == 16), 0)]
+        assert connection.execute("SELECT killed, epoch, kill_mode FROM live_execution_state").fetchall() == [
+            (int(version == 16), 0, "halt_all")]
         assert version != 16 or connection.execute("SELECT id FROM live_order_intents").fetchall() == [(order,)]
 
 

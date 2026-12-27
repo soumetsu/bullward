@@ -80,7 +80,7 @@ from statistics import NormalDist, stdev
 from threading import Thread
 
 from . import horizons as horizon_mod
-from .backtest import atr_series, regime_series, signal_series, simulate_bars
+from .backtest import atr_series, regime_series, signal_series, simulate_bars, tax_scenarios
 from .horizons import MAX_BARS, FoldSpec, get_horizon, horizon_request, walk_forward_folds
 from . import costs as cost_mod
 from .scorecard import DEFAULT_GATE, GateConfig, build_scorecard, buy_hold_benchmark, merge_gate
@@ -89,7 +89,7 @@ from .timeframes import EASTERN
 
 # Raise when simulation or benchmark rules change: older checkpoints are then not reused, and cards tested under older
 # rules need a refresh before automatic selection counts them (recommend.evidence_of).
-ENGINE_RULES = 3
+ENGINE_RULES = 4
 MIN_TRAIN_TRADES = 5
 MAX_EXIT_PROFILES = 8
 MAX_CANDIDATES_PER_FAMILY = 24
@@ -469,21 +469,28 @@ def evaluate_series(symbol: str, horizon: str, interval: str, bars: list[dict], 
             interval=interval, interval_minutes=horizon_mod.INTERVAL_MINUTES[interval],
             oos_trades=oos_trades, oos_equities=equities, starting_equity=starting_equity,
             total_costs=total_costs, fold_net=fold_net, trials=shown_trials, period=period, gate=gate,
-            tax_rate=tax_rate, notes=notes, cost_profile=profile.to_dict(), data_depth=depth)
+            tax_rate=tax_rate, notes=notes, cost_profile=profile.to_dict(), data_depth=depth,
+            oos_daily_equities=[equity for _, equity in day_equity], cash_annual_rate=base.cash_annual_rate,
+            ltcg_tax_rate=base.ltcg_tax_rate)
         # Information only: buy-and-hold over exactly the OOS test bars (contiguous; see walk_forward_folds).
         card["benchmark"] = buy_hold_benchmark(
             symbol=symbol, horizon=spec.name, oos_bars=bars[folds[0]["test"][0]:folds[-1]["test"][1]] if folds else [],
             oos_trades=oos_trades, starting_equity=starting_equity, cost_profile=profile.to_dict(),
-            strategy_net_after_tax=card["metrics"]["net_pnl_after_tax"], tax_rate=tax_rate)
+            strategy_net_after_tax=card["metrics"]["net_pnl_after_tax"], tax_rate=tax_rate, ltcg_tax_rate=base.ltcg_tax_rate)
         card["engine_rules"] = ENGINE_RULES
         card["entry_quotes"] = entry_quotes
         same = [c for c in chosen if (c["variant"], c["profile_index"]) == (latest["variant"], latest["profile_index"])]
+        fold_trades = [c["test_trades"] for c in same if c["test_trades"] > 0]
+        published_trades = sum(fold_trades)
         card["evidence_scope"] = {
             "scope": "rolling_rule", "instrument": "stock", "interval": interval, "folds": len(chosen),
             "variants": distinct, "published_variant": {
-                "folds": len(same), "trades": sum(c["test_trades"] for c in same),
+                "folds": len(same), "trades": published_trades, "trade_folds": len(fold_trades),
+                "largest_fold_share": max(fold_trades) / published_trades if published_trades else None,
                 "net_pnl": round(sum(c["test_net_pnl"] for c in same), 6)}}
         card["spy_benchmark"] = spy_benchmark(day_equity, starting_equity, prices=spy_prices)
+        if card["spy_benchmark"]["status"] == "ok":
+            card["spy_benchmark"]["tax_scenarios"] = tax_scenarios(card["spy_benchmark"]["net_pnl"], tax_rate, base.ltcg_tax_rate)
         if folds and period["start"] and period["end"]:
             years = max((_parse(period["end"]) - _parse(period["start"])).days / 365.25, 1 / 365.25)
             per_year = len(oos_trades) / years

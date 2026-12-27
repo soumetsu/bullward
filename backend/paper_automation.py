@@ -34,6 +34,8 @@ AUTO = "auto"
 class AutomationStart(BaseModel):
     symbols: list[Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9.-]{0,15}$")]] = Field(default_factory=list, max_length=30)
     mode: Literal["sma", "ema", "rsi", "macd", "openai"] = "openai"
+    automation_mode: Literal["active", "guided", "legacy"] | None = None
+    legacy_mode: bool = False
     webull_paper: bool = False
     options: bool = False
     mixed: bool = False
@@ -240,7 +242,20 @@ def active_run(db_path, book):
     return automation_state(db_path, row["id"]) if row else None
 
 
+def validate_automation_mode(mode, horizon, *, options=False, mixed=False):
+    if mode != "legacy" and (horizon in ("scalp", "intraday") or options or mixed):
+        raise ValueError("Scalp, intraday, options and mixed trading require Legacy mode.")
+
+
 def start_automation(db_path, settings, *, replace_paused=None, standing_limits=None, require_empty=False):
+    if replace_paused:
+        with _reader(db_path) as connection:
+            previous = _settings(connection, replace_paused) or {"automation_mode": "legacy"}
+        inherited = {key: previous[key] for key in ("automation_mode", "horizon_mode", "allow_overnight")
+                     if getattr(settings, key) is None and previous.get(key) is not None}
+        if settings.legacy_mode:
+            inherited.pop("automation_mode", None)
+        settings = settings.model_copy(update=inherited)
     auto = settings.selection == AUTO
     if auto:
         # "openai" is the internal key of the AI-reviewed decision path (never shown); "auto" is deterministic.
@@ -259,6 +274,13 @@ def start_automation(db_path, settings, *, replace_paused=None, standing_limits=
     else:
         strategy = STRATEGY_ID if settings.mode in ("sma", "openai") else settings.mode + "-crossover-v1"
     replay = settings.replay
+    if settings.legacy_mode and settings.automation_mode not in (None, "legacy"):
+        raise ValueError("Legacy opt-in conflicts with the selected automation mode.")
+    automation_mode = settings.automation_mode or ("legacy" if replay is not None or settings.legacy_mode else "active")
+    if replay is None:
+        validate_automation_mode(automation_mode, settings.horizon, options=settings.options, mixed=settings.mixed)
+        if automation_mode == "guided" and (auto or settings.scanner or settings.supervisor or settings.horizon):
+            raise ValueError("Guided mode cannot start strategy automation.")
     resolved_universe = None
     if settings.universe is not None:
         if replay:
@@ -271,10 +293,19 @@ def start_automation(db_path, settings, *, replace_paused=None, standing_limits=
         symbols = settings.symbols or [symbol]
     auto_horizon = auto and not replay and (
         settings.horizon_mode == "auto" or (settings.horizon is None and resolved_universe is not None)
+        or (automation_mode == "active" and settings.horizon is None and settings.horizon_mode != "pinned")
     )
+    default_active_horizon = replay is None and automation_mode == "active" and settings.horizon is None
+    if replay is None and automation_mode == "active":
+        if settings.allow_overnight is False:
+            raise ValueError("Active automation requires overnight holds.")
+        if default_active_horizon and not auto_horizon:
+            settings = settings.model_copy(update={"horizon": "swing", "interval": "1d"})
+        elif auto_horizon:
+            settings = settings.model_copy(update={"interval": "1d"})
     effective_allow_overnight = (
         (True if settings.allow_overnight is None else bool(settings.allow_overnight))
-        if auto_horizon else settings.allow_overnight
+        if auto_horizon or default_active_horizon else settings.allow_overnight
     )
     effective_expiry_cutoff = settings.option_expiry_cutoff or (
         "day_before" if (effective_allow_overnight or auto_horizon or settings.options) else None
@@ -306,6 +337,7 @@ def start_automation(db_path, settings, *, replace_paused=None, standing_limits=
             book=settings.book, use_preview=not replace_paused,
             horizon_mode="auto" if auto_horizon else "pinned",
             allow_overnight=bool(effective_allow_overnight) if auto_horizon else True,
+            automation_mode=automation_mode,
         )
     elif settings.horizon:
         # Wave 7: a stored scorecard that fails the current strategy gate needs an explicit acknowledgement (409).
@@ -368,14 +400,14 @@ def start_automation(db_path, settings, *, replace_paused=None, standing_limits=
         connection.execute(
             """INSERT INTO automation_run_settings
                (run, strategy, ignore_news, supervisor, allow_0dte, risk_overrides, chart_image,
-                horizon, exit_profile, gate_acknowledged, params_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                horizon, exit_profile, gate_acknowledged, params_json, mode)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (run_id, chosen, int(settings.news_mode == "off"), int(settings.supervisor and mode == "openai"),
              int(bool(overrides.get("allow_0dte"))), json.dumps(overrides), chart_image,
              None if auto_horizon else settings.horizon,
              json.dumps(profile) if profile else None,
              None if settings.gate_acknowledged is None else int(settings.gate_acknowledged),
-             json.dumps(settings.params, separators=(",", ":")) if settings.params is not None else None),
+             json.dumps(settings.params, separators=(",", ":")) if settings.params is not None else None, automation_mode),
         )
         stored = []
         if auto:
@@ -423,8 +455,12 @@ def _scope_clock(connection, run, request):
     member = connection.execute("SELECT mode FROM run_symbols WHERE run=? AND ticker=?",
                                 (run["id"], request.symbol.upper())).fetchone()
     cfg = _settings(connection, run["id"]) if member else None
+    if cfg and cfg["automation_mode"] == "guided" and run["replay_start"] is None:
+        raise ValueError("Guided plans do not schedule strategy orders.")
     auto_horizon = bool(cfg and cfg.get("horizon_mode") == "auto")
     interval_ok = (request.interval in INTERVAL_MINUTES) if auto_horizon else (request.interval == run["interval"])
+    if cfg and cfg["automation_mode"] == "active" and run["replay_start"] is None:
+        interval_ok = request.interval == "1d"
     if not member or not interval_ok or (request.short, request.long) != (run["short_window"], run["long_window"]):
         raise ValueError("The candle must match the current automation symbol, interval, and SMA windows.")
     replay = request.replay
@@ -680,7 +716,7 @@ def _apply_indicator(connection, run_id, job_id, snapshot, label, *, cfg=None, l
             if refusal:
                 _skip(connection, job_id, refusal, "no_order")
                 return dict(_job(connection, run_id, job_id))
-        if live and side == "sell":
+        if run["replay_start"] is None and side == "sell":
             if allowed and _book_entry_position(connection, job["book"], job["symbol"]):
                 _skip(connection, job_id, "An exit engine owns exposure on this ticker.", "no_order")
                 return dict(_job(connection, run_id, job_id))
@@ -690,7 +726,7 @@ def _apply_indicator(connection, run_id, job_id, snapshot, label, *, cfg=None, l
                 return dict(_job(connection, run_id, job_id))
             qty = _exit_quantity(connection, run_id, job["symbol"], facts["account"]["shares"])
             if qty <= 0:
-                _skip(connection, job_id, "No whole shares available to sell.", "no_order")
+                _skip(connection, job_id, "No assigned shares available to sell.", "no_order")
                 return dict(_job(connection, run_id, job_id))
         if live and side == "buy":
             refusal = _entry_time_refusal(cfg, datetime.now(UTC))
@@ -727,7 +763,7 @@ def _apply_indicator(connection, run_id, job_id, snapshot, label, *, cfg=None, l
         connection.execute("UPDATE paper_automation_jobs SET order_id=?,status=?,reason=? WHERE id=?",
                            (order["id"], "pending" if order["status"] == "pending" else "skipped",
                             order["reason"] or f"{label} {'signalled' if combined else 'crossed'} {signal}.", job_id))
-        if live and side == "sell" and order["status"] == "pending":
+        if run["replay_start"] is None and side == "sell" and order["status"] == "pending":
             _claim_for_exit(connection, run_id, job["symbol"], order["id"], f"{label} {signal} signal")
         if entry and order["status"] == "pending":
             _insert_position(connection, run, job, code=job["symbol"], instrument="stock", venue="local",
@@ -881,6 +917,11 @@ def _apply_saved(db_path,run_id,job_id,decision_id):
         if refusal:
             _skip(connection, job_id, refusal, "no_order")
             return
+        if run["replay_start"] is None and action == "sell" and "option_plan" not in facts:
+            quantity = _exit_quantity(connection, run_id, job["symbol"], quantity)
+            if not quantity:
+                _skip(connection, job_id, "No assigned shares available to sell.", "no_order")
+                return
         if "option_plan" in facts or venues.linked(connection,job["book"]):
             entry_gates = None
             if live and action == "buy" and "option_plan" not in facts:
@@ -897,8 +938,6 @@ def _apply_saved(db_path,run_id,job_id,decision_id):
                 _claim_webull_exit(connection, run_id, job["symbol"], job_id, why)
             return facts,action,quantity,entry_gates
         entry = None
-        if live and action == "sell" and _open_fixed_plan(connection, run_id, job["symbol"]):
-            quantity = _exit_quantity(connection, run_id, job["symbol"], quantity)
         if cfg and action == "buy" and run["replay_start"] is None:
             quantity, entry = _live_stock_entry(connection, job["symbol"], _snapshot(connection, job["snapshot_id"]),
                                                 cfg, risk_level(connection, job["book"]))
@@ -915,7 +954,7 @@ def _apply_saved(db_path,run_id,job_id,decision_id):
         connection.execute("UPDATE paper_automation_jobs SET order_id = ?, status = ?, reason = ? WHERE id = ?",
                            (order["id"], "pending" if order["status"] == "pending" else "skipped",
                             order["reason"], job_id))
-        if live and action == "sell" and order["status"] == "pending":
+        if run["replay_start"] is None and action == "sell" and order["status"] == "pending":
             _claim_for_exit(connection, run_id, job["symbol"], order["id"], why)
         if entry and order["status"] == "pending":
             _insert_position(connection, run, job, code=job["symbol"], instrument="stock", venue="local",
@@ -1450,6 +1489,8 @@ def _settings(connection, run_id):
                allow_0dte=bool(row["allow_0dte"]), chart_image=chart_image,
                risk_overrides=json.loads(row["risk_overrides"]),
                max_position_pct=limits.get("max_position_pct", float(MAX_POSITION_PCT)),
+               automation_mode=row["mode"] if "mode" in keys else "legacy",
+               legacy_mode="mode" not in keys or row["mode"] == "legacy",
                horizon=horizon_val,
                horizon_mode=horizon_mode,
                option_expiry_cutoff=limits.get("option_expiry_cutoff") or (
@@ -1609,12 +1650,15 @@ def _enrich(db_path, snapshot, cfg, *, mode, options, level, previous, basis=Non
             for field in ("sma", "signal"):
                 if field in facts:
                     facts[field]["crossover"] = None
+    if live:
+        candle = facts["candle_timestamp"]
+        completed = [bar for bar in snapshot["candles"] if bar["timestamp"] <= candle]
+        record.update(exit_regime=signal_core.exit_regime(completed, candle), interval=facts.get("interval"), reseeded=reseed)
     exit_position = next((p for p in held if (p["instrument"] == "stock" or options)
                           and p["status"] == "open" and not p["profile"]
                           and crossover == ("down" if p["direction"] == "long" else "up")), None)
     _finish_enrich(db_path, snapshot, cfg, record, crossover, options=options, level=level, basis=basis, live=live,
-                   held=held, exit_position=exit_position, unmanaged_sell=crossover == "down" and
-                   (mixed or not options) and bool((facts.get("account") or {}).get("shares")))
+                   held=held, exit_position=exit_position)
     return record, crossover
 
 
@@ -1636,7 +1680,7 @@ def _entry_blocked(snapshot, held, shares):
 
 
 def _finish_enrich(db_path, snapshot, cfg, record, crossover, *, options, level, basis, live,
-                   held=(), exit_position=None, unmanaged_sell=False):
+                   held=(), exit_position=None):
     """Run policy, risk sizing and the option plan on the frozen facts, then persist the snapshot."""
     facts = snapshot["facts"]
     facts.update(allow_0dte=cfg["allow_0dte"], risk_overrides=cfg["risk_overrides"], news_mode=cfg["news_mode"])
@@ -1652,20 +1696,16 @@ def _finish_enrich(db_path, snapshot, cfg, record, crossover, *, options, level,
             except Exception:
                 facts["sizing"] = {"quantity": 0, "reason": "Risk sizing unavailable for this candle.",
                                    "reduce_fraction": o["reduce_fraction"]}
-    if options and (not live or (crossover and not held and not unmanaged_sell)):
+    shares = int((facts.get("account") or {}).get("shares") or 0)
+    if options and (not live or (crossover and not held and not shares)):
         facts["option_plan"] = _option_plan(db_path, facts, cfg, level, crossover, snapshot=snapshot if live else None)
     if live:
-        account = facts.get("account") or {}
         plan = facts.get("option_plan") or {}
-        shares = int(account.get("shares") or 0)
         allowed = None
         if not snapshot["missing"] and facts["market_data"] != "constructed":
             if exit_position:
                 allowed = dict(action="sell", instrument=exit_position["instrument"], code=exit_position["code"],
                                position_id=exit_position["id"], max_quantity=exit_position["quantity"])
-            elif not held and shares and unmanaged_sell:
-                allowed = dict(action="sell", instrument="stock", code=facts["symbol"], position_id=None,
-                               max_quantity=shares)
             elif not held and not shares and plan.get("action") == "buy":
                 allowed = dict(action="buy", instrument="option", code=plan["code"], position_id=None,
                                max_quantity=plan["quantity"])
@@ -1675,7 +1715,7 @@ def _finish_enrich(db_path, snapshot, cfg, record, crossover, *, options, level,
                     allowed = dict(action="buy", instrument="stock", code=facts["symbol"], position_id=None,
                                    max_quantity=quantity)
         facts["allowed_order"] = allowed
-        if not allowed and not exit_position and not unmanaged_sell and (crossover == "up" or options and crossover == "down"):
+        if not allowed and not exit_position and (crossover == "up" or options and crossover == "down"):
             facts["entry_blocked"] = _entry_blocked(snapshot, held, shares)
     if live and isinstance(facts.get("option_plan"), dict) and facts["option_plan"].get("sizing"):
         record["option_sizing"] = facts["option_plan"]["sizing"]
@@ -1710,7 +1750,7 @@ def _auto_positions(connection, run_id, symbol):
         return []
     keys = _columns(connection, "automation_positions")
     rows = connection.execute(
-        "SELECT * FROM automation_positions WHERE run=? AND symbol=? AND status IN ('pending','open','exiting','error')",
+        "SELECT * FROM automation_positions WHERE run=? AND symbol=? AND status IN ('pending','open','exiting','error','unresolved_exit')",
         (run_id, symbol)).fetchall()
     from .standing import position_settings
 
@@ -1770,8 +1810,7 @@ def _enrich_auto(db_path, snapshot, cfg, *, selection, held, previous, options, 
     snapshot["missing"] = [m for m in snapshot["missing"] if m not in ("both completed-candle SMAs", legacy_missing)]
     cfg = _symbol_cfg(cfg, selection=selection, interval=interval or None, strategy=fired[0] if fired else None)
     _finish_enrich(db_path, snapshot, cfg, record, crossover, options=options, level=level, basis=basis, live=live,
-                   held=held, exit_position=decision.get("position"),
-                   unmanaged_sell=bool(decision["exit"] and not decision.get("position")))
+                   held=held, exit_position=decision.get("position"))
     return record, crossover, decision
 
 
@@ -1795,13 +1834,13 @@ def _managed(connection, run_id, symbol):
     """True while the exit engine owns a position on ``symbol`` in this run, so no new entry opens on it. ``error``
     (exit failed MAX_EXIT_ATTEMPTS times) stays owned: the exit engine retries it every ERROR_RETRY_SECONDS."""
     return connection.execute(
-        "SELECT 1 FROM automation_positions WHERE run=? AND symbol=? AND status IN ('pending','open','exiting','error')",
+        "SELECT 1 FROM automation_positions WHERE run=? AND symbol=? AND status IN ('pending','open','exiting','error','unresolved_exit')",
         (run_id, symbol)).fetchone() is not None
 
 
 def _book_entry_position(connection, book, symbol):
     return connection.execute(
-        "SELECT 1 FROM automation_positions WHERE book=? AND symbol=? AND status IN ('pending','open','exiting','error')",
+        "SELECT 1 FROM automation_positions WHERE book=? AND symbol=? AND status IN ('pending','open','exiting','error','unresolved_exit')",
         (book, symbol)).fetchone()
 
 
@@ -1955,7 +1994,7 @@ def _held_codes(connection, book):
     """Every instrument this portfolio holds or has reserved: a stock symbol or an option contract code, once each
     however many records (managed position, ticket, ledger, broker snapshot) report it."""
     codes = {row[0] for row in connection.execute(
-        """SELECT code FROM automation_positions WHERE book=? AND status IN ('pending','open','exiting','error')""",
+        """SELECT code FROM automation_positions WHERE book=? AND status IN ('pending','open','exiting','error','unresolved_exit')""",
         (book,))}
     codes.update(row[0] for row in connection.execute(
         """SELECT code FROM tickets WHERE book=? AND job IS NOT NULL AND side='BUY'
@@ -2293,9 +2332,9 @@ def _sell_refusal(connection, run_id, symbol):
     rule), and no second exit order is sent while one exit order for a managed position is still pending."""
     rows = connection.execute(
         "SELECT status, exit_state FROM automation_positions WHERE run=? AND symbol=? "
-        "AND status IN ('pending','open','exiting','error')", (run_id, symbol)).fetchall() if venues.exists(
+        "AND status IN ('pending','open','exiting','error','unresolved_exit')", (run_id, symbol)).fetchall() if venues.exists(
             connection, "automation_positions") else []
-    if any(row["status"] == "error" for row in rows):
+    if any(row["status"] in ("error", "unresolved_exit") for row in rows):
         return ("The exit engine owns this position: its exit failed and the exit engine retries it "
                 "(manual action may be required).")
     if any(row["exit_state"] for row in rows):
@@ -2303,12 +2342,6 @@ def _sell_refusal(connection, run_id, symbol):
     if any(row["status"] == "exiting" for row in rows):
         return "An exit order for the managed position is still pending."
     return None
-
-
-def _open_fixed_plan(connection, run_id, symbol):
-    return venues.exists(connection, "automation_positions") and connection.execute(
-        "SELECT 1 FROM automation_positions WHERE run=? AND symbol=? AND instrument='stock' AND venue='local' "
-        "AND status='open' AND exit_state IS NULL", (run_id, symbol)).fetchone() is not None
 
 
 def _clear_exit_dispatch(connection, position_id):
@@ -2386,14 +2419,24 @@ def _settle_route_claim(connection, run_id, job_id, why):
     return None
 
 def _exit_quantity(connection, run_id, symbol, shares):
-    """Shares a deterministic sell signal closes: the managed position quantity when one exists (capped by what
-    is held), otherwise the whole held position. Never a fixed count."""
-    row = connection.execute(
-        "SELECT sum(quantity) FROM automation_positions WHERE run=? AND symbol=? AND instrument='stock' "
-        "AND status IN ('open','exiting')", (run_id, symbol)).fetchone() if venues.exists(
-            connection, "automation_positions") else None
-    managed = int(row[0]) if row and row[0] else 0
-    return min(managed, int(shares)) if managed else int(shares)
+    """Shares still assigned to this run, after reserving working sales on the instrument."""
+    if not venues.exists(connection, "automation_positions"):
+        return 0
+    managed = connection.execute(
+        "SELECT coalesce(sum(quantity), 0) FROM automation_positions WHERE run=? AND symbol=? "
+        "AND instrument='stock' AND status IN ('open','exiting')", (run_id, symbol)).fetchone()[0]
+    if not managed:
+        return 0
+    book = connection.execute("SELECT book FROM paper_automation_runs WHERE id=?", (run_id,)).fetchone()[0]
+    if venues.linked(connection, book):
+        reserved = connection.execute(
+            "SELECT coalesce(sum(qty), 0) FROM tickets WHERE book=? AND code=? AND side='SELL' "
+            "AND status NOT IN ('filled','cancelled','canceled','rejected','expired','failed')", (book, symbol)).fetchone()[0]
+    else:
+        reserved = connection.execute(
+            "SELECT coalesce(sum(quantity), 0) FROM paper_orders WHERE account_id=? AND symbol=? "
+            "AND side='sell' AND status='pending'", (book, symbol)).fetchone()[0]
+    return max(0, min(int(managed), int(shares)) - int(reserved))
 
 
 def _insert_position(connection, run, job, *, code, instrument, venue, quantity, entry_price, plan, sizing, gates,
@@ -2511,6 +2554,8 @@ def _symbol_cfg(cfg, *, selection=None, interval=None, strategy=None):
         or (exits.horizon_for_interval(interval) if interval else None)
         or "intraday"
     )
+    if cfg.get("automation_mode") == "active" and sym_horizon not in ("swing", "multi_sleeve"):
+        sym_horizon = "swing"
     allow_overnight = sym_horizon == "swing" and overnight_permitted(cfg)
     profile = _selected_profile(selection, sym_horizon, strategy, interval) or exits.default_profile(sym_horizon)
     if not allow_overnight and profile.flatten == "none":
@@ -2723,7 +2768,7 @@ def awaited_order(c, book, order):
         report = report if report.get("ref") == ref else {}
         return not report.get("final"), report.get("quantity", 0)
     row = c.execute("""SELECT json_extract(s.value,'$.seen') FROM automation_positions p, json_each(p.sizing,'$.exit_uncertain') s
-                       WHERE p.book=? AND p.status IN ('pending','open','exiting','error')
+                       WHERE p.book=? AND p.status IN ('pending','open','exiting','error','unresolved_exit')
                        AND json_extract(s.value,'$.ref')=?""", (book, ref)).fetchone()
     return (True, row[0] or 0) if row else (False, 0)
 
@@ -2973,14 +3018,29 @@ def _update(c, position_id, expected, **values):
 
 
 def _opening_entry_expired(c, order_id, now):
-    """Drop a daily entry whose limit was not reached while its decision was valid; no later price may fill it."""
-    row = c.execute("""SELECT o.symbol, j.id, j.cutoff, p.id AS position FROM paper_orders o
-                       JOIN paper_automation_jobs j ON j.order_id=o.id LEFT JOIN automation_positions p ON p.entry_order=o.id
-                       WHERE o.id=? AND o.status='pending' AND o.order_type='limit' AND j.interval='1d'""",
+    """Cancel working local entries when a session, run, or opening decision stops accepting fills."""
+    from . import standing
+
+    row = c.execute("""SELECT j.*, o.order_type, p.id AS position, r.enabled, r.paused_at FROM paper_orders o
+                       JOIN paper_automation_jobs j ON j.order_id=o.id JOIN paper_automation_runs r ON r.id=j.run_id
+                       JOIN automation_positions p ON p.entry_order=o.id
+                       WHERE o.id=? AND o.status='pending' AND o.side='buy' AND r.replay_start IS NULL""",
                     (order_id,)).fetchone()
-    if not row or now - datetime.fromisoformat(row["cutoff"]) <= MAX_DECISION_AGE:
+    if not row:
         return False
-    reason = "The opening price stayed above the checked limit until the decision expired."
+    if not row["enabled"] or row["paused_at"]:
+        reason = "The automation is paused or stopped."
+    elif row["order_type"] == "limit" and row["interval"] == "1d" and (
+            now - datetime.fromisoformat(row["cutoff"]) > MAX_DECISION_AGE):
+        reason = "The opening price stayed above the checked limit until the decision expired."
+    else:
+        cfg = _entry_cfg(_settings(c, row["run_id"]), (_snapshot(c, row["snapshot_id"]) or {}).get("facts"),
+                         connection=c, run_id=row["run_id"], symbol=row["symbol"], interval=row["interval"])
+        reason = _entry_time_refusal(cfg, now)
+        if not reason and standing.broker_cancel_due(c, row["book"], now, cfg=cfg):
+            reason = "The session or its loss controls stopped new entries."
+    if not reason:
+        return False
     _reject_fill(c, order_id, row, reason)
     _update(c, row["position"], "pending", status="cancelled", closed_at=stamp(now), note=reason)
     return True
@@ -3207,7 +3267,7 @@ def settle_late_reports(c, book, orders):
         return sale, outcome
 
     marked = "coalesce(json_extract(sizing,'$.exit_unpriced'), json_extract(sizing,'$.exit_uncertain')) IS NOT NULL"
-    rows = c.execute(f"""SELECT * FROM automation_positions WHERE book=? AND status IN ('open','exiting','error') AND {marked}
+    rows = c.execute(f"""SELECT * FROM automation_positions WHERE book=? AND status IN ('open','exiting','error','unresolved_exit') AND {marked}
                          UNION ALL SELECT * FROM automation_positions WHERE book=? AND closed_at>=? AND status='closed'
                          AND {marked}""", (book, book, stamp(datetime.now(UTC) - LATE_REPORTS))).fetchall()
     for row in map(dict, rows):
@@ -3590,6 +3650,7 @@ def _profile_context(reader, row, data, now):
         news_watch.material(row["symbol"], now, side, row["opened_at"]) and news_watch.covers(reader, row["run"]))
     event = exits.event_state(now, row["symbol"], _event_calendar(), news_material)
     return {"atr": data.get("atr"), "signal_flipped": flipped, "regime_ok": regime_ok, "event": event,
+            "signal_at": signal_core.exit_signal_time(record, data.get("interval") or record.get("interval")),
             "cost_allowance_per_unit": data.get("cost_allowance") or 0.0}
 
 
@@ -3614,6 +3675,8 @@ def _evaluate_profile(db_path, row, now):
         now=now, opened=opened, last_bar=row["last_bar"], session_close=_session_flatten_time,
         cost_allowance=context.pop("cost_allowance_per_unit"), scale_out_partial=partial_sold, **context)
     data["state"] = step.state.to_dict()
+    if step.signal_exit_at:
+        data["exit_signal_time"] = step.signal_exit_at.isoformat()
     if step.scale_out_partial != partial_sold:
         data["scale_out_partial"] = step.scale_out_partial
     return step.decision, step.state.high_water, step.last_bar, json.dumps(data), step.reduce
@@ -3730,14 +3793,16 @@ def _route_exit(db_path, row, decision, quotes, submit, now, quantity=None, leve
     """Claim the position (open -> exiting) and route exactly one SELL for the held quantity, or for
     ``quantity`` units when this is a scale-out (recorded as the position's pending reduce). With ``dispatch`` the
     Webull calls run on another thread, so a slow venue never stops the evaluation of other positions."""
+    if row["status"] not in ("open", "unresolved_exit"):
+        return None
     note = f"{decision.reason} at {decision.price}" if decision.price is not None else str(decision.reason)
     ref = uuid4().hex
     with transaction(db_path) as c:
         claimed = c.execute(
             """UPDATE automation_positions SET status='exiting', exit_reason=?, exit_at=?, note=?,
-               exit_attempts=exit_attempts+1 WHERE id=? AND status='open' AND exit_attempts=?
+               exit_attempts=exit_attempts+1 WHERE id=? AND status=? AND exit_attempts=?
                AND quantity=? AND exit_plan=? AND exit_state IS ? RETURNING exit_attempts""",
-            (decision.reason, stamp(now), note, row["id"], row["exit_attempts"],
+            (decision.reason, stamp(now), note, row["id"], row["status"], row["exit_attempts"],
              row["quantity"], row["exit_plan"], row.get("exit_state"))).fetchone()
         if not claimed:
             return None
@@ -3745,6 +3810,12 @@ def _route_exit(db_path, row, decision, quotes, submit, now, quantity=None, leve
         row = dict(c.execute("SELECT * FROM automation_positions WHERE id=?", (row["id"],)).fetchone())
         held = _held(c, row)
         qty = row["quantity"] if held is None else min(row["quantity"], held)
+        if qty > 0 and row["instrument"] == "stock" and decision.reason == "signal_reversal":
+            qty = _exit_quantity(c, row["run"], row["symbol"], qty)
+            if not qty:
+                _latch(c, row, decision.reason)
+                _update(c, row["id"], "exiting", status="open", note="Working sell orders already reserve the position.")
+                return "failed"
         if decision.reason == "signal_reversal" and quantity is not None:
             qty = min(qty, quantity)
         if row.get("exit_state"):
@@ -3789,6 +3860,25 @@ def _send_exit(db_path, row, decision, quotes, submit, now, qty, ref, note):
     attempts = row["exit_attempts"]
     try:
         limit, stale = _exit_limit(db_path, row, quotes, decision.reason, now)
+        local_option = row["instrument"] == "option" and row["venue"] == "local"
+        quote = quotes.get(row["code"]) if local_option else None
+        if local_option:
+            estimate = risk_rules._dec((quote or {}).get("bid"))
+            if not estimate:
+                estimate = risk_rules._dec(_last_option_bid(db_path, row))
+            with transaction(db_path) as c:
+                sizing = json.loads(c.execute("SELECT sizing FROM automation_positions WHERE id=?", (row["id"],)).fetchone()[0])
+                request = sizing.get("exit_request") or {}
+                request.update(requested_at=request.get("requested_at") or stamp(now), reason=decision.reason,
+                               quantity=qty, limit=str(limit) if limit is not None else None,
+                               valuation_estimate=str(estimate) if estimate is not None else None,
+                               quote_time_ms=(quote or {}).get("quote_time_ms") or (quote or {}).get("time"))
+                request.setdefault("initial_limit", request["limit"])
+                c.execute("UPDATE automation_positions SET sizing=json_set(sizing,'$.exit_request',json(?)) "
+                          "WHERE id=? AND status='exiting' AND json_extract(sizing,'$.exit_dispatch_ref')=?",
+                          (json.dumps(request), row["id"], ref))
+            if venues.local_option_exit_bid(quote, now, qty) is None:
+                raise venues.NoExecutableOptionBid("No fresh executable bid for the local option exit.")
         if limit is None and decision.reason in FORCED_EXITS:
             with transaction(db_path) as c:
                 _alert(c, row["id"], "no_exit_price", f"A mandatory {decision.reason} exit has no price on record yet; "
@@ -3800,8 +3890,17 @@ def _send_exit(db_path, row, decision, quotes, submit, now, qty, ref, note):
                 _alert(c, row["id"], "stale_exit", f"No live quote for a mandatory {decision.reason} exit; "
                        f"selling at {limit}, below the last known bid.", now)
         kwargs = {"protective": True, "position_id": row["id"]} if submit is venues.submit else {}
+        if local_option and submit is venues.submit:
+            kwargs.update(execution_quote=quote, execution_as_of=now)
         status, reason = submit(db_path, row["book"], row["code"], row["instrument"] == "option", "SELL", qty, limit,
                                 ref, **kwargs)
+    except venues.NoExecutableOptionBid as exc:
+        with transaction(db_path) as c:
+            if c.execute("""UPDATE automation_positions SET status='unresolved_exit', note=?,
+                            sizing=json_remove(sizing,'$.exit_dispatch_ref') WHERE id=? AND status='exiting'
+                            AND json_extract(sizing,'$.exit_dispatch_ref')=?""", (str(exc), row["id"], ref)).rowcount:
+                _alert(c, row["id"], "exit_unresolved", "The local option exit awaits an executable bid. The contracts remain held.", now)
+        return "unresolved_exit"
     except Exception as exc:
         with transaction(db_path) as c:
             ticket = c.execute("SELECT status FROM tickets WHERE id=?", (ref,)).fetchone()
@@ -3824,6 +3923,8 @@ def _send_exit(db_path, row, decision, quotes, submit, now, qty, ref, note):
         updated = c.execute("""UPDATE automation_positions SET exit_ref=?, note=? WHERE id=? AND status='exiting'
                      AND exit_attempts=? AND json_extract(sizing,'$.exit_dispatch_ref')=?""",
                   (ref, f"{note}; {reason}"[:400], row["id"], attempts, ref)).rowcount
+        if updated and local_option and status == "filled":
+            c.execute("UPDATE automation_positions SET sizing=json_remove(sizing,'$.exit_alert') WHERE id=?", (row["id"],))
     if not updated:
         return status
     settled = _settle_exit(db_path, dict(row, status="exiting", exit_ref=ref, exit_order=None,
@@ -3845,7 +3946,7 @@ def _webull_held(c, row):
             datetime.fromisoformat(seen) <= datetime.fromisoformat(row["exit_at"]) or \
             venues.remote_order_open(data, row["code"], row["instrument"] == "option") or \
             c.execute("""SELECT 1 FROM automation_positions WHERE book=? AND code=? AND id<>?
-                         AND status IN ('pending','open','exiting','error')""",
+                         AND status IN ('pending','open','exiting','error','unresolved_exit')""",
                       (row["book"], row["code"], row["id"])).fetchone():
         return None
     held = int(sum(Decimal(str(p["shares"])) for p in data.get("position_details", ()) if p["symbol"] == row["code"]))
@@ -3909,7 +4010,7 @@ def monitor_exits(db_path, *, now=None, option_quotes=None, submit=None, dispatc
         if not venues.exists(reader, "automation_positions"):
             return []
         rows = [dict(r) for r in reader.execute(
-            """SELECT * FROM automation_positions WHERE status IN ('pending', 'open', 'exiting', 'error')
+            """SELECT * FROM automation_positions WHERE status IN ('pending', 'open', 'exiting', 'error', 'unresolved_exit')
                ORDER BY created_at""")]
     events = []
     active = []
@@ -3955,6 +4056,11 @@ def monitor_exits(db_path, *, now=None, option_quotes=None, submit=None, dispatc
     quotes = _option_quotes(db_path, sorted({r["code"] for r in active if r["instrument"] == "option"}), option_quotes)
     for row in active:
         try:
+            if row["status"] == "unresolved_exit":
+                if venues.local_option_exit_bid(quotes.get(row["code"]), now, row["quantity"]) is not None:
+                    decision = risk_rules.ExitDecision("exit", row["exit_reason"], None, row["high_water"])
+                    events.append((row["id"], row["exit_reason"], _route_exit(db_path, row, decision, quotes, submit, now)))
+                continue
             with _reader(db_path) as reader:
                 held = _held(reader, row)
                 live = _live_option_quote(quotes.get(row["code"]), now) if row["instrument"] == "option" else \
@@ -4078,9 +4184,6 @@ async def run_exit_engine(db_path, interval=2.0, on_events=None):
 
 # --- State --------------------------------------------------------------------
 
-ACTIVE_POSITION = ("pending", "open", "exiting", "error")
-
-
 def _flatten_at(row, plan):
     if row["instrument"] != "option":
         return None
@@ -4198,15 +4301,18 @@ def _wave2_state(connection, run, latest_news=None):
             "SELECT symbol, signal_json FROM automation_signals WHERE run=?", (run_id,))}
     positions, exits = [], []
     if venues.exists(connection, "automation_positions"):
-        for row in connection.execute(
-                "SELECT * FROM automation_positions WHERE run=? ORDER BY created_at DESC LIMIT 60", (run_id,)):
-            item = _public_position(row)
-            (positions if row["status"] in ACTIVE_POSITION else exits).append(item)
+        positions = [_public_position(row) for row in connection.execute(
+            """SELECT * FROM automation_positions WHERE run=?
+               AND status IN ('pending','open','exiting','error','unresolved_exit') ORDER BY created_at DESC""", (run_id,))]
+        exits = [_public_position(row) for row in connection.execute(
+            """SELECT * FROM automation_positions WHERE run=? AND status IN ('closed','cancelled')
+               ORDER BY created_at DESC LIMIT 20""", (run_id,))]
     if cfg:
         policy = dict(strategy=cfg["strategy"], news_mode=cfg["news_mode"], ignore_news=cfg["ignore_news"],
                       supervisor=cfg["supervisor"], allow_0dte=cfg["allow_0dte"],
                       chart_image=cfg["chart_image"], risk_overrides=cfg["risk_overrides"],
                       horizon=cfg.get("horizon"), horizon_mode=cfg.get("horizon_mode", "pinned"),
+                      automation_mode=cfg["automation_mode"], legacy_mode=cfg["legacy_mode"],
                       allow_overnight=overnight_permitted(cfg),
                       option_expiry_cutoff=cfg.get("option_expiry_cutoff"),
                       small_portfolio_options_override=bool(cfg.get("small_portfolio_options_override", False)),
@@ -4220,6 +4326,7 @@ def _wave2_state(connection, run, latest_news=None):
         policy = dict(strategy="ai" if mode in ("openai", None) else mode, news_mode=legacy,
                       ignore_news=legacy == "off", supervisor=False, allow_0dte=False,
                       chart_image=False, risk_overrides={}, horizon=None, horizon_mode="pinned",
+                      automation_mode="legacy", legacy_mode=True,
                       allow_overnight=overnight_allowed(), option_expiry_cutoff=None,
                       small_portfolio_options_override=False, universe=None,
                       exit_profile=None,
@@ -4258,8 +4365,9 @@ def _wave2_state(connection, run, latest_news=None):
     news_used = [s["symbol"] for s in symbols if s["news"].get("used")]
     level = risk_level(connection, run["book"]) if venues.exists(connection, "paper_risk") else "balanced"
     state = dict(policy, symbols=symbols, scanner_membership=membership, signals={s["symbol"]: s["signal"] for s in symbols}, positions=positions,
+                 flat=venues.automation_flat(connection, run["book"]) if cfg and run["replay_start"] is None else None,
                  news_used=news_used,
-                 exits=exits[:20], flatten_at=flatten[0] if flatten else None, gates=gates, sizing=sizing,
+                 exits=exits, flatten_at=flatten[0] if flatten else None, gates=gates, sizing=sizing,
                  risk_level=level, risk_effective=effective_risk(policy["risk_overrides"], level))
     # run["strategy"] stays the stored strategy id (the desk labels it); the chosen name is run["strategy_name"].
     run_policy = {("strategy_name" if k == "strategy" else k): v for k, v in policy.items()}

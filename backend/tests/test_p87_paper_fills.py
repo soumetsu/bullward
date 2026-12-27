@@ -63,7 +63,7 @@ class FillTimeCapTests(ClaimBase):
     """AS-7: the cap and the entry cutoff are checked with the price and the policy the entry really gets."""
 
     def submitted(self):
-        run_id = pa.start_automation(self.db, pa.AutomationStart(symbol="AAPL", book="live", selection="auto",
+        run_id = pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", book="live", selection="auto",
                                                                  horizon_mode="auto", ai_review=False))["run"]["id"]
         with paper.transaction(self.db) as connection:
             connection.execute("UPDATE paper_automation_runs SET started_at=?", (self.start_at.isoformat(),))

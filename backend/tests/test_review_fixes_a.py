@@ -12,6 +12,7 @@ LOW 10   recv_ts_ms validation rejects bool and non-finite values.
 import asyncio
 from datetime import datetime, timedelta
 from decimal import Decimal
+import json
 import sqlite3
 import unittest
 from types import SimpleNamespace
@@ -101,8 +102,12 @@ class DelayedQuoteExitTests(Case):
         events = pa.monitor_exits(self.db, now=after,
                                   option_quotes=self.quotes(2.1, source="Webull sandbox", delay=15, delayed=True),
                                   submit=self.submit)
-        self.assertIn((row["id"], "zero_dte_flatten", "closed"), events)
-        self.assertEqual(self.submitted, [("SELL", 2, Decimal("1.89"))])   # 10% under the delayed 2.10 bid
+        self.assertIn((row["id"], "zero_dte_flatten", "unresolved_exit"), events)
+        self.assertEqual(self.submitted, [])
+        pos = self.rows("SELECT status, sizing FROM automation_positions WHERE id=?", row["id"])[0]
+        self.assertEqual(pos["status"], "unresolved_exit")
+        request = json.loads(pos["sizing"])["exit_request"]
+        self.assertEqual((request["reason"], request["limit"]), ("zero_dte_flatten", "1.89"))   # 10% under the delayed 2.10 bid
 
     def test_time_cutoff_still_honored_on_stale_quote(self):
         self.hold_contracts()
@@ -111,7 +116,11 @@ class DelayedQuoteExitTests(Case):
                                plan=risk.build_exit_plan(5.0, stop_pct=0.35, expiry="2026-12-19", time_cutoff=cutoff))
         events = pa.monitor_exits(self.db, now=NOW, option_quotes=self.quotes(4.0, at=NOW_MS - 10 * 60_000),
                                   submit=self.submit)
-        self.assertIn((row["id"], "time_cutoff", "closed"), events)
+        self.assertIn((row["id"], "time_cutoff", "unresolved_exit"), events)
+        self.assertEqual(self.submitted, [])
+        pos = self.rows("SELECT status, sizing FROM automation_positions WHERE id=?", row["id"])[0]
+        self.assertEqual(pos["status"], "unresolved_exit")
+        self.assertEqual(json.loads(pos["sizing"])["exit_request"]["reason"], "time_cutoff")
 
     def test_price_exit_refuses_a_delayed_limit(self):
         row = dict(instrument="option", code=CODE)

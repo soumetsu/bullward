@@ -715,14 +715,16 @@ def _reselect(db_path, run_id, cfg, symbols, now):
     from . import paper_automation as pa, strategy_selection
     auto_horizon = cfg.get("horizon_mode") == "auto"
     allow_overnight = pa.overnight_permitted(cfg) if auto_horizon else bool(cfg.get("allow_overnight", False))
-    allowed = strategy_selection.allowed_horizons(allow_overnight=allow_overnight) if auto_horizon else ()
+    automation_mode = cfg.get("automation_mode", "legacy")
+    allowed = strategy_selection.allowed_horizons(allow_overnight=allow_overnight, automation_mode=automation_mode) if auto_horizon else ()
     out = []
     for symbol in symbols:
         current = strategy_selection.current(db_path, run_id, symbol)
         horizon_summary = None
         if auto_horizon:
             horizon, interval, horizon_summary = strategy_selection.resolve_multi_horizon(
-                db_path, symbol, allow_overnight=allow_overnight, fallback_interval=cfg["interval"]
+                db_path, symbol, allow_overnight=allow_overnight, fallback_interval=cfg["interval"],
+                automation_mode=automation_mode,
             )
             candidates = strategy_selection.build_candidates(db_path, symbol, horizon, interval)
             if (not any(c["eligible"] for c in candidates)

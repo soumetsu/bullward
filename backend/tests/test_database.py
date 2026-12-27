@@ -28,8 +28,9 @@ class DatabaseMigrationTests(unittest.TestCase):
         with TemporaryDirectory(dir=Path.cwd()) as directory:
             root = Path(directory)
             for kind, version in ((database.PRIMARY, 9), (database.PRIMARY, 12), (database.PRIMARY, 13),
-                                  (database.PRIMARY, 14), (database.PRIMARY, 15), (database.PRIMARY, 16), (database.PRIMARY, 17),
-                                  (BARS, 9), (BARS, 12), (BARS, 13), (BARS, 14), (BARS, 15), (BARS, 16), (BARS, 17)):
+                                  (database.PRIMARY, 14), (database.PRIMARY, 15), (database.PRIMARY, 16),
+                                  (database.PRIMARY, 17), (database.PRIMARY, 18),
+                                  (BARS, 9), (BARS, 12), (BARS, 13), (BARS, 14), (BARS, 15), (BARS, 16), (BARS, 17), (BARS, 18)):
                 with self.subTest(kind=kind, version=version):
                     fresh = root / f"{kind}-{version}-fresh.sqlite3"
                     upgrade = root / f"{kind}-{version}-upgrade.sqlite3"
@@ -95,6 +96,8 @@ class DatabaseMigrationTests(unittest.TestCase):
                     "live_activation_ends_with_execution", "live_activation_keeps_its_account", "live_intent_fills_only_grow",
                     "live_automation_runs_kept", "live_automation_lots_kept", "live_automation_orders_kept",
                     "live_automation_events_kept", "live_automation_events_fixed", "live_automation_ordered_jobs_kept",
+                    "news_fts_article_insert", "news_fts_article_update", "news_fts_article_delete",
+                    "news_fts_ticker_insert", "news_fts_ticker_update", "news_fts_ticker_delete",
                 })
                 indexes = {row[0] for row in connection.execute(
                     "SELECT name FROM sqlite_master WHERE type='index'"
@@ -110,6 +113,60 @@ class DatabaseMigrationTests(unittest.TestCase):
                 ))
                 self.assertIn("paper_pnl_account_id", plan)
                 self.assertNotIn("TEMP B-TREE", plan)
+
+    def test_v19_preserves_v18_positions_settings_cards_and_scanner_targets(self):
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            path = Path(directory) / "v18.sqlite3"
+            with patch.object(database, "SCHEMA_VERSION", 18):
+                migrate_database(path)
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("PRAGMA foreign_keys=ON")
+                db.executescript("""
+                    INSERT INTO paper_automation_runs (id, book, symbol, interval, strategy, short_window,
+                        long_window, started_at, test_mode) VALUES ('run','live','SPY','1m','sma',2,3,'start',0);
+                    INSERT INTO automation_run_settings (run, strategy, horizon) VALUES ('run','sma','scalp');
+                    INSERT INTO paper_automation_jobs (id, run_id, book, symbol, interval, strategy, candle, cutoff, status)
+                        VALUES ('job','run','live','SPY','1m','sma','start','end','pending');
+                    INSERT INTO automation_positions (id, run, book, symbol, code, instrument, venue,
+                        quantity, entry_price, exit_plan, created_at, status)
+                        VALUES ('lot','run','live','SPY','SPY','stock','local',3,'100','{}','start','open');
+                    INSERT INTO scanner_exit_targets (rowid,job,position) VALUES (23,'job','lot');
+                    INSERT INTO strategy_sweeps (id, generated_at, finished_at, horizons, symbols, pass_bar, tax_rate)
+                        VALUES ('sweep','start','end','["scalp"]','["SPY"]','{}',0.3);
+                    INSERT INTO strategy_scorecards (rowid,symbol,horizon,interval,strategy,sweep_id,generated_at,passed,scorecard)
+                        VALUES (41,'SPY','scalp','1m','sma','sweep','end',1,'{}');
+                """)
+                tables = ("automation_run_settings", "automation_positions", "scanner_exit_targets", "strategy_scorecards")
+                before = {table: db.execute(f"SELECT rowid, * FROM {table}").fetchall() for table in tables}
+            migrate_database(path)
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("PRAGMA foreign_keys=ON")
+                self.assertEqual(db.execute("PRAGMA quick_check").fetchall(), [("ok",)])
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+                before["automation_run_settings"] = [(*row, "legacy") for row in before["automation_run_settings"]]
+                self.assertEqual({table: db.execute(f"SELECT rowid, * FROM {table}").fetchall() for table in tables}, before)
+                db.execute("UPDATE automation_positions SET status='unresolved_exit' WHERE id='lot'")
+                db.execute("UPDATE automation_run_settings SET horizon='multi_sleeve', mode='active' WHERE run='run'")
+                db.execute("UPDATE strategy_scorecards SET horizon='guided' WHERE sweep_id='sweep'")
+
+    def test_v19_news_search_updates_and_joins_to_publication_time(self):
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            path = Path(directory) / "primary.sqlite3"
+            migrate_database(path)
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("PRAGMA foreign_keys=ON")
+                db.execute("INSERT INTO news_articles (id, provider, article_uid, published_utc, fetched_at, title) "
+                           "VALUES (1,'wire','story','2026-01-02','2026-01-03','Markets open')")
+                db.execute("INSERT INTO news_article_tickers (article_id,symbol) VALUES (1,'AAPL')")
+                query = "SELECT id FROM news_fts JOIN news_articles ON id=news_fts.rowid WHERE news_fts MATCH ? AND published_utc <= ?"
+                self.assertEqual(db.execute(query, ("AAPL", "2026-01-01")).fetchall(), [])
+                self.assertEqual(db.execute(query, ("AAPL", "2026-01-02")).fetchall(), [(1,)])
+                db.execute("UPDATE news_article_tickers SET symbol='MSFT' WHERE article_id=1")
+                self.assertEqual(db.execute(query, ("AAPL", "2026-01-02")).fetchall(), [])
+                self.assertEqual(db.execute(query, ("MSFT", "2026-01-02")).fetchall(), [(1,)])
+                db.execute("DELETE FROM news_articles WHERE id=1")
+                self.assertEqual(db.execute("SELECT rowid FROM news_fts").fetchall(), [])
+                self.assertEqual(db.execute("SELECT * FROM news_article_tickers").fetchall(), [])
 
     def test_early_stamped_v13_database_regains_the_pnl_index_idempotently(self):
         """Prompt 87 (R1 G14): a database stamped v13 before the index joined v13 gets it on the next start."""

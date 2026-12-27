@@ -26,6 +26,7 @@ class Desk:
         self.db, self.at, self.state = db, MON + timedelta(minutes=30), -1
         _seed_scorecard(db, symbol="SPY", horizon=horizon, interval=interval, passed=True)
         self.run = pa.start_automation(db, pa.AutomationStart(
+            legacy_mode=True,
             selection="auto", horizon_mode="auto", allow_overnight=True, book="live", interval="15m", ai_review=False,
             universe={"preset": "custom", "included": ["SPY"]}))["run"]["id"]
         with transaction(db) as c:

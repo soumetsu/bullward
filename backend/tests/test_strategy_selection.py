@@ -218,7 +218,7 @@ class PassBarTests(SelectionCase):
 
 class StartAndConfirmTests(SelectionCase):
     def start_auto(self, **settings):
-        return pa.start_automation(self.db, pa.AutomationStart(symbol="AAPL", symbols=["AAPL", "MSFT"], book="live",
+        return pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", symbols=["AAPL", "MSFT"], book="live",
                                                                selection="auto", horizon="scalp", **settings))
 
     def test_start_writes_a_deterministic_selection_per_ticker_before_any_claim(self):
@@ -269,7 +269,7 @@ class StartAndConfirmTests(SelectionCase):
                                                                             "rationale": "MACD."})
         preview = run(sel.preview(self.db, ["AAPL"], horizon="scalp", interval="1m", use_ai=True, ask=router))
         self.assertEqual(preview["items"][0]["active"][0]["strategy"], "macd")
-        state = pa.start_automation(self.db, pa.AutomationStart(symbol="AAPL", book="live", selection="auto",
+        state = pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", book="live", selection="auto",
                                                                 horizon="scalp"))
         selection = state["symbols"][0]["selection"]
         self.assertEqual((selection["source"], selection["active"][0]["strategy"]), ("ai", "macd"))
@@ -285,14 +285,14 @@ class StartAndConfirmTests(SelectionCase):
         self.assertEqual(changed["status"], "awaiting_confirmation")
 
     def test_restore_includes_exact_saved_ema_parameters(self):
-        pa.start_automation(self.db, pa.AutomationStart(symbol="AAPL", book="live", strategy="ema",
+        pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", book="live", strategy="ema",
                                                         params={"short": 8, "long": 30}))
         with pa._reader(self.db) as c:
             saved = run_handoff.settings(c, "live")
         self.assertEqual((saved["strategy"], saved["params"]), ("ema", {"short": 8, "long": 30}))
 
     def test_handoff_restore_fields_for_auto_and_legacy_runs(self):
-        pa.start_automation(self.db, pa.AutomationStart(symbol="AAPL", book="live", mode="openai"))
+        pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", book="live", mode="openai"))
         with closing(sqlite3.connect(self.db)) as c:
             c.row_factory = sqlite3.Row
             legacy = run_handoff.settings(c, "live")
@@ -326,7 +326,7 @@ class CadenceTests(SelectionCase):
 
     def test_stop_and_due_drop_cached_states_of_runs_no_longer_enabled(self):
         seed_cards(self.db, [card("ema_cross")])
-        first = pa.start_automation(self.db, pa.AutomationStart(symbol="AAPL", book="live", selection="auto",
+        first = pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", book="live", selection="auto",
                                                                 horizon="scalp"))["run"]["id"]
         self.assertIn((first, "AAPL"), sel._ACTIVE)
         pa.stop_automation(self.db, first)
@@ -347,7 +347,7 @@ class CadenceTests(SelectionCase):
 
     def test_supervisor_task_records_ai_selection_and_restart_reads_it(self):
         seed_cards(self.db, [card("ema_cross"), card("macd")])
-        state = pa.start_automation(self.db, pa.AutomationStart(symbol="AAPL", book="live", selection="auto",
+        state = pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", book="live", selection="auto",
                                                                 horizon="scalp"))
         run_id = state["run"]["id"]
         router = FakeRouter(check=check({"ema": 0.1, "macd": 0.9}), pick={"strategies": [{"strategy": "macd"}],
@@ -379,8 +379,8 @@ class DecisionRuleTests(unittest.TestCase):
         self.assertEqual(decide({"ema": "down"}, ["ema"], options=True)["direction"], "down")
         self.assertIsNone(decide({"ema": "down", "macd": "up"}, ["ema", "macd"], options=True)["direction"])
         self.assertIsNone(decide({"ema": "down"}, ["ema"])["direction"])                  # shares, flat
-        # Shares this run did not open: only the primary's down edge sells, never on a conflict candle.
-        self.assertEqual(decide({"ema": "down"}, ["ema", "macd"], shares=5)["direction"], "down")
+        # A falling signal cannot sell manually held shares.
+        self.assertEqual(decide({"ema": "down"}, ["ema", "macd"], shares=5)["skip_category"], "unmanaged_holding")
         self.assertIsNone(decide({"macd": "down"}, ["ema", "macd"], shares=5)["direction"])
         self.assertIsNone(decide({"ema": "down", "macd": "up"}, ["ema", "macd"], shares=5)["direction"])
         # Managed position: no pyramiding; exits follow the entry strategy even when it is no longer active.
@@ -416,7 +416,7 @@ class ClaimBase(SelectionCase):
                 "votes": {}, "reasons": [f"{name} fake"]}
 
     def auto_run(self, active, ai_review=False, horizon="scalp"):
-        state = pa.start_automation(self.db, pa.AutomationStart(symbol="AAPL", book="live", selection="auto",
+        state = pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", book="live", selection="auto",
                                                                 horizon=horizon, ai_review=ai_review))
         run_id = state["run"]["id"]
         with transaction(self.db) as c:
@@ -658,7 +658,8 @@ class ExitContextTests(SelectionCase):
             c.execute("UPDATE automation_positions SET entry_strategy='ema' WHERE id=?", (position["id"],))
             c.execute("INSERT INTO automation_signals VALUES (?, 'AAPL', '2026-12-15T15:59:00Z', 1, ?)",
                       (run_id, json.dumps({"strategy": "auto", "signal": 1, "candle": "2026-12-15T15:59:00Z",
-                                           "states": {"ema": -1, "macd": 1}, "regimes": {"ema": "range"}})))
+                                           "states": {"ema": -1, "macd": 1}, "regimes": {"ema": "trend"},
+                                           "exit_regime": "range"})))
         with closing(sqlite3.connect(self.db)) as reader:
             reader.row_factory = sqlite3.Row
             row = reader.execute("SELECT * FROM automation_positions WHERE id=?", (position["id"],)).fetchone()
@@ -685,7 +686,7 @@ class RouteTests(SelectionCase):
         self.assertFalse(body["ai"])
         self.assertEqual([i["status"] for i in body["items"]], ["active", "awaiting_confirmation"])
         self.assertEqual(body["calls_per_hour"]["total"], 6)
-        state = pa.start_automation(self.db, pa.AutomationStart(symbol="AAPL", symbols=["AAPL", "MSFT"], book="live",
+        state = pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", symbols=["AAPL", "MSFT"], book="live",
                                                                 selection="auto", horizon="scalp"))
         run_id = state["run"]["id"]
         status, body = asgi("GET", f"/api/paper/automation/{run_id}/selection")
@@ -702,7 +703,7 @@ class RouteTests(SelectionCase):
                             {"symbol": "MSFT", "strategy": "rsi"})
         self.assertEqual(status, 200, body)
         self.assertEqual(body["source"], "owner")
-        legacy = pa.start_automation(self.db, pa.AutomationStart(symbol="AAPL", book="live", mode="sma"))
+        legacy = pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", book="live", mode="sma"))
         status, _ = asgi("GET", f"/api/paper/automation/{legacy['run']['id']}/selection")
         self.assertEqual(status, 409)
 
@@ -722,7 +723,7 @@ class PortfolioDeleteTests(SelectionCase):
         book = workspace.create_portfolio(self.db, workspace.DEFAULT_PROFILE_ID,
                                           workspace.PortfolioCreate(name="Temporary"))["id"]
         seed_cards(self.db, [card("ema_cross")])
-        run_id = pa.start_automation(self.db, pa.AutomationStart(symbol="AAPL", book=book, selection="auto",
+        run_id = pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", book=book, selection="auto",
                                                                  horizon="scalp"))["run"]["id"]
         pa.stop_automation(self.db, run_id)
         workspace.delete_portfolio(self.db, workspace.DEFAULT_PROFILE_ID, book)

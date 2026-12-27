@@ -137,6 +137,17 @@ def kill_reason(db):
     return None if row and not row["killed"] else "The kill switch is on."
 
 
+def kill_mode(db):
+    if _killed_by_setting():
+        return "halt_all"
+    row = _state(db, "global")
+    return (row["kill_mode"] if row else "halt_all") if not row or row["killed"] else None
+
+
+def halted_sale_reason(db):
+    return kill_reason(db) if kill_mode(db) == "halt_all" else None
+
+
 def limits_of(db, account):
     row = db.execute("SELECT * FROM live_risk_limits WHERE account=?", (account,)).fetchone()
     return row and {**{name: row[name] for name in LIMITS}, "options_allowed": bool(row["options_allowed"])}
@@ -286,8 +297,10 @@ def _note_ledger(path):
             with _reading(path) as db:
                 sent = db.execute("SELECT intent, at FROM live_order_events WHERE to_state='dispatching' ORDER BY id DESC LIMIT 1").fetchone()
                 switch = _state(db, "global")
-            schwab.write_token_file(_ledger(path), dict(intent=sent and sent["intent"], at=sent and sent["at"],
-                                                        killed=switch is None or bool(switch["killed"])))
+            note = dict(intent=sent and sent["intent"], at=sent and sent["at"], killed=switch is None or bool(switch["killed"]))
+            if note["killed"]:
+                note["kill_mode"] = switch["kill_mode"] if switch else "halt_all"
+            schwab.write_token_file(_ledger(path), note)
         return True
     except Exception as error:
         log.error("The note of the last live order could not be written (%s).", type(error).__name__)
@@ -302,8 +315,11 @@ def _check_ledger(path):
             seen = json.loads(_ledger(path).read_text(encoding="utf-8"))
             sent = seen["intent"] is None or db.execute(
                 "SELECT 1 FROM live_order_intents WHERE id=? AND dispatched_at IS NOT NULL", (str(seen["intent"]),)).fetchone()
+            switch = _state(db, "global")
+            missing_kill = seen["killed"] and (not switch or not switch["killed"] or (
+                seen.get("kill_mode", "halt_all") != "kill_new_risk" and switch["kill_mode"] == "kill_new_risk"))
             problem = (f"The database is older than the last live order. {check}" if not sent else
-                       f"The database does not have the last kill. {check}" if seen["killed"] and not _state(db, "global")["killed"] else None)
+                       f"The database does not have the last kill. {check}" if missing_kill else None)
         except FileNotFoundError:
             return
         except (OSError, ValueError, KeyError, TypeError):
@@ -783,11 +799,11 @@ def untradable(account):
     return "Schwab has not reported this as a cash or margin account. Refresh the account first."
 
 
-def _evaluate(db, account, order, facts, now, *, own=None, put_back=False):
+def _evaluate(db, account, order, facts, now, *, own=None, put_back=False, cancelled_stops=()):
     """Every check of one order against fresh facts and the ledger. ``own`` is the order's intent, once it has one.
     ``put_back``: a stop that automation took away a moment ago, see ``_puts_back``."""
     review = _Review()
-    ledger = [row for row in _open_rows(db, account["id"]) if row["id"] != own]
+    ledger = [row for row in _open_rows(db, account["id"]) if row["id"] != own and row["id"] not in cancelled_stops]
     hidden = _hidden(ledger, facts)
     review.gate("fresh_account", facts.positions is not None and facts.orders is not None,
                 "Positions and orders were read just now.",
@@ -1220,14 +1236,18 @@ async def _to_the_end(path, intent, claim):
     await asyncio.shield(task)
 
 
-def _stopped_sale(path, row):
-    """Whether this is a sale of automation (not its stop) and the kill switch was pulled after the claim. Not sent when that
-    cannot be read: the position keeps its stop then."""
-    if row["role"] != "exit" or row["order_type"] == "stop" or not row["session"].startswith("run:"):
+def _killed_before_send(path, row):
+    """Recheck entry and strategy-exit locks after the claim and before dispatch."""
+    entry = row["role"] == "entry"
+    automation_exit = row["role"] == "exit" and row["session"].startswith("run:")
+    if not (entry or automation_exit):
         return False
     try:
         with _reading(path) as db:
-            return kill_reason(db) is not None
+            if entry:
+                return kill_reason(db) is not None
+            purpose = db.execute("SELECT purpose FROM live_automation_orders WHERE intent=?", (row["id"],)).fetchone()
+            return (not purpose or purpose["purpose"] != "protect") and halted_sale_reason(db) is not None
     except sqlite3.Error:
         return True
 
@@ -1236,8 +1256,8 @@ async def _send(path, account, row):
     service, ref = get_service(), None
     if not await asyncio.to_thread(_note_ledger, path) and row["role"] == "entry":
         receipt = _schwab_orders.Receipt("unsent", f"Nothing was bought: Bullward could not note this order in {_ledger(path).name}.")
-    elif await asyncio.to_thread(_stopped_sale, path, row):
-        receipt = _schwab_orders.Receipt("unsent", "Nothing was sold: the kill switch was pulled before this order left.")
+    elif await asyncio.to_thread(_killed_before_send, path, row):
+        receipt = _schwab_orders.Receipt("unsent", "The kill switch was pulled before this order left.")
     else:
         try:
             receipt = await _transport(account).place(account["fingerprint"], _schwab_orders.order_json(row))
@@ -1856,6 +1876,7 @@ def status(path, profile):
         return dict(
             locked=not all(lock["open"] for lock in locks), locks=locks, consent_seconds=CONSENT_SECONDS,
             kill=dict(on=reason is not None, reason=reason, by_setting=_killed_by_setting(),
+                      mode=kill_mode(db),
                       since=switch["killed_at"] if switch else None, note=switch["kill_reason"] if switch else None,
                       rearm_text=REARM),
             fees=dict(option_per_contract=str(OPTION_FEE_PER_CONTRACT), stock=str(STOCK_COMMISSION)),
@@ -1942,21 +1963,21 @@ def deactivate(path, profile, account, hand_over=None):
         return {**_account_status(path, db, profile, account), **handed}
 
 
-def _engage(db, reason):
+def _engage(db, reason, mode="halt_all"):
     now = stamp(_now())
-    db.execute("""INSERT INTO live_execution_state (scope, killed, killed_at, kill_reason, updated_at) VALUES ('global', 1, ?, ?, ?)
+    db.execute("""INSERT INTO live_execution_state (scope, killed, killed_at, kill_reason, updated_at, kill_mode)
+                  VALUES ('global', 1, ?, ?, ?, ?)
                   ON CONFLICT(scope) DO UPDATE SET killed=1, killed_at=CASE killed WHEN 1 THEN killed_at ELSE excluded.killed_at END,
-                  kill_reason=excluded.kill_reason, updated_at=excluded.updated_at""", (now, redact(reason or "")[:200], now))
+                  kill_reason=excluded.kill_reason, updated_at=excluded.updated_at, kill_mode=excluded.kill_mode""",
+               (now, redact(reason or "")[:200], now, mode))
     db.execute("UPDATE live_execution_state SET rearm_needed=1, epoch=epoch+1, updated_at=? WHERE scope<>'global'", (now,))
 
 
-async def kill(path, profile, reason):
-    """Stop every entry at once, whatever the locks say, then ask for the cancellation of open entry orders. Orders that
-    protect a position stay, and exits stay available. The switch is saved by itself first: nothing that fails after it,
-    here or at a broker, can take it back."""
+async def kill(path, profile, reason, mode="halt_all"):
+    """Stop entries before requesting cancellations. Protection stays available in both modes."""
     def engage():
         with transaction(path) as db:
-            _engage(db, reason)
+            _engage(db, reason, mode)
 
     def void():
         with transaction(path) as db:
@@ -1970,7 +1991,8 @@ async def kill(path, profile, reason):
                                  WHERE a.status='active' AND a.provider='schwab'""").fetchall()
     await asyncio.to_thread(engage)
     await asyncio.to_thread(_note_ledger, path)
-    notes = ["Automation buys nothing and sells nothing. Protective orders were left in place, and you can still sell.",
+    notes = ["New entries are blocked. Protective orders and automated exits remain available." if mode == "kill_new_risk" else
+             "Automation buys nothing and sells nothing. Protective orders were left in place, and you can still sell.",
              "Check at Schwab that no order you do not want is open."]
 
     async def attempt(work, *args, problem, default=None):
@@ -2008,7 +2030,8 @@ def rearm(path, profile, typed):
     if names := _killed_by_setting():
         raise HTTPException(409, f"{' and '.join(names)} is set. Remove it first.")
     with transaction(path) as db:
-        db.execute("UPDATE live_execution_state SET killed=0, killed_at=NULL, kill_reason=NULL, updated_at=? WHERE scope='global'",
+        db.execute("UPDATE live_execution_state SET killed=0, killed_at=NULL, kill_reason=NULL, kill_mode='halt_all', "
+                   "updated_at=? WHERE scope='global'",
                    (stamp(_now()),))
     _note_ledger(path)
     return status(path, profile)
@@ -2069,7 +2092,9 @@ def left_to_fill(row):
 
 def shares_of(lot, orders):
     """What the lot holds. Before it is opened that is what its buy has filled."""
-    return int(Decimal(orders[0]["filled_quantity"] or 0)) if lot["state"] == "opening" and orders else lot["remaining"]
+    if lot["state"] == "opening" and orders and not lot["bought"]:
+        return int(Decimal(orders[0]["filled_quantity"] or 0))
+    return lot["remaining"]
 
 
 def can_still_fill(lot, orders):
@@ -2083,29 +2108,35 @@ def read_lately(lot):
 
 
 def covered(lot, orders):
-    """Whether a stop that works at Schwab sells everything the lot holds, and nobody has asked to cancel it."""
-    stop = alive(orders, "protect")
-    return bool(stop and stop["state"] in ("working", "partial") and stop["cancel_requested_at"] is None
-                and left_to_fill(stop) >= shares_of(lot, orders))
+    """Whether confirmed working stops cover the shares, excluding orders being cancelled."""
+    held = shares_of(lot, orders)
+    return held > 0 and sum(left_to_fill(row) for row in orders if row["purpose"] == "protect"
+                           and row["state"] in ("working", "partial") and row["cancel_requested_at"] is None) >= held
 
 
 def _shares(number):
     return f"{number} share{'s' * (number != 1)}"
 
 
-def _stop_note(lot, stop, held, stop_goes):
-    if stop is None:
+def _stop_note(lot, stops, held, stop_goes):
+    if not stops:
         return f"Nothing protects the {_shares(held)} at Schwab. Place a stop there, or sell them."
-    if stop_goes or stop["cancel_requested_at"]:
+    if stop_goes or any(stop["cancel_requested_at"] for stop in stops):
         return f"The stop at Schwab is being cancelled, so nothing may protect the {_shares(held)}. Place a stop there, or sell them."
-    if stop["state"] not in ("working", "partial"):
+    confirmed = [stop for stop in stops if stop["state"] in ("working", "partial")]
+    if not confirmed:
         return f"It is not certain that a stop for the {_shares(held)} rests at Schwab. Look there, and place one if not."
-    part = min(left_to_fill(stop), held)
+    part = min(sum(left_to_fill(stop) for stop in confirmed), held)
+    coverage = (f"a stop for {_shares(part)} rested there at ${confirmed[0]['stop_price']}" if len(confirmed) == 1 else
+                f"stops for {_shares(part)} rested there")
     if not read_lately(lot):
         when = f"When Schwab was last read, at {et(datetime.fromisoformat(lot['checked_at']), _now())}," if lot["checked_at"] else "At last"
-        return f"{when} a stop for {_shares(part)} rested there at ${stop['stop_price']}. Look whether it is still there."
+        tail = "Look whether it is still there." if len(confirmed) == 1 else "Look whether the stops are still there."
+        return f"{when} {coverage}. {tail}"
     rest = f" Nothing protects the other {held - part}: place a stop for them there, or sell them." if part < held else ""
-    return f"A stop for {_shares(part)} rests at Schwab at ${stop['stop_price']}.{rest}"
+    if len(confirmed) == 1:
+        return f"A stop for {_shares(part)} rests at Schwab at ${confirmed[0]['stop_price']}.{rest}"
+    return f"Stops for {_shares(part)} rest at Schwab.{rest}"
 
 
 def _still_held(path, account, facts):
@@ -2138,7 +2169,8 @@ def hand_over_note(db, lot, stop_goes=False, *, given=True):
     held, more, sale = shares_of(lot, orders), can_still_fill(lot, orders), alive(orders, "exit")
     return " ".join(filter(None, (
         lot["state"] == "lost_track" and "Automation does not know any more how many shares you hold.",
-        held and _stop_note(lot, alive(orders, "protect"), held, stop_goes),
+        held and _stop_note(lot, [row for row in orders if row["purpose"] == "protect" and row["state"] not in FINAL],
+                            held, stop_goes),
         sale and f"A sale of {_shares(left_to_fill(sale))} is on its way at Schwab.",
         more and f"{more}{' more' * bool(held)} share{'s' * (more != 1)} can still be bought, without a stop. " + (
             "Automation no longer cancels that buy: cancel it at Schwab." if given else "Schwab was asked to cancel that buy, or will be.")
@@ -2268,8 +2300,7 @@ def _run_problem(db, account, run):
 
 
 def run_locks(path, db, account, run, evidence, *, entry=True, arming=True, selling=True):
-    """The locks for an order of this run. A sale needs neither the re-arm nor an arming, but no kill (owner, December 24: it
-    stops all automatic trades). A protective stop, ``selling`` False, does not even need that."""
+    """The locks for an order of this run. Halt All blocks strategy exits. Protection stays available."""
     rows = [("automation_code", "Live automation in the code", LIVE_AUTOMATION_ACTIVATION_ALLOWED is True,
              "Live automation is locked in the code."),
             ("automation_setting", "BULLWARD_LIVE_AUTOMATION in .env", settings.file_setting("BULLWARD_LIVE_AUTOMATION") == "1",
@@ -2283,7 +2314,7 @@ def run_locks(path, db, account, run, evidence, *, entry=True, arming=True, sell
             problem = arming_problem(db, account, run, evidence)
             rows.append(("arming", "Armed for this session", problem is None, problem))
     elif selling:
-        problem = kill_reason(db)
+        problem = halted_sale_reason(db)
         rows.append(("kill", "Kill switch released", problem is None, problem))
     return _locks(path, db, account, "entry" if entry else "exit") + _lock_rows(rows)
 
@@ -2385,11 +2416,15 @@ def lot_left(db, lot):
 def sale_problem(db, account, lot, facts):
     """Why the rest of a lot could not be sold at the market right now, on these facts, or None. Its stop counts as cancelled
     already: this is asked before one is taken away."""
-    stop = alive(lot_orders(db, lot["id"]), "protect")
+    stops = [row for row in lot_orders(db, lot["id"]) if row["purpose"] == "protect" and row["state"] not in FINAL]
     order = ticket("sell", lot["symbol"], lot["remaining"], "market", None, None, "day", "normal", None)
-    if stop and facts.orders is not None:
-        facts = replace(facts, orders=tuple(row for row in facts.orders if row.ref is None or row.ref != stop["broker_ref"]))
-    return " ".join(_evaluate(db, account, order, facts, _now(), own=stop and stop["id"]).failed) or None
+    if any(row["state"] in ("unknown", "dispatching") for row in stops):
+        return "A protective sell still needs confirmation."
+    if stops and facts.orders is not None:
+        refs = {row["broker_ref"] for row in stops if row["broker_ref"]}
+        facts = replace(facts, orders=tuple(row for row in facts.orders if row.ref not in refs))
+    return " ".join(_evaluate(db, account, order, facts, _now(),
+                              cancelled_stops={row["id"] for row in stops}).failed) or None
 
 
 def taken_away(orders):
@@ -2450,13 +2485,16 @@ def _sell_problem(db, account, run, lot, order, purpose):
         return f"The position is {lot['state'].replace('_', ' ')}."
     if order["role"] != "exit" or order["asset_type"] != "equity" or order["instrument"] != lot["symbol"]:
         return "This order does not sell the position."
-    if order["quantity"] > min(lot["remaining"], lot_left(db, lot)):
+    remaining = min(lot["remaining"], lot_left(db, lot))
+    if order["quantity"] > remaining:
         return "The order would sell more than the position."
     if purpose == "protect" and (order["order_type"], order["time_in_force"]) != ("stop", "gtc"):
         return "Protection is a stop order that stays until it is cancelled."
-    if db.execute(f"""SELECT 1 FROM live_automation_orders o JOIN live_order_intents i ON i.id=o.intent
-                      WHERE o.lot=? AND o.purpose<>'entry' AND i.state NOT IN {_FINAL}""", (lot["id"],)).fetchone():
+    working = [row for row in lot_orders(db, lot["id"]) if row["purpose"] != "entry" and row["state"] not in FINAL]
+    if working and (purpose != "protect" or any(row["purpose"] != "protect" for row in working)):
         raise Busy(409, "Another sell order of this position has not ended yet.")
+    if order["quantity"] + sum(left_to_fill(row) for row in working) > remaining:
+        return "The combined sell orders would sell more than the position."
     return None
 
 

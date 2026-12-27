@@ -404,6 +404,29 @@ test('buildStartPayload for auto selection never sends a strategy, params, mode 
   assert.equal('confirmed' in reviewed, false)
 })
 
+test('buildStartPayload marks scalp, intraday, options and mixed starts as legacy mode', () => {
+  const base = { symbols: ['SPY'] }
+  const legacy = (extra, options) => buildStartPayload({ ...base, ...extra }, options).legacy_mode
+  for (const horizon of ['scalp', 'intraday']) {
+    assert.equal(legacy({}, { horizon }), true, horizon)
+    assert.equal(legacy({}, { selection: 'auto', horizonMode: 'pinned', horizon }), true, horizon)
+  }
+  assert.equal(legacy({ options: true }, { selection: 'auto', horizonMode: 'auto' }), true)
+  assert.equal(legacy({ mixed: true }, { horizon: 'swing' }), true)
+  assert.equal(legacy({}, { legacyMode: true }), true)
+
+  // Not marked: the key is left out altogether.
+  for (const [extra, options] of [
+    [{ options: false, mixed: false }, { selection: 'auto', horizonMode: 'auto' }],
+    [{}, { selection: 'auto', horizonMode: 'auto', horizon: 'scalp' }],
+    [{}, { horizon: 'swing' }],
+    [{}, undefined],
+    [{ options: true }, { legacyMode: false }],
+    [{}, { horizon: 'intraday', legacyMode: false }],
+    [{ legacy_mode: true }, { legacyMode: false }],
+  ]) assert.equal('legacy_mode' in buildStartPayload({ ...base, ...extra }, options), false, JSON.stringify([extra, options]))
+})
+
 test('selection payload and AI call estimate', () => {
   const payload = normalizeSelectionPayload({ ai: true, items: [selectionRaw, null],
     calls_per_hour: { per_ticker: 3, total: 6, recheck_minutes: 30, review_calls_per_signal: 2 } })

@@ -69,7 +69,7 @@ class EntryEngineTests(unittest.TestCase):
 
     def start(self, started=datetime(2026, 12, 15, 15, 57, 30, tzinfo=UTC), **settings):
         settings = {"mode": "sma", **settings}
-        state = pa.start_automation(self.db, pa.AutomationStart(symbol="AAPL", book="live", **settings))
+        state = pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", book="live", **settings))
         run_id = state["run"]["id"]
         with transaction(self.db) as c:
             c.execute("UPDATE paper_automation_runs SET started_at=? WHERE id=?", (started.isoformat(), run_id))

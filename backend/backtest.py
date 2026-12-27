@@ -38,15 +38,18 @@ from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, Field, field_validator
 
-from .indicators import SmaPair, Window, evaluate_signal, list_signals, list_strategies
+from .indicators import SmaPair, Window, evaluate_signal, exit_regimes, list_signals, list_strategies
 from .observations import DEFAULT_DB_PATH
 from .risk import check_spread, position_size as risk_position_size, reentry_ready, stock_limits_for
 from .paper import STARTING_CASH, _price, stamp, trade_balances
+from .tax import DEFAULT_TAX_RATE, after_tax, validate_rate
 from .timeframes import EASTERN, session_bounds
 
 MINUTE = timedelta(minutes=1)
 STRATEGY_PATTERN = r"^[A-Za-z_+ ]{2,64}$"
 DAILY_MINUTES = 390  # one regular session; interval_minutes=390 means daily bars
+DEFAULT_CASH_ANNUAL_RATE = 0.045
+DEFAULT_LTCG_SCENARIO_RATE = 0.15
 HORIZON_NAMES = ("scalp", "intraday", "swing")
 # Default order latency by horizon (milliseconds). Kept here so backtest.py has no import cycle;
 # backend/horizons.py documents and re-exports the same values.
@@ -102,6 +105,8 @@ class BacktestRequest(BaseModel, extra="forbid"):
     exec_delay_ms: int | None = Field(default=None, ge=0, le=600_000)
     exit_profile: dict | None = None
     tax_rate: float | None = Field(default=None, ge=0, le=0.8)
+    cash_annual_rate: float = Field(default=DEFAULT_CASH_ANNUAL_RATE, ge=0, le=1)
+    ltcg_tax_rate: float = Field(default=DEFAULT_LTCG_SCENARIO_RATE, ge=0, le=0.8)
 
     @field_validator("flatten_time")
     @classmethod
@@ -377,10 +382,9 @@ def signal_series(strategy, bars, settings=None, *, short=None, long=None):
     return name, settings, votes
 
 
-def regime_series(bars, period=14, threshold=22):
-    """Causal ADX trend/range label per bar ('unknown' while warming up)."""
-    return [point.get("regime", "unknown") if point["ready"] else "unknown"
-            for point in evaluate_signal("adx", bars, {"period": period, "threshold": threshold})]
+def regime_series(bars):
+    """Causal ADX trend/range labels shared with paper and live automation."""
+    return exit_regimes(bars)
 
 
 def atr_series(bars, period, *, live_rules=False):
@@ -683,6 +687,8 @@ def simulate_bars(bars, request, plan=None):
     profile = load_exit_profile(plan.get("exit_profile", request.exit_profile))
     if profile is not None and profile.regime_exit and not schedule:
         regimes = list(plan["regimes"]) if plan.get("regimes") is not None else regime_series(bars)
+    if len(regimes) != len(bars):
+        raise ValueError("Precomputed regime labels must match the bars.")
     if profile is not None:
         from . import exits
     # An explicit exit profile owns session flattening. In particular, swing profiles with
@@ -767,7 +773,7 @@ def simulate_bars(bars, request, plan=None):
                     "strategy": active_name(signal_index), "regime": regimes[signal_index], "exit_state": state,
                     "atr": atr, "closed_legs": []}
 
-    def close_position(index, reference, reason, *, limit=False, quote_bar=None, units=None):
+    def close_position(index, reference, reason, *, limit=False, quote_bar=None, units=None, signal_exit=None):
         nonlocal cash, position, exited_at
         direction = position["direction"]
         quantity = position["quantity"] if units is None else min(units, position["quantity"])
@@ -796,6 +802,8 @@ def simulate_bars(bars, request, plan=None):
             "r_multiple": round(net / trade_risk, 6) if trade_risk > 0 else None,
             "strategy": position["strategy"], "regime": position["regime"],
         }
+        if signal_exit is not None:
+            leg.update(exit_signal_time=signal_exit[0].isoformat(), exit_regime=signal_exit[1])
         if quantity >= position["quantity"]:
             legs = position["closed_legs"] + [leg]
             trade = dict(leg)
@@ -829,7 +837,7 @@ def simulate_bars(bars, request, plan=None):
         per_unit = 2 * abs(entry["price"] - entry["reference"]) + 2 * (
             entry["commission"] + entry["fees"]) / max(position["original_quantity"], 1) / multiplier
         ctx = {"now": closes_at, "atr": position["atr"] if live_rules else atrs[index], "signal_flipped": vote == -direction,
-               "regime_ok": None if regime == "unknown" else regime == "trend",
+               "regime_ok": exits.regime_ok(regime),
                "session_close": bounds[1] if bounds and flatten_eod else None,
                "cost_allowance_per_unit": per_unit}
         actions = exits.evaluate(profile, state, bar, ctx)
@@ -852,7 +860,7 @@ def simulate_bars(bars, request, plan=None):
                     # These facts become known only at this completed bar's close. Queue the market
                     # exit so it crosses costs at the next bar's open, like the legacy signal path.
                     pending = {"action": "exit", "direction": 0, "signal_index": index,
-                               "reason": action.reason}
+                               "reason": action.reason, "signal_exit": (closes_at, regime)}
                 else:
                     close_position(index, action.price, action.reason, quote_bar=bar)
             else:
@@ -883,7 +891,7 @@ def simulate_bars(bars, request, plan=None):
         if pending:
             order, pending = pending, None
             if order["action"] in ("exit", "reverse") and position:
-                close_position(index, bar["open"], order["reason"])
+                close_position(index, bar["open"], order["reason"], signal_exit=order.get("signal_exit"))
             if order["action"] in ("enter", "reverse") and not position:
                 if flatten:
                     skipped.append({"time": bar["timestamp"], "reason": "No 0DTE entries after the flatten time."})
@@ -958,12 +966,12 @@ def _mean(values):
     return sum(values) / len(values) if values else 0.0
 
 
-def ratio_metrics(equities, periods_per_year):
-    """Per-bar simple returns, annualized Sharpe and Sortino (risk-free rate 0)."""
+def ratio_metrics(equities, periods_per_year, *, periodic_cash_return=0.0):
+    """Annualized Sharpe and Sortino of period equity returns above the stated cash return."""
     if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
            for value in equities):
         return None, None
-    returns = [b / a - 1 for a, b in zip(equities, equities[1:]) if a > 0]
+    returns = [b / a - 1 - periodic_cash_return for a, b in zip(equities, equities[1:]) if a > 0]
     if len(returns) < 2:
         return None, None
     mean = _mean(returns)
@@ -974,6 +982,37 @@ def ratio_metrics(equities, periods_per_year):
     sharpe = mean / deviation * scale if deviation > 0 else None
     sortino = mean / downside * scale if downside > 0 else None
     return sharpe, sortino
+
+
+def daily_ratio_metrics(closing_equities, starting_equity, *, cash_annual_rate=DEFAULT_CASH_ANNUAL_RATE):
+    """Session-close equity returns, annualized at 252 sessions."""
+    daily_cash = (1 + cash_annual_rate) ** (1 / 252) - 1
+    sharpe, sortino = ratio_metrics([starting_equity, *closing_equities], 252, periodic_cash_return=daily_cash)
+    return {"daily_sharpe": sharpe, "daily_sortino": sortino, "daily_observations": len(closing_equities),
+            "daily_risk_free_annual_rate": cash_annual_rate}
+
+
+def tax_scenarios(net_pnl, short_term_rate, ltcg_rate=DEFAULT_LTCG_SCENARIO_RATE):
+    """Flat-rate scenarios on a net gain. Actual tax treatment depends on the holding period and account."""
+    return {"pre_tax_net_pnl": net_pnl,
+            "short_term": {"rate": validate_rate(short_term_rate), **after_tax([net_pnl], short_term_rate)},
+            "ltcg": {"rate": validate_rate(ltcg_rate), **after_tax([net_pnl], ltcg_rate)},
+            "basis": "Flat scenarios on the net gain, with no loss credit. LTCG assumes the gain qualifies for long-term treatment."}
+
+
+def cash_benchmark(starting_equity, strategy_net, start, end, *, annual_rate=DEFAULT_CASH_ANNUAL_RATE,
+                   ordinary_rate=DEFAULT_TAX_RATE):
+    """Compounded cash over elapsed calendar time, with a flat ordinary-income scenario for the interest."""
+    if not math.isfinite(annual_rate) or not 0 <= annual_rate <= 1:
+        raise ValueError("Cash annual rate must be between 0 and 1.")
+    if not start or not end:
+        return {"status": "unavailable", "annual_rate": annual_rate}
+    years = max(0.0, (_parse(end) - _parse(start)).total_seconds()) / (365.25 * 86400)
+    earned = starting_equity * math.expm1(math.log1p(annual_rate) * years)
+    return {"status": "ok", "annual_rate": annual_rate, "calendar_days": years * 365.25,
+            "net_pnl": earned, "return_pct": 100 * earned / starting_equity if starting_equity else None,
+            "strategy_pre_tax_net_pnl": strategy_net, "beats": strategy_net > earned,
+            "ordinary_income": {"rate": validate_rate(ordinary_rate), **after_tax([earned], ordinary_rate)}}
 
 
 def max_drawdown(equities):
@@ -1047,6 +1086,7 @@ ASSUMPTIONS = [
     "StopDist = stop multiple x ATR at the signal bar.",
     "Sells pay the SEC fee on notional and FINRA TAF per unit; commissions are per share or per contract.",
     "Sharpe and Sortino use per-bar equity returns annualized with 252 x 390 / interval bars, risk-free 0.",
+    "Daily Sharpe and Sortino use session-close equity returns above the configured cash rate, annualized over 252 sessions.",
     "Cost Drag % = total costs / |gross P&L| x 100.",
 ]
 
@@ -1057,6 +1097,20 @@ def run_engine(bars, request, plan=None):
     result = simulate_bars(bars, request, plan)
     metrics = summarize(result["trades"], result["curve"], result["totals"],
                         float(request.starting_equity), request.interval_minutes)
+    daily = {}
+    for point in result["curve"]:
+        daily[_parse(point["time"]).astimezone(EASTERN).date()] = point["equity"]
+    metrics.update(daily_ratio_metrics(list(daily.values()), request.starting_equity,
+                                       cash_annual_rate=request.cash_annual_rate))
+    realized = math.fsum(trade["net_pnl"] for trade in result["trades"])
+    tax_rate = DEFAULT_TAX_RATE if request.tax_rate is None else request.tax_rate
+    metrics["tax_scenarios"] = tax_scenarios(realized, tax_rate, request.ltcg_tax_rate)
+    start, final_bar = bars[0]["timestamp"], _parse(bars[-1]["timestamp"])
+    bounds = session_bounds(final_bar.astimezone(EASTERN).date())
+    end = final_bar + timedelta(minutes=request.interval_minutes)
+    end = min(end, bounds[1]) if bounds else end
+    cash = cash_benchmark(request.starting_equity, metrics["net_pnl"], start, end.isoformat(),
+                          annual_rate=request.cash_annual_rate, ordinary_rate=tax_rate)
     assumptions = list(ASSUMPTIONS)
     delay_ms = effective_delay_ms(request)
     if delay_ms:
@@ -1068,7 +1122,6 @@ def run_engine(bars, request, plan=None):
                            "open, an intrabar stop wins over targets, targets and scale-outs fill as limits, "
                            "trailing and break-even stops apply from the next bar. No event calendar is replayed.")
     if request.tax_rate is not None:
-        from .tax import after_tax
         taxed = after_tax([trade["net_pnl"] for trade in result["trades"]], request.tax_rate)
         metrics.update(tax_rate=request.tax_rate, tax=taxed["tax"], net_pnl_after_tax=taxed["after_tax"])
         assumptions.append(f"Tax: flat {request.tax_rate:.0%} of the period's net realized gain; losses offset "
@@ -1084,7 +1137,7 @@ def run_engine(bars, request, plan=None):
         "bars": {"count": len(bars), "first": bars[0]["timestamp"], "last": bars[-1]["timestamp"],
                  "interval_minutes": request.interval_minutes, "with_quotes": quotes},
         "fills_by_quote": result["quote_counts"],
-        "metrics": metrics, "trades": result["trades"], "skipped": result["skipped"][:200],
+        "metrics": metrics, "cash_benchmark": cash, "trades": result["trades"], "skipped": result["skipped"][:200],
         "skipped_count": len(result["skipped"]), "equity_curve": _thin(curve),
         "assumptions": assumptions,
         "settings": {key: getattr(request, key) for key in (

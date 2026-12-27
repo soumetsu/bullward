@@ -21,7 +21,7 @@ def db(tmp_path):
 def stopped_book_with_position(db, *, status, venue="webull", linked=True):
     book = workspace.create_portfolio(db, workspace.DEFAULT_PROFILE_ID,
                                       workspace.PortfolioCreate(name="Linked"))["id"]
-    run_id = pa.start_automation(db, pa.AutomationStart(symbol="AAPL", book=book, mode="sma"))["run"]["id"]
+    run_id = pa.start_automation(db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", book=book, mode="sma"))["run"]["id"]
     pa.stop_automation(db, run_id)
     with transaction(db) as connection:
         if linked:

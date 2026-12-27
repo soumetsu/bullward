@@ -605,7 +605,8 @@ class GateAcknowledgementTests(Case):
         recommend.save_sweep(self.db, sweep_result(list(cards)))
 
     def run_start(self, **settings):
-        body = {"symbol": "AAPL", "book": "live", "mode": "ema", "horizon": "intraday", "interval": "15m", **settings}
+        body = {"symbol": "AAPL", "book": "live", "mode": "ema", "horizon": "intraday", "interval": "15m",
+                "legacy_mode": True, **settings}
         return asyncio.run(call("POST", "/api/paper/automation/start", body))
 
     def acknowledged(self, run_id):

@@ -64,7 +64,7 @@ FIT_FLOOR = 0.5
 RETRY_BACKOFF = (timedelta(minutes=2), timedelta(minutes=5), timedelta(minutes=10))
 NO_FAST_RETRY = ("daily_cap", "unconfigured", "auth", "balance", "unavailable")
 # Part of evidence_revision: raising it makes every stored selection need a fresh check before its next entry.
-EVIDENCE_RULES = 3
+EVIDENCE_RULES = 4
 AI_TIMEOUT = 45.0
 CONCURRENCY = 2
 FEATURE_LOOKBACK = timedelta(days=7)
@@ -179,7 +179,9 @@ def horizon_for(horizon, interval):
     return horizon or exits.horizon_for_interval(interval)
 
 
-def allowed_horizons(*, allow_overnight=True):
+def allowed_horizons(*, allow_overnight=True, automation_mode="legacy"):
+    if automation_mode != "legacy":
+        return ("swing",)
     return ("swing", "intraday", "scalp") if allow_overnight else ("intraday", "scalp")
 
 
@@ -194,7 +196,7 @@ def _capital_time(card):
     return net / equity / (share / 100 * sessions)
 
 
-def resolve_multi_horizon(db_path, symbol, *, allow_overnight=True, fallback_interval="15m"):
+def resolve_multi_horizon(db_path, symbol, *, allow_overnight=True, fallback_interval="15m", automation_mode="legacy"):
     """Select the strongest (horizon, interval) for ``symbol`` across allowed horizons.
 
     Evaluates stored walk-forward scorecards across ``scalp``, ``intraday``, and (when ``allow_overnight`` is True)
@@ -207,7 +209,7 @@ def resolve_multi_horizon(db_path, symbol, *, allow_overnight=True, fallback_int
     """
     from . import exits, recommend
     symbol = str(symbol).upper()
-    horizons_to_check = allowed_horizons(allow_overnight=allow_overnight)
+    horizons_to_check = allowed_horizons(allow_overnight=allow_overnight, automation_mode=automation_mode)
     gate, tax_rate = recommend.get_gate(db_path)
     runnable = {recommend.strategy_key(name): name for name in candidate_names()}
 
@@ -260,7 +262,7 @@ def resolve_multi_horizon(db_path, symbol, *, allow_overnight=True, fallback_int
         winner = min(failing_pool, key=recommend._failing_key)
         return winner["horizon"], winner["interval"], horizon_summary
 
-    default_h = "swing" if allow_overnight else "intraday"
+    default_h = "swing" if "swing" in horizons_to_check else "intraday"
     default_iv = "1d" if default_h == "swing" else (
         fallback_interval if fallback_interval in exits.HORIZON_INTERVALS[default_h] else "15m"
     )
@@ -346,9 +348,8 @@ def _compact_card(card, generated_at=None, evidence=None):
 
 def build_candidates(db_path, symbol, horizon, interval):
     """Every live-runnable strategy with its re-scored scorecard (bounded indexed read of strategy_scorecards for
-    one symbol and horizon). Mirrors recommend.gate_evidence: the run interval's scorecard when one exists,
-    otherwise any interval of the horizon, and one passing interval is enough. ``eligible`` is stricter than
-    ``passed``: only eligible candidates may activate without the owner's confirmation."""
+    one symbol and horizon). Cards from other intervals are research leads. Only evidence for the run interval
+    can qualify a strategy to activate automatically."""
     from . import recommend
     symbol = str(symbol).upper()
     entries = []
@@ -367,14 +368,17 @@ def build_candidates(db_path, symbol, horizon, interval):
         entry = (min(passing, key=lambda e: (not e["auto_eligible"], *recommend._rank_key(e))) if passing else
                  min(pool, key=recommend._failing_key) if pool else None)
         params, ok = validated_params(name, entry["params"] if entry else None)
+        same_interval = entry is not None and entry["interval"] == interval
+        interval_warning = (f"Tested on {entry['interval']} bars. On {interval} bars, the proposal uses crossover "
+                            "entries and the default exit profile.") if entry and not same_interval else None
         candidates.append({
             "strategy": name, "label": strategy_label(name), "kind": _kind(name),
             "params": params, "params_ok": ok,
             "passed": None if entry is None else bool(entry["scorecard"]["passed"]) and ok,
-            "eligible": entry is not None and entry["auto_eligible"] and ok,
+            "eligible": same_interval and entry["auto_eligible"] and ok,
             "evidence": entry["evidence"] if entry else "untested",
             "scorecard": _compact_card(entry["scorecard"], entry.get("generated_at"), entry) if entry else None,
-            "_entry": entry, "_same_interval": entry is not None and entry["interval"] == interval,
+            "_entry": entry, "_same_interval": same_interval, "interval_warning": interval_warning,
         })
     return candidates
 
@@ -421,7 +425,8 @@ def _member(candidate, *, fit=None):
             "untested": candidate["passed"] is None, "evidence": candidate["evidence"],
             "entry_rule": "state" if validated else "edge",
             "exit_profile": validated["exit_profile"] if validated else None, "policy": _policy(entry),
-            "evidence_warnings": entry["evidence_warnings"] if entry else [],
+            "evidence_warnings": ([candidate["interval_warning"]] if candidate.get("interval_warning") else [])
+            + (entry["evidence_warnings"] if entry else []),
             "failing_checks": (candidate["scorecard"] or {}).get("failing_checks", [])}
 
 
@@ -441,6 +446,7 @@ def _public_candidates(candidates, fits=None):
     return [{"strategy": c["strategy"], "label": c["label"], "kind": c["kind"],
              "group": indicators.strategy_group(c["strategy"]), "params": c["params"],
              "passed": c["passed"], "eligible": c["eligible"], "evidence": c["evidence"], "scorecard": c["scorecard"],
+             "interval_warning": c.get("interval_warning"),
              "fit": fits.get(c["strategy"], {}).get("fit"), "reason": fits.get(c["strategy"], {}).get("reason")}
             for c in candidates]
 
@@ -695,7 +701,7 @@ def _owner_active(current):
 
 def _no_passing(result, candidates, current, fits):
     proposal = _proposal(candidates, fits)
-    if _owner_active(current):
+    if _owner_active(current) and all(current.get(key) in (None, result[key]) for key in ("horizon", "interval")):
         # The confirmation was for one horizon and interval; it never moves to another one by itself.
         result.update(status="active", source="owner", active=_refreshed(current["active"], candidates),
                       horizon=current.get("horizon") or result["horizon"],
@@ -704,11 +710,14 @@ def _no_passing(result, candidates, current, fits):
                       rationale="No strategy qualifies for automatic selection; the owner-confirmed strategy stays "
                                 "active.")
         return
-    weak = any(c["passed"] for c in candidates)
+    weak = any(c["passed"] and c["_same_interval"] for c in candidates)
+    cross_interval = any(c["passed"] and not c["_same_interval"] for c in candidates)
     has_cards = any(c["passed"] is not None for c in candidates)
     result.update(status="awaiting_confirmation", active=[], proposal=proposal,
                   rationale=("Strategies pass the base bar for this ticker, but none also clears the search-size and SPY "
                              "checks. Watch-only until the owner confirms the proposed strategy." if weak else
+                             "Passing research uses a different interval. Watch-only until the owner confirms the proposed strategy."
+                             if cross_interval else
                              "No strategy passes the pass bar for this ticker. Watch-only until the owner confirms "
                              "the proposed strategy." if has_cards else
                              "No walk-forward scorecards for this ticker yet. Watch-only until the owner confirms the "
@@ -746,7 +755,7 @@ def _evidence_revision(db_path, symbol, horizon):
 
 async def select(db_path, *, symbol, horizon, interval, run_id=None, book=None, current=None, last_pick_at=None,
                  force_pick=False, use_ai=True, ask=None, now=None, standing_cycle=False, skip_if_unchanged=False,
-                 horizon_mode=None, allow_overnight=True, focus=None, category=None, in_position=False):
+                 horizon_mode=None, allow_overnight=True, automation_mode="legacy", focus=None, category=None, in_position=False):
     """Full Tier-2 selection for one ticker. Never raises for AI problems; returns a result dict for record().
 
     When ``horizon == "auto"`` or ``horizon_mode == "auto"``, evaluates scorecards across all allowed horizons
@@ -759,9 +768,10 @@ async def select(db_path, *, symbol, horizon, interval, run_id=None, book=None, 
     horizon_summary = None
     if auto_horizon:
         horizon, interval, horizon_summary = await asyncio.to_thread(
-            resolve_multi_horizon, db_path, symbol, allow_overnight=allow_overnight, fallback_interval=interval
+            resolve_multi_horizon, db_path, symbol, allow_overnight=allow_overnight, fallback_interval=interval,
+            automation_mode=automation_mode,
         )
-        if (_owner_active(current) and current.get("horizon") and current.get("interval")
+        if (_owner_active(current) and current.get("horizon") in horizon_summary and current.get("interval")
                 and not any(item["eligible"] for item in horizon_summary.values())):
             horizon, interval = current["horizon"], current["interval"]
     else:
@@ -1152,7 +1162,7 @@ def confirm(db_path, run_id, symbol, strategy, now=None):
 
 
 def start_results(db_path, symbols, *, horizon, interval, confirmed=None, now=None, book="live", use_preview=True,
-                  horizon_mode=None, allow_overnight=True):
+                  horizon_mode=None, allow_overnight=True, automation_mode="legacy"):
     """Run-start selection without network: a fresh cached AI preview when available, else the deterministic pick,
     plus owner confirmations sent with the start ({symbol: strategy}; only the current proposal can be confirmed).
     Called BEFORE start_automation opens its write transaction (bounded indexed scorecard reads only)."""
@@ -1165,7 +1175,8 @@ def start_results(db_path, symbols, *, horizon, interval, confirmed=None, now=No
         symbol = str(symbol).upper()
         if auto_horizon:
             sym_horizon, sym_interval, horizon_summary = resolve_multi_horizon(
-                db_path, symbol, allow_overnight=allow_overnight, fallback_interval=interval
+                db_path, symbol, allow_overnight=allow_overnight, fallback_interval=interval,
+                automation_mode=automation_mode,
             )
         else:
             sym_horizon, sym_interval, horizon_summary = pinned_horizon, interval, None
@@ -1371,13 +1382,17 @@ class SelectionSupervisor:
                                    if self.running.get(key) is done else None)
 
     async def _one(self, db_path, run, symbol, trigger, force):
-        from .paper_automation import _reader
+        from .paper_automation import _reader, _settings
         key = (run["id"], symbol)
         entry = self.state.get(key) or {"last_pick": None}
 
         def still_running():
             with _reader(db_path) as connection:
                 return _same_session(connection, run, symbol)
+
+        def saved_mode():
+            with _reader(db_path) as connection:
+                return (_settings(connection, run["id"]) or {}).get("automation_mode", "legacy")
 
         async def ask(*args, **kwargs):
             if not await asyncio.to_thread(still_running):
@@ -1391,10 +1406,11 @@ class SelectionSupervisor:
                 existing = await asyncio.to_thread(current, db_path, run["id"], symbol)
                 auto_horizon = run.get("horizon_mode") == "auto"
                 allow_overnight = bool(run.get("allow_overnight", True))
+                automation_mode = await asyncio.to_thread(saved_mode)
                 if auto_horizon:
                     pre_revisions = {
                         h: await asyncio.to_thread(_evidence_revision, db_path, symbol, h)
-                        for h in allowed_horizons(allow_overnight=allow_overnight)
+                        for h in allowed_horizons(allow_overnight=allow_overnight, automation_mode=automation_mode)
                     }
                     req_horizon = "auto"
                 else:
@@ -1413,6 +1429,7 @@ class SelectionSupervisor:
                     skip_if_unchanged=not (force or bool(entry.get("pre_open"))),
                     horizon_mode="auto" if auto_horizon else "pinned",
                     allow_overnight=allow_overnight,
+                    automation_mode=automation_mode,
                     focus=focus_map.get(symbol, universe.default_focus_for(symbol)),
                     category=universe.category_for(symbol),
                     in_position=symbol in held_set,

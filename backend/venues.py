@@ -16,7 +16,7 @@ from uuid import uuid4
 from . import option_chain as options, order_hours, risk, webull
 from .brokers import redaction
 from .paper import transaction, MAX_DECISION_AGE, option_sale, option_sale_gain
-from .timeframes import INTERVAL_MINUTES
+from .timeframes import EASTERN, INTERVAL_MINUTES, trading_bounds
 
 lock = RLock()  # Compatibility name; used only for short local account-link mutations.
 _order_locks_guard = RLock()
@@ -119,7 +119,7 @@ def unresolved_orders(c, book):
     """Webull orders of this book whose executed quantity is still unknown, as (id, side, qty, code): never answered or
     reported ("unconfirmed"), or ended without a certain quantity ("uncertain", see order_outcome). A position that
     still waits for its order counts whatever its ticket says. Indexed lookups only."""
-    active = "p.book=? AND p.status IN ('pending','open','exiting','error')"
+    active = "p.book=? AND p.status IN ('pending','open','exiting','error','unresolved_exit')"
     week = (datetime.now(UTC) - timedelta(days=7)).isoformat()      # older ones only when they are the engine's own
     return c.execute(f"""
         SELECT id, side, qty, code FROM tickets WHERE book=? AND submitted>=? AND status IN ('unconfirmed','uncertain')
@@ -136,6 +136,38 @@ def unresolved_orders(c, book):
         UNION SELECT json_extract(s.value,'$.ref'), 'SELL', json_extract(s.value,'$.sold'), p.code
             FROM automation_positions p, json_each(p.sizing,'$.exit_uncertain') s WHERE {active}""",
                      (book, week, book, book, book, book)).fetchall()
+
+
+def automation_flat(c, book):
+    """Require zero holdings and resolution of automated orders before declaring the book flat."""
+    if c.execute("""SELECT 1 FROM automation_positions WHERE book=?
+                    AND status IN ('pending','open','exiting','error','unresolved_exit') LIMIT 1""", (book,)).fetchone():
+        return False
+    if c.execute("""SELECT 1 FROM paper_automation_jobs j JOIN paper_automation_runs r ON r.id=j.run_id
+                    WHERE r.book=? AND j.status='routing' LIMIT 1""", (book,)).fetchone():
+        return False
+    link = linked(c, book)
+    if link:
+        data = json.loads(link["snapshot"])
+        seen = data.get("positions_at")
+        if not seen or "position_details" not in data or any(D(str(p["shares"])) != 0 for p in data["position_details"]):
+            return False
+        if c.execute("SELECT 1 FROM automation_positions WHERE book=? AND closed_at>? LIMIT 1", (book, seen)).fetchone():
+            return False  # An exit or cancellation settled after that holdings snapshot.
+        if c.execute("""SELECT 1 FROM tickets WHERE book=? AND side='BUY' AND job IS NOT NULL
+                        AND status NOT IN ('filled','cancelled','canceled','rejected','expired','failed') LIMIT 1""", (book,)).fetchone():
+            return False
+        if any(order.get("filled_at") and order["filled_at"] > seen for order in data.get("broker_orders", ())):
+            return False
+        return not unresolved_orders(c, book)
+    from .paper import holdings
+
+    if any(row["shares"] for row in holdings(c, book)):
+        return False
+    if c.execute("SELECT 1 FROM contracts WHERE book=? AND qty>0 LIMIT 1", (book,)).fetchone():
+        return False
+    return not c.execute("""SELECT 1 FROM paper_orders o JOIN paper_automation_jobs j ON j.order_id=o.id
+                            WHERE o.account_id=? AND o.side='buy' AND o.status='pending' LIMIT 1""", (book,)).fetchone()
 
 
 def lost_order_refusal(c, book):
@@ -159,7 +191,7 @@ def _awaited_details(c, book):
         refs += [r["id"] for r in unresolved_orders(c, book)]
         refs += [r[0] for r in c.execute("""
             SELECT json_extract(s.value,'$.ref') FROM automation_positions p, json_each(p.sizing,'$.exit_unpriced') s
-                WHERE p.book=? AND p.status IN ('pending','open','exiting','error')
+                WHERE p.book=? AND p.status IN ('pending','open','exiting','error','unresolved_exit')
             UNION SELECT json_extract(s.value,'$.ref') FROM automation_positions p, json_each(p.sizing,'$.exit_unpriced') s
                 WHERE p.book=? AND p.closed_at>=? AND p.status='closed'""",
                                          (book, book, (datetime.now(UTC) - LATE_REPORTS).isoformat()))]
@@ -522,24 +554,33 @@ def entry_ttl(interval):
 
 
 def _entry_cancel_due(connection, book, ref, moment, partially_filled):
-    """True when an automated BUY must not keep working: its run is paused or stopped, it is stale or past its option
-    cutoff, or it already filled in part. Never true for a manual order."""
-    from .paper_automation import _option_timing
+    """Check the same entry deadline the order had to meet at submission, even while its cancel is in flight."""
+    from . import paper_automation as pa
     from . import standing
 
     entry = connection.execute(
-        """SELECT r.enabled, r.paused_at, t.submitted, j.interval, p.instrument, p.run, p.created_at, p.exit_plan, p.entry_job FROM tickets t
+        """SELECT r.enabled, r.paused_at, t.submitted, j.interval, j.symbol, j.run_id, j.snapshot_id,
+                  p.instrument, p.run, p.created_at, p.exit_plan, p.entry_job FROM tickets t
            JOIN paper_automation_jobs j ON j.id=t.job JOIN paper_automation_runs r ON r.id=j.run_id
            LEFT JOIN automation_positions p ON p.entry_ref=t.id
            WHERE t.id=? AND t.book=? AND t.side='BUY'""", (ref, book)).fetchone()
     if not entry:
         return False
+    if (entry["paused_at"] or not entry["enabled"] or partially_filled
+            or moment - datetime.fromisoformat(entry["submitted"]) >= entry_ttl(entry["interval"])):
+        return True
     cutoff = None
     if entry["instrument"] == "option":
-        cutoff, _ = _option_timing(connection, entry, risk.ExitPlan.from_dict(json.loads(entry["exit_plan"])))
-    return bool(entry["paused_at"] or not entry["enabled"] or partially_filled or (cutoff and moment >= cutoff)
-                or standing.broker_cancel_due(connection, book, moment)
-                or moment - datetime.fromisoformat(entry["submitted"]) >= entry_ttl(entry["interval"]))
+        cutoff, _ = pa._option_timing(connection, entry, risk.ExitPlan.from_dict(json.loads(entry["exit_plan"])))
+    elif entry["exit_plan"]:
+        cutoff = risk.ExitPlan.from_dict(json.loads(entry["exit_plan"])).time_cutoff
+    if cutoff:
+        cutoff -= pa.ENTRY_CUTOFF_LEAD
+    snapshot = pa._snapshot(connection, entry["snapshot_id"]) if entry["snapshot_id"] else None
+    cfg = standing.position_settings(connection, entry) or pa._settings(connection, entry["run_id"])
+    cfg = pa._entry_cfg(cfg, (snapshot or {}).get("facts"), connection=connection, run_id=entry["run_id"],
+                        symbol=entry["symbol"], interval=entry["interval"])
+    return bool((cutoff and moment >= cutoff) or standing.broker_cancel_due(connection, book, moment, cfg=cfg))
 
 
 def cancel_paused_entries(db, book, key, data):
@@ -608,7 +649,7 @@ def exit_alerts(c,book):
     if not exists(c,"automation_positions"):
         return []
     rows=c.execute("""SELECT id,symbol,code,json_extract(sizing,'$.exit_alert') AS alert FROM automation_positions
-                      WHERE book=? AND status IN ('pending','open','exiting','error')
+                      WHERE book=? AND status IN ('pending','open','exiting','error','unresolved_exit')
                       UNION ALL SELECT id,symbol,code,json_extract(sizing,'$.exit_alert') FROM automation_positions
                       WHERE book=? AND closed_at>=? AND status='closed'""",
                    (book,book,(datetime.now(UTC)-timedelta(days=1)).isoformat())).fetchall()
@@ -936,11 +977,27 @@ def refusal(error):
     return f'Webull did not take this order. It says: "{words}"' if words else ""
 
 
+class NoExecutableOptionBid(ValueError):
+    """The local simulator cannot execute this protective sell against the observed market."""
+
+
+def local_option_exit_bid(quote, as_of, quantity=1):
+    from .paper_automation import _live_option_quote
+
+    bid = risk._dec(quote.get("bid")) if _live_option_quote(quote, as_of) else None
+    if bid is not None and quote.get("bid_size") is not None:
+        units = risk._dec(quote["bid_size"])
+        if units is None or units < quantity:
+            return None
+    return bid if bid is not None and bid > 0 else None
+
+
 def submit(db,book,code,option,side,qty,limit,ref,job=None,bracket=None, *, protective=False,
-           position_id=None,hours=order_hours.REGULAR):
+           position_id=None,hours=order_hours.REGULAR, execution_quote=None, execution_as_of=None):
     """Submit one paper order. Its Webull calls go ahead of routine reads, protective SELLs first."""
     with webull.priority(webull.PROTECTIVE if protective else webull.ORDER):
-        return _submit(db,book,code,option,side,qty,limit,ref,job,bracket,protective,position_id,hours)
+        return _submit(db,book,code,option,side,qty,limit,ref,job,bracket,protective,position_id,hours,
+                       execution_quote,execution_as_of)
 
 
 def _limit_text(limit):
@@ -965,7 +1022,8 @@ def _resubmitted(ticket,book,code,option,side,qty,limit,remote,manual,bracket):
     return ticket["status"],f"Already received, not sent again · {side} {qty} {code} {price}"
 
 
-def _submit(db,book,code,option,side,qty,limit,ref,job,bracket,protective,position_id,hours):
+def _submit(db,book,code,option,side,qty,limit,ref,job,bracket,protective,position_id,hours,
+            execution_quote=None,execution_as_of=None):
     if side not in ("BUY","SELL") or type(qty)!=int or qty<1 or not limit.is_finite() or limit<=0:
         raise ValueError("Invalid side, quantity or limit.")
     if hours!=order_hours.REGULAR and (hours not in order_hours.WEBULL or option or job or protective or bracket is not None):
@@ -995,8 +1053,16 @@ def _submit(db,book,code,option,side,qty,limit,ref,job,bracket,protective,positi
             if not q:
                 raise ValueError("No option quote.")
             price=options.executable(q,side)
-        elif option and protective:
-            price = limit
+        elif option and protective and not remote:
+            as_of = execution_as_of or datetime.now(UTC)
+            expiry = options.contract(code)["expiry"]
+            bounds = trading_bounds(as_of.astimezone(UTC), "RTH")
+            open_now = bounds and bounds[0] <= as_of < bounds[1] and as_of.astimezone(EASTERN).date().isoformat() <= expiry
+            price = local_option_exit_bid(execution_quote, as_of, qty) if open_now else None
+            if side != "SELL" or price is None or price < limit:
+                raise NoExecutableOptionBid("A current option bid must cross the protective sell limit.")
+            if price.as_tuple().exponent > -2:
+                price = price.quantize(D(".01"))
         if not remote:
             if manual:
                 ref=f"{ref}|{_limit_text(limit)}"

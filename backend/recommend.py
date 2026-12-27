@@ -47,6 +47,7 @@ from uuid import uuid4
 from . import horizons as horizon_mod
 from .database import BUSY_TIMEOUT_MS
 from .scorecard import DEFAULT_GATE, GateConfig, evaluate_checks, finalize_benchmark, merge_gate
+from .backtest import DEFAULT_LTCG_SCENARIO_RATE, tax_scenarios
 from .signal_core import STRATEGY_ALIASES, live_strategy_name, resolve_strategy, strategy_label, validated_params
 from .tax import DEFAULT_TAX_RATE, after_tax, validate_rate
 
@@ -208,6 +209,8 @@ def rescore(card: dict, gate: GateConfig, tax_rate: float, *, oos_pnls: list | N
     pnls = oos_pnls if oos_pnls and len(oos_pnls) == trades else [float(metrics.get("net_pnl") or 0.0)]
     taxed = after_tax(pnls, tax_rate)
     metrics.update(net_pnl=taxed["net"], tax=taxed["tax"], net_pnl_after_tax=taxed["after_tax"])
+    ltcg_rate = (metrics.get("tax_scenarios") or {}).get("ltcg", {}).get("rate", DEFAULT_LTCG_SCENARIO_RATE)
+    metrics["tax_scenarios"] = tax_scenarios(taxed["net"], tax_rate, ltcg_rate)
     for key in ("folds_total", "folds_positive", "trades"):
         metrics[key] = int(metrics.get(key) or 0)
     if metrics.get("max_drawdown_pct") is None:
@@ -223,8 +226,17 @@ def rescore(card: dict, gate: GateConfig, tax_rate: float, *, oos_pnls: list | N
         benchmark = finalize_benchmark(benchmark, symbol=card.get("symbol", ""), horizon=card.get("horizon", ""),
                                        strategy_net_after_tax=metrics["net_pnl_after_tax"],
                                        starting_equity=float(benchmark["starting_equity"]), tax_rate=tax_rate)
-    return {**card, "metrics": metrics, "checks": checks, "passed": passed, "gate": gate.to_dict(),
-            "tax_rate": tax_rate, "notes": notes, "benchmark": benchmark}
+    out = {**card, "metrics": metrics, "checks": checks, "passed": passed, "gate": gate.to_dict(),
+           "tax_rate": tax_rate, "notes": notes, "benchmark": benchmark}
+    cash = out.get("cash_benchmark") or {}
+    if cash.get("net_pnl") is not None:
+        earned = cash["net_pnl"]
+        out["cash_benchmark"] = dict(cash, ordinary_income={"rate": tax_rate, **after_tax([earned], tax_rate)},
+                                     strategy_pre_tax_net_pnl=taxed["net"], beats=taxed["net"] > earned)
+    spy = out.get("spy_benchmark") or {}
+    if spy.get("net_pnl") is not None:
+        out["spy_benchmark"] = dict(spy, tax_scenarios=tax_scenarios(spy["net_pnl"], tax_rate, ltcg_rate))
+    return out
 
 
 def _expectancy(card: dict) -> float | None:
@@ -517,16 +529,24 @@ def _live_evidence(entry: dict, now: datetime, min_trades: int) -> tuple[dict, l
     card = entry["scorecard"]
     metrics, reasons = card["metrics"], [check["label"] for check in card["checks"] if not check["ok"]]
     reasons += entry["evidence_reasons"]
-    published = (card.get("evidence_scope") or {}).get("published_variant") or {}
+    scope = card.get("evidence_scope") or {}
+    published = scope.get("published_variant") or {}
     net, trades, folds = (_finite(published.get(name)) for name in ("net_pnl", "trades", "folds"))
     if None in (net, trades, folds):
         reasons.append("Run a refresh: this result does not say what its published settings earned.")
-    elif net <= 0:
-        reasons.append("Its published settings made no money after costs in their own test periods "
-                       f"({'-' if net < 0 else ''}${abs(net):,.2f}).")
-    elif trades * folds < min_trades:       # one test period needs the whole minimum on its own, several share it
-        reasons.append(f"Its published settings made {trades:.0f} trades in {folds:.0f} test periods of their own, too few "
-                       f"for a bar of {min_trades}.")
+    else:
+        if net <= 0:
+            reasons.append("Its published settings made no money after costs in their own test periods "
+                           f"({'-' if net < 0 else ''}${abs(net):,.2f}).")
+        if trades < min_trades:
+            reasons.append(f"Its published settings made {trades:.0f} trades in {folds:.0f} test periods of their own, too few "
+                           f"for a bar of {min_trades}.")
+        total_folds = _finite(scope.get("folds"))
+        if max(folds, total_folds or 0) > 1:
+            trade_folds = _finite(published.get("trade_folds"))
+            if trade_folds is None or not 2 <= trade_folds <= folds:
+                coverage = "Coverage is missing." if trade_folds is None else f"Trades cover {trade_folds:.0f} test periods."
+                reasons.append(f"Published settings need trades in at least two distinct test periods. {coverage}")
     generated = _parse_time(entry["generated_at"])
     age = None if generated is None else now - generated
     if age is None or age < timedelta(0):

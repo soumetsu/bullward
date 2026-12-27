@@ -31,7 +31,8 @@ import math
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
 
-from .backtest import max_drawdown, periods_per_year, ratio_metrics
+from .backtest import (DEFAULT_CASH_ANNUAL_RATE, DEFAULT_LTCG_SCENARIO_RATE, cash_benchmark, daily_ratio_metrics,
+                       max_drawdown, periods_per_year, ratio_metrics, tax_scenarios)
 from .tax import DEFAULT_TAX_RATE, after_tax, validate_rate
 from .timeframes import EASTERN
 
@@ -258,10 +259,13 @@ def buy_hold_core(oos_bars: list[dict], starting_equity: float, cost_profile: di
 
 
 def finalize_benchmark(core: dict, *, symbol: str, horizon: str, strategy_net_after_tax: float,
-                       starting_equity: float, tax_rate: float) -> dict:
+                       starting_equity: float, tax_rate: float, ltcg_tax_rate: float | None = None) -> dict:
     """Add the after-tax and comparison fields (recomputed on read when the owner changes the tax rate)."""
     tax_rate = validate_rate(tax_rate)
     out = dict(core)
+    if ltcg_tax_rate is None:
+        ltcg_tax_rate = (out.get("tax_scenarios") or {}).get("ltcg", {}).get("rate", DEFAULT_LTCG_SCENARIO_RATE)
+    out["tax_scenarios"] = tax_scenarios(out["buy_hold_net_pnl"], tax_rate, ltcg_tax_rate)
     out["tax_rate"] = tax_rate
     out["buy_hold_after_tax_return_pct"] = _after_tax(out["buy_hold_net_pnl"], tax_rate) / starting_equity * 100
     strategy = strategy_net_after_tax / starting_equity * 100 if starting_equity else None
@@ -282,7 +286,7 @@ def finalize_benchmark(core: dict, *, symbol: str, horizon: str, strategy_net_af
 
 def buy_hold_benchmark(*, symbol: str, horizon: str, oos_bars: list[dict], oos_trades: list[dict],
                        starting_equity: float, cost_profile: dict | None, strategy_net_after_tax: float,
-                       tax_rate: float = DEFAULT_TAX_RATE) -> dict | None:
+                       tax_rate: float = DEFAULT_TAX_RATE, ltcg_tax_rate: float = DEFAULT_LTCG_SCENARIO_RATE) -> dict | None:
     """The ``benchmark`` block for a scorecard: buy-and-hold over exactly ``oos_bars`` (the concatenated OOS test
     bars, oldest first) versus the rule's after-tax return and time in market. Information only."""
     core = buy_hold_core(oos_bars, starting_equity, cost_profile)
@@ -298,7 +302,7 @@ def buy_hold_benchmark(*, symbol: str, horizon: str, oos_bars: list[dict], oos_t
                             "flat tax on a gain only (no credit for a loss); information only, not part of the pass "
                             "bar."))
     return finalize_benchmark(core, symbol=symbol, horizon=horizon, strategy_net_after_tax=strategy_net_after_tax,
-                              starting_equity=starting_equity, tax_rate=tax_rate)
+                              starting_equity=starting_equity, tax_rate=tax_rate, ltcg_tax_rate=ltcg_tax_rate)
 
 
 def _session_day(timestamp: str):
@@ -310,13 +314,19 @@ def build_scorecard(*, symbol: str, horizon: str, strategy: str, params: dict | 
                     starting_equity: float, total_costs: float, fold_net: list[float], trials: int,
                     period: dict, gate: GateConfig | dict | None = None, tax_rate: float = DEFAULT_TAX_RATE,
                     notes: list[str] | None = None, cost_profile: dict | None = None,
-                    data_depth: dict | None = None, benchmark: dict | None = None) -> dict:
+                    data_depth: dict | None = None, benchmark: dict | None = None,
+                    oos_daily_equities: list[float] | None = None, cash_annual_rate: float = DEFAULT_CASH_ANNUAL_RATE,
+                    ltcg_tax_rate: float = DEFAULT_LTCG_SCENARIO_RATE) -> dict:
     """Exactly the shared-contract Scorecard dict (metrics from out-of-sample data only)."""
     gate = merge_gate(gate) if isinstance(gate, dict) else (gate or DEFAULT_GATE).validated()
     tax_rate = validate_rate(tax_rate)
     metrics = oos_metrics(oos_trades, oos_equities, starting_equity=starting_equity,
                           interval_minutes=interval_minutes, total_costs=total_costs, tax_rate=tax_rate,
                           fold_net=fold_net, trials=trials)
+    if oos_daily_equities is None:
+        oos_daily_equities = oos_equities[1:] if interval == "1d" else []
+    metrics.update(daily_ratio_metrics(oos_daily_equities, starting_equity, cash_annual_rate=cash_annual_rate))
+    metrics["tax_scenarios"] = tax_scenarios(metrics["net_pnl"], tax_rate, ltcg_tax_rate)
     checks = evaluate_checks(metrics, gate)
     passed = all(check["ok"] for check in checks)
     notes = list(notes or [])
@@ -331,4 +341,6 @@ def build_scorecard(*, symbol: str, horizon: str, strategy: str, params: dict | 
         "cost_profile": dict(cost_profile) if cost_profile else None,
         "data_depth": dict(data_depth) if data_depth else None,
         "benchmark": dict(benchmark) if benchmark else None,
+        "cash_benchmark": cash_benchmark(starting_equity, metrics["net_pnl"], period.get("start"), period.get("end"),
+                                         annual_rate=cash_annual_rate, ordinary_rate=tax_rate),
     }

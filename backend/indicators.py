@@ -556,28 +556,20 @@ def orb_signal(bars, settings=None):
     return _attach_bar(points, bars)
 
 
-def adx_signal(bars, settings=None):
-    """Return Wilder ADX trend direction, with explicit trend/range regime."""
-    bars = _normalize_signal_bars(bars)
-    period = _positive_int(settings, "period", 14)
-    threshold = _number(settings, "threshold", 22)
-    if not 0 <= threshold <= 100:
-        raise ValueError("ADX threshold must be between 0 and 100.")
-    points = []
+def _adx_readings(bars, period):
+    """Yield Wilder ADX and directional indexes for normalized, chronological bars."""
     previous = None
     tr_values, plus_values, minus_values = deque(), deque(), deque()
     smooth_tr = smooth_plus = smooth_minus = None
     dx_seed = []
     adx_value = None
-    completed = 0
     for bar in bars:
         if not bar.ended:
-            points.append(_incomplete("ADX"))
+            yield None
             continue
-        completed += 1
         if previous is None:
             previous = bar
-            points.append(_warmup("ADX", completed, 2 * period))
+            yield None
             continue
         upward = bar.high - previous.high
         downward = previous.low - bar.low
@@ -590,7 +582,7 @@ def adx_signal(bars, settings=None):
             plus_values.append(plus_dm)
             minus_values.append(minus_dm)
             if len(tr_values) < period:
-                points.append(_warmup("ADX", completed, 2 * period))
+                yield None
                 continue
             smooth_tr, smooth_plus, smooth_minus = sum(tr_values), sum(plus_values), sum(minus_values)
         else:
@@ -604,11 +596,31 @@ def adx_signal(bars, settings=None):
         if adx_value is None:
             dx_seed.append(dx)
             if len(dx_seed) < period:
-                points.append(_warmup("ADX", completed, 2 * period))
+                yield None
                 continue
             adx_value = sum(dx_seed) / period
         else:
             adx_value = ((period - 1) * adx_value + dx) / period
+        yield adx_value, plus_di, minus_di
+
+
+def adx_signal(bars, settings=None):
+    """Return Wilder ADX trend direction, with explicit trend/range regime."""
+    bars = _normalize_signal_bars(bars)
+    period = _positive_int(settings, "period", 14)
+    threshold = _number(settings, "threshold", 22)
+    if not 0 <= threshold <= 100:
+        raise ValueError("ADX threshold must be between 0 and 100.")
+    points, completed = [], 0
+    for bar, reading in zip(bars, _adx_readings(bars, period)):
+        if not bar.ended:
+            points.append(_incomplete("ADX"))
+            continue
+        completed += 1
+        if reading is None:
+            points.append(_warmup("ADX", completed, 2 * period))
+            continue
+        adx_value, plus_di, minus_di = reading
         regime = "trend" if adx_value >= threshold else "range"
         vote = 0
         if regime == "trend":
@@ -621,6 +633,34 @@ def adx_signal(bars, settings=None):
             regime=regime, confidence=min(1, abs(adx_value - threshold) / max(100 - threshold, threshold, 1)),
         ))
     return _attach_bar(points, bars)
+
+
+EXIT_REGIME_LOOKBACK = 80
+
+
+def exit_regimes(bars, *, latest_only=False):
+    """Causal Wilder ADX(14) with a 22 threshold, independent of entry strategy settings.
+
+    Each value uses at most the last 80 bars, so a longer research history cannot change the
+    value seen by a running engine. Fewer than 28 completed bars or an incomplete current
+    bar yield 'unknown'.
+    """
+    if latest_only:
+        bars = bars[-EXIT_REGIME_LOOKBACK:]
+    bars = _normalize_signal_bars(bars)
+    first = len(bars) - 1 if latest_only and bars else 0
+    labels = []
+    for index in range(first, len(bars)):
+        label = "unknown"
+        if index >= 27 and bars[index].ended:
+            first_in_window = max(0, index + 1 - EXIT_REGIME_LOOKBACK)
+            reading = None
+            for reading in _adx_readings(bars[first_in_window:index + 1], 14):
+                pass
+            if reading is not None:
+                label = "trend" if reading[0] >= 22 else "range"
+        labels.append(label)
+    return labels
 
 
 def rsi_reversion_signal(bars, settings=None):

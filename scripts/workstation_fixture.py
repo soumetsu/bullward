@@ -28,6 +28,7 @@ from backend.main import app
 from backend.observations import initialize_database, record_observation
 from backend.paper import LIVE_BOOK, process_live_account
 from backend.paper_automation import start_automation as real_start_automation
+from backend.timeframes import EASTERN
 from backend.webull import WebullError
 from scripts.check_prompt9 import at, save
 from scripts.check_chart_agent import ScriptedModel
@@ -55,6 +56,13 @@ BUY_FILL = 6
 ACTIONS = {"14:34": "buy", "14:36": "sell", "14:38": "buy", "14:40": "close", "14:41": "wait"}
 CROSSES = {"14:34": "up", "14:36": "down", "14:38": "up", "14:40": "down"}
 VETO = "reject_unsupported_signal"
+
+
+def _closed_history_timestamps(now_utc):
+    """Six ascending times for today's closed orders: the last 12 minutes, cut at Eastern midnight."""
+    midnight = datetime.combine(now_utc.astimezone(EASTERN).date(), datetime.min.time(), EASTERN).astimezone(UTC)
+    start = max(midnight, now_utc - timedelta(minutes=12))
+    return [start + (now_utc - start) * index / 6 for index in range(6)]
 
 
 def record(database, index):
@@ -284,6 +292,7 @@ def serve(port, database):
         from backend.paper import stamp, transaction
         now_utc = datetime.now(UTC)
         ten_days_ago = now_utc - timedelta(days=10)
+        today = _closed_history_timestamps(now_utc)
         with transaction(database) as conn:
             row = conn.execute("SELECT id FROM paper_portfolios WHERE name = 'Imported desk'").fetchone()
             assert row is not None
@@ -292,12 +301,12 @@ def serve(port, database):
             entries = [
                 ("AMD", "buy", "buy", 1, "100", ten_days_ago),
                 ("AMD", "sell", "sell", 1, "120", ten_days_ago + timedelta(minutes=1)),
-                ("TQQQ", "buy", "buy", 1, "40", now_utc - timedelta(minutes=12)),
-                ("TQQQ", "sell", "sell", 1, "50", now_utc - timedelta(minutes=10)),
-                ("NVDA", "buy", "buy", 1, "100", now_utc - timedelta(minutes=8)),
-                ("NVDA", "sell", "sell", 1, "95", now_utc - timedelta(minutes=6)),
-                ("QQQ", "buy", "buy", 1, "500", now_utc - timedelta(minutes=4)),
-                ("QQQ", "sell", "sell", 1, "500", now_utc - timedelta(minutes=2)),
+                ("TQQQ", "buy", "buy", 1, "40", today[0]),
+                ("TQQQ", "sell", "sell", 1, "50", today[1]),
+                ("NVDA", "buy", "buy", 1, "100", today[2]),
+                ("NVDA", "sell", "sell", 1, "95", today[3]),
+                ("QQQ", "buy", "buy", 1, "500", today[4]),
+                ("QQQ", "sell", "sell", 1, "500", today[5]),
             ]
             for index, (sym, action, side, qty, fill_price, when) in enumerate(entries):
                 ts = stamp(when)

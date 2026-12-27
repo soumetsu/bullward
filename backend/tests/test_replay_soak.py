@@ -269,11 +269,14 @@ class StaleDataTests(HarnessCase):
                 self.assertGreater((at - last_print).total_seconds(), replay_soak.FRESH_MS / 1000)
                 self.assertNotIn("session_flatten", names(result))
 
-    def test_option_price_exits_ignore_delayed_and_stale_quotes_but_0dte_flatten_routes(self):
+    def test_delayed_and_stale_quotes_leave_the_0dte_exit_unresolved(self):
         result = replay("option_delayed_quotes", 4, "scalp")
         self.assertInvariantsHold(result)
-        [fill] = [e for e in result.events if e["event"] == "option_fill"]
-        self.assertEqual((fill["side"], fill["qty"], fill["reason"]), ("SELL", 3, "zero_dte_flatten"))
+        self.assertFalse(events(result, "option_fill"))
+        [position] = {item[0] for item in engine_items(result) if item[1:] == ["zero_dte_flatten", "unresolved_exit"]}
+        [end] = events(result, "end")
+        self.assertEqual([row[1:] for row in end["summary"]["positions"] if row[0] == position],
+                         [["unresolved_exit", 3, "zero_dte_flatten", None]])
         scenario = build_scenario("option_delayed_quotes", 4, "AAPL", "scalp")
         delayed_below_stop = [q for q in scenario.quotes if q.bid < 1.3 and not q.is_live(q.received_at)]
         stale_above_target = [q for q in scenario.quotes if q.bid > 3.2 and not q.is_live(q.received_at)]

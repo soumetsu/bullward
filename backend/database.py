@@ -8,7 +8,7 @@ import time
 
 PRIMARY = "primary"
 BARS = "bars"
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 BUSY_TIMEOUT_MS = 30_000
 
 
@@ -1079,6 +1079,172 @@ def _migrate_bars_v18(connection):
     """Paper orders live in the primary database only."""
 
 
+PRIMARY_V19_SCHEMA = (
+    """CREATE INDEX automation_positions_book_symbol_exposure ON automation_positions(book, symbol)
+        WHERE status IN ('pending','open','exiting','error','unresolved_exit')""",
+    """CREATE INDEX automation_positions_run_recent_exits ON automation_positions(run, created_at DESC)
+        WHERE status IN ('closed','cancelled')""",
+    """CREATE TABLE news_articles (
+        id INTEGER PRIMARY KEY, provider TEXT NOT NULL, article_uid TEXT NOT NULL,
+        published_utc TEXT NOT NULL, fetched_at TEXT NOT NULL, title TEXT NOT NULL,
+        summary TEXT, publisher TEXT, url TEXT,
+        insights_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(insights_json)),
+        raw_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(raw_json))
+    )""",
+    "CREATE UNIQUE INDEX news_article_identity ON news_articles(provider, article_uid)",
+    "CREATE INDEX news_articles_published ON news_articles(published_utc)",
+    """CREATE TABLE news_article_tickers (
+        article_id INTEGER NOT NULL REFERENCES news_articles(id) ON DELETE CASCADE,
+        symbol TEXT NOT NULL CHECK (length(symbol) > 0), sentiment TEXT, sentiment_reasoning TEXT,
+        PRIMARY KEY (article_id, symbol)
+    )""",
+    "CREATE INDEX news_tickers_symbol ON news_article_tickers(symbol, article_id)",
+    """CREATE TABLE news_coverage (
+        symbol TEXT NOT NULL, fetched_at TEXT NOT NULL, window_start_utc TEXT NOT NULL, window_end_utc TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (length(status) > 0), article_count INTEGER NOT NULL CHECK (article_count >= 0), note TEXT,
+        PRIMARY KEY (symbol, fetched_at, window_start_utc, window_end_utc), CHECK (window_start_utc <= window_end_utc)
+    )""",
+    "CREATE INDEX news_coverage_window ON news_coverage(symbol, window_end_utc, window_start_utc)",
+    """CREATE TABLE news_verdicts (
+        id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, as_of_utc TEXT NOT NULL,
+        verdict TEXT NOT NULL CHECK (length(verdict) > 0), materiality TEXT NOT NULL,
+        action TEXT NOT NULL CHECK (length(action) > 0), tighten_until TEXT, summary TEXT NOT NULL,
+        article_ids_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(article_ids_json)),
+        provider TEXT, model TEXT, created_at TEXT NOT NULL
+    )""",
+    "CREATE INDEX news_verdicts_symbol_as_of ON news_verdicts(symbol, as_of_utc)",
+    "CREATE VIRTUAL TABLE news_fts USING fts5(title, summary, insights, tickers)",
+    """CREATE TRIGGER news_fts_article_insert AFTER INSERT ON news_articles BEGIN
+        INSERT INTO news_fts(rowid, title, summary, insights, tickers)
+        VALUES (new.id, new.title, new.summary, new.insights_json, '');
+    END""",
+    """CREATE TRIGGER news_fts_article_update AFTER UPDATE OF id, title, summary, insights_json ON news_articles BEGIN
+        UPDATE news_fts SET rowid=new.id, title=new.title, summary=new.summary, insights=new.insights_json
+        WHERE rowid=old.id;
+    END""",
+    """CREATE TRIGGER news_fts_article_delete AFTER DELETE ON news_articles BEGIN
+        DELETE FROM news_fts WHERE rowid=old.id;
+    END""",
+    *(f"""CREATE TRIGGER news_fts_ticker_{event.lower()} AFTER {event} ON news_article_tickers BEGIN
+        UPDATE news_fts SET tickers=(SELECT group_concat(symbol, ' ') FROM news_article_tickers WHERE article_id={article_id})
+        WHERE rowid={article_id};
+    END""" for event, article_id in (("INSERT", "new.article_id"), ("DELETE", "old.article_id"))),
+    """CREATE TRIGGER news_fts_ticker_update AFTER UPDATE OF article_id, symbol ON news_article_tickers BEGIN
+        UPDATE news_fts SET tickers=(SELECT group_concat(symbol, ' ') FROM news_article_tickers WHERE article_id=old.article_id)
+        WHERE rowid=old.article_id;
+        UPDATE news_fts SET tickers=(SELECT group_concat(symbol, ' ') FROM news_article_tickers WHERE article_id=new.article_id)
+        WHERE rowid=new.article_id;
+    END""",
+    """CREATE TABLE position_theses (
+        position_id TEXT NOT NULL PRIMARY KEY REFERENCES automation_positions(id) ON DELETE CASCADE,
+        run TEXT NOT NULL REFERENCES paper_automation_runs(id), symbol TEXT NOT NULL, sleeve TEXT NOT NULL,
+        thesis_json TEXT NOT NULL CHECK (json_valid(thesis_json)), min_hold_until TEXT,
+        entry_regime TEXT, event_status TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    )""",
+    "CREATE INDEX position_theses_run ON position_theses(run, symbol)",
+    """CREATE TABLE arena_experiments (
+        id TEXT NOT NULL PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL CHECK (length(status) > 0),
+        champion_config_json TEXT NOT NULL CHECK (json_valid(champion_config_json)),
+        started_at TEXT, ended_at TEXT, created_at TEXT NOT NULL, note TEXT,
+        CHECK (ended_at IS NULL OR (started_at IS NOT NULL AND ended_at >= started_at))
+    )""",
+    "CREATE INDEX arena_experiments_status ON arena_experiments(status, created_at)",
+    """CREATE TABLE arena_runs (
+        id TEXT NOT NULL PRIMARY KEY, experiment_id TEXT NOT NULL REFERENCES arena_experiments(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK (role IN ('champion', 'challenger')), label TEXT NOT NULL,
+        config_json TEXT NOT NULL CHECK (json_valid(config_json)), initial_cash REAL NOT NULL CHECK (initial_cash >= 0),
+        status TEXT NOT NULL CHECK (length(status) > 0), created_at TEXT NOT NULL
+    )""",
+    "CREATE INDEX arena_runs_experiment ON arena_runs(experiment_id, role)",
+    """CREATE TABLE arena_equity_points (
+        arena_run_id TEXT NOT NULL REFERENCES arena_runs(id) ON DELETE CASCADE, as_of_utc TEXT NOT NULL,
+        equity REAL NOT NULL, cash REAL NOT NULL, positions_value REAL NOT NULL, drawdown_pct REAL NOT NULL,
+        open_stop_risk_pct REAL NOT NULL CHECK (open_stop_risk_pct >= 0),
+        turnover REAL NOT NULL CHECK (turnover >= 0), api_spend REAL NOT NULL CHECK (api_spend >= 0),
+        metrics_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(metrics_json)), PRIMARY KEY (arena_run_id, as_of_utc)
+    )""",
+    """CREATE TABLE guided_plans (
+        id TEXT NOT NULL PRIMARY KEY, book TEXT NOT NULL REFERENCES paper_portfolios(id) ON DELETE CASCADE,
+        profile_id TEXT NOT NULL REFERENCES workstation_profiles(id),
+        tier TEXT NOT NULL CHECK (tier IN ('conservative', 'moderate', 'growth', 'aggressive')),
+        targets_json TEXT NOT NULL CHECK (json_valid(targets_json)),
+        drift_band_pct REAL NOT NULL CHECK (drift_band_pct >= 0), rebalance_cadence TEXT NOT NULL,
+        auto_deploy_cash INTEGER NOT NULL DEFAULT 0 CHECK (auto_deploy_cash IN (0, 1)),
+        status TEXT NOT NULL CHECK (length(status) > 0), last_rebalanced_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    )""",
+    "CREATE INDEX guided_plans_book ON guided_plans(book, status)",
+    "CREATE INDEX guided_plans_profile ON guided_plans(profile_id, status)",
+    """CREATE TABLE guided_rebalance_proposals (
+        id TEXT NOT NULL PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES guided_plans(id) ON DELETE CASCADE,
+        book TEXT NOT NULL REFERENCES paper_portfolios(id) ON DELETE CASCADE, as_of_utc TEXT NOT NULL,
+        trigger_reason TEXT NOT NULL, trades_json TEXT NOT NULL CHECK (json_valid(trades_json)),
+        drift_json TEXT NOT NULL CHECK (json_valid(drift_json)), status TEXT NOT NULL CHECK (length(status) > 0),
+        created_at TEXT NOT NULL, executed_at TEXT
+    )""",
+    "CREATE INDEX guided_proposals_plan ON guided_rebalance_proposals(plan_id, as_of_utc)",
+    "CREATE INDEX guided_proposals_book ON guided_rebalance_proposals(book, status, as_of_utc)",
+    """CREATE TABLE distributions (
+        id TEXT NOT NULL PRIMARY KEY, book TEXT NOT NULL REFERENCES paper_portfolios(id) ON DELETE CASCADE,
+        symbol TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('dividend', 'interest', 'yield')),
+        ex_date TEXT, pay_date TEXT NOT NULL, amount_per_share REAL NOT NULL CHECK (amount_per_share >= 0),
+        shares REAL NOT NULL CHECK (shares >= 0), total_amount REAL NOT NULL CHECK (total_amount >= 0),
+        credited_at TEXT, UNIQUE (book, symbol, kind, pay_date)
+    )""",
+    "CREATE INDEX distributions_book_pay_date ON distributions(book, pay_date)",
+)
+
+
+def _v19_table_schema(connection, table):
+    rows = connection.execute("SELECT type, sql FROM sqlite_schema WHERE tbl_name=? AND sql IS NOT NULL "
+                              "ORDER BY type='table' DESC, type, name", (table,)).fetchall()
+    return rows[0][1], [sql for _, sql in rows[1:]]
+
+
+def _v19_replace(table, connection, before, after):
+    schema, dependents = _v19_table_schema(connection, table)
+    _, definition = schema.split("(", 1)
+    if before not in definition:
+        raise RuntimeError(f"Unexpected v18 constraint in {table}.")
+    replacement = f"{table}_v19"
+    connection.execute(f"CREATE TABLE {replacement} ({definition.replace(before, after, 1)}")
+    columns = ", ".join(row[1] for row in connection.execute(f"PRAGMA table_info({table})"))
+    connection.execute(f"INSERT INTO {replacement}(rowid, {columns}) SELECT rowid, * FROM {table}")
+    connection.execute(f"DROP TABLE {table}")
+    connection.execute(f"ALTER TABLE {replacement} RENAME TO {table}")
+    for sql in dependents:
+        connection.execute(sql)
+
+
+def _migrate_primary_v19(connection):
+    horizons = "'scalp', 'intraday', 'swing'"
+    extended = f"{horizons}, 'multi_sleeve', 'guided'"
+    for table in ("automation_run_settings", "strategy_scorecards"):
+        _v19_replace(table, connection, horizons, extended)
+    _add_column(connection, "automation_run_settings", "mode",
+                "TEXT NOT NULL DEFAULT 'legacy' CHECK (mode IN ('active', 'guided', 'legacy'))")
+
+    # scanner_exit_targets is the only v18 child of the three rebuilt tables. Move it out of the way before
+    # dropping its parent so ON DELETE CASCADE cannot discard its rows while foreign_keys stays enabled.
+    child, dependents = _v19_table_schema(connection, "scanner_exit_targets")
+    connection.execute("CREATE TEMP TABLE scanner_exit_targets_v19 AS SELECT rowid, * FROM scanner_exit_targets")
+    connection.execute("DROP TABLE scanner_exit_targets")
+    states = "'pending', 'open', 'exiting', 'closed', 'cancelled', 'error'"
+    _v19_replace("automation_positions", connection, states, f"{states}, 'unresolved_exit'")
+    connection.execute(child)
+    connection.execute("INSERT INTO scanner_exit_targets(rowid, job, position) SELECT * FROM scanner_exit_targets_v19")
+    connection.execute("DROP TABLE scanner_exit_targets_v19")
+    for sql in dependents:
+        connection.execute(sql)
+    _add_column(connection, "live_execution_state", "kill_mode", "TEXT NOT NULL DEFAULT 'halt_all' "
+                "CHECK (kill_mode IN ('halt_all', 'kill_new_risk'))")
+    for statement in PRIMARY_V19_SCHEMA:
+        connection.execute(statement)
+
+
+def _migrate_bars_v19(connection):
+    """News, portfolio plans and automation controls live in the primary database only."""
+
+
 PRIMARY_MIGRATIONS = {
     1: _migrate_primary_v1,
     2: _migrate_primary_v2,
@@ -1098,6 +1264,7 @@ PRIMARY_MIGRATIONS = {
     16: _migrate_primary_v16,
     17: _migrate_primary_v17,
     18: _migrate_primary_v18,
+    19: _migrate_primary_v19,
 }
 BARS_MIGRATIONS = {
     1: _migrate_bars_v1,
@@ -1118,6 +1285,7 @@ BARS_MIGRATIONS = {
     16: _migrate_bars_v16,
     17: _migrate_bars_v17,
     18: _migrate_bars_v18,
+    19: _migrate_bars_v19,
 }
 
 

@@ -11,10 +11,10 @@ def test_lifecycle_counts_cover_only_the_selected_account(http, account_db):
                                                "password": "Rudder!Lake7"}).json()["account"]["id"]
     portfolios = [workspace.create_portfolio(account_db, owner, workspace.PortfolioSettings(name=name))["id"]
                   for name in ("One", "Two")]
-    runs = [pa.start_automation(account_db, pa.AutomationStart(book=book, mode="sma", symbol="SPY",
+    runs = [pa.start_automation(account_db, pa.AutomationStart(legacy_mode=True, book=book, mode="sma", symbol="SPY",
                                                                symbols=["SPY", "MSFT"]))["run"]["id"]
             for book in portfolios]
-    other = pa.start_automation(account_db, pa.AutomationStart(mode="sma", symbol="QQQ"))["run"]["id"]
+    other = pa.start_automation(account_db, pa.AutomationStart(legacy_mode=True, mode="sma", symbol="QQQ"))["run"]["id"]
     run_pause.pause(account_db, runs[1])
     lifecycle = standing.lifecycle_state
     with patch.object(standing, "lifecycle_state",

@@ -90,9 +90,10 @@ class CrossoverSellOwnershipTests(LiveCase):
         with transaction(self.db) as c:
             pa._store_signal(c, run_id, "AAPL", {"candle": ENTRY_CANDLE_AFTER, "signal": -1, "regime": "trend"})
         trade(self.db, "AAPL", 100.5, CLOCK - timedelta(seconds=20))
-        events = pa.monitor_exits(self.db, now=CLOCK - timedelta(seconds=10))
+        self.assertEqual(pa.monitor_exits(self.db, now=CLOCK - timedelta(seconds=10)), [])
+        events = pa.monitor_exits(self.db, now=CLOCK)
         self.assertIn((row["id"], "signal_reversal", "submitted"), events)
-        pa.monitor_exits(self.db, now=CLOCK - timedelta(seconds=5))
+        pa.monitor_exits(self.db, now=CLOCK + timedelta(seconds=5))
         self.assertEqual(self.sells(), [{"quantity": 10, "status": "pending"}])
 
     def test_scalp_profile_without_signal_reversal_never_sells_on_crossover(self):
@@ -152,13 +153,21 @@ class CrossoverSellOwnershipTests(LiveCase):
         self.crossover(run_id, "down")
         self.assertEqual(self.sells(), [{"quantity": 5, "status": "pending"}])
 
-    def test_unmanaged_run_still_sells_on_crossover(self):
-        """Regression: without a managed position the deterministic crossover sell is unchanged."""
+    def test_bearish_crossover_cannot_sell_40_manual_shares(self):
         state = self.start(mode="sma")
-        self.hold_shares(6)
+        self.hold_shares(40)
         job = self.crossover(state["run"]["id"], "down")
-        self.assertEqual(job["status"], "pending", job)
-        self.assertEqual(self.sells(), [{"quantity": 6, "status": "pending"}])
+        self.assertEqual(job["status"], "no_order", job)
+        self.assertEqual(self.sells(), [])
+        self.assertEqual(self.shares(), 40)
+
+    def test_pending_sells_reserve_part_of_the_assigned_quantity(self):
+        self.hold_shares(40)
+        run_id, _ = self.position(opened=CLOCK - timedelta(minutes=4), quantity=5)
+        with transaction(self.db) as c:
+            paper_order = pa.submit_order(c, "live", "AAPL", "sell", "manual-sell", 2, None)
+            self.assertEqual(paper_order["status"], "pending")
+            self.assertEqual(pa._exit_quantity(c, run_id, "AAPL", 40), 3)
 
 
 class OvernightRefusalTests(LiveCase):

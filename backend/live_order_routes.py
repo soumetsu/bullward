@@ -77,6 +77,7 @@ class HandOver(Body):
 
 class Kill(Body):
     reason: str | None = Field(default=None, max_length=200)
+    mode: Literal["halt_all", "kill_new_risk"] = "halt_all"
 
 
 class Liquidation(Body):
@@ -96,7 +97,7 @@ def read_status(profile: Profile, path: Database):
 
 @router.post("/execution/kill")
 async def kill(body: Kill, profile: Profile, path: Database):
-    done = await execution.kill(path, profile, body.reason)
+    done = await execution.kill(path, profile, body.reason, body.mode)
     return dict(done, status=await asyncio.to_thread(_with_automation, done["status"], path, profile))
 
 

@@ -260,7 +260,7 @@ def test_changes_between_the_plan_and_the_write_lock_are_caught(http, temp_db, m
         if change == "order":
             guard(temp_db, book, "order")
         elif change == "resume":
-            pa.start_automation(temp_db, pa.AutomationStart(symbol="SPY", book=book, mode="sma"))
+            pa.start_automation(temp_db, pa.AutomationStart(legacy_mode=True, symbol="SPY", book=book, mode="sma"))
         else:
             with paper.transaction(temp_db) as c:
                 c.execute("UPDATE paper_positions SET shares=9 WHERE account_id=? AND symbol='AAPL'", (book,))
@@ -1259,7 +1259,7 @@ def test_working_orders_and_tickets_protect_their_symbol(http, temp_db, kind):
 def test_replace_needs_a_paused_run_and_leaves_managed_positions(http, temp_db):
     from backend import run_pause
     book = make_book(temp_db)
-    run_id = pa.start_automation(temp_db, pa.AutomationStart(symbol="AAPL", book=book, mode="sma"))["run"]["id"]
+    run_id = pa.start_automation(temp_db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", book=book, mode="sma"))["run"]["id"]
     with paper.transaction(temp_db) as c:
         plan = json.dumps({"side": "long", "entry_price": 90, "stop_loss": 80})
         c.execute("""INSERT INTO automation_positions (id,run,book,symbol,code,instrument,venue,quantity,entry_price,
@@ -1285,7 +1285,7 @@ def test_replace_needs_a_paused_run_and_leaves_managed_positions(http, temp_db):
 def test_f5_a_managed_symbol_with_a_working_order_shows_both_reasons(http, temp_db):
     from backend import run_pause
     book = make_book(temp_db)
-    run_id = pa.start_automation(temp_db, pa.AutomationStart(symbol="AAPL", book=book, mode="sma"))["run"]["id"]
+    run_id = pa.start_automation(temp_db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", book=book, mode="sma"))["run"]["id"]
     with paper.transaction(temp_db) as c:
         plan = json.dumps({"side": "long", "entry_price": 90, "stop_loss": 80})
         c.execute("""INSERT INTO automation_positions (id,run,book,symbol,code,instrument,venue,quantity,entry_price,
@@ -1426,7 +1426,7 @@ def test_watchlist_edited_after_the_preview_is_stale(http, temp_db):
 
 def test_watchlist_import_leaves_active_run_symbols_alone(http, temp_db):
     key = make_list(http, "SPY", "AAPL")
-    pa.start_automation(temp_db, pa.AutomationStart(symbol="SPY", symbols=["SPY", "AAPL"], book="live", mode="sma"))
+    pa.start_automation(temp_db, pa.AutomationStart(legacy_mode=True, symbol="SPY", symbols=["SPY", "AAPL"], book="live", mode="sma"))
     before = table(temp_db, "run_symbols")
     run_import(http, key, "replace", "NVDA\n", "Core", "watchlists", "Symbol\n")
     assert before and table(temp_db, "run_symbols") == before

@@ -53,7 +53,7 @@ class FullBarGateTests(SelectionCase):
 
     def test_owner_can_still_confirm_and_start_a_base_bar_only_strategy(self):
         seed(self.db, [card("ema_cross")], weak=("ema_cross",))
-        state = pa.start_automation(self.db, pa.AutomationStart(symbol="AAPL", book="live", selection="auto",
+        state = pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", book="live", selection="auto",
                                                                 horizon="scalp", confirmed={"AAPL": "ema"}))
         selection = state["symbols"][0]["selection"]
         self.assertEqual((selection["status"], selection["source"]), ("active", "owner"))
@@ -63,7 +63,7 @@ class FullBarGateTests(SelectionCase):
 
     def test_a_scheduled_check_drops_an_incumbent_that_lost_its_evidence(self):
         seed(self.db, [card("ema_cross")])
-        state = pa.start_automation(self.db, pa.AutomationStart(symbol="AAPL", book="live", selection="auto",
+        state = pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", book="live", selection="auto",
                                                                 horizon="scalp"))
         run_id = state["run"]["id"]
         before = sel.current(self.db, run_id, "AAPL")
@@ -109,11 +109,16 @@ class FullBarGateTests(SelectionCase):
         untested, = sel._proposal(sel.build_candidates(self.db, "MSFT", "scalp", "1m"))
         self.assertEqual((untested["entry_rule"], untested["exit_profile"]), ("edge", None))
 
-    def test_a_card_from_another_interval_does_not_lend_its_entry_rule_or_profile(self):
+    def test_a_5m_card_is_a_research_lead_for_a_1m_run(self):
         built = card("ema_cross", interval="5m")
         built["exit_profile"] = exits.ExitProfile(horizon="scalp", stop_atr=2.5, max_hold_bars=30).to_dict()
         seed(self.db, [built])
-        member, = self.select(FakeRouter(raise_import=True), interval="1m")["active"]     # still eligible, as before
+        selected = self.select(FakeRouter(raise_import=True), interval="1m")
+        self.assertEqual((selected["status"], selected["active"]), ("awaiting_confirmation", []))
+        candidate = next(row for row in selected["candidates"] if row["strategy"] == "ema")
+        self.assertFalse(candidate["eligible"])
+        self.assertIn("Tested on 5m", candidate["interval_warning"])
+        member, = selected["proposal"]
         self.assertEqual((member["entry_rule"], member["exit_profile"]), ("edge", None))
         self.assertEqual((member["policy"]["interval"], member["policy"]["instrument"]), ("5m", "stock"))
 
@@ -221,7 +226,7 @@ class PickComparisonTests(SelectionCase):
 
     def test_the_stored_record_names_the_set_after_the_switch_policy(self):
         seed_cards(self.db, [card("ema_cross"), card("macd")])
-        run_id = pa.start_automation(self.db, pa.AutomationStart(symbol="AAPL", book="live", selection="auto",
+        run_id = pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", book="live", selection="auto",
                                                                  horizon="scalp"))["run"]["id"]
         result = self.select(FakeRouter(check=check({"ema": 0.9, "macd": 0.8}), pick={"strategies": [{"strategy": "macd"}]}))
         result["cycle_trigger"] = "schedule"
@@ -242,7 +247,7 @@ class RetryTests(SelectionCase):
     def failing(self, error, attempts, stage="strategy_check"):
         """Drive the supervisor. Calls of ``stage`` fail: with ``error``, or for "once" only the first time."""
         seed_cards(self.db, [card("ema_cross")])
-        run_id = pa.start_automation(self.db, pa.AutomationStart(symbol="AAPL", book="live", selection="auto",
+        run_id = pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", book="live", selection="auto",
                                                                  horizon="scalp"))["run"]["id"]
         calls, waits = [], []
 

@@ -11,6 +11,7 @@ import PortfolioSwitcher from './PortfolioSwitcher.vue'
 import {
   DEFAULT_ANALYSIS_MODE,
   allowedMode,
+  awaitsPortfolio,
   FALLBACK_REASONS,
   holdDaysMax,
   HOLD_DAYS_MIN,
@@ -24,6 +25,7 @@ import {
   fetchAnalyzeReasons,
   formatDuration,
   formatQuoteAge,
+  portfolioChangeAction,
   resultFreshness,
   runAnalyze,
 } from '../analyzer'
@@ -101,8 +103,14 @@ watch([holdDays, selectedReasons, reasoning], () => {
 watch(side, () => {
   if (response.value || running.value) invalidateResults()
 })
-watch(() => props.portfolio?.id, () => {
-  if (analysisMode.value === 'portfolio' && (response.value || running.value)) invalidateResults()
+watch(() => props.portfolio?.id, (nextId, prevId) => {
+  const action = portfolioChangeAction({ prevId, nextId, mode: analysisMode.value, pending: Boolean(pendingAnalyze) })
+  if (action === 'run') {
+    const waiting = pendingAnalyze
+    pendingAnalyze = null
+    running.value = false
+    submitAnalysis(waiting)
+  } else if (action === 'invalidate' && (response.value || running.value)) invalidateResults()
 })
 
 const reasonsCatalog = ref(FALLBACK_REASONS.map(item => ({ ...item })))
@@ -134,6 +142,8 @@ const analyzedPortfolioName = ref('')
 let reasonsController = null
 let analyzeController = null
 let requestSeq = 0
+// An Analyze click that arrived before the portfolio did: its options, until it runs or is cancelled.
+let pendingAnalyze = null
 
 const isStockOnly = computed(() => analysisMode.value === 'stock_only')
 const hasStockTarget = computed(() => targets.value.some(t => t.kind === 'stock'))
@@ -145,6 +155,7 @@ const expiryBounds = computed(() => expiryDateBounds())
 
 function invalidateResults({ clearStatus = true } = {}) {
   requestSeq += 1
+  pendingAnalyze = null
   if (analyzeController) {
     analyzeController.abort()
     analyzeController = null
@@ -254,6 +265,12 @@ async function submitAnalysis({ refreshHistory = false } = {}) {
   if (!checked.ok) {
     return
   }
+  if (awaitsPortfolio(checked.payload.mode, props.portfolio?.id)) {
+    pendingAnalyze = { refreshHistory }
+    running.value = true
+    statusMessage.value = 'Waiting for your portfolio to load…'
+    return
+  }
 
   analyzeController?.abort()
   const controller = new AbortController()
@@ -311,9 +328,10 @@ function handleSwitchHorizon(nextHorizon) {
 }
 
 function cancelAnalysis() {
-  if (!running.value || !analyzeController) return
+  if (!running.value) return
   requestSeq += 1
-  analyzeController.abort()
+  pendingAnalyze = null
+  analyzeController?.abort()
   analyzeController = null
   running.value = false
   statusMessage.value = 'Analysis cancelled. No orders were placed.'

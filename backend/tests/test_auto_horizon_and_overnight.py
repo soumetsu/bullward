@@ -91,6 +91,7 @@ def test_auto_horizon_assigns_best_horizon_per_ticker_in_single_run(tmp_path):
     _seed_scorecard(db, symbol="SPY", horizon="swing", interval="1d", strategy="ema_cross", passed=False)
 
     settings = pa.AutomationStart(
+        legacy_mode=True,
         selection="auto",
         horizon_mode="auto",
         allow_overnight=True,
@@ -145,6 +146,7 @@ def test_overnight_kill_switch_blocks_opt_in_while_default_allows_auto(tmp_path,
 
     # Auto-horizon with allow_overnight=True succeeds without INVEST_ALLOW_OVERNIGHT=1.
     settings = pa.AutomationStart(
+        legacy_mode=True,
         selection="auto",
         horizon_mode="auto",
         allow_overnight=True,
@@ -211,6 +213,7 @@ def test_entry_engine_claims_per_symbol_intervals_and_prioritizes_open_positions
     _seed_scorecard(db, symbol="TLT", horizon="scalp", interval="5m", strategy="ema_cross", passed=True)
 
     settings = pa.AutomationStart(
+        legacy_mode=True,
         selection="auto",
         horizon_mode="auto",
         allow_overnight=True,
@@ -330,6 +333,7 @@ def test_option_expiry_targeting_and_day_before_cutoff_with_0dte_invariant():
 def test_standing_settings_update_supports_universe_and_protects_open_positions(tmp_path):
     db = _fresh_db(tmp_path)
     settings = pa.AutomationStart(
+        legacy_mode=True,
         selection="auto",
         horizon_mode="auto",
         allow_overnight=True,
@@ -428,6 +432,7 @@ def test_small_portfolio_options_override_allows_one_contract_with_hard_caps(tmp
     state = pa.start_automation(
         db,
         pa.AutomationStart(
+            legacy_mode=True,
             selection="auto", horizon_mode="auto", allow_overnight=True, options=True,
             small_portfolio_options_override=True, universe={"preset": "spy_qqq"}, book="live",
         ),
@@ -474,6 +479,7 @@ def test_webull_stock_entry_preserves_frozen_auto_horizon_exit_profile(tmp_path)
     state = pa.start_automation(
         db,
         pa.AutomationStart(
+            legacy_mode=True,
             selection="auto", horizon_mode="auto", allow_overnight=False,
             universe={"preset": "spy_qqq"}, book="live", interval="15m",
         ),
@@ -601,6 +607,7 @@ def test_option_plans_enforce_earliest_cutoff_and_reject_expiry_day(tmp_path):
     state = pa.start_automation(
         db,
         pa.AutomationStart(
+            legacy_mode=True,
             selection="auto", horizon_mode="auto", allow_overnight=False, options=True,
             universe={"preset": "spy_qqq"}, book="live", interval="15m",
         ),
@@ -692,6 +699,7 @@ def test_pre_open_and_resume_preserve_per_ticker_horizon_and_switch_policy_track
     state = pa.start_automation(
         db,
         pa.AutomationStart(
+            legacy_mode=True,
             selection="auto", horizon_mode="auto", allow_overnight=True,
             universe={"preset": "spy_qqq"}, book="live", interval="15m",
         ),

@@ -97,8 +97,7 @@ def signal_cases(count, seed=87):
             snapshot = {"facts": facts, "candles": bars, "missing": ["old", "kept"]}
             stored = {}
             with patch.object(pa, "_finish_enrich", side_effect=lambda db, snap, cfg, record, crossover, **kwargs:
-                              stored.update(cfg=cfg, crossover=crossover, **{key: kwargs[key] for key in (
-                                  "exit_position", "unmanaged_sell")})), \
+                              stored.update(cfg=cfg, crossover=crossover, exit_position=kwargs["exit_position"])), \
                     patch.object(indicators, "evaluate_strategy", indicators.evaluate_strategy if real else scripted):
                 record, crossover, decision = pa._enrich_auto(
                     None, snapshot, {"horizon_mode": "auto", "allow_overnight": False}, selection=selection, held=held,
@@ -258,10 +257,10 @@ def digest(cases):
 
 
 class ExtractionTests(unittest.TestCase):
-    """780 seeded cases against the digests of the code before the extraction."""
+    """780 seeded cases covering the shared rules and the Prompt 93A signal and exit changes."""
 
     def test_signals(self):
-        self.assertEqual(digest(signal_cases(240)), "b3c9287d4d3dde64")
+        self.assertEqual(digest(signal_cases(240)), "87e650bc28e62859")
 
     def test_reads(self):
         self.assertEqual(digest(read_cases(240)), "70fa68859d804a24")
@@ -270,7 +269,7 @@ class ExtractionTests(unittest.TestCase):
         self.assertEqual(digest(sizing_cases(120)), "caa507291e12dbbe")
 
     def test_exits(self):
-        self.assertEqual(digest(exit_cases(180)), "c3b841ea1d43a558")
+        self.assertEqual(digest(exit_cases(180)), "88bb7190a1078b65")
 
 
 class PurityTests(unittest.TestCase):
@@ -448,7 +447,8 @@ class QualifiedTests(DbCase):
         built = card(strategy, **kwargs)
         built["exit_profile"] = exits.default_profile(built["horizon"]).to_dict()
         built["period"] = {"start": "2026-04-01T14:30:00Z", "end": "2026-12-15T20:59:00Z"}
-        built["evidence_scope"] = {"published_variant": {"folds": 2, "trades": 60, "net_pnl": net}}
+        built["evidence_scope"] = {"folds": 2, "published_variant": {
+            "folds": 2, "trade_folds": 2, "trades": 120, "largest_fold_share": 0.5, "net_pnl": net}}
         return built
 
     def ask(self, *cards, now=NOW, horizon="scalp", interval="1m", save=True, **kwargs):
@@ -474,6 +474,24 @@ class QualifiedTests(DbCase):
         result = signal_core.evaluate_strategies(bars=bars, candle=bars[-1]["timestamp"], interval="1m", active=[found])
         self.assertEqual(result.record["active"], ["ema"])
         self.assertEqual(sum("strategy_scorecards" in read for read in self.reads), 1)
+
+    def test_published_trades_are_counted_once_and_cover_distinct_folds(self):
+        for counts, eligible in (([1] * 10, False), ([50, 49], False), ([100], True),
+                                 ([60, 40], True), ([70, 30, 1], True), ([101, 0, 0], False)):
+            with self.subTest(counts=counts):
+                tested = self.card()
+                tested["evidence_scope"] = {"folds": len(counts), "published_variant": {
+                    "folds": len(counts), "trades": sum(counts), "trade_folds": sum(count > 0 for count in counts),
+                    "largest_fold_share": max(counts) / sum(counts), "net_pnl": 250.0}}
+                result = self.ask(tested)
+                self.assertEqual(result["qualified"], eligible, result.get("reasons"))
+                if eligible:
+                    self.assertEqual(result["numbers"]["published"]["trades"], sum(counts))
+                    self.assertEqual(result["numbers"]["published"]["largest_fold_share"], max(counts) / sum(counts))
+                elif sum(counts) < 100:
+                    self.assertIn(f"made {sum(counts)} trades", result["reason"])
+                else:
+                    self.assertIn("distinct test periods", result["reason"])
 
     def test_each_rule_refuses_with_its_own_reason(self):
         good = self.card()

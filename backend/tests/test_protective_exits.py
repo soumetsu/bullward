@@ -2,7 +2,7 @@
 stale quotes, stale entries and order tracking between polls (X1: C7, C8/T1, T12, T13, T19). No network."""
 
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 import json
 import threading
@@ -1146,10 +1146,40 @@ class AttemptTests(Case):
         [row] = self.rows("SELECT * FROM automation_positions")
         sizing = json.loads(row["sizing"])
         self.assertEqual((row["status"], sizing["exit_chase"]["reason"], sizing["exit_alert"]["code"]),
-                         ("open", "time_cutoff", "no_exit_price"))
+                         ("unresolved_exit", "time_cutoff", "exit_unresolved"))
         later = CLOCK + timedelta(seconds=12)
         pa.monitor_exits(self.db, now=later, option_quotes=lambda codes: quote(1.0, later))
         self.assertEqual(self.rows("SELECT price FROM tickets WHERE side='SELL'"), [{"price": "1.00"}])
+
+    def test_delayed_bid_leaves_forced_local_option_exit_unresolved(self):
+        run, lot = self.position(code=CODE, instrument="option", entry=2.0, quantity=1, opened=CLOCK - timedelta(minutes=5),
+                                 plan=risk.build_exit_plan(2.0, stop_pct=0.35, expiry="2026-12-21",
+                                                           time_cutoff=CLOCK - timedelta(minutes=1)))
+        delayed = quote(4.0, CLOCK - timedelta(minutes=15))
+        delayed[CODE].update(delayed=True, delay=15)
+        with transaction(self.db) as c:
+            c.execute("INSERT INTO contracts VALUES ('live',?,1,'200','4.00',?)", (CODE, CLOCK.isoformat()))
+        pa.monitor_exits(self.db, now=CLOCK, option_quotes=lambda codes: delayed)
+        current = pa.automation_state(self.db, run)
+        [position] = current["positions"]
+        self.assertEqual((position["id"], position["status"], position["exit_price"], position["closed_at"]),
+                         (lot["id"], "unresolved_exit", None, None))
+        self.assertEqual(position["sizing"]["exit_request"]["valuation_estimate"], "4.0")
+        self.assertEqual(position["sizing"]["exit_request"]["limit"], "3.60")
+        self.assertEqual(position["sizing"]["exit_alert"]["code"], "exit_unresolved")
+        self.assertFalse(current["flat"])
+        self.assertFalse(self.rows("SELECT * FROM standing_exit_fills"))
+        self.assertFalse(self.rows("SELECT * FROM tickets WHERE side='SELL'"))
+        self.assertEqual(self.rows("SELECT qty FROM contracts"), [{"qty": 1}])
+        later = (CLOCK + timedelta(minutes=1)).isoformat()
+        with transaction(self.db) as c:
+            c.executemany("""INSERT INTO automation_positions
+                (id, run, book, symbol, code, instrument, venue, quantity, entry_price, exit_plan, created_at, closed_at, status)
+                SELECT ?, run, book, symbol, code, instrument, venue, quantity, entry_price, exit_plan, ?, ?, 'closed'
+                FROM automation_positions WHERE id=?""", ((f"closed-{i}", later, later, lot["id"]) for i in range(65)))
+        view = pa.automation_state(self.db, run)
+        assert [row["id"] for row in view["positions"]] == [lot["id"]]
+        assert len(view["exits"]) == 20
 
     def test_a_stop_bar_seen_once_survives_a_failed_submission(self):
         _, row = self.position(entry=100, quantity=5, venue="webull", opened=CLOCK - timedelta(minutes=5))

@@ -56,6 +56,8 @@ import {
   prettyFactKey,
   resultFreshness,
   runAnalyze,
+  awaitsPortfolio,
+  portfolioChangeAction,
   validateAnalyzeInput,
   validateExpiryDate,
   validateTarget,
@@ -1209,4 +1211,20 @@ test('P87: result card and form wiring', async () => {
   assert.match(card, /analyzer-greeks-grid/)
   assert.match(card, /PORTFOLIO NOT READ/)        // AZ-10
   assert.doesNotMatch(card, /quotes fresh/)       // AZ-11: a reused verdict says only that
+})
+
+test('an Analyze click waits for the portfolio and survives its first load', () => {
+  assert.equal(awaitsPortfolio('portfolio', undefined), true)
+  assert.equal(awaitsPortfolio('portfolio', 'id-a'), false)
+  assert.equal(awaitsPortfolio('stock_only', undefined), false)
+
+  const change = extra => portfolioChangeAction({ mode: 'portfolio', ...extra })
+  assert.equal(change({ prevId: undefined, nextId: 'id-a', pending: true }), 'run')
+  assert.equal(change({ prevId: undefined, nextId: 'id-a', pending: false }), 'none')   // cancelled or reset
+  assert.equal(change({ prevId: undefined, nextId: undefined, pending: true }), 'none')
+  assert.equal(change({ prevId: 'id-a', nextId: 'id-b' }), 'invalidate')
+  assert.equal(change({ prevId: 'id-a', nextId: undefined }), 'invalidate')
+  assert.equal(change({ prevId: 'id-a', nextId: 'id-a' }), 'none')
+  assert.equal(portfolioChangeAction({ prevId: undefined, nextId: 'id-a', mode: 'stock_only', pending: true }), 'none')
+  assert.equal(portfolioChangeAction({ prevId: 'id-a', nextId: 'id-b', mode: 'stock_only' }), 'none')
 })

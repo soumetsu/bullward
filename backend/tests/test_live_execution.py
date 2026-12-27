@@ -198,7 +198,7 @@ GATEWAY_USE = {"recover", "ticket", "status", "kill", "rearm", "rearm_account", 
 # The engine of live automation, and nobody else.
 RUN_USE = {"SIGNAL_AGE", "UNFINISHED_LOT", "POSITIONS_LAG", "FINAL", "STOCK_COMMISSION", "run_account", "limits_of", "words", "phrase",
            "untradable", "lot_of", "hand_over_text", "note_run", "disarm", "take_over", "take_lease", "engine_running", "arming_hash",
-           "arming_problem", "run_locks", "kill_reason", "hand_over_note", "engine_read", "evaluate_only", "holding", "complete", "outside_orders", "not_flat", "lot_left",
+           "arming_problem", "run_locks", "kill_reason", "kill_mode", "halted_sale_reason", "hand_over_note", "engine_read", "evaluate_only", "holding", "complete", "outside_orders", "not_flat", "lot_left",
            "submit_for_run", "cancel_for_run", "ticket", "et", "UNREAD", "lot_orders", "alive", "covered", "can_still_fill", "read_lately",
            "sale_problem", "shares_of", "unsettled_buys", "never_settled", "unsellable", "taken_away", "left_to_fill"}
 # Dynamic imports that exist, word for word. Each takes its name from a table in the same file.
@@ -2652,6 +2652,15 @@ def test_a_database_without_the_last_kill_starts_with_it(http):
     assert noted(http)["killed"] is True
     put_back(http, saved)
     assert switch(http) == (1, f"The database does not have the last kill. {CHECK}")
+
+
+def test_restoring_kill_new_risk_does_not_remove_a_later_halt_all(http):
+    http.ok("post", "/execution/kill", mode="kill_new_risk")
+    saved = copy_of(http)
+    http.ok("post", "/execution/kill", mode="halt_all")
+    assert noted(http)["kill_mode"] == "halt_all"
+    put_back(http, saved)
+    assert http.ok("get", "/execution")["kill"]["mode"] == "halt_all"
 
 
 def test_a_copy_that_has_the_last_order_starts_as_it_was(http):

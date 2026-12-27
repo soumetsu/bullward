@@ -8,7 +8,7 @@ from backend.paper import transaction
 
 
 def test_the_job_symbol_is_warmed_before_the_write_transaction(temp_db):
-    run = pa.start_automation(temp_db, pa.AutomationStart(book="live", symbol="SPY", symbols=["SPY"]))["run"]["id"]
+    run = pa.start_automation(temp_db, pa.AutomationStart(legacy_mode=True, book="live", symbol="SPY", symbols=["SPY"]))["run"]["id"]
     with transaction(temp_db) as connection:
         connection.execute("INSERT INTO paper_automation_jobs (id, run_id, book, symbol, interval, strategy, candle, "
                            "cutoff, status) VALUES ('job-1', ?, 'live', 'GLD', '1m', 'sma', '2026-12-22T15:00:00Z', "

@@ -251,11 +251,12 @@ export function buildRiskOverrides(values, defaults) {
 /**
  * Adds the engine fields to the start payload. News defaults to automatic. Auto-selected runs (selection 'auto')
  * send ai_review and the owner's confirmations; they never send a strategy, params or the chart image.
+ * The server takes scalp, intraday, options and mixed starts only with legacy_mode; legacyMode true or false decides it.
  */
 export function buildStartPayload(base, {
   strategy = null, newsMode, ignoreNews, supervisor = false, chartImage, interval, riskOverrides = {},
   horizon, horizonMode, allowOvernight, optionExpiryCutoff, smallPortfolioOptionsOverride, universe,
-  gateAcknowledged, exitProfile, params, selection, aiReview, confirmed,
+  gateAcknowledged, exitProfile, params, selection, aiReview, confirmed, legacyMode,
 } = {}) {
   const payload = { ...base, news_mode: normalizeNewsMode(newsMode, ignoreNews), supervisor: supervisor === true }
   const auto = selection === 'auto'
@@ -304,6 +305,10 @@ export function buildStartPayload(base, {
       payload.exit_profile = { ...exitProfile }
     }
   }
+  const needsLegacy = payload.options === true || payload.mixed === true
+    || (!autoHorizon && (payload.horizon === 'scalp' || payload.horizon === 'intraday'))
+  if (legacyMode === true || (legacyMode !== false && needsLegacy)) payload.legacy_mode = true
+  else delete payload.legacy_mode
   return payload
 }
 

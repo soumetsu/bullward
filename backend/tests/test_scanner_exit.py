@@ -14,11 +14,13 @@ from backend import option_chain, paper, paper_automation
 
 def _setup(db, ownership):
     run = paper_automation.start_automation(db, paper_automation.AutomationStart(
+        legacy_mode=True,
         symbol="AAPL", scanner=True,
     ))["run"]["id"]
     if ownership == "other_run":
         old_run = run
         run = paper_automation.start_automation(db, paper_automation.AutomationStart(
+            legacy_mode=True,
             symbol="AAPL", scanner=True,
         ))["run"]["id"]
     else:

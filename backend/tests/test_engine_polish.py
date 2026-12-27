@@ -130,7 +130,7 @@ class ServerChartRenderWiringTests(unittest.TestCase):
 
     def start_run(self, **kwargs):
         started = datetime(2026, 12, 15, 15, 59, 0, tzinfo=UTC)
-        state = pa.start_automation(self.db, pa.AutomationStart(symbol="AAPL", book="live", **kwargs))
+        state = pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", book="live", **kwargs))
         run_id = state["run"]["id"]
         with transaction(self.db) as c:
             c.execute("UPDATE paper_automation_runs SET started_at=? WHERE id=?", (started.isoformat(), run_id))
@@ -349,7 +349,7 @@ class NewsPooledJudgeTests(unittest.TestCase):
                 base = datetime(2026, 12, 15, 15, 55, tzinfo=UTC)
                 for idx, price in enumerate([104, 103, 102, 101, 105]):
                     trade(db, price, base + timedelta(minutes=idx, seconds=5))
-                state = pa.start_automation(db, pa.AutomationStart(symbol="AAPL", book="live", mode="openai"))
+                state = pa.start_automation(db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", book="live", mode="openai"))
                 run_id = state["run"]["id"]
                 with transaction(db) as c:
                     c.execute("UPDATE paper_automation_runs SET started_at=? WHERE id=?",
@@ -398,7 +398,7 @@ class MultiTimeframeEngineTests(unittest.TestCase):
 
     def start_run(self, interval, started, **extra):
         state = pa.start_automation(
-            self.db, pa.AutomationStart(symbol="AAPL", book="live", mode="sma", interval=interval, **extra),
+            self.db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", book="live", mode="sma", interval=interval, **extra),
         )
         run_id = state["run"]["id"]
         with transaction(self.db) as c:

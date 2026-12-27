@@ -608,15 +608,16 @@ def test_the_owners_shares_are_never_bought_into_or_sold(desk):
 
 
 def test_a_buy_that_rests_is_cancelled_and_its_filled_part_is_protected(desk):
-    desk.broker.place = desk.broker.accept
+    desk.broker.place, desk.broker.cancel = desk.broker.accept, lambda key: httpx.Response(200)
     desk.armed().candle()
     desk.step()
     buy, = desk.listed("LIMIT")
     desk.fills(buy, 3)
     desk.step(6)
-    assert desk.lot("state") == "opening" and buy["status"] == "WORKING"
+    assert desk.lot("state", "bought", "remaining") == ("opening", 3, 3) and buy["status"] == "WORKING"
+    assert [row["orderLegCollection"][0]["quantity"] for row in desk.listed("STOP")] == [3]
     desk.broker.cancel = lambda key: desk.broker.order(key).update(status="CANCELED", remainingQuantity=0) or httpx.Response(200)
-    desk.step(15)
+    desk.step(31)
     desk.step(1, 3)
     assert desk.lot("state", "bought", "remaining") == ("open", 3, 3) and buy["status"] == "CANCELED"
     assert desk.listed("STOP")[0]["orderLegCollection"][0]["quantity"] == 3
@@ -633,10 +634,10 @@ def partly(desk, quantity=3):
 
 
 def test_a_filled_part_is_protected_although_the_rest_does_not_end(desk):
-    """F1. When more fills later, one stop for all of it takes the place of the first."""
+    """Late fills get their own stop while the first stop continues protecting the earlier shares."""
     buy = partly(desk)
     desk.step(31, 3)
-    assert desk.lot("state", "bought") == ("open", 3) and desk.view()["lot"]["protected"]
+    assert desk.lot("state", "bought") == ("opening", 3) and desk.view()["lot"]["protected"]
     assert [row["orderLegCollection"][0]["quantity"] for row in desk.listed("STOP")] == [3]
     assert sum(method == "DELETE" for method, _, _ in desk.broker.writes) >= 2         # it goes on asking
     buy.update(filledQuantity=0)
@@ -648,7 +649,7 @@ def test_a_filled_part_is_protected_although_the_rest_does_not_end(desk):
     assert desk.lot("bought", "remaining") == (8, 8)
     desk.trade(600.0)
     desk.step(1, 3)
-    assert [(row["status"], row["orderLegCollection"][0]["quantity"]) for row in desk.listed("STOP")] == [("CANCELED", 3), ("WORKING", 8)]
+    assert stops(desk) == [("WORKING", 3), ("WORKING", 5)]
     assert desk.lot("state") == "open" and desk.view()["lot"]["protected"]
 
 
@@ -657,7 +658,7 @@ def test_a_position_is_not_over_while_its_buy_can_still_fill(desk):
     desk.step(31, 3)
     desk.fills(desk.listed("STOP")[0], price=598.0)
     desk.step(6)
-    assert desk.lot("state", "remaining") == ("open", 0)
+    assert desk.lot("state", "remaining") == ("opening", 0)
     buy.update(status="CANCELED", remainingQuantity=0)
     desk.step(6)
     assert desk.lot("state", "bought", "realized") == ("closed", 3, "-6.06")
@@ -848,10 +849,10 @@ def test_an_order_of_an_earlier_position_is_in_the_way_until_it_ends(desk):
     assert desk.lot("state") == "open" and desk.lot("id") != lot
 
 
-def test_the_gateway_places_one_stop_at_a_time_and_cancels_only_the_runs_orders(desk):
+def test_the_gateway_bounds_total_stop_quantity_and_cancels_only_the_runs_orders(desk):
     desk.bought()
     lot, stop = desk.lot("id"), live.ticket("sell", "SPY", 8, "stop", None, live.Decimal("590.00"), "gtc", "normal", None)
-    with pytest.raises(live.Busy):
+    with pytest.raises(live.HTTPException, match="combined sell orders would sell more than the position"):
         submit(desk, "protect", stop, lot=lot)
     with pytest.raises(live.HTTPException, match="stays until it is cancelled"):
         submit(desk, "protect", {**stop, "time_in_force": "day"}, lot=lot)
@@ -1012,13 +1013,22 @@ def test_the_longest_holding_time_counts_candles_of_the_run_once(desk, evidence,
 
 # ------------------------------------------------------------------------------- without protection
 
-def test_a_stop_that_schwab_refuses_is_said_and_the_software_stop_acts(desk):
+def test_a_stop_that_schwab_refuses_backs_off_escalates_and_keeps_trying(desk):
     desk.refuse("STOP")
     desk.armed().candle()
     desk.step(passes=2)
-    desk.step(6, 6)
+    for attempts, delay in enumerate(auto.PROTECT_RETRY_SECONDS[:2], start=1):
+        desk.step(delay - 1)
+        assert sum(body["orderType"] == "STOP" for body in desk.broker.placed()) == attempts
+        desk.step(1)
     assert sum(body["orderType"] == "STOP" for body in desk.broker.placed()) == 3
-    assert "Not protected at Schwab: 8 SPY" in desk.alerts() and not desk.view()["lot"]["protected"]
+    status = desk.view()["lot"]
+    assert status["protection_retry"]["failures"] == 3 and not status["protected"]
+    assert "Protection for 8 SPY failed 3 times" in desk.alerts()
+    desk.step(auto.PROTECT_RETRY_SECONDS[2] - 1)
+    assert sum(body["orderType"] == "STOP" for body in desk.broker.placed()) == 3
+    desk.step(1)
+    assert sum(body["orderType"] == "STOP" for body in desk.broker.placed()) == 4
     desk.clock.advance(1)
     desk.trade(580)
     desk.step(passes=2)
@@ -1033,7 +1043,8 @@ def test_an_unknown_stop_blocks_every_sale_until_the_owner_settles_it(desk):
     assert "answer to an order was lost: stop at schwab, 8 SPY" in desk.alerts()
     desk.trade(580)
     desk.step(1, 3)
-    assert desk.lot("state") == "closing" and desk.listed("MARKET") == []
+    assert desk.lot("state") == "open" and desk.listed("MARKET") == []
+    assert "A protective sell still needs confirmation" in desk.alerts()
     desk.clock.advance(live.POSITIONS_LAG.total_seconds() + 5)
     desk.trade(580)
     intent = rows(desk.db, "SELECT id FROM live_order_intents WHERE state='unknown'")[0][0]
@@ -1359,7 +1370,7 @@ def test_a_kill_during_a_buy_still_protects_what_it_bought(desk):
 
 
 def test_a_kill_does_not_keep_a_late_part_of_a_buy_from_its_stop(desk):
-    """The buy filled in full after its first part got a stop: one for all of it takes the place of the first, also now."""
+    """A halt still permits a second stop for newly confirmed shares."""
     buy = partly(desk)
     desk.step(31, 3)
     first, = desk.listed("STOP")
@@ -1371,8 +1382,26 @@ def test_a_kill_does_not_keep_a_late_part_of_a_buy_from_its_stop(desk):
     for wait in (6, 1, 1, 1):
         desk.trade(600.0)
         desk.step(wait)
-    assert first["status"] == "CANCELED" and desk.listed("MARKET") == [] and desk.lot("bought", "remaining") == (8, 8)
-    assert [row["orderLegCollection"][0]["quantity"] for row in desk.listed("STOP") if row["status"] == "WORKING"] == [8]
+    assert first["status"] == "WORKING" and desk.listed("MARKET") == [] and desk.lot("bought", "remaining") == (8, 8)
+    assert stops(desk) == [("WORKING", 3), ("WORKING", 5)]
+
+
+def test_kill_new_risk_cancels_working_buys_and_allows_protection_and_flattening(desk):
+    buy = partly(desk)
+    desk.broker.cancel = desk.broker.cancelled
+    desk.broker.place = desk.market
+    status = desk.http.ok("post", "/execution/kill", mode="kill_new_risk")["status"]
+    assert status["kill"]["on"] and status["kill"]["mode"] == "kill_new_risk"
+    assert buy["status"] == "CANCELED"
+    desk.step(6, 3)
+    assert stops(desk) == [("WORKING", 3)]
+    view = desk.view()
+    assert not view["armed"] and view["can_sell"] and view["lot"]["protected"] and not view["lot"]["halted"]
+    desk.clock.set(datetime(2026, 12, 23, 20, 46, tzinfo=UTC))
+    desk.trade(605)
+    desk.step(1, 4)
+    assert desk.lot("state", "remaining") == ("closed", 0)
+    assert len(desk.listed("MARKET")) == 1 and len(desk.listed("LIMIT")) == 1
 
 
 def made(desk):
@@ -1863,7 +1892,7 @@ def test_a_stop_for_a_part_stays_until_the_positions_show_all_shares(desk):
     desk.step(6)
     desk.trade(600.0)
     desk.step(1, 3)
-    assert [(row["status"], row["orderLegCollection"][0]["quantity"]) for row in desk.listed("STOP")] == [("CANCELED", 3), ("WORKING", 8)]
+    assert stops(desk) == [("WORKING", 3), ("WORKING", 5)]
 
 
 def test_a_stop_for_a_part_stays_while_the_positions_show_another_number(desk):
@@ -1878,7 +1907,7 @@ def test_a_stop_for_a_part_stays_while_the_positions_show_another_number(desk):
     desk.hold(7)
     desk.trade(600.0)
     desk.step(6)
-    assert deletes(desk) == before + 1
+    assert deletes(desk) == before and stops(desk) == [("WORKING", 3), ("WORKING", 5)]
 
 
 def test_a_stop_for_a_part_stays_during_a_halt(desk):
@@ -1888,7 +1917,7 @@ def test_a_stop_for_a_part_stays_during_a_halt(desk):
     before = deletes(desk)
     desk.broker.quotes["SPY"]["quoteTime"] = desk.clock.ms(300)
     desk.step(6, 3)
-    assert desk.lot("remaining") == 8 and deletes(desk) == before and [row["status"] for row in desk.listed("STOP")] == ["WORKING"]
+    assert desk.lot("remaining") == 8 and deletes(desk) == before and stops(desk) == [("WORKING", 3), ("WORKING", 5)]
 
 
 def test_exit_rules_that_fail_cost_neither_the_stop_nor_the_flatten(desk, monkeypatch):
@@ -2065,16 +2094,17 @@ def test_a_stop_that_was_never_taken_away_waits_for_a_clean_read(desk):
 
 
 def replacing(desk):
-    """The stop for 3 is cancelled, so that one for all 8 can take its place."""
+    """Create a cancelled partial stop before the engine sees the latest entry fill."""
     grown(desk)
     desk.hold(8)
-    desk.step(6)
+    [(intent,)] = rows(desk.db, "SELECT intent FROM live_automation_orders WHERE purpose='protect'")
+    assert asyncio.run(live.cancel_for_run(desk.db, desk.run, intent, selling=False))
     assert stops(desk) == [("CANCELED", 3)]
 
 
 @pytest.mark.parametrize("cause", ["setting", "clock"])
 def test_what_comes_back_covers_no_more_than_the_stop_did(desk, cause):
-    """R3: without the setting, or while the clock is wrong. One for all shares follows when everything is right again."""
+    """R3: while a lock is closed only the cancelled quantity can be restored."""
     replacing(desk)
     set_env(BULLWARD_LIVE_AUTOMATION=0) if cause == "setting" else setattr(desk.broker, "ahead", 10)
     later(desk, 21, price=600.0)
@@ -2082,8 +2112,11 @@ def test_what_comes_back_covers_no_more_than_the_stop_did(desk, cause):
     assert "8 SPY has no working stop for all of it there" in desk.alerts()
     set_env()
     desk.broker.ahead = 0
+    retry = desk.view()["lot"]["protection_retry"]
+    if retry:
+        desk.clock.set(datetime.fromisoformat(retry["next_at"]))
     later(desk, 4, price=600.0)
-    assert stops(desk) == [("CANCELED", 3), ("CANCELED", 3), ("WORKING", 8)]
+    assert stops(desk) == [("CANCELED", 3), ("WORKING", 3), ("WORKING", 5)]
 
 
 def test_a_stop_that_ended_after_it_came_back_does_not_come_back_again(desk):

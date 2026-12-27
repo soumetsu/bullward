@@ -53,6 +53,16 @@ export const VALID_MODES = Object.freeze(['portfolio', 'stock_only'])
 export const DEFAULT_ANALYSIS_MODE = 'portfolio'
 /** LIVE never sizes against a paper portfolio: without a portfolio id the server would take the default paper one. */
 export const allowedMode = (mode, live) => live ? 'stock_only' : mode
+/** A portfolio analysis asked for before the page has its portfolio waits for it instead of spending a call without one. */
+export const awaitsPortfolio = (mode, portfolioId) => mode === 'portfolio' && !portfolioId
+
+/** What a portfolio id change asks of the Analyzer: 'run' the waiting click, 'invalidate' a result sized for
+ * another portfolio, or 'none' (the first load with nothing waiting, or an analysis that reads no portfolio). */
+export function portfolioChangeAction({ prevId = null, nextId = null, mode, pending = false } = {}) {
+  if (mode !== 'portfolio') return 'none'
+  if (pending && nextId) return 'run'
+  return prevId && nextId !== prevId ? 'invalidate' : 'none'
+}
 
 export const ASSESSMENT_CATEGORY_META = Object.freeze({
   actionable: Object.freeze({ category: 'actionable', label: 'Actionable', tone: 'good', icon: '✓' }),

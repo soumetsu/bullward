@@ -75,10 +75,22 @@ def snapshot_settings(c, run, limits=None):
     saved["risk_level"] = pa.risk_level(c, row["book"])
     saved["webull_paper"] = bool(venues.linked(c, row["book"]))
     saved.update(limits or {})
+    settings_row = c.execute("SELECT mode FROM automation_run_settings WHERE run=?", (run,)).fetchone()
+    saved["automation_mode"] = settings_row["mode"] if settings_row else "legacy"
+    saved["legacy_mode"] = saved["automation_mode"] == "legacy"
     return saved
 
 
 def record_version(c, run, data, now):
+    from . import paper_automation as pa
+
+    row = c.execute("SELECT mode, horizon FROM automation_run_settings WHERE run=?", (run,)).fetchone()
+    if row and row["mode"] != "legacy":
+        pa.validate_automation_mode(row["mode"], data.get("horizon", row["horizon"]),
+                                    options=data.get("options", False), mixed=data.get("mixed", False))
+        if row["mode"] == "active" and (data.get("allow_overnight") is False or (
+                (data.get("horizon_mode") or "pinned") != "auto" and data.get("horizon") not in ("swing", "multi_sleeve"))):
+            raise ValueError("Active automation requires a swing or multi-sleeve horizon with overnight holds.")
     version, old = settings(c, run)
     changed = sorted(key for key in data.keys() | old.keys() if data.get(key) != old.get(key))
     if version and not changed:
@@ -267,14 +279,18 @@ def entry_refusal(c, book, now, *, job=None):
     return observe(c, run, now)
 
 
-def broker_cancel_due(c, book, now):
+def broker_cancel_due(c, book, now, *, cfg=None):
+    from .paper_automation import entry_deadline
+
+    bounds = trading_bounds(now)
+    deadline = entry_deadline(cfg, now)
+    if not bounds or not bounds[0] <= now < bounds[1] or (deadline and now >= deadline[0]):
+        return True
     if not armed(c):
         return False
     session = _day(now)
     row = _read_day(c, book, session)
-    bounds = trading_bounds(now)
-    return (not bounds or now >= bounds[1] or bool(row and row["blocked_at"])
-            or _account_blocked(c, _profile(c, book), session))
+    return bool((row and row["blocked_at"]) or _account_blocked(c, _profile(c, book), session))
 
 
 def _session_window(now, lead=PRE_OPEN_MINUTES):

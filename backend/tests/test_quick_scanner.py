@@ -100,6 +100,7 @@ def test_membership_scan_scope_and_hysteresis(temp_db, monkeypatch):
         _add_portfolio(db, other_profile, PortfolioSettings(name="Other"), other_book)
     runs = [
         paper_automation.start_automation(temp_db, paper_automation.AutomationStart(
+            legacy_mode=True,
             book=book, symbol="SPY", symbols=["SPY", "MSFT"], scanner=True,
         ))["run"]["id"] for book in ("live", secondary, other_book)
     ]
@@ -199,6 +200,7 @@ def test_concurrent_publication_and_opt_out_are_fenced(temp_db, monkeypatch):
 
     now = datetime(2026, 12, 18, 15, 0, tzinfo=UTC)
     run = paper_automation.start_automation(temp_db, paper_automation.AutomationStart(
+        legacy_mode=True,
         symbol="SPY", scanner=True,
     ))["run"]["id"]
     scanner_membership.update(temp_db, DEFAULT_PROFILE_ID, "live", run, True)
@@ -301,6 +303,7 @@ def test_membership_ranking_for_opted_in_books_runs_outside_the_writer_lock(temp
 
     now = seeded_market(temp_db)
     run = paper_automation.start_automation(temp_db, paper_automation.AutomationStart(
+        legacy_mode=True,
         book="live", symbol="SPY", symbols=["SPY", "MSFT"], scanner=True))["run"]["id"]
 
     class Clock(datetime):
@@ -374,6 +377,7 @@ def test_a_precompute_miss_defers_admission_instead_of_ranking_under_the_lock(te
 
     now = seeded_market(temp_db)
     run = paper_automation.start_automation(temp_db, paper_automation.AutomationStart(
+        legacy_mode=True,
         book="live", symbol="SPY", symbols=["SPY", "MSFT"], scanner=True))["run"]["id"]
 
     class Clock(datetime):

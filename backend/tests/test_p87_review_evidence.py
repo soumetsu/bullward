@@ -175,7 +175,7 @@ class EngineRevisionTests(StoreCase):
         old = make_card("BBB")
         old["engine_rules"] = sweep.ENGINE_RULES - 1
         self.save(make_card("AAA"), old, t=8.0)
-        start = pa.AutomationStart(book="live", symbol="AAA", symbols=["AAA", "BBB"], mode="ema", horizon="intraday",
+        start = pa.AutomationStart(legacy_mode=True, book="live", symbol="AAA", symbols=["AAA", "BBB"], mode="ema", horizon="intraday",
                                    interval="15m")
         with self.assertRaisesRegex(ValueError, "BBB.*gate_acknowledged"):
             pa.start_automation(self.db, start)
@@ -192,7 +192,7 @@ class EngineRevisionTests(StoreCase):
         weak_scalp = make_card("AAA", horizon="scalp", interval="1m")
         weak_scalp["engine_rules"] = sweep.ENGINE_RULES - 1
         self.save(make_card("AAA"), weak, make_card("CCC"), weak_scalp, t=8.0)
-        run = pa.start_automation(self.db, pa.AutomationStart(book="live", symbol="AAA", mode="ema", horizon="intraday",
+        run = pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, book="live", symbol="AAA", mode="ema", horizon="intraday",
                                                               interval="15m"))["run"]["id"]
         edit = standing_routes.SettingsEdit
         with self.assertRaisesRegex(ValueError, "BBB.*Start a new run to acknowledge it"):
@@ -214,7 +214,7 @@ class EngineRevisionTests(StoreCase):
         weak = make_card("BBB")
         weak["engine_rules"] = sweep.ENGINE_RULES - 1
         self.save(make_card("AAA"), weak, t=8.0)
-        run = pa.start_automation(self.db, pa.AutomationStart(book="live", symbol="AAA", mode="ema", horizon="intraday",
+        run = pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, book="live", symbol="AAA", mode="ema", horizon="intraday",
                                                               interval="15m"))["run"]["id"]
         edit = standing_routes.SettingsEdit
         standing_routes.update_settings(self.db, run, edit(risk_level="conservative"))
@@ -245,7 +245,7 @@ class EngineRevisionTests(StoreCase):
         weak_scalp["engine_rules"] = sweep.ENGINE_RULES - 1
         self.save(make_card("AAA"), make_card("BBB"), make_card("AAA", horizon="scalp", interval="1m"), weak_scalp,
                   t=8.0)
-        run = pa.start_automation(self.db, pa.AutomationStart(book="live", symbol="AAA", mode="ema", horizon="intraday",
+        run = pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, book="live", symbol="AAA", mode="ema", horizon="intraday",
                                                               interval="15m"))["run"]["id"]
         edit = standing_routes.SettingsEdit
         real = standing_routes._require_fixed_evidence

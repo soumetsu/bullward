@@ -207,6 +207,12 @@ class EntryCutoffPathTests(EntryCutoffCase):
     def test_sells_are_not_blocked_by_the_entry_cutoff(self):
         run_id = self.start(mode="sma")["run"]["id"]                         # no profile: crossover sells
         self.hold_shares(6)
+        with transaction(self.db) as c:
+            run = pa._run(c, run_id)
+            plan = risk.build_exit_plan(100.0, stop_distance=1.0)
+            pa._insert_position(c, run, {"id": "entry-w8", "symbol": "AAPL"}, code="AAPL", instrument="stock",
+                                venue="local", quantity=6, entry_price=100.0, plan=plan, sizing={}, gates={},
+                                opened_at=DAY.replace(hour=15, minute=0).isoformat())
         job_id = self.job_at(run_id, DAY.replace(hour=20, minute=58))
         snapshot = entry_snapshot("down")
         snapshot["facts"]["account"]["shares"] = snapshot["facts"]["sell_size"] = 6

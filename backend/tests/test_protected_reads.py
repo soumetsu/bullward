@@ -107,7 +107,7 @@ def test_unknown_records_still_404(http, db):
 def test_browser_candle_routes_serve_replay_only_and_check_the_owner(http, db):
     owner = sign_up(http, "owner-user")
     book = seed(db, owner)
-    run_id = pa.start_automation(db, pa.AutomationStart(symbol="SPY", book=book, mode="sma"))["run"]["id"]
+    run_id = pa.start_automation(db, pa.AutomationStart(legacy_mode=True, symbol="SPY", book=book, mode="sma"))["run"]["id"]
     body = {"symbol": "SPY", "interval": "1m", "timestamp": "2026-12-22T15:00:00Z", "book": book}
     job = "66666666-6666-4666-8666-666666666666"
     live = http.post(f"/api/paper/automation/{run_id}/candles", json=body)

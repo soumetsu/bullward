@@ -176,6 +176,16 @@ def _bars_to(bars, candle, *, may_lack_candle=False):
     return bars[:kept]
 
 
+def exit_regime(bars, candle):
+    """The independent exit regime for this completed candle, or unknown when it is missing."""
+    if not bars or _parsed(bars[-1]["timestamp"], "A bar's timestamp") != _parsed(candle, "candle"):
+        return "unknown"
+    try:
+        return indicators.exit_regimes(bars, latest_only=True)[-1]
+    except (TypeError, ValueError):
+        return "unknown"  # Malformed or missing prices cannot authorize a regime exit.
+
+
 def candle_bounds(minute, interval):
     """(start, end) of the regular-session candle containing ``minute``, or None outside the session."""
     minute, length = _aware(minute, "minute"), _minutes(interval)
@@ -264,16 +274,9 @@ def auto_decision(edges, active, *, managed=(), shares=0, options=False, states=
         return dict(out, skip_category="signal_conflict",
                     reason="Conflicting signals: " + ", ".join(strategy_label(n) for n in ups) + " up; "
                            + ", ".join(strategy_label(n) for n in downs) + " down. No new entry.")
-    if shares:
-        primary = active[0] if active else None
-        if primary and edges.get(primary) == "down":
-            return dict(out, direction="down", fired=[primary], exit=True,
-                        groups_fired=[indicators.strategy_group(primary)],
-                        reason=f"{strategy_label(primary)} (primary) signalled down on shares this run did not open.")
-        if downs:
-            return dict(out, skip_category="non_primary_sell",
-                        reason=", ".join(strategy_label(n) for n in downs) + " signalled down; only the primary "
-                               f"strategy ({strategy_label(primary)}) sells shares this run did not open.")
+    if shares and downs:
+        return dict(out, skip_category="unmanaged_holding",
+                    reason="This run has no assigned shares to sell on the downward signal.")
 
     def check_entry(direction, fired):
         groups = list(dict.fromkeys(indicators.strategy_group(n) for n in fired))
@@ -430,6 +433,7 @@ def evaluate_strategies(*, bars, candle, interval, active, positions=(), previou
     value = 1 if crossover == "up" else -1 if crossover == "down" else 0
     record = {"strategy": "auto", "signal": value, "score": float(value), "interval": interval,
               "regime": regimes.get(fired[0]) if fired else next(iter(regimes.values()), "unknown"),
+              "exit_regime": exit_regime(bars, candle) if interval else "unknown",
               "ready": any(v["ready"] for v in votes), "votes": votes, "reasons": [decision["reason"]],
               "candle": candle, "crossover": crossover, "states": states, "regimes": regimes,
               "variant_states": variant_states, "variant_regimes": variant_regimes,
@@ -444,9 +448,12 @@ def entry_signal(record, strategy, params, *, entry_candle, interval=None):
     if not entry_candle:
         raise ValueError("The entry candle is missing.")
     record = record or {}
-    after_entry = not record.get("reseeded") and str(record.get("candle") or "") > str(entry_candle)
+    candle = record.get("candle")
+    after_entry = bool(candle and not record.get("reseeded") and (
+        entry_candle == "0" or _parsed(candle, "candle") > _parsed(entry_candle, "entry candle")))
+    traded = str(record.get("interval") or "")
+    after_entry = after_entry and (not interval or not traded or str(interval) == traded)
     if strategy and "variant_states" in record:
-        traded = str(record.get("interval") or "")
         name, serialized = variant_key(strategy, params)
         variant = variant_state_key(traded, name, serialized)
         legacy = json.dumps((name, serialized), separators=(",", ":"))
@@ -456,15 +463,21 @@ def entry_signal(record, strategy, params, *, entry_candle, interval=None):
             found = values.get(variant)
             return values.get(legacy) if found is None and not traded else found
 
-        after_entry = after_entry and (not interval or not traded or str(interval) == traded)
-        state, regime = stored("variant_states"), stored("variant_regimes")
+        state = stored("variant_states")
     elif strategy and isinstance(record.get("states"), dict):
         # Auto-selected runs: the position's own entry strategy decides a signal reversal, not the active set.
-        state, regime = record["states"].get(strategy), (record.get("regimes") or {}).get(strategy)
+        state = record["states"].get(strategy)
     else:
-        state, regime = record.get("signal"), record.get("regime")
-    regime = regime if after_entry else None
-    return after_entry and state == -1, False if regime == "range" else True if regime == "trend" else None
+        state = record.get("signal")
+    regime = record.get("exit_regime") if after_entry else None
+    return after_entry and state == -1, exits.regime_ok(regime)
+
+
+def exit_signal_time(record, interval):
+    candle = (record or {}).get("candle")
+    if candle and interval in INTERVAL_MINUTES and (bounds := candle_bounds(_parsed(candle, "candle"), interval)):
+        return bounds[1]
+    return None
 
 
 # --- Sizing -------------------------------------------------------------------
@@ -530,6 +543,7 @@ class ExitStep:
     state: exits.ExitState                  # the state to store
     last_bar: str | None                    # the last bar consumed; pass it back and read bars after it
     scale_out_partial: int = 0
+    signal_exit_at: datetime | None = None
 
 
 def holds_overnight(profile):
@@ -572,7 +586,8 @@ def _first_exit(actions):
 
 
 def exit_step(*, state, profile, interval, overnight=False, bars, trade, now, opened, last_bar, session_close,
-              event="none", signal_flipped=False, regime_ok=None, atr=None, cost_allowance=0.0, scale_out_partial=0):
+              event="none", signal_flipped=False, regime_ok=None, signal_at=None, atr=None, cost_allowance=0.0,
+              scale_out_partial=0):
     """What a managed long stock lot does now: new completed one-minute bars first, then the latest fresh trade. Stops,
     break-even, trail and scale-out prices are absolute, so 1m bars resolve the run-interval rule more finely.
 
@@ -591,14 +606,17 @@ def exit_step(*, state, profile, interval, overnight=False, bars, trade, now, op
         raise ValueError("Bars must start after last_bar and have ended by now.")
     state, profile = exits.ExitState.from_dict(state), minute_profile(profile, interval, overnight=overnight)
     flatten_at = session_close if callable(session_close) else lambda _: session_close
-    base = {"atr": atr, "signal_flipped": signal_flipped, "regime_ok": regime_ok, "event": event,
-            "cost_allowance_per_unit": cost_allowance}
+    def context(at, *, flat_at):
+        available = signal_at is None or signal_at <= at
+        return dict(atr=atr, signal_flipped=available and signal_flipped, regime_ok=regime_ok if available else None,
+                    event=event, cost_allowance_per_unit=cost_allowance, now=at, session_close=flat_at)
 
     def result(decision=None, reduce=None):
         return ExitStep(decision, reduce, state, last_bar, scale_out_partial)
 
     def leave(reason, price=None):
-        return result(risk.ExitDecision("exit", reason, price, state.high_water, state.stop))
+        step = result(risk.ExitDecision("exit", reason, price, state.high_water, state.stop))
+        return replace(step, signal_exit_at=signal_at) if reason in ("regime_exit", "signal_reversal") else step
 
     def decide(action, reduces):
         """The step for an exit or reduce, or None when the levels were already sold."""
@@ -626,7 +644,7 @@ def exit_step(*, state, profile, interval, overnight=False, bars, trade, now, op
             state = replace(state, bars_held=state.bars_held + (not partial_minute))
             continue
         end = start + timedelta(minutes=1)
-        ctx = dict(base, now=end, session_close=flatten_at(end - timedelta(seconds=1)))
+        ctx = context(end, flat_at=flatten_at(end - timedelta(seconds=1)))
         actions = exits.evaluate(tick_profile if partial_minute else profile, state, candle, ctx)
         action, reduces = _first_exit(actions)
         held = state.bars_held
@@ -644,7 +662,7 @@ def exit_step(*, state, profile, interval, overnight=False, bars, trade, now, op
     # Between bars: the latest fresh trade can trigger stops, targets, scale-outs and state exits, and the session
     # flatten fires on time alone. Ticks never move stops or count toward max hold.
     carried = risk.to_eastern(opened).date() < risk.to_eastern(now).date()
-    ctx = dict(base, now=now, session_close=now if carried else flatten_at(now))
+    ctx = context(now, flat_at=now if carried else flatten_at(now))
     if trade is not None:
         action, reduces = _first_exit(exits.evaluate(tick_profile, state, {"close": float(trade["price"])}, ctx))
         if action is not None or sum(a.quantity for a in reduces):
@@ -658,4 +676,6 @@ def exit_step(*, state, profile, interval, overnight=False, bars, trade, now, op
         return leave("session_flatten")
     if event == "flatten" and profile.event_exit == "flatten":
         return leave("event_flatten")
+    if signal_at is not None and (reason := exits.signal_exit_reason(profile, exits.ExitContext.of(ctx))):
+        return leave(reason)
     return result()

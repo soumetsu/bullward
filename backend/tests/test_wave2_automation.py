@@ -96,6 +96,7 @@ class Case(unittest.TestCase):
             return [dict(r) for r in c.execute(sql, args)]
 
     def start(self, **settings):
+        settings.setdefault("legacy_mode", True)
         return pa.start_automation(self.db, pa.AutomationStart(symbol="AAPL", book="live", **settings))
 
     def position(self, *, code="AAPL", instrument="stock", status="open", entry=100.0, plan=None, quantity=5,
@@ -628,10 +629,12 @@ class ExitEngineOptionTests(Case):
                 sizing=json_set(sizing,'$.exit_dispatch_ref','after-ticket') WHERE id=?""", (row["id"],))
         with self.assertRaisesRegex(ValueError, "protective position claim"):
             venues.submit(self.db, "live", self.CODE, True, "SELL", 1, Decimal("1.25"), "wrong-ticket",
-                          protective=True, position_id=row["id"])
+                          protective=True, position_id=row["id"], execution_as_of=NOW,
+                          execution_quote=self.quotes(1.25, at=NOW)([self.CODE])[self.CODE])
         self.assertEqual(self.rows("SELECT qty FROM contracts"), [{"qty": 2}])
         venues.submit(self.db, "live", self.CODE, True, "SELL", 1, Decimal("1.25"), "after-ticket",
-                      protective=True, position_id=row["id"])
+                      protective=True, position_id=row["id"], execution_as_of=NOW,
+                      execution_quote=self.quotes(1.30, at=NOW)([self.CODE])[self.CODE])
         self.assertEqual(self.rows("SELECT exit_ref FROM automation_positions WHERE id=?", row["id"]),
                          [{"exit_ref": "after-ticket"}])
         with transaction(self.db) as c:
@@ -641,7 +644,7 @@ class ExitEngineOptionTests(Case):
         pa.stop_previous_runs(self.db)
         self.assertIn((row["id"], "partial"), pa.monitor_exits(self.db, now=NOW))
         self.assertEqual(self.rows("SELECT qty FROM contracts"), [{"qty": 1}])
-        self.assertEqual(self.rows("SELECT id FROM tickets"), [{"id": "after-ticket"}])
+        self.assertEqual(self.rows("SELECT id, price FROM tickets"), [{"id": "after-ticket", "price": "1.30"}])
         [settled] = self.rows("SELECT * FROM automation_positions WHERE id=?", row["id"])
         self.assertNotIn("exit_dispatch_ref", json.loads(settled["sizing"]))
         self.assertNotIn("exit_fill", json.loads(settled["sizing"]))
@@ -656,7 +659,8 @@ class ExitEngineOptionTests(Case):
                 sizing=json_set(sizing,'$.exit_dispatch_ref','first-partial') WHERE id=?""",
                       (NOW.isoformat(), row["id"]))
         venues.submit(self.db, "live", self.CODE, True, "SELL", 1, Decimal("1.25"), "first-partial",
-                      protective=True, position_id=row["id"])
+                      protective=True, position_id=row["id"], execution_as_of=NOW,
+                      execution_quote=self.quotes(1.25, at=NOW)([self.CODE])[self.CODE])
         self.assertIn((row["id"], "partial"), pa.monitor_exits(self.db, now=NOW))
         [after_partial] = self.rows("SELECT * FROM automation_positions WHERE id=?", row["id"])
         self.assertEqual((after_partial["status"], after_partial["quantity"], after_partial["exit_ref"]),
@@ -946,14 +950,14 @@ class ExitEngineOptionTests(Case):
         def refuse(*args, **kwargs):
             raise ValueError("No option quote.")
 
-        events = pa.monitor_exits(self.db, now=after, option_quotes=self.quotes(2.1), submit=refuse)
+        events = pa.monitor_exits(self.db, now=after, option_quotes=self.quotes(2.1, at=after), submit=refuse)
         self.assertIn((row["id"], "zero_dte_flatten", "failed"), events)
         stored = self.rows("SELECT * FROM automation_positions")[0]
         self.assertEqual((stored["status"], stored["exit_attempts"]), ("open", 1))
         self.assertIn("No option quote", stored["note"])
         self.assertEqual(pa.monitor_exits(self.db, now=after + timedelta(seconds=3),
-                                          option_quotes=self.quotes(2.1), submit=self.submit), [])
-        events = pa.monitor_exits(self.db, now=after + timedelta(seconds=11), option_quotes=self.quotes(2.1),
+                                          option_quotes=self.quotes(2.1, at=after), submit=self.submit), [])
+        events = pa.monitor_exits(self.db, now=after + timedelta(seconds=11), option_quotes=self.quotes(2.1, at=after),
                                   submit=self.submit)
         self.assertIn((row["id"], "zero_dte_flatten", "closed"), events)
 

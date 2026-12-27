@@ -144,7 +144,7 @@ class RunHorizonSettingsTests(ProfileCase):
         feed = patch.object(main.app.state, "feed", type("Feed", (), {"db_path": self.db})(), create=True)
         with feed:
             status, body = asgi("POST", "/api/paper/automation/start", {
-                "symbol": "AAPL", "book": "live", "mode": "sma", "interval": "5m", "horizon": "scalp",
+                "symbol": "AAPL", "book": "live", "mode": "sma", "interval": "5m", "horizon": "scalp", "legacy_mode": True,
                 "gate_acknowledged": False})
             self.assertEqual(status, 201, body)
             self.assertEqual(body["horizon"], "scalp")
@@ -337,7 +337,7 @@ class ProfileExitEngineTests(ProfileCase):
         base = CLOCK.replace(second=0) - timedelta(minutes=4)
         run_id, row = self.managed(custom(regime_exit=True), opened=base)
         with transaction(self.db) as c:
-            pa._store_signal(c, run_id, "AAPL", {"candle": "2026-12-15T15:55:00Z", "signal": 1, "regime": "range"})
+            pa._store_signal(c, run_id, "AAPL", {"candle": "2026-12-15T15:55:00Z", "signal": 1, "exit_regime": "range"})
         trade(self.db, "AAPL", 100.5, CLOCK - timedelta(seconds=20))
         events = pa.monitor_exits(self.db, now=CLOCK - timedelta(seconds=10))
         self.assertIn((row["id"], "regime_exit", "submitted"), events)

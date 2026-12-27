@@ -1195,7 +1195,8 @@ class LiveVerifier:
         settings = paper_automation.AutomationStart(
             symbol=self.config.symbols[0], symbols=list(self.config.symbols), book=BOOK, strategy=self.config.strategy,
             interval=self.config.interval, short=self.config.short, long=self.config.long,
-            horizon=self.config.horizon, exit_profile=profile.to_dict(), gate_acknowledged=True, news_mode="off",
+            horizon=self.config.horizon, legacy_mode=self.config.horizon in ("scalp", "intraday"),
+            exit_profile=profile.to_dict(), gate_acknowledged=True, news_mode="off",
             supervisor=False, risk_overrides=self.config.risk_overrides())
         state = paper_automation.start_automation(self.db_path, settings)
         self.run_id = state["run"]["id"]
