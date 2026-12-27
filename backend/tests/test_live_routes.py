@@ -230,7 +230,8 @@ def live_requests(account="lv_" + "a" * 32):
               f"/orders/{'a' * 32}/confirm": {"consent": "a" * 64}, f"/orders/{'a' * 32}/resolve": {"resolution": "not_placed"},
               "/automation/preview": {"account": account, "tickers": [{"symbol": "SPY"}]},
               "/automation/runs": {"account": account, "tickers": [{"symbol": "SPY"}]},
-              f"/runs/{RUN}": {"tickers": [{"symbol": "SPY"}]}, f"/runs/{RUN}/arm": {"settings_hash": "a" * 64}, "/settle": {}}
+              f"/runs/{RUN}": {"tickers": [{"symbol": "SPY"}]}, f"/runs/{RUN}/arm": {"settings_hash": "a" * 64}, "/settle": {},
+              "/analyze/holdings": {"account": account}}
     found = []
     for method, template in served("/api/live"):
         path = template.format(account=account, instrument="AAPL", provider="schwab", fingerprint="a" * 64,
@@ -243,7 +244,8 @@ def live_requests(account="lv_" + "a" * 32):
 def test_every_live_route_is_covered_by_the_access_tests():
     requests = live_requests()
     assert len(requests) >= 42
-    assert {path.split("/")[3] for _, path, _ in requests} == {"accounts", "automation", "brokers", "execution", "orders"}
+    assert {path.split("/")[3] for _, path, _ in requests} == {"accounts", "analyze", "automation", "brokers", "compare",
+                                                                 "execution", "orders"}
 
 
 def test_every_live_route_refuses_no_session_and_a_passwordless_profile(db, brokers):

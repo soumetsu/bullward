@@ -252,6 +252,13 @@ def holdings(path, profile, account):
     return dict(account=_public(row), holdings=[{**item, "value": _cents(item["value"])} for item in rows], total=total)
 
 
+def held(path, profile, account):
+    """(holdings with their stored marks, cash) of a manual account. Unlike ``holdings`` it saves nothing."""
+    with _reading(path) as db:
+        row = _account(db, profile, account, manual=True)
+        return _valued(db, account, datetime.now(UTC)), row["manual_cash"]
+
+
 def valuations(path, profile, account, days):
     """Saved totals, oldest first. A manual account is valued first; a broker account's total is saved by ``refresh``."""
     with _reading(path) as db:

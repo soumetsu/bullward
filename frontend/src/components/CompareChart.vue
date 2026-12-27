@@ -2,10 +2,12 @@
 // Percent-change lines on one axis, all starting at 0.
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { LineSeries, LineStyle, createChart } from 'lightweight-charts'
-import { lineData, momentText, percent, tickText } from '../compare.js'
+import { lineData, momentText, percent, splitAssumed, tickText } from '../compare.js'
 
 const props = defineProps({
-  lines: { type: Array, required: true },       // [{ key, label, color, points: [[ms, percent]] }], the main line first
+  // [{ key, label, color, points: [[ms, percent]], assumed }], the main line first. Dashed until `assumed` (ms), if any.
+  lines: { type: Array, required: true },
+  cost: { type: Number, default: null },        // the level at which the holdings would be worth what they cost
   interval: String,
   dark: Boolean,
   label: String,
@@ -27,14 +29,21 @@ function draw() {
   for (const line of drawn) chart.removeSeries(line)
   const names = host.value.clientWidth > 500      // on a phone the names would cover the lines: the table has them
   // The main line is drawn last, so it lies on top.
-  drawn = [...props.lines].reverse().map(item => {
-    const line = chart.addSeries(LineSeries, {
-      color: item.color, lineWidth: 2, title: names ? item.label : '', priceLineVisible: false, crosshairMarkerRadius: 4,
-      priceFormat: { type: 'custom', minMove: 0.01, formatter: percent },
+  drawn = [...props.lines].reverse().flatMap(item => {
+    const parts = splitAssumed(item.points, item.assumed)
+    return parts.map((points, index) => ({ points, dashed: index === 0 })).filter(part => part.points.length).map(({ points, dashed }) => {
+      const named = !dashed || !parts[1].length       // one name and one value label for each line
+      const line = chart.addSeries(LineSeries, {
+        color: item.color, lineWidth: 2, lineStyle: dashed ? LineStyle.Dashed : LineStyle.Solid, title: names && named ? item.label : '',
+        lastValueVisible: named, priceLineVisible: false, crosshairMarkerRadius: 4,
+        priceFormat: { type: 'custom', minMove: 0.01, formatter: percent },
+      })
+      line.setData(lineData(points))
+      return line
     })
-    line.setData(lineData(item.points))
-    return line
   })
+  if (Number.isFinite(props.cost)) drawn.at(-1)?.createPriceLine({ price: props.cost, color: props.dark ? '#8a8a8a' : '#66736e', lineWidth: 1,
+    lineStyle: LineStyle.Dotted, axisLabelVisible: names, title: names ? 'Your cost' : '' })
   drawn[0]?.createPriceLine({ price: 0, color: props.dark ? '#5c5c5c' : '#9aa7a0', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: false })
   chart.timeScale().fitContent()
 }
@@ -51,7 +60,7 @@ onMounted(() => {
   chart.subscribeCrosshairMove(({ time }) => emit('hover', typeof time === 'number' ? time * 1000 : null))
   draw()
 })
-watch(() => [props.lines, props.dark], draw)
+watch(() => [props.lines, props.dark, props.cost], draw)
 onBeforeUnmount(() => { chart?.remove(); chart = undefined })
 </script>
 

@@ -2,6 +2,7 @@
 
     GET /api/compare?symbols=AAPL,SPY&range=3M
     GET /api/compare/portfolio?book=<id>|all&profile=<id>&range=3M&benchmarks=SPY,QQQ
+    GET /api/live/compare?account=<id>|all&range=3M&benchmarks=SPY,QQQ        (live_routes.py)
 
 Every line is the percent change of regular-session closing prices since one shared starting close. The indexes are
 measured by the funds that follow them (SPY, QQQ, DIA, IWM), as prices without dividends. Prices come from
@@ -13,11 +14,17 @@ that moment, so they are never a gain or a loss. Everything held is valued at th
 between the prices known around it that day (the open, the close and the book's own fills). The indexes start at the same
 close as the portfolio, so both cover the same days.
 
-A book linked to a Webull paper account keeps its orders at Webull. It uses the daily values that automation recorded."""
+A book linked to a Webull paper account keeps its orders at Webull. It uses the daily values that automation recorded.
+
+Holdings that arrived from outside (Prompt 92) have an average price, but nobody knows when they were bought. So a book
+that began with an import counts those shares over the whole range, as if they had been held all along, and a LIVE account
+does that with everything it holds now. ``assumed`` says until when. The real gain since the purchase comes from the
+average prices and stands beside the line."""
 from bisect import bisect_right
 import asyncio
 from calendar import monthrange
 from contextlib import closing
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 import math
 from pathlib import Path
@@ -30,7 +37,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
-from . import auth, history, schwab
+from . import auth, history, holdings, schwab
 from .timeframes import EASTERN, session_bounds
 
 router = APIRouter(prefix="/api/compare")
@@ -51,7 +58,11 @@ _cache, _lock = {}, Lock()
 # ---------------------------------------------------------------------------- prices
 
 def _day(ms):
-    return datetime.fromtimestamp(ms / 1000, UTC).astimezone(EASTERN).date()
+    return _eastern(ms).date()
+
+
+def _eastern(ms):
+    return datetime.fromtimestamp(ms / 1000, UTC).astimezone(EASTERN)
 
 
 def _midnight(day):
@@ -257,9 +268,21 @@ def _books(c, book, profile):
     return rows
 
 
+@dataclass
+class Records:
+    """What the selected accounts did. ``days`` replaces the events of an account whose orders are kept elsewhere."""
+    events: list = field(default_factory=list)
+    marks: dict = field(default_factory=dict)
+    notes: list = field(default_factory=list)
+    held: tuple = ()                # what they hold now
+    assumed: int | None = None      # until this moment, holdings from outside count as if held all along
+    days: list | None = None
+
+
 # An event is (time, order, kind, holding, quantity, price). At the same moment money and imports come before trades.
 def _events(c, row, ends):
-    """Everything that ever changed one local book, oldest first, or None for a book that was never used."""
+    """(everything that ever changed one local book, oldest first, or None for a book that was never used; the moment of
+    the import it began with, when that lies inside the range)."""
     book, events, flows = row["id"], [], []
     imported = c.execute("SELECT symbol, shares, value, imported FROM opening_positions WHERE book=?", (book,)).fetchall()
     for item in imported:
@@ -285,16 +308,21 @@ def _events(c, row, ends):
         events.append((_ms(item["submitted"]), 1, "trade", (book, item["code"], 100),
                        item["qty"] * (1 if item["side"] == "BUY" else -1), _number(item["price"])))
     if not events:
-        return None
-    used = min(event[0] for event in events)
+        return None, None
+    used, began = min(event[0] for event in events), None
+    first = [event for event in events if event[0] == used]
+    if used > ends[0] and all(event[2] != "trade" and event[4] > 0 for event in first):
+        # The shares were owned before they were imported.
+        events = [(ends[0], 0, "opening", *event[3:]) if event[0] == used else event for event in events]
+        used, began = ends[0], used
     # An unused cash book has no return. Its cash counts from the last close before the first trade, so the whole first
     # day is measured. An imported book did not exist at that close, so it starts at the first one after the import.
-    if not imported:
+    if not imported and began is None:
         used = next((end for end in reversed(ends) if end <= used), used)
     flows.append((used, 0, "cash", None, 0, _number(row["starting_cash"])))
     for item in c.execute("SELECT amount, added_at FROM portfolio_contributions WHERE portfolio_id=?", (book,)):
         flows.append((max(used, _ms(item["added_at"])), 0, "cash", None, 0, _number(item["amount"])))
-    return sorted(flows + events, key=lambda event: event[:2])
+    return sorted(flows + events, key=lambda event: event[:2]), began
 
 
 def _complete(c, book, events):
@@ -453,11 +481,13 @@ def _names(names):
 
 
 def _read_books(db, book, profile, ends):
-    """One consistent read of the selected books: (events, option marks, notes)."""
+    """One consistent read of the selected paper books."""
     with closing(_reader(db)) as c:
         c.execute("BEGIN")
         rows = _books(c, book, profile)
-        notes, events = [], []
+        if book != "all" and rows[0]["webull"]:
+            return Records(days=_webull_days(c, book), held=holdings.paper(c, book).holdings)
+        notes, events, held, began = [], [], [], []
         if len(rows) > MAX_BOOKS:
             notes.append(f"Only the first {MAX_BOOKS} portfolios are included.")
         local = [row for row in rows[:MAX_BOOKS] if not row["webull"]]
@@ -466,7 +496,7 @@ def _read_books(db, book, profile, ends):
         unused, broken = [], []
         for row in local:
             try:
-                found = _events(c, row, ends)
+                found, since = _events(c, row, ends)
             except (TypeError, ValueError, ZeroDivisionError):
                 broken.append(row["name"])
                 continue
@@ -476,6 +506,8 @@ def _read_books(db, book, profile, ends):
             if not _complete(c, row["id"], found):
                 broken.append(row["name"])
             events += found
+            began.append(since)
+            held.append(holdings.paper(c, row["id"]))
         if not events and broken:
             raise Unavailable("The records of this portfolio could not be read.")
         if not events:
@@ -486,7 +518,35 @@ def _read_books(db, book, profile, ends):
         if broken:
             notes.append(f"Some records of {_names(broken)} are missing, so this return is not exact.")
         events.sort(key=lambda event: event[:2])
-        return events, _marks(c, events), notes
+        assumed = max(filter(None, began), default=None)
+        if assumed:
+            day = _eastern(assumed)
+            notes.append(f"Before {day:%b} {day.day}, imported shares count as if you had held them all along: the file has their "
+                         "average prices, but not when they were bought.")
+        return Records(events, _marks(c, events), notes, holdings.together(held), assumed)
+
+
+def _live_records(accounts, ends):
+    """The present holdings of LIVE accounts, held over the whole range. What was traded before is not known here."""
+    notes = [one.note for one in accounts if one.note]
+    known = [one for one in accounts if one.readable]
+    if not known:
+        raise Unavailable(notes[0] if notes else "No LIVE account to compare yet.")
+    held = holdings.together(known)
+    events = [(ends[0], 0, "opening", ("live", item.symbol, 1), item.quantity,
+               (item.value or item.cost or 0) / item.quantity) for item in held if item.kind == "stock"]
+    if not events:
+        raise Unavailable("This account holds no stocks or funds to compare.")
+    if cash := sum(one.cash or 0 for one in known):
+        events.insert(0, (ends[0], 0, "cash", None, 0, cash))
+    if any(one.cash is None for one in known):
+        notes.append("Cash is not known for every account and is left out there.")
+    if options := [item.symbol for item in held if item.kind != "stock"]:
+        notes.append(f"Without {len(options)} option {'position' if len(options) == 1 else 'positions'}: there is no price history for them. What was paid or received for them is part "
+                     "of the cash, so the line is less exact.")
+    notes.append("The line shows what you hold today as if you had held it the whole time. Earlier trades, deposits and "
+                 "withdrawals at the broker are not known here.")
+    return Records(events, {}, notes, held, ends[-1])
 
 
 def _webull_days(c, book):
@@ -499,30 +559,23 @@ def _webull_days(c, book):
     return days
 
 
-async def _portfolio(db, book, profile, key, closes, now):
-    """(points as replay() returns them, notes) of the selected portfolio."""
-    ends = _points(closes[REFERENCE], key, now)
-    if not ends:
-        raise Unavailable(closes[REFERENCE].message or "No S&P 500 prices for this range yet.")
-
-    def webull():
-        with closing(_reader(db)) as c:
-            rows = _books(c, book, profile)
-            return _webull_days(c, book) if book != "all" and rows[0]["webull"] else None
-    days = await asyncio.to_thread(webull)
-    if days is not None:
-        if key in INTRADAY:
-            raise Unavailable("Webull paper accounts have one value per day. Choose 1M or longer.")
-        shown = [day for day in days if ends[0] <= day[0] <= ends[-1]]
-        if len(shown) < 2:
-            raise Unavailable("Not enough daily values yet. They are recorded while automation runs on this account.")
-        return ([(end, value / shown[0][1], False) for end, value in shown],
-                ["Uses the last value of each day that automation recorded on this Webull paper account. It can be from before the close."])
-
-    events, marks, notes = await asyncio.to_thread(_read_books, db, book, profile, ends)
-    needed = sorted(symbol for symbol in _held(events, ends[0]) if TICKER.fullmatch(symbol))
+async def _growth(db, records, key, closes, now):
+    """(points as replay() returns them, the closing prices of the stocks held) of the selected accounts. Adds to the notes."""
+    ends, notes = _points(closes[REFERENCE], key, now), records.notes
+    owned = {item.symbol for item in records.held if item.kind == "stock"}
+    needed = sorted(symbol for symbol in owned | (_held(records.events, ends[0]) if records.days is None else set())
+                    if TICKER.fullmatch(symbol))
     if len(needed) > MAX_HELD:
         raise Unavailable(f"The comparison covers up to {MAX_HELD} stocks. This one has {len(needed)}.")
+    if records.days is not None:
+        if key in INTRADAY:
+            raise Unavailable("Webull paper accounts have one value per day. Choose 1M or longer.")
+        shown = [day for day in records.days if ends[0] <= day[0] <= ends[-1]]
+        if len(shown) < 2:
+            raise Unavailable("Not enough daily values yet. They are recorded while automation runs on this account.")
+        notes.append("Uses the last value of each day that automation recorded on this Webull paper account. It can be from "
+                     "before the close.")
+        return [(end, value / shown[0][1], False) for end, value in shown], await _load(db, needed, key, now)
     stocks = await _load(db, needed, key, now)
     if any(one.loading for one in stocks.values()):
         notes.append("Some prices are still loading. Refresh in a minute.")
@@ -530,22 +583,67 @@ async def _portfolio(db, book, profile, key, closes, now):
         notes.append(f"Prices of {_names(list(old))} may be old. {next(iter(old.values()))}")
     # Held stocks are asked for less often than the indexes. The line ends where all of them were known.
     ends = [end for end in ends if all(end <= one.asked for one in stocks.values())]
-    points, unpriced = await asyncio.to_thread(replay, events, ends, {**stocks, **marks})
+    points, unpriced = await asyncio.to_thread(replay, records.events, ends, {**stocks, **records.marks})
     if empty := sorted(unpriced & stocks.keys()):
-        notes.append(f"No closing prices for {_names(empty)}: the last fill or import price stands in.")
-    if marks:
+        notes.append(f"No closing prices for {_names(empty)}: the last known price or cost stands in.")
+    if records.marks:
         notes.append("Options count at their last recorded bid.")
-    return points, notes
+    return points, stocks
 
 
-async def compare_portfolio(db, book, profile, key, benchmarks=(REFERENCE,), now=None):
+def holding_rows(held, stocks):
+    """[{symbol, kind, quantity, average, price, value, gain}] of the present holdings, the largest first. ``gain`` is the
+    percent since the purchase, from the average price."""
+    rows = []
+    for item in held:
+        units = 100 if item.kind == "option" else 1
+        latest = stocks[item.symbol].prices[-1:] if item.kind == "stock" and item.symbol in stocks else None
+        value = item.quantity * latest[0] if latest else item.value
+        rows.append(dict(symbol=item.symbol, kind=item.kind, quantity=item.quantity, value=value, cost=item.cost,
+                         price=None if value is None else value / item.quantity / units,
+                         average=None if item.cost is None else item.cost / item.quantity / units,
+                         gain=None if value is None or not item.cost else _percent(1 + (value - item.cost) / abs(item.cost))))
+    return sorted(rows, key=lambda row: -abs(row["value"] or 0))
+
+
+def total_gain(rows):
+    """What the present holdings gained since their purchase, or None without any average price."""
+    known = [row for row in rows if row["gain"] is not None]
+    paid = sum(abs(row["cost"]) for row in known)
+    if not paid:
+        return None
+    amount = sum(row["value"] - row["cost"] for row in known)
+    return dict(percent=_percent(1 + amount / paid), amount=round(amount, 2), cost=round(paid, 2), counted=len(known),
+                holdings=len(rows))
+
+
+def _cost_level(events, rows, growth):
+    """Where the line would stand if everything were worth what was paid for it, in the line's own percent. Only for
+    holdings that did not change over the range, and only when every price and average is known."""
+    if any(event[2] == "trade" or event[0] != events[0][0] for event in events):
+        return None
+    stocks = [row for row in rows if row["kind"] == "stock"]
+    if not stocks or any(row["value"] is None or row["cost"] is None for row in stocks) or growth <= 0:
+        return None
+    cash = sum(event[5] for event in events if event[2] == "cash")
+    began = (sum(row["value"] for row in stocks) + cash) / growth
+    return _percent((sum(row["cost"] for row in stocks) + cash) / began) if began > 0 else None
+
+
+async def _compare(db, key, benchmarks, now, read):
+    """``read(ends)`` returns the Records of the accounts to compare."""
     now = now or history.now_ms()
     benchmarks = list(dict.fromkeys(benchmarks))
     result = dict(range=key, interval=INTRADAY[key][0] if key in INTRADAY else "1d", start=None, through=None, lines=[],
-                  notes=[], message="", estimated=0)
+                  notes=[], message="", estimated=0, assumed=None, gain=None, cost_level=None, holdings=[])
     closes = await _load(db, list(dict.fromkeys([REFERENCE, *benchmarks])), key, now)
+    records = None
     try:
-        points, notes = await _portfolio(db, book, profile, key, closes, now)
+        ends = _points(closes[REFERENCE], key, now)
+        if not ends:
+            raise Unavailable(closes[REFERENCE].message or "No S&P 500 prices for this range yet.")
+        records = await read(ends)
+        points, stocks = await _growth(db, records, key, closes, now)
         if len(points) < 2:
             raise Unavailable("No closing price since this portfolio's first trade or import yet.")
     except Unavailable as reason:
@@ -560,13 +658,31 @@ async def compare_portfolio(db, book, profile, key, benchmarks=(REFERENCE,), now
         if index["change"] is not None and index["since"] is None and index["through"] == last:
             index["versus"] = round(line["change"] - index["change"], 4)        # the portfolio's lead over this index
         lines.append(index)
-    whole = _points(closes[REFERENCE], key, now)
-    if first > whole[0]:
-        since = datetime.fromtimestamp(first / 1000, UTC).astimezone(EASTERN)
+    rows = holding_rows(records.held, stocks)
+    for row in rows:
+        row.update(change=None, versus=None, since=None)
+        if row["kind"] == "stock" and row["symbol"] in stocks:
+            own = _line(row["symbol"], stocks[row["symbol"]], first, last)
+            row.update(change=own["change"], since=own["since"], versus=_versus(own, stocks[row["symbol"]], closes[REFERENCE]))
+    notes = records.notes
+    if first > ends[0]:
+        since = _eastern(first)
         notes.insert(0, f"Since {since:%b} {since.day}, the first close to compare from.")
     return {**result, "start": first, "through": last, "lines": lines,
             "notes": [note for note in dict.fromkeys([_settled(key, last), *notes]) if note],
-            "estimated": sum(estimated for *_, estimated in points)}
+            "estimated": sum(estimated for *_, estimated in points), "gain": total_gain(rows), "holdings": rows,
+            "cost_level": _cost_level(records.events, rows, growth[-1]) if records.events else None,
+            "assumed": min(records.assumed, last) if records.assumed and records.assumed > first else None}
+
+
+async def compare_portfolio(db, book, profile, key, benchmarks=(REFERENCE,), now=None):
+    return await _compare(db, key, benchmarks, now, lambda ends: asyncio.to_thread(_read_books, db, book, profile, ends))
+
+
+async def compare_live(db, account, profile, key, benchmarks=(REFERENCE,), now=None):
+    async def read(ends):
+        return _live_records(await holdings.live(db, profile, account), ends)
+    return await _compare(db, key, benchmarks, now, read)
 
 
 # ---------------------------------------------------------------------------- routes
@@ -584,6 +700,13 @@ def _symbols(text):
     return symbols
 
 
+def indexes(text):
+    wanted = _symbols(text)
+    if not INDEXES.keys() >= set(wanted):
+        raise HTTPException(422, "Choose from " + ", ".join(INDEXES) + ".")
+    return wanted
+
+
 @router.get("")
 async def symbols_route(request: Request, symbols: Annotated[str, Query(max_length=100)],
                         span: Annotated[Range, Query(alias="range")] = "3M"):
@@ -595,9 +718,7 @@ async def portfolio_route(request: Request, book: UUID | Literal["live", "all"],
                           span: Annotated[Range, Query(alias="range")] = "3M",
                           benchmarks: Annotated[str, Query(max_length=40)] = REFERENCE):
     db = _local(request)
-    wanted = _symbols(benchmarks)
-    if not INDEXES.keys() >= set(wanted):
-        raise HTTPException(422, "Choose from " + ", ".join(INDEXES) + ".")
+    wanted = indexes(benchmarks)
     token = request.cookies.get(auth.COOKIE_NAME)
     try:
         if book == "all":

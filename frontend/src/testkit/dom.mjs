@@ -81,7 +81,8 @@ export function installDom(address) {
   const window = { document, location, open: () => null, scrollTo() {}, listeners: events.listeners,
     addEventListener: (...args) => events.addEventListener(...args), removeEventListener: (...args) => events.removeEventListener(...args),
     dispatchEvent: event => { for (const listener of events.listeners[event.type] ?? []) listener(event) } }
-  const globals = { document, window, location, localStorage: storage(), sessionStorage: storage(), Element, SVGElement: class {}, ShadowRoot: class {}, Document: class {}, fetch: undefined }
+  const globals = { document, window, location, localStorage: storage(), sessionStorage: storage(), Element, SVGElement: class {}, ShadowRoot: class {}, Document: class {},
+    MutationObserver: class { observe() {} disconnect() {} }, fetch: undefined }
   const before = Object.keys(globals).map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)])
   for (const [name, value] of Object.entries(globals)) Object.defineProperty(globalThis, name, { value, configurable: true, writable: true, enumerable: true })
   return () => { for (const [name, descriptor] of before) if (descriptor) Object.defineProperty(globalThis, name, descriptor); else delete globalThis[name] }

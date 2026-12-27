@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import {
-  INDEXES, RANGES, compareSymbols, lead, lineColor, lineData, momentText, percent, points, readChoices, ticker, tickText, tone, valueAt,
+  INDEXES, RANGES, compareSymbols, gainText, lead, lineColor, lineData, momentText, percent, points, readChoices, splitAssumed, ticker, tickText, tone,
+  valueAt,
 } from './compare.js'
 
 const source = name => readFileSync(new URL(name, import.meta.url), 'utf8')
@@ -30,6 +31,20 @@ test('numbers carry their sign and unit, and missing ones are a dash', () => {
   assert.deepEqual([percent(4.236), percent(-0.5), percent(0), percent(null)], ['+4.24%', '-0.50%', '0.00%', '—'])
   assert.deepEqual([points(1234.5), points(undefined)], ['+1,234.50 pts', '—'])
   assert.deepEqual([tone(1), tone(-1), tone(0), tone(null)], ['gain', 'loss', '', ''])
+})
+
+test('the gain since the purchase has a percent and an amount', () => {
+  assert.equal(gainText({ percent: 12.5, amount: 1250 }), '+12.50% (+$1,250.00)')
+  assert.equal(gainText({ percent: -3, amount: -0.5 }), '-3.00% (-$0.50)')
+  assert.equal(gainText(null), '')
+})
+
+test('the assumed part of a line ends at the first value after the import, and both parts meet there', () => {
+  const line = [[1, 0], [3, 1], [5, 2], [7, 3]]
+  assert.deepEqual(splitAssumed(line, 4), [[[1, 0], [3, 1], [5, 2]], [[5, 2], [7, 3]]])
+  assert.deepEqual(splitAssumed(line, 3), [[[1, 0], [3, 1]], [[3, 1], [5, 2], [7, 3]]])
+  for (const none of [null, undefined, 0]) assert.deepEqual(splitAssumed(line, none), [[], line])
+  for (const all of [6, 7, 99]) assert.deepEqual(splitAssumed(line, all), [line, []], 'one last value is no line of its own')
 })
 
 test('chart data rises strictly, and the readout uses the newest value', () => {

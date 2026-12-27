@@ -460,6 +460,28 @@ describe('the LIVE screens', () => {
   const MANUAL = { id: B, name: 'By hand', kind: 'manual', provider: null, status: 'active', account_type: 'unknown', cash: null }
   const BROKER = { id: A, name: 'Alpha', kind: 'broker', provider: 'schwab', status: 'active', mask: '…1111', fingerprint: '1'.repeat(64), account_type: 'margin', account_class: 'taxable', execution: 'locked', cash: null }
 
+  test('the comparison follows what the accounts hold, and nothing else', async () => {
+    let cash = null
+    const account = () => ({ ...MANUAL, cash })
+    const { calls } = backend(accountsPage([MANUAL], { '/holdings': () => ({ account: account(), holdings: [], total: null }), '/cash': body => { cash = body.amount; return account() } }))
+    await open('LiveAccounts', { profile: { id: 'p' }, session: 'RTH' })
+    const asked = () => calls.filter(call => call.startsWith('GET /api/live/compare?account=all')).length
+    assert.equal(asked(), 1, 'the first read of a holding is no change')
+    await page.press('Set cash')
+    await page.type('Cash balance', '250')
+    await page.press('Save cash')
+    assert.equal(asked(), 2)
+    await page.press('Refresh')
+    assert.equal(asked(), 3)
+  })
+
+  test('without an account there is no comparison', async () => {
+    const { calls } = backend(accountsPage([]))
+    await open('LiveAccounts', { profile: { id: 'p' }, session: 'RTH' })
+    assert.equal(page.has('compare-panel'), false)
+    assert.equal(calls.some(call => call.includes('/compare')), false)
+  })
+
   test('the switch is released on the Accounts page, whatever accounts it has', async () => {
     for (const [accounts, own] of [[[], []], [[MANUAL], []], [[BROKER], [status(A, 'Alpha', { rearm_needed: true })]]]) {
       let now = execution({ kill: ON, accounts: own })

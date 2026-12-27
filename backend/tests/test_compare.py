@@ -408,32 +408,93 @@ def test_a_deposit_before_the_first_trade_belongs_to_the_start(market):
     assert found["start"] == close_of(date(2026, 12, 7)) and found["lines"][0]["change"] == -5
 
 
-def test_an_imported_portfolio_starts_at_its_first_close(market):
-    book = make_book(market, "0", "Symbol,Quantity,Value $,Cost Basis\nAAPL,10,50,40\n")
+IMPORT = "Symbol,Quantity,Value $,Cost Basis\nAAPL,10,50,40\n"
+
+
+def test_an_imported_portfolio_counts_as_held_from_the_start_of_the_range(market):
+    book = make_book(market, "0", IMPORT)
     imported(market, book, at(date(2026, 12, 9)))
     found = portfolio(market, book)
-    assert found["start"] == close_of(date(2026, 12, 9)), "it did not exist at the close before"
-    assert found["lines"][0]["change"] == -25, "12 to 9. The 5 per share in the file is not a price of that day"
-    assert found["lines"][1]["change"] == round((110 / 105 - 1) * 100, 4)
-    assert found["estimated"] == 0
+    mine, spy = found["lines"]
+    assert found["start"] == close_of(date(2026, 11, 13)) == mine["points"][0][0]
+    assert changes(mine)[date(2026, 12, 8)] == 0 and changes(mine)[date(2026, 12, 9)] == 20
+    assert mine["change"] == -10 and spy["change"] == 10 and spy["versus"] == -20, "AAPL went from 10 to 9"
+    assert found["assumed"] == moment(date(2026, 12, 9), 12) and found["estimated"] == 0
+    assert found["notes"] == ["Closing prices through Dec 16.",
+                              "Before Dec 9, imported shares count as if you had held them all along: the file has their "
+                              "average prices, but not when they were bought."]
+
+
+def test_the_average_prices_of_an_import_give_the_real_gain(market):
+    book = make_book(market, "50", IMPORT + "NONE,5,60,100\n")
+    imported(market, book, at(date(2026, 12, 9)))
+    found = portfolio(market, book)
+    # AAPL cost 40 for ten shares and closes at 9. NONE has no price: neither the file's value nor its cost counts.
+    assert found["gain"] == dict(percent=125, amount=50, cost=40, counted=1, holdings=2)
+    apple, none = found["holdings"]
+    assert (apple["symbol"], apple["average"], apple["price"], apple["value"], apple["gain"]) == ("AAPL", 4, 9, 90, 125)
+    assert apple["change"] == -10 and apple["versus"] == -20 and apple["since"] is None
+    assert (none["symbol"], none["average"], none["price"], none["gain"], none["change"]) == ("NONE", 20, None, None, None)
+    assert found["cost_level"] is None, "not every price is known"
+
+
+@pytest.mark.parametrize("cash, level", [("0", -60), ("100", -30)])
+def test_the_cost_of_an_import_is_a_level_on_the_line(market, cash, level):
+    """Ten shares were worth 100 at the start of the range and cost 40. Cash counts the same on both sides."""
+    book = make_book(market, cash, IMPORT)
+    imported(market, book, at(date(2026, 12, 9)))
+    assert portfolio(market, book)["cost_level"] == level
+    trade(market, book, at(date(2026, 12, 10)), "AAPL", -1, 12)
+    assert portfolio(market, book)["cost_level"] is None, "what was sold has a cost too, and it is not in the average"
+
+
+def test_an_import_before_the_range_assumes_nothing(market):
+    book = make_book(market, "0", IMPORT)
+    imported(market, book, at(date(2026, 11, 2)))
+    found = portfolio(market, book)
+    assert found["assumed"] is None and found["lines"][0]["change"] == -10
+    assert not any("all along" in note for note in found["notes"])
+
+
+def test_only_the_import_a_portfolio_began_with_reaches_back(market):
+    """Shares imported beside earlier trades arrive when they were imported."""
+    book = make_book(market)
+    trade(market, book, at(date(2026, 12, 8)), "AAPL", 50, 10)
+    adjust(market, book, ("AAPL", 50, "12", "mark"), at(date(2026, 12, 10)))
+    found = portfolio(market, book)
+    assert found["assumed"] is None and found["start"] == close_of(date(2026, 12, 7))
+
+
+def test_holdings_imported_into_an_empty_portfolio_reach_back_too(market):
+    book = make_book(market, "100")
+    adjust(market, book, ("AAPL", 10, "12", "mark"), at(date(2026, 12, 10)))
+    found = portfolio(market, book)
+    assert found["assumed"] == moment(date(2026, 12, 10), 12) and found["start"] == close_of(date(2026, 11, 13))
+    assert found["lines"][0]["change"] == -5, "100 in cash and 100 in AAPL, which lost 10 %"
+
+
+def adjust(db, book, *items):
+    """Imported changes to a portfolio, as the preview saves them: (symbol, quantity, price, source), then the time."""
+    *items, when = items
+    with closing(sqlite3.connect(db)) as c, c:
+        c.execute("PRAGMA foreign_keys=OFF")
+        for symbol, quantity, price, source in items:
+            c.execute("""INSERT INTO portfolio_adjustments (book,batch,symbol,quantity,price,value,basis,source,equity_value,
+                         last_order,applied_at) VALUES (?,'b',?,?,?,'0','0',?,'0',0,?)""",
+                      (book, symbol, quantity, price, source, when))
+            settle(c, book, symbol, quantity, 0)
 
 
 def test_later_imports_are_not_a_gain(market):
     book = make_book(market)
     trade(market, book, at(date(2026, 12, 8)), "AAPL", 50, 10)
-    with closing(sqlite3.connect(market)) as c, c:
-        c.execute("PRAGMA foreign_keys=OFF")
-        for symbol, quantity, price, source in (("AAPL", 50, "12", "mark"), ("TINY", 100, "5", "csv")):
-            c.execute("""INSERT INTO portfolio_adjustments (book,batch,symbol,quantity,price,value,basis,source,equity_value,
-                         last_order,applied_at) VALUES (?,'b',?,?,?,'0','0',?,'0',0,?)""",
-                      (book, symbol, quantity, price, source, at(date(2026, 12, 10))))
-            settle(c, book, symbol, quantity, 0)
+    adjust(market, book, ("AAPL", 50, "12", "mark"), ("TINY", 100, "5", "csv"), at(date(2026, 12, 10)))
     found = portfolio(market, book)
     mine = changes(found["lines"][0])
     assert mine[date(2026, 12, 10)] == mine[date(2026, 12, 11)] == 10, "1100 became 2200 without a gain"
     assert mine[date(2026, 12, 14)] == pytest.approx(110 * (2200 - 300) / 2200 - 100, abs=.001)
     assert found["estimated"] == 5, "TINY has no closes, so every point since the import is an estimate"
-    assert "No closing prices for TINY: the last fill or import price stands in." in found["notes"]
+    assert "No closing prices for TINY: the last known price or cost stands in." in found["notes"]
 
 
 def test_every_portfolio_together(market):
@@ -443,8 +504,11 @@ def test_every_portfolio_together(market):
     imported(market, second, at(date(2026, 12, 10)))
     found = portfolio(market, "all")
     mine = changes(found["lines"][0])
-    assert mine[date(2026, 12, 9)] == mine[date(2026, 12, 11)] == 10, "the second portfolio arrives without a gain"
-    assert mine[date(2026, 12, 14)] == pytest.approx(110 * (2300 - 450) / 2300 - 100, abs=.001)
+    # The second one counts from the start with 100 shares at 10. The first one's 1,000 arrives on Dec 7 without a gain.
+    assert mine[date(2026, 12, 8)] == 0 and mine[date(2026, 12, 9)] == mine[date(2026, 12, 11)] == 15, "150 shares gain 2 each"
+    assert mine[date(2026, 12, 14)] == -7.5, "150 shares lose 1 each of 2,000"
+    assert found["assumed"] == moment(date(2026, 12, 10), 12)
+    assert [(row["symbol"], row["quantity"]) for row in found["holdings"]] == [("AAPL", 150)]
     assert any(note.startswith("Without ") and "Empty" in note for note in found["notes"])
 
 

@@ -2,6 +2,7 @@
 
 POST /api/analyze          strict request validation, then analyzer.analyze (see backend/analyzer.py)
 GET  /api/analyze/reasons  the pre-made reason list with labels
+POST /api/analyze/holdings a check of everything one paper portfolio holds (see backend/portfolio_review.py)
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from typing import Annotated, Literal, Union
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from . import analyzer, auth
+from . import analyzer, auth, portfolio_review
 from .timeframes import EASTERN
 
 router = APIRouter(prefix="/api")
@@ -185,3 +186,32 @@ async def analyze(body: AnalyzeRequest, request: Request, response: Response):
     except analyzer.AnalyzerBusy:
         raise HTTPException(429, "Too many analyses are running. Retry in a few seconds.",
                             headers={"Retry-After": str(analyzer.AnalyzerBusy.retry_after)}) from None
+
+
+class HoldingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    portfolio_id: str = Field(pattern=UUID_OR_LIVE)
+
+
+async def holdings_answer(db_path, account, environment="paper"):
+    """The check of an account that the caller may read. Shared with the LIVE route."""
+    try:
+        return await portfolio_review.review(db_path, account, environment=environment)
+    except analyzer.AnalyzerBusy:
+        raise HTTPException(429, "Too many analyses are running. Retry in a few seconds.",
+                            headers={"Retry-After": str(analyzer.AnalyzerBusy.retry_after)}) from None
+
+
+@router.post("/analyze/holdings")
+async def analyze_holdings(body: HoldingsRequest, request: Request, response: Response):
+    """Decision support only. Fixed rules judge every stock the portfolio holds; the model only explains the result."""
+    from .main import require_local_dashboard
+    require_local_dashboard(request)
+    db_path = request.app.state.feed.db_path
+    await asyncio.to_thread(_authorize_portfolio, db_path, body.portfolio_id, request)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        account = await asyncio.to_thread(portfolio_review.paper_account, db_path, body.portfolio_id)
+    except LookupError as error:
+        raise HTTPException(404, str(error)) from error
+    return await holdings_answer(db_path, account)

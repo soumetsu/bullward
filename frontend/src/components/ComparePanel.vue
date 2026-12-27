@@ -1,22 +1,29 @@
 <script setup>
-// Prompt 89: the chart's stock, or a paper portfolio when `portfolios` is given, against the market indexes.
+// Prompt 89: the chart's stock, a paper portfolio when `portfolios` is given, or a LIVE account when `accounts` is, against
+// the market indexes.
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { requestJson } from '../api'
 import {
-  INDEXES, RANGES, compareSymbols, dayText, isIndex, lead, lineColor, momentText, percent, points, readChoices, ticker, tone, valueAt,
+  INDEXES, RANGES, compareSymbols, dayText, gainText, isIndex, lead, lineColor, momentText, percent, points, readChoices, ticker, tone, valueAt,
 } from '../compare.js'
+import { contractLabel } from '../contractLabel.js'
+import { money } from '../portfolioFormatting.js'
 import CompareChart from './CompareChart.vue'
+import ShowMore from './ShowMore.vue'
 import SymbolSuggestInput from './SymbolSuggestInput.vue'
 
-const props = defineProps({ symbol: String, profile: Object, portfolios: Array })
-const emit = defineEmits(['close'])
-const ofPortfolio = computed(() => Boolean(props.portfolios))
+const props = defineProps({ symbol: String, profile: Object, portfolios: Array, accounts: Array, version: String })      // a new version: the accounts changed
+const emit = defineEmits(['close', 'session-lost'])
+const ofLive = computed(() => Boolean(props.accounts))
+const books = computed(() => props.accounts ?? props.portfolios)
+const ofPortfolio = computed(() => Boolean(books.value))
+const everything = computed(() => ofLive.value ? 'All LIVE accounts' : 'All local portfolios')
 const main = computed(() => ofPortfolio.value ? 'portfolio' : ticker(props.symbol))
-const storageKey = computed(() => `bullward-compare:${ofPortfolio.value ? 'portfolio' : 'chart'}:${props.profile?.id ?? ''}`)
+const storageKey = computed(() => `bullward-compare:${ofLive.value ? 'live' : ofPortfolio.value ? 'portfolio' : 'chart'}:${props.profile?.id ?? ''}`)
 const choices = ref(readChoices(globalThis.localStorage, storageKey.value))
 const draft = ref(choices.value.extra)
-const book = computed(() => props.portfolios?.some(item => item.id === choices.value.book) ? choices.value.book : 'all')
-const bookName = computed(() => props.portfolios?.find(item => item.id === book.value)?.name ?? 'All local portfolios')
+const book = computed(() => books.value?.some(item => item.id === choices.value.book) ? choices.value.book : 'all')
+const bookName = computed(() => books.value?.find(item => item.id === book.value)?.name ?? everything.value)
 const result = ref(null)
 const error = ref('')
 const loading = ref(false)
@@ -29,8 +36,9 @@ onMounted(() => themes.observe(document.documentElement, { attributes: true, att
 const indexes = computed(() => ofPortfolio.value && !choices.value.indexes.length ? ['SPY'] : choices.value.indexes)
 const url = computed(() => {
   if (ofPortfolio.value) {
-    return props.profile?.id ? '/api/compare/portfolio?' + new URLSearchParams({ book: book.value, profile: props.profile.id,
-      range: choices.value.range, benchmarks: compareSymbols('', indexes.value).join(',') }) : ''
+    const shared = { range: choices.value.range, benchmarks: compareSymbols('', indexes.value).join(',') }
+    if (ofLive.value) return props.accounts.length ? '/api/live/compare?' + new URLSearchParams({ account: book.value, ...shared }) : ''
+    return props.profile?.id ? '/api/compare/portfolio?' + new URLSearchParams({ book: book.value, profile: props.profile.id, ...shared }) : ''
   }
   return main.value ? '/api/compare?' + new URLSearchParams({ range: choices.value.range,
     symbols: compareSymbols(main.value, indexes.value, choices.value.extra).join(',') }) : ''
@@ -43,10 +51,14 @@ const rows = computed(() => (result.value?.lines ?? []).map(line => ({
 })))
 // Not taken from `rows`: moving the pointer must not redraw the chart.
 const lines = computed(() => (result.value?.lines ?? []).filter(line => line.points.length).map(line => ({
-  key: line.key, label: line.key === 'portfolio' ? 'Portfolio' : line.key, points: line.points,
-  color: lineColor(line.key, main.value, dark.value),
+  key: line.key, label: line.key !== 'portfolio' ? line.key : ofLive.value ? 'Account' : 'Portfolio', points: line.points,
+  color: lineColor(line.key, main.value, dark.value), assumed: line.key === 'portfolio' ? result.value.assumed : null,
 })))
 const summary = computed(() => result.value?.lines?.find(line => line.key === 'portfolio'))
+const gain = computed(() => result.value?.gain)
+const dashed = computed(() => !summary.value || !result.value.assumed ? ''
+  : (result.value.assumed >= summary.value.through ? 'Dashed line: ' : `Dashed until ${dayText(result.value.assumed)}: `) + 'as if you had held these shares all along')
+const holdings = computed(() => (result.value?.holdings ?? []).map(row => ({ ...row, name: row.kind === 'option' ? contractLabel(row.symbol) : row.symbol })))
 const chartLabel = computed(() => `Percent change of ${lines.value.map(line => line.label).join(', ')}. The table below lists the values.`)
 let request, timer, shown
 
@@ -84,6 +96,7 @@ async function load() {
     error.value = ''
   } catch (cause) {
     if (pending.signal.aborted) return
+    if (cause.status === 401 && ofLive.value) emit('session-lost')
     error.value = cause.message
     if (shown !== asked) result.value = null       // never the old lines under the new choice
   }
@@ -91,23 +104,24 @@ async function load() {
   schedule()
 }
 function schedule() {
-  const wait = ['1D', '5D'].includes(choices.value.range) ? 60_000 : 600_000
+  // A LIVE refresh reads the broker, so it is asked less often.
+  const wait = !['1D', '5D'].includes(choices.value.range) ? 600_000 : ofLive.value ? 300_000 : 60_000
   timer = setTimeout(() => document.hidden || hover.value ? schedule() : load(), wait)
 }
 watch(storageKey, key => { choices.value = readChoices(globalThis.localStorage, key); draft.value = choices.value.extra })
 watch(subject, () => { result.value = null; error.value = '' })
-watch(url, load, { immediate: true })
+watch([url, () => props.version], load, { immediate: true })
 onBeforeUnmount(() => { request?.abort(); clearTimeout(timer); themes.disconnect() })
 </script>
 
 <template>
   <section class="compare-panel" :class="{ panel: ofPortfolio, inside: !ofPortfolio }" aria-labelledby="compare-title" data-testid="compare-panel" :aria-busy="loading">
     <header>
-      <h2 id="compare-title">{{ ofPortfolio ? 'Portfolio against the market' : `${main} against the market` }}</h2>
-      <label v-if="ofPortfolio" class="book">Portfolio
+      <h2 id="compare-title">{{ ofPortfolio ? `${ofLive ? 'Account' : 'Portfolio'} against the market` : `${main} against the market` }}</h2>
+      <label v-if="ofPortfolio" class="book">{{ ofLive ? 'Account' : 'Portfolio' }}
         <select :value="book" data-testid="compare-book" @change="save({ book: $event.target.value })">
-          <option value="all">All local portfolios</option>
-          <option v-for="item in portfolios" :key="item.id" :value="item.id">{{ item.name }}{{ item.webull ? ' (Webull paper)' : '' }}</option>
+          <option value="all">{{ everything }}</option>
+          <option v-for="item in books" :key="item.id" :value="item.id">{{ item.name }}{{ item.webull ? ' (Webull paper)' : '' }}</option>
         </select>
       </label>
       <button v-else type="button" class="quiet close" aria-label="Close comparison" title="Close comparison" @click="emit('close')">✕</button>
@@ -132,15 +146,17 @@ onBeforeUnmount(() => { request?.abort(); clearTimeout(timer); themes.disconnect
     <p v-if="summary" class="lead" data-testid="compare-lead"><strong :class="tone(summary.change)">{{ percent(summary.change) }}</strong>
       <span>{{ lead(result.lines) }}</span>
       <small v-if="result.estimated" class="estimated" :title="`${result.estimated} of ${summary.points.length} values use a fill, import or older price`">Estimated</small></p>
+    <p v-if="gain && result.lines.length" class="gain-line" data-testid="compare-gain">Gain since purchase <strong :class="tone(gain.percent)">{{ gainText(gain) }}</strong>{{ ' ' }}<small>from the average prices{{ gain.counted < gain.holdings ? ` of ${gain.counted} of ${gain.holdings} holdings` : '' }}</small></p>
     <p v-if="result?.message" role="status" data-testid="compare-message">{{ result.message }}</p>
     <div v-if="lines.length" :class="{ stale: loading && result }">
-      <CompareChart :lines="lines" :interval="result.interval" :dark="dark" :label="chartLabel" @hover="hover = $event" />
+      <CompareChart :lines="lines" :interval="result.interval" :dark="dark" :label="chartLabel" :cost="result.cost_level" @hover="hover = $event" />
+      <p v-if="dashed" class="assumed" data-testid="compare-assumed"><i aria-hidden="true"></i>{{ dashed }}</p>
     </div>
     <div v-if="rows.length" class="table-scroll">
       <table data-testid="compare-table">
         <thead><tr><th scope="col">Line</th>
           <th scope="col">{{ hover ? momentText(hover, result.interval) : 'Change' }}</th>
-          <th scope="col" title="Difference in percentage points over the same days">{{ ofPortfolio ? 'Portfolio vs index' : 'vs S&P 500' }}</th>
+          <th scope="col" title="Difference in percentage points over the same days">{{ ofPortfolio ? (ofLive ? 'Account vs index' : 'Portfolio vs index') : 'vs S&P 500' }}</th>
           <th scope="col" title="The largest fall from a high to a later low">Max drawdown</th></tr></thead>
         <tbody><tr v-for="row in rows" :key="row.key" :data-line="row.key">
           <th scope="row"><i :style="{ background: row.color }" aria-hidden="true"></i><strong>{{ row.label }}</strong>{{ ' ' }}<small v-if="row.name">{{ row.name }}</small>
@@ -151,8 +167,23 @@ onBeforeUnmount(() => { request?.abort(); clearTimeout(timer); themes.disconnect
         </tr></tbody>
       </table>
     </div>
+    <ShowMore v-if="holdings.length && result.lines.length" :storage-key="'compare-holdings' + (ofLive ? '-live' : '')" :label="`Holdings (${holdings.length})`">
+      <div class="table-scroll">
+        <table class="held" data-testid="compare-holdings">
+          <thead><tr><th scope="col">Holding</th><th scope="col">Quantity</th><th scope="col">Average price</th><th scope="col">Price</th>
+            <th scope="col" title="Change of the price since your average purchase price">Since purchase</th>
+            <th scope="col" title="Change of the price over the chosen range">{{ choices.range }}</th>
+            <th scope="col" title="Difference in percentage points over the chosen range">vs S&amp;P 500</th></tr></thead>
+          <tbody><tr v-for="row in holdings" :key="row.kind + row.symbol" :data-holding="row.symbol">
+            <th scope="row">{{ row.name }}{{ ' ' }}<small v-if="row.since" class="info">since {{ dayText(row.since) }}</small></th>
+            <td>{{ row.quantity }}</td><td>{{ row.average == null ? '—' : money(row.average) }}</td><td>{{ row.price == null ? '—' : money(row.price) }}</td>
+            <td :class="tone(row.gain)">{{ percent(row.gain) }}</td><td :class="tone(row.change)">{{ percent(row.change) }}</td><td :class="tone(row.versus)">{{ points(row.versus) }}</td>
+          </tr></tbody>
+        </table>
+      </div>
+    </ShowMore>
     <p v-if="result" class="notes"><template v-for="note in result.notes" :key="note">{{ note + ' ' }}</template>
-      <template v-if="ofPortfolio">Deposits and imports are not counted as gains. Stock splits are not adjusted. </template>
+      <template v-if="ofPortfolio && !ofLive">Deposits and imports are not counted as gains. Stock splits are not adjusted. </template>
       Indexes are measured by the funds SPY, QQQ, DIA and IWM, without dividends.</p>
   </section>
 </template>
@@ -180,6 +211,12 @@ th i { margin-right:8px; }
 .extra :deep(input) { width:130px; min-height:30px; padding:4px 8px; }
 .lead { margin:4px 0 10px; }
 .lead strong { font-size:25px; font-weight:500; }
+.gain-line { margin:0 0 10px; font-size:14px; }
+.gain-line strong { font-weight:600; }
+.gain-line small { margin-left:6px; }
+.assumed { display:flex; align-items:center; gap:8px; margin:6px 0 0; font-size:12px; }
+.assumed i { width:22px; height:0; border-top:2px dashed currentColor; border-radius:0; }
+.held :is(th, td) { padding-block:5px; }
 .estimated { padding:2px 7px; border:1px solid currentColor; border-radius:5px; }
 .stale { opacity:.55; }
 table { width:100%; margin-top:8px; border-collapse:collapse; font-size:13px; }

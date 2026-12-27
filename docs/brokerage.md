@@ -16,7 +16,7 @@ What exists, what it stores, how it would be switched on and how to stop it. The
 - The server decides which environment an account belongs to. A paper id on a LIVE route, or the other way round, is refused.
 - LIVE needs a password-protected profile and a signed-in session. A brokerage login belongs to the profile that connected it.
 - Paper code cannot reach a live order route: one module may import the order transports, a test checks the imports, and a full paper run is tested with every lock open and the live transport raising on use.
-- AI: the chat on a LIVE page only explains terms. It gets no account, holding or chart, but **what you type goes to the chat provider, DeepSeek by default**, so do not type amounts or account numbers there. No other AI call exists on LIVE yet; a later one about an account may use OpenAI only, with rounded percentages. No model or news is in the path of a live order.
+- AI: the chat on a LIVE page only explains terms. It gets no account, holding or chart, but **what you type goes to the chat provider, DeepSeek by default**, so do not type amounts or account numbers there. The Analyzer's **My holdings** check is the only AI call about a LIVE account. It goes to OpenAI only, when you press the button, with tickers and whole percentages (share of the account, gain, price changes): never a balance, quantity, price, account name or id. No model or news is in the path of a live order.
 
 ## What each broker supports
 

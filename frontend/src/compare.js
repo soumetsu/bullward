@@ -1,4 +1,5 @@
-// Pure helpers of the index comparison (ComparePanel.vue, CompareChart.vue). Every number comes from /api/compare.
+// Pure helpers of the index comparison (ComparePanel.vue, CompareChart.vue). Every number comes from /api/compare or
+// /api/live/compare.
 
 export const RANGES = ['1D', '5D', '1M', '3M', '6M', 'YTD', '1Y']
 export const INDEXES = [
@@ -38,7 +39,17 @@ export function compareSymbols(main, indexes = [], extra = '') {
 const number = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2, signDisplay: 'exceptZero' })
 export const percent = value => Number.isFinite(value) ? number.format(value) + '%' : '—'
 export const points = value => Number.isFinite(value) ? number.format(value) + ' pts' : '—'
+const dollars = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', signDisplay: 'exceptZero' })
+/** "+12.50% (+$1,250.00)": what the holdings gained since they were bought. */
+export const gainText = gain => gain ? `${percent(gain.percent)} (${dollars.format(gain.amount)})` : ''
 export const tone = value => value > 0 ? 'gain' : value < 0 ? 'loss' : ''
+
+// [the part that only assumes today's holdings, the recorded rest]. They share the first value after `until`.
+export function splitAssumed(line, until) {
+  if (!until) return [[], line]
+  const first = line.findIndex(([at]) => at >= until)
+  return first < 0 || first >= line.length - 1 ? [line, []] : [line.slice(0, first + 1), line.slice(first)]
+}
 
 // Line data for the chart: whole seconds, strictly rising.
 export function lineData(line) {

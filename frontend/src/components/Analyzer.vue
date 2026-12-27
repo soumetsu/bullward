@@ -1,7 +1,8 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import HorizonPicker from './HorizonPicker.vue'
 import AnalyzerResult from './AnalyzerResult.vue'
+import HoldingsCheck from './HoldingsCheck.vue'
 import SymbolSuggestInput from './SymbolSuggestInput.vue'
 import { IS_LIVE } from '../environment'
 import { DEFAULT_SYMBOL, isValidSymbol, normalizeSymbol, parseRoute } from '../routes'
@@ -35,6 +36,24 @@ const props = defineProps({
   initialSymbol: { type: String, default: '' },
 })
 const emit = defineEmits(['select'])
+
+// One trade idea, or everything an account holds. The other view stays as it was left.
+const view = ref('idea')
+const holdingsOpened = ref(false)
+function show(next) {
+  view.value = next
+  if (next === 'holdings') holdingsOpened.value = true
+}
+/** "Full analysis" of a holding: fills in the form for the long run and leaves the paid analysis to the user. */
+async function analyzeHolding(symbol) {
+  resetForm()
+  targets.value = [{ ...createEmptyTarget('stock'), symbol }]
+  horizon.value = 'long_term'
+  show('idea')
+  await nextTick()
+  document.getElementById('analyzer-form-heading')?.scrollIntoView({ block: 'center' })
+  document.querySelector('[data-testid="analyzer-submit"]')?.focus({ preventScroll: true })
+}
 
 // A link with a ticker the app cannot analyze ("BRK/B", "$SPX") says so and leaves the field empty, instead of
 // quietly analyzing the default symbol.
@@ -345,19 +364,26 @@ onBeforeUnmount(() => {
       <p class="eyebrow">DECISION SUPPORT · {{ IS_LIVE ? 'NO ORDERS' : 'PAPER TRADING ONLY' }}</p>
       <h1>Trade Analyzer</h1>
       <p class="intro">
-        Evaluate up to {{ MAX_TARGETS }} stock or option ideas against Bullward's liquidity, freshness, and risk gates.
+        Evaluate up to {{ MAX_TARGETS }} stock or option ideas against Bullward's liquidity, freshness, and risk gates, or check
+        everything an account holds.
         Decision support only{{ IS_LIVE ? '' : ', paper trading only' }} — no orders are ever placed from this page.
       </p>
     </div>
-    <PortfolioSwitcher v-if="!isStockOnly && portfolios.length && portfolio" class="book-picker portfolio-picker" label="Sizing paper portfolio"
+    <PortfolioSwitcher v-if="view === 'idea' && !isStockOnly && portfolios.length && portfolio" class="book-picker portfolio-picker" label="Sizing paper portfolio"
                        :portfolios="portfolios" :model-value="portfolio.id" :disabled="running" @change="emit('select', $event)" />
-    <div v-else-if="isStockOnly" class="analyzer-header-mode-pill" data-testid="analyzer-header-stock-only">
+    <div v-else-if="view === 'idea' && isStockOnly" class="analyzer-header-mode-pill" data-testid="analyzer-header-stock-only">
       <strong>Stock only mode</strong>
       <span>Account size &amp; holdings excluded</span>
     </div>
   </div>
 
-  <section class="panel tool-panel analyzer-form-panel" aria-labelledby="analyzer-form-heading">
+  <div class="analyzer-views" role="group" aria-label="What to analyze" data-testid="analyzer-views">
+    <button type="button" :aria-pressed="view === 'idea'" @click="show('idea')">One trade idea</button>
+    <button type="button" :aria-pressed="view === 'holdings'" @click="show('holdings')">My holdings</button>
+  </div>
+  <HoldingsCheck v-if="holdingsOpened" v-show="view === 'holdings'" :portfolio="portfolio" :portfolios="portfolios" @analyze="analyzeHolding" />
+
+  <section v-show="view === 'idea'" class="panel tool-panel analyzer-form-panel" aria-labelledby="analyzer-form-heading">
     <h2 id="analyzer-form-heading">Configure trade idea</h2>
     <p v-if="symbolNotice" class="field-error" role="status" data-testid="analyzer-symbol-notice">{{ symbolNotice }}</p>
     <form class="analyzer-form" novalidate @submit.prevent="submitAnalysis()">
@@ -599,6 +625,7 @@ onBeforeUnmount(() => {
   </section>
 
   <section
+    v-show="view === 'idea'"
     class="analyzer-results-region"
     aria-live="polite"
     :aria-busy="running"
@@ -687,6 +714,20 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.analyzer-views {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+.analyzer-views button {
+  min-height: 38px;
+  padding: 7px 16px;
+}
+.analyzer-views button[aria-pressed="true"] {
+  background: #1f3a2f;
+  border-color: #1f3a2f;
+  color: #ffffff;
+}
 .analyzer-form-panel h2 {
   margin-bottom: 14px;
 }
@@ -970,6 +1011,7 @@ label.invalid select {
 [data-theme=dark] #app .analyzer-data-banner.banner-bad { border-left-color: #f87171; }
 [data-theme=dark] #app .analyzer-target-row,
 [data-theme=dark] #app .analyzer-header-mode-pill { background: #141414; border-color: #2a2a2a; }
+[data-theme=dark] #app .analyzer-views button[aria-pressed="true"] { background: #e8e8e8; border-color: #e8e8e8; color: #000000; }
 
 .analyzer-header-mode-pill {
   display: flex;

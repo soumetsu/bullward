@@ -1839,7 +1839,8 @@ def check_model_figures(item: dict, facts_payload, shared) -> dict:
                                           if not unknown_figures(s, *quoted))}
 
 
-async def ask_openai(payload: dict) -> tuple[str, str]:
+async def ask_openai(payload: dict, *, instructions: str = INSTRUCTIONS, schema: dict = RESULT_SCHEMA,
+                     name: str = "trade_review", environment: str = "paper") -> tuple[str, str]:
     """The product's OpenAI Responses path (same client, key and model resolver as strategy_picker)."""
     from openai import AsyncOpenAI, BadRequestError
     from . import strategy_picker
@@ -1860,9 +1861,9 @@ async def ask_openai(payload: dict) -> tuple[str, str]:
             async with AsyncOpenAI(api_key=key, timeout=time_budget, max_retries=0) as client:
                 chosen.append(model)
                 arguments = {
-                    "model": model, "instructions": INSTRUCTIONS, "input": text, "store": False,
+                    "model": model, "instructions": instructions, "input": text, "store": False,
                     "max_output_tokens": output_bound,
-                    "text": {"format": {"type": "json_schema", "name": "trade_review", "schema": RESULT_SCHEMA,
+                    "text": {"format": {"type": "json_schema", "name": name, "schema": schema,
                                         "strict": True}},
                 }
                 try:
@@ -1878,7 +1879,8 @@ async def ask_openai(payload: dict) -> tuple[str, str]:
         return response.output_text, usage
 
     result = await ai_router.route("analyzer", attempt, timeout=MODEL_TIMEOUT_SECONDS,
-                                   input_bound=1024 + len(INSTRUCTIONS.encode()) + len(text.encode()))
+                                   input_bound=1024 + len(instructions.encode()) + len(text.encode()),
+                                   environment=environment)
     if result.output is not None:
         return chosen[-1], result.output
     if failure:

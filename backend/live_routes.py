@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Res
 from pydantic import BaseModel, Field, field_validator
 from starlette.responses import JSONResponse
 
-from . import auth, live_accounts as live, live_execution, schwab_login, webull_login
+from . import analyzer_routes, auth, compare, holdings, live_accounts as live, live_execution, schwab_login, webull_login
 from .brokers import routes as broker_routes
 from .brokers.service import get_service
 from .imports import Apply, Preview
@@ -207,6 +207,32 @@ def preview_import(account: Account, body: Preview, profile: Profile, path: Data
 @router.post("/accounts/{account}/import/apply")
 def apply_import(account: Account, body: Apply, profile: Profile, path: Database):
     return live.apply_import(path, profile, account, body.preview_id, body.confirm)
+
+
+@router.get("/compare")
+async def compare_accounts(profile: Profile, path: Database,
+                           account: Annotated[str, Query(pattern=r"^(all|lv_[0-9a-f]{32})$")] = "all",
+                           span: Annotated[compare.Range, Query(alias="range")] = "3M",
+                           benchmarks: Annotated[str, Query(max_length=40)] = compare.REFERENCE):
+    """Today's holdings of one LIVE account, or of all together, against the indexes. Display only; nothing is stored."""
+    try:
+        return await compare.compare_live(path, account, profile, span, compare.indexes(benchmarks))
+    except LookupError as error:
+        raise HTTPException(404, str(error)) from error
+
+
+class HoldingsCheck(BaseModel):
+    account: str = Field(pattern=r"^(all|lv_[0-9a-f]{32})$")
+
+
+@router.post("/analyze/holdings")
+async def check_holdings(body: HoldingsCheck, profile: Profile, path: Database):
+    """The Analyzer's check of what a LIVE account holds. OpenAI explains it from tickers and rounded percentages only."""
+    try:
+        accounts = await holdings.live(path, profile, body.account)
+    except LookupError as error:
+        raise HTTPException(404, str(error)) from error
+    return await analyzer_routes.holdings_answer(path, holdings.as_one(accounts, "All LIVE accounts"), "live")
 
 
 # ------------------------------------------------------------------------------- brokerage connections

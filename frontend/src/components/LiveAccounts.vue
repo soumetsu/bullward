@@ -8,6 +8,7 @@ import {
   ACCOUNT_TYPES, LIVE_ACCOUNTS_URL, LIVE_BROKERS_URL, PROVIDER_NAMES, accountState, accountTypeText, amountError, asOfText, brokerAccountPath,
   connectionState, isConnected, liveAccountPath, loginProblem, pickAccount, totalText,
 } from '../liveAccounts'
+import ComparePanel from './ComparePanel.vue'
 import LiveBrokerAccount from './LiveBrokerAccount.vue'
 import LiveConnect from './LiveConnect.vue'
 import LiveExecution from './LiveExecution.vue'
@@ -19,7 +20,8 @@ const emit = defineEmits(['session-lost', 'order-busy'])
 const scope = createRequestScope()
 const storageKey = liveAccountKey(props.profile.id)
 const accounts = ref(null), providers = ref([]), states = ref(null)
-const totals = reactive({}), ticks = reactive({})       // by account id
+const totals = reactive({}), ticks = reactive({}), kept = {}       // by account id
+const changes = ref(0)                 // of what the accounts hold, as far as this page made or asked for them
 const selectedId = ref(null), error = ref(''), refreshing = ref(''), locked = ref(false), creating = ref(false), saving = ref(false)
 const sending = ref(false)             // an order waits for its answer: nothing may take its ticket off the screen
 const execution = computed(() => liveStatus.view)     // the order locks and each account's status
@@ -44,6 +46,13 @@ function failed(cause) {
 }
 /** The order locks have their own reads: these must not drop the list's, and the other way round. */
 const readExecution = () => readLiveStatus(() => emit('session-lost'))
+/** A manual account was read. The first read says what it holds; a later one with something else is a change. */
+function loaded(id, { total, holdings, account }) {
+  const now = JSON.stringify([account?.cash, holdings?.map(item => [item.instrument, item.quantity, item.cost_basis])])
+  if (kept[id] !== undefined && kept[id] !== now) changes.value += 1
+  kept[id] = now
+  totals[id] = total
+}
 function select(id) {
   selectedId.value = id
   try { if (id) localStorage.setItem(storageKey, id) } catch { /* storage blocked */ }
@@ -103,6 +112,7 @@ async function refresh(account) {
     return
   }
   for (const item of active.value) if (item.id === account.id || (account.kind === 'broker' && item.provider === account.provider)) ticks[item.id] = (ticks[item.id] ?? 0) + 1
+  changes.value += 1
   load()
 }
 /** A taxable account gets its type from the broker, so read it again. That is a refresh, never a connect. */
@@ -177,12 +187,13 @@ onBeforeUnmount(scope.dispose)
       <div class="live-main">
         <!-- Keyed by account and status: another account never shows through, and an archived one starts read-only. -->
         <LiveManualAccount v-if="selected?.kind === 'manual'" :key="selected.id + selected.status" :account="selected" :tick="ticks[selected.id] ?? 0"
-                           @updated="updated" @loaded="totals[selected.id] = $event.total" @busy="locked = $event" @session-lost="$emit('session-lost')" />
+                           @updated="updated" @loaded="loaded(selected.id, $event)" @busy="locked = $event" @session-lost="$emit('session-lost')" />
         <LiveBrokerAccount v-else-if="selected" :key="selected.id + selected.status" :account="selected" :state="accountState(selected, states)" :tick="ticks[selected.id] ?? 0"
                            :execution="execution" :session="session" @busy="locked = $event" @order-busy="sending = $event; $emit('order-busy', $event)" @execution="readExecution"
                            @class-changed="classChanged" @session-lost="$emit('session-lost')" />
       </div>
     </div>
+    <ComparePanel v-if="active.length" class="live-compare" :profile="profile" :accounts="active" :version="changes + ' ' + active.map(item => item.id).join(' ')" @session-lost="$emit('session-lost')" />
   </div>
 </template>
 
@@ -194,6 +205,7 @@ main:has(.live-accounts) { max-width:1580px; }
 .live-accounts .page-heading { margin-bottom:16px; }
 .live-layout { display:grid; grid-template-columns:minmax(300px, 380px) minmax(0, 1fr); gap:16px; align-items:start; }
 .live-side, .live-main { min-width:0; }
+.live-compare { margin-top:22px; }
 .live-list { list-style:none; margin:0; padding:0; }
 .live-list li { border-bottom:1px solid var(--term-border); border-left:3px solid transparent; }
 .live-list li:last-child { border-bottom:0; }

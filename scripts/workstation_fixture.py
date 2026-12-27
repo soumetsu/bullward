@@ -275,8 +275,9 @@ def serve(port, database):
         return {"row_id": row_id}
 
     @app.post("/api/workstation-smoke/compare/{stage}")
-    def compared_portfolio(stage: Literal["add", "remove"]):
-        return (workstation_compare.add_portfolio if stage == "add" else workstation_compare.remove_portfolio)(database)
+    def compared_portfolio(stage: Literal["add", "import", "remove"]):
+        return dict(add=workstation_compare.add_portfolio, remove=workstation_compare.remove_portfolio,
+                    **{"import": workstation_compare.import_portfolio})[stage](database)
 
     @app.post("/api/workstation-smoke/closed-history")
     def seed_closed_history():
@@ -410,6 +411,7 @@ def serve(port, database):
               }),
               patch("backend.option_chain.chain", browser_chain),
               patch("backend.option_chain.chain_async", browser_chain_async),
+              patch("backend.analyzer.ask_openai", workstation_compare.explain_holdings),
               patch("backend.main.run_chart_agent", chart_agent_fixture),
               patch("backend.main.start_automation", tracked_start_automation),
               patch("backend.news.fetch_news", fixture_news),

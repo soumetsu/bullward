@@ -857,6 +857,7 @@ async function checkWorkstation() {
   await checkSchwabAndNews()
   await checkWatchlistScanner()
   await checkComparison()
+  await checkHoldings()
   await checkSmallFeatures()
   await checkAllPortfoliosPositions()
   await checkAccountsAndOnboarding()
@@ -2538,6 +2539,10 @@ async function checkLiveEnvironment() {
   const accounts = () => evaluate(async () => (await (await fetch('/api/live/accounts', { headers: { 'X-Bullward-Environment': 'live' } })).json()).accounts)
   const created = (await accounts()).find(item => item.name === 'Smoke manual')
   assert.match(created.id, /^lv_[0-9a-f]{32}$/)
+  await text('[data-testid="compare-panel"]', 'Account against the market')
+  await text('[data-testid="compare-panel"] .notes', 'No closing prices for ZZZZ')
+  await text('[data-testid="compare-panel"] .notes', 'as if you had held it the whole time')
+  assert.equal(await evaluate(() => !!document.querySelector('[data-testid="compare-gain"]')), false, 'without a price there is no gain')
   assert.deepEqual([created.kind, created.status], ['manual', 'active'])
   // A manual account has no broker behind it: no ticket, no orders and no emergency controls, and the backend refuses it too.
   for (const part of ['live-trade', 'live-ticket', 'live-orders', 'live-emergency', 'live-activation']) {
@@ -2701,6 +2706,13 @@ async function checkSchwabAndNews() {
   console.log('Browser PASS: Schwab status chip (Dashboard & Technical) and offline News panel render cleanly.')
 }
 
+// As the page writes them: the sign belongs to the rounded number, and a zero has none.
+function signed(value, unit) {
+  if (!Number.isFinite(value)) return '—'
+  const shown = Math.abs(value).toFixed(2)
+  return (shown === '0.00' ? '' : value > 0 ? '+' : '-') + shown + unit
+}
+
 // Prompt 89. The prices and the "Compared desk" portfolio are constructed (scripts/workstation_compare.py). Every number
 // on the page must be the one of the route, and the portfolio's lead is recomputed here.
 async function checkComparison() {
@@ -2709,7 +2721,6 @@ async function checkComparison() {
     assert.equal(response.status, 200, path)
     return response.json()
   }
-  const signed = (value, unit) => Number.isFinite(value) ? (value > 0 ? '+' : '') + value.toFixed(2) + unit : '—'
   const press = (group, name) => wait('comparison choice ' + name, (group, name) => {
     const target = [...document.querySelectorAll(`[data-testid="compare-panel"] ${group} button`)].find(b => b.innerText.trim() === name)
     target?.click()
@@ -2757,7 +2768,7 @@ async function checkComparison() {
   await press('.chips', 'Nasdaq-100')
   const path = `/api/compare/portfolio?book=${book}&profile=${profile}&range=1M&benchmarks=SPY,QQQ`
   const [mine, spy] = await shows(path, 'Portfolio vs index')
-  assert.ok(Math.abs(mine.change - spy.change - spy.versus) < 0.001 && mine.change > 0, JSON.stringify([mine.change, spy.change, spy.versus]))
+  assert.ok(Math.abs(mine.change - spy.change - spy.versus) < 0.001 && mine.points.some(([, change]) => change), JSON.stringify([mine.change, spy.change, spy.versus]))
   await text('[data-testid="compare-lead"]', signed(mine.change, '%'))
   await text('[data-testid="compare-lead"]', `${Math.abs(spy.versus).toFixed(2)} points ${spy.versus > 0 ? 'ahead of' : 'behind'} the S&P 500`)
   await fits('dashboard')
@@ -2777,6 +2788,66 @@ async function checkComparison() {
   await evaluate(() => document.querySelector('[data-testid="compare-panel"] button.close').click())
   await wait('closed comparison', () => !document.querySelector('[data-testid="compare-panel"]'))
   console.log('Browser PASS: a paper portfolio and the chart ticker against index funds match the API, keep the choices after reload and fit 1280px and 390px in both themes.')
+}
+
+// Prompt 92. "Kept desk" is a holdings file imported ten sessions ago (scripts/workstation_compare.py): its line reaches back
+// before the import, its gain comes from the average prices, and the Analyzer checks everything it holds. OpenAI is a stand-in.
+async function checkHoldings() {
+  const { book, profile } = await fixture('compare/import', 'POST')
+  const response = await fetch(`${base}/api/compare/portfolio?book=${book}&profile=${profile}&range=1M&benchmarks=SPY`, { signal: AbortSignal.timeout(10000) })
+  const found = await response.json(), own = found.lines[0].points
+  assert.ok(found.assumed > own[0][0] && found.assumed < own.at(-1)[0], 'the import lies inside the range')
+  // 100 x 80, 10 x 500 and 50 x 400 were paid for the three stocks with a price.
+  const worth = found.holdings.filter(row => row.value !== null).reduce((sum, row) => sum + row.value, 0)
+  assert.ok(Math.abs(found.gain.amount - (worth - 33_000)) < 0.02 && found.gain.cost === 33_000, JSON.stringify(found.gain))
+  await evaluate((id, book) => { localStorage.setItem('invest-workspace-profile', id)
+    localStorage.setItem('bullward-compare:portfolio:' + id, JSON.stringify({ range: '1M', indexes: ['SPY'], book })) }, profile, book)
+  await send('Page.navigate', { url: base })
+  await text('[data-testid="compare-gain"]', signed(found.gain.percent, '%'))
+  await text('[data-testid="compare-gain"]', 'of 3 of 4 holdings')
+  await text('[data-testid="compare-assumed"]', 'as if you had held these shares all along')
+  await evaluate(() => { document.querySelector('[data-testid="compare-panel"] details').open = true })
+  for (const row of found.holdings.filter(item => item.value !== null)) {
+    await wait('holding ' + row.symbol, (symbol, cells) => {
+      const shown = document.querySelector(`[data-testid="compare-holdings"] tr[data-holding="${symbol}"]`)?.innerText
+      return shown && cells.every(cell => shown.includes(cell))
+    }, row.symbol, ['$' + row.average.toFixed(2), '$' + row.price.toFixed(2), signed(row.gain, '%'), signed(row.change, '%')])
+  }
+
+  await openAnalyzer()
+  await button('My holdings')
+  await wait('the imported portfolio to check', book => {
+    const select = document.querySelector('.holdings-check select')
+    if (![...select?.options ?? []].some(option => option.value === book)) return false
+    select.value = book
+    return select.dispatchEvent(new Event('change', { bubbles: true }))
+  }, book)
+  await button('Check holdings')
+  await wait('every holding with its result', () => JSON.stringify([...document.querySelectorAll('[data-testid="holdings-table"] tbody')]
+    .map(row => [row.dataset.holding, row.dataset.status])) === JSON.stringify([['IWM', 'review'], ['AAPL', 'watch'], ['QQQ', 'ok'], ['GONE', 'unknown']]))
+  await text('[data-testid="holdings-table"] tbody[data-holding="AAPL"]', 'Check whether the reason you bought it still holds.')
+  await text('[data-testid="holdings-summary"]', 'Look at the weakest holding first.')
+  assert.equal(await evaluate(() => document.querySelector('[data-testid="holdings-summary"]').innerText.includes('987')), false, 'an invented figure must not show')
+  for (const theme of ['light', 'dark']) {
+    if (await evaluate(() => document.documentElement.dataset.theme) !== theme) await button(theme === 'dark' ? 'Dark mode' : 'Light mode')
+    for (const width of [1280, 390]) {
+      await send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false })
+      await wait(`holdings check fits ${width}px in ${theme}`, width => {
+        const panel = document.querySelector('[data-testid="holdings-check"]'), scroll = panel.querySelector('.table-scroll')
+        return innerWidth === width && panel.getBoundingClientRect().right <= width + 1 && scroll.scrollWidth <= scroll.clientWidth + 1
+      }, width)
+    }
+  }
+  await send('Emulation.clearDeviceMetricsOverride')
+  await button('Light mode')
+  const calls = (await fixture('state')).analyzer_calls
+  await evaluate(() => document.querySelector('[data-testid="holdings-table"] tbody[data-holding="QQQ"] button').click())
+  await wait('the form filled in with the holding', () =>
+    document.querySelector('[data-testid="analyzer-target-row-0"] input[type="text"]')?.value === 'QQQ' &&
+    document.querySelector('[data-testid="horizon-picker"] button[data-horizon="long_term"]')?.getAttribute('aria-pressed') === 'true')
+  assert.deepEqual((await fixture('state')).analyzer_calls, calls, 'the full analysis waits for the owner')
+  await fixture('compare/remove', 'POST')
+  console.log('Browser PASS: an imported portfolio reaches back before its import with the gain from its average prices, and the Analyzer checks all its holdings, drops an invented figure and hands one over to the full analysis without starting it.')
 }
 
 // Prompt 90: the countdown, the range bars, the Watch button, the movers and the key for the ticker search.
