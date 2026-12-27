@@ -3,12 +3,18 @@ import asyncio
 import io
 import logging
 import os
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
 import threading
 import time
 import unittest
 from unittest.mock import patch
 
-from backend import news
+from backend import news, news_store
+from backend.database import migrate_database
 from backend.news import httpx
 
 try:
@@ -231,6 +237,154 @@ class PromptTests(NewsTestCase):
         self.assertGreater(context["count"], 0)
         self.assertEqual(len(handler.requests), 2)
         self.assertEqual(sorted("ticker" in dict(r.url.params) for r in handler.requests), [False, True])
+
+
+class StorageTests(NewsTestCase):
+    """Every request made with a database leaves its articles and what it covered there."""
+
+    def setUp(self):
+        super().setUp()
+        self.directory = TemporaryDirectory(dir=Path.cwd())
+        self.db = Path(self.directory.name) / "news.sqlite3"
+        migrate_database(self.db)
+
+    def tearDown(self):
+        news.configure(None)
+        self.directory.cleanup()
+        super().tearDown()
+
+    def rows(self, sql):
+        with closing(sqlite3.connect(self.db)) as connection:
+            connection.row_factory = sqlite3.Row
+            return [dict(row) for row in connection.execute(sql)]
+
+    def test_sync_and_async_requests_store_articles_insights_and_coverage(self):
+        self.use(Recorder())
+        result = news.fetch_news_sync("AAPL", limit=5, db_path=self.db)
+        handler = AsyncRecorder()
+        news._transport_override[0] = httpx.MockTransport(handler.handle)
+
+        async def run():
+            await news.fetch_news(None, limit=5, db_path=self.db)
+            await news.aclose()
+        asyncio.run(run())
+        self.assertEqual([row["article_uid"] for row in self.rows("SELECT * FROM news_articles ORDER BY article_uid")],
+                         ["id-1", "id-2", "id-3"])
+        # The archive keeps the provider's full text; the prompt item stays short.
+        self.assertEqual({len(row["summary"]) for row in self.rows("SELECT summary FROM news_articles")}, {400})
+        self.assertLessEqual(len(result["items"][0]["description"]), 280)
+        self.assertEqual({(row["symbol"], row["sentiment"]) for row in self.rows("SELECT * FROM news_article_tickers")},
+                         {("AAPL", "negative")})
+        self.assertEqual([(row["symbol"], row["status"], row["article_count"])
+                          for row in self.rows("SELECT * FROM news_coverage ORDER BY symbol")],
+                         [("*", "ok", 1), ("AAPL", "ok", 2)])
+
+    def test_configured_database_is_used_without_a_db_path_and_a_cache_hit_adds_no_coverage(self):
+        self.use(Recorder())
+        news.configure(self.db)
+        news.fetch_news_sync("AAPL")
+        news.fetch_news_sync("AAPL")
+        self.assertEqual(len(self.rows("SELECT * FROM news_coverage")), 1)
+        news.configure(None)
+        news.clear_cache()
+        news.fetch_news_sync("AAPL")
+        self.assertEqual(len(self.rows("SELECT * FROM news_coverage")), 1)
+
+    def test_an_empty_answer_and_each_kind_of_failure_are_stored_apart(self):
+        found = []
+        for recorder in (Recorder(body={"results": []}), Recorder(status=500), Recorder(body={"nope": 1}),
+                         Recorder(error=httpx.ReadTimeout("slow")), Recorder(error=httpx.ConnectError("down"))):
+            news.clear_cache()
+            self.use(recorder)
+            with closing(sqlite3.connect(self.db)) as connection, connection:
+                connection.execute("DELETE FROM news_coverage")
+            news.fetch_news_sync("AAPL", db_path=self.db)
+            [row] = self.rows("SELECT * FROM news_coverage")
+            found.append((row["status"], row["article_count"], row["note"]))
+        self.assertEqual(found, [("ok", 0, None), ("error", 0, "http_500"), ("error", 0, "malformed"),
+                                 ("unavailable", 0, "timeout"), ("unavailable", 0, "network")])
+
+    def test_a_full_page_claims_only_the_part_of_the_window_it_returned(self):
+        newest = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=5)
+        oldest = newest - timedelta(hours=3)
+        self.use(Recorder(body={"results": [
+            article(1, published_utc=newest.isoformat()), article(2, published_utc=oldest.isoformat())]}))
+        news.fetch_news_sync("AAPL", limit=2, db_path=self.db)
+        news.clear_cache()
+        news.fetch_news_sync("AAPL", limit=3, db_path=self.db)
+        full, whole = self.rows("SELECT * FROM news_coverage ORDER BY rowid")
+        self.assertEqual(full["window_start_utc"], news_store.stamp(oldest))
+        self.assertIn("Full page", full["note"])
+        self.assertLess(whole["window_start_utc"], full["window_start_utc"])
+        self.assertIsNone(whole["note"])
+
+    def test_a_storage_problem_never_changes_the_result(self):
+        self.use(Recorder())
+        with self.assertLogs("backend.news", "WARNING") as logs:
+            result = news.fetch_news_sync("AAPL", db_path=self.db.with_name("absent.sqlite3"))
+        self.assertEqual((result["status"], len(result["items"])), ("ok", 2))
+        self.assertIn("could not be stored", logs.output[0])
+        self.assertFalse(self.db.with_name("absent.sqlite3").exists())
+
+    def test_the_key_is_not_stored(self):
+        self.use(Recorder())
+        news.fetch_news_sync("AAPL", db_path=self.db)
+        self.assertNotIn(SECRET, repr(self.rows("SELECT * FROM news_articles") + self.rows("SELECT * FROM news_coverage")))
+
+
+class FreshnessTests(NewsTestCase):
+    """A stale or partial search never looks like a fresh one."""
+
+    NOW = datetime(2026, 12, 15, 16, 0, tzinfo=UTC)
+
+    def item(self, uid="n1", **extra):
+        return news.normalize_item({**article(1, **extra), "id": uid, "published_utc": "2026-12-15T15:00:00Z"})
+
+    def decide(self, ticker, market, judge=None):
+        """decision_news and its async counterpart for the same two (status, items) answers."""
+        answers = {"AAPL": ticker, None: market}
+
+        def fetch(symbol, *, limit):
+            status, items = answers[symbol]
+            return {"status": status, "scope": "ticker" if symbol else "market", "items": items, "error": None}
+        states = []
+        for call in (lambda: news.decision_news("AAPL", judge=judge, fetch=fetch, now=self.NOW),
+                     lambda: asyncio.run(news.decision_news_async("AAPL", judge=judge, fetch=fetch, now=self.NOW))):
+            news.clear_relevance_cache()
+            states.append(call())
+        news.clear_relevance_cache()
+        self.assertEqual(states[0], states[1])
+        return states[0]
+
+    def test_only_a_complete_fresh_search_can_say_no_news(self):
+        for ticker, market, status, covered in (
+                ("empty", "empty", "no_news", "fresh"), ("ok", "empty", "no_news", "fresh"),
+                ("stale", "ok", "unavailable", "stale"), ("empty", "stale", "unavailable", "stale"),
+                ("error", "empty", "unavailable", "partial"), ("error", "error", "unavailable", "unavailable")):
+            state = self.decide((ticker, []), (market, []))
+            self.assertEqual((state["status"], state["coverage"], state["used"]), (status, covered, False))
+        self.assertIn("stale", self.decide(("stale", []), ("ok", []))["reason"])
+
+    def test_stale_headlines_are_labelled_for_the_judge_and_the_prompt(self):
+        payloads = []
+
+        def judge(payload):
+            payloads.append(payload)
+            return {"material": True, "reason": "earnings", "horizon": "intraday"}
+
+        stale = self.decide(("stale", [self.item()]), ("ok", []), judge)
+        self.assertEqual((stale["status"], stale["coverage"]), ("judged", "stale"))
+        self.assertTrue(all("(stale feed)" in text for text in (stale["summary"], payloads[0]["headlines"])))
+        fresh = self.decide(("ok", [self.item()]), ("ok", []), judge)
+        self.assertEqual(fresh["coverage"], "fresh")
+        self.assertNotIn("stale", fresh["summary"])
+
+    def test_a_fresh_copy_of_a_headline_replaces_the_stale_one(self):
+        item = self.item()
+        results = [{"status": "stale", "items": [item, self.item("n2")]}, {"status": "ok", "items": [item]}]
+        picked = {i["id"]: i.get("stale", False) for i in news.prefilter("AAPL", results, now=self.NOW)}
+        self.assertEqual(picked, {"n1": False, "n2": True})
+        self.assertNotIn("stale", item)                                      # the cached item is not changed
 
 
 if __name__ == "__main__":

@@ -634,9 +634,10 @@ class EntryRefusalCorrelationTests(ClaimBase):
 
 
 class MetalsAndRiskLevelTests(unittest.TestCase):
-    def test_metals_keep_attention_order_but_no_default_score_or_slot_priority(self):
+    def test_metals_follow_equal_focus_input_order_and_respect_high_focus(self):
         self.assertEqual({universe.default_focus_for(s) for s in universe.CURATED_SYMBOLS}, {"normal"})
-        self.assertEqual(universe.prioritize_symbols(["SPY", "GLD"]), ["GLD", "SPY"])
+        self.assertEqual(universe.prioritize_symbols(["SPY", "GLD"]), ["SPY", "GLD"])
+        self.assertEqual(universe.prioritize_symbols(["GLD", "SPY"]), ["GLD", "SPY"])
         self.assertEqual(universe.prioritize_symbols(["GLD", "SPY"], focus_map={"SPY": "high"}), ["SPY", "GLD"])
 
     def test_every_risk_level_checks_opposition_and_no_dead_switches_remain(self):

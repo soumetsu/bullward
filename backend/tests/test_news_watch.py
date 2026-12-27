@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import httpx2 as httpx
 
-from backend import ai_router, exits, news, news_watch, paper_automation as pa, replay_soak
+from backend import ai_router, exits, news, news_store, news_watch, paper_automation as pa, replay_soak
 from backend.paper import transaction
 from backend.tests.test_ai_router import Providers, chat_completion
 from backend.tests.test_backtest_wave7 import request as backtest_request, run_with_votes, synthetic
@@ -791,6 +791,120 @@ class LoopTests(WatchCase):
             with patch.dict(os.environ, {news_watch.ENABLE_NAME: "0"}):
                 asyncio.run(asyncio.wait_for(news_watch.run(self.db), 5))
         self.assertEqual(len(passes), count)
+
+
+class RestartTests(WatchCase):
+    """Verdicts are stored, and ``restore`` brings them back after the process memory is gone."""
+
+    def restart(self, minutes=0):
+        news_watch.clear()
+        self.assertFalse(self.acts(minutes))
+        return news_watch.restore(self.db, now=CLOCK + timedelta(minutes=minutes))
+
+    def test_a_running_window_survives_a_restart_and_the_headline_is_not_judged_again(self):
+        self.hold()
+        self.check(0, MATERIAL)
+        before = dict(news_watch._verdicts)
+        self.assertEqual(self.restart(5), 1)
+        self.assertEqual(news_watch._verdicts, before)
+        self.assertEqual([self.acts(m) for m in (-1, 0, 30, 31)], [False, True, True, False])
+        self.assertEqual(self.event(), "tighten")
+        self.check(10)
+        self.check(40)
+        self.assertEqual((self.calls(), self.acts(40)), (1, False))          # judged once, so it acts once
+
+    def test_the_stored_verdict_is_readable_for_other_readers(self):
+        self.hold()
+        self.check(0, MATERIAL)
+        [row] = self.rows("SELECT * FROM news_verdicts")
+        self.assertEqual((row["symbol"], row["verdict"], row["materiality"], row["action"], row["provider"]),
+                         ("AAPL", "adverse", "material", "tighten", "deepseek"))
+        self.assertIn("AAPL cuts its outlook", row["summary"])
+        verdict = news_store.active_tighten_verdict(self.db, "AAPL", now=CLOCK + timedelta(minutes=30), side="long")
+        self.assertEqual((verdict["article_ids"], verdict["context"]["side"]), (["n1"], "long"))
+        self.assertIsNone(news_store.active_tighten_verdict(self.db, "AAPL", now=CLOCK + timedelta(minutes=31)))
+
+    def test_a_verdict_before_the_open_still_waits_for_the_open(self):
+        self.hold(opened=CLOCK - timedelta(days=1))
+        self.items = [headline("night", at=CLOCK - timedelta(hours=8))]
+        self.check(-119, MATERIAL)                                           # 09:01 ET
+        self.restart(-110)
+        self.assertEqual([self.acts(m) for m in (-110, -91, -90, -60, -59)], [False, False, True, True, False])
+        self.assertIsNone(news_store.active_tighten_verdict(self.db, "AAPL", now=CLOCK - timedelta(minutes=91)))
+
+    def test_harmless_and_other_side_verdicts_keep_their_meaning(self):
+        self.hold()
+        self.check(0, GOOD)
+        self.assertEqual(self.restart(1), 1)
+        status = news_watch.status("AAPL", "long", self.opened.isoformat(), CLOCK + timedelta(minutes=1))
+        self.assertEqual((status["state"], status["effect"]), ("favorable", "favorable"))
+        self.assertFalse(self.acts(1) or self.acts(1, side="short"))
+        self.check(6)
+        self.assertEqual(self.calls(), 1)
+
+    def test_restore_keeps_memory_drops_old_verdicts_and_skips_damaged_rows(self):
+        self.hold(opened=CLOCK - timedelta(days=5))
+        self.check(0, MATERIAL)
+        self.assertEqual(news_watch.restore(self.db, now=CLOCK), 0)          # already known
+        self.assertEqual(len(news_watch._verdicts["AAPL", "long"]), 1)
+        with transaction(self.db) as c:
+            c.execute("""INSERT INTO news_verdicts (symbol, as_of_utc, verdict, materiality, action, summary,
+                                                    article_ids_json, created_at)
+                         VALUES ('AAPL', '2026-12-15T15:59:00Z', 'adverse', 'material', 'none', '',
+                                 '{"article_ids": [], "context": {"source": "held_news"}}', '2026-12-15T15:59:00Z'),
+                                ('MSFT', '2026-12-15T15:59:00Z', 'adverse', 'material', 'none', 'Another task', '[]',
+                                 '2026-12-15T15:59:00Z')""")
+        with self.assertLogs("backend.news_watch", "WARNING"):
+            self.assertEqual(self.restart(1), 1)
+        self.assertEqual(set(news_watch._verdicts), {("AAPL", "long")})
+        news_watch.clear()
+        news_watch.restore(self.db, now=CLOCK + timedelta(days=3))
+        self.assertEqual(news_watch._verdicts, {})
+
+    def test_a_verdict_acts_even_when_it_cannot_be_stored(self):
+        self.hold()
+        with patch.object(news_store, "save_verdict", side_effect=sqlite3.OperationalError("locked")), \
+                self.assertLogs("backend.news_watch", "WARNING") as logs:
+            self.check(0, MATERIAL)
+        self.assertTrue(self.acts())
+        self.assertIn("could not be stored", logs.output[0])
+
+    def test_the_task_restores_before_its_first_pass_and_a_failure_does_not_stop_the_watch(self):
+        self.hold()
+        self.check(0, MATERIAL)
+        seen, restore = [], news_watch.restore
+
+        def flaky(db_path):
+            if not seen:
+                seen.append("failed")
+                raise sqlite3.OperationalError("locked")
+            seen.append("restored")
+            return restore(db_path, now=CLOCK)
+
+        async def passing(_db):
+            seen.append(self.acts())
+            self.assertEqual(news._db_path[0], self.db)
+
+        async def scenario():
+            task = asyncio.create_task(news_watch.run(self.db))
+            while len(seen) < 6:
+                await asyncio.sleep(0.001)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        news_watch.clear()
+        with patch.object(news_watch, "restore", flaky), patch.object(news_watch, "check", passing), \
+                patch.object(news_watch, "WATCH_SECONDS", 0):
+            asyncio.run(asyncio.wait_for(scenario(), 5))
+        self.assertEqual(seen[:5], ["failed", False, "restored", True, True])
+        self.assertIsNone(news._db_path[0])
+
+    def test_reading_a_verdict_never_touches_the_database(self):
+        self.hold()
+        self.check(0, MATERIAL)
+        with patch.object(sqlite3, "connect", side_effect=AssertionError("the exit engine must not wait for SQLite")):
+            self.assertTrue(self.acts())
+            self.assertEqual(news_watch.status("AAPL", "long", self.opened.isoformat(), CLOCK)["state"], "active")
 
 
 class InsightTests(WatchCase):

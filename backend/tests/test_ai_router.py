@@ -577,6 +577,45 @@ def test_deepseek_strategy_routes_keep_evidence_and_drop_private_fields():
     assert picked == {"shortlist": checked["candidates"], "max_strategies": 3}
 
 
+def test_deepseek_receives_the_evidence_fields_its_prompts_name(providers):
+    """The real payload builders and the real scrubber, up to the request body of both strategy tasks."""
+    from backend import strategy_selection as selection
+    card = {"passed": True, "trades": 130, "auto_eligible": False, "evidence": "weak",
+            "evidence_warnings": ["The rolling rule was tested, not the published settings."],
+            "evidence_reasons": ["not named in a prompt"], "account_id": "private", "owner_email": "a@b.example"}
+    candidate = {"strategy": "sma", "label": "SMA", "kind": "indicator", "params": {"short": 2}, "params_ok": True,
+                 "scorecard": card}
+    summary = {"swing": {"eligible": 1, "passing": 2, "total": 9, "best_interval": "1d", "best_strategy": "sma",
+                         "best_expectancy": 4.2, "return_per_session_pct": 0.03, "book_id": "private"},
+               "account": {"cash": 1000}, "scalp": "private"}
+    check = selection._check_payload("AAPL", "swing", "1d", [candidate], {"bars": 100}, None,
+                                     datetime(2026, 12, 15, tzinfo=UTC), horizon_summary=summary)
+    pick = {"symbol": "AAPL", "shortlist": [{**candidate, "group": "trend", "cash": 1000}], "max_strategies": 3}
+    ai_router.update_settings(task="strategy_check", fallback="none")
+    ai_router.update_settings(task="strategy_pick", provider="deepseek", fallback="none")
+    for task, payload, schema, instructions in (
+            ("strategy_check", check, selection.StrategyCheck, selection.CHECK_INSTRUCTIONS),
+            ("strategy_pick", pick, selection.StrategyPick, selection.PICK_INSTRUCTIONS)):
+        providers.deepseek.append(httpx.Response(500, json={}))
+        ai_router.reset_state()
+        asyncio.run(ai_router.ask_json(task, instructions=instructions, payload=payload, schema=schema))
+    sent = [json.loads(json.loads(request.content)["messages"][1]["content"])
+            for request in providers.calls("api.deepseek.com", "/chat/completions")]
+    checked, picked = sent
+    for scorecard in (checked["candidates"][0]["scorecard"], picked["shortlist"][0]["scorecard"]):
+        assert scorecard == {"passed": True, "trades": 130, "auto_eligible": False, "evidence": "weak",
+                             "evidence_warnings": ["The rolling rule was tested, not the published settings."]}
+    assert checked["horizon_summary"] == {"swing": {key: value for key, value in summary["swing"].items() if key != "book_id"}}
+    assert picked["shortlist"][0]["group"] == "trend"
+    text = json.dumps(sent)
+    assert not any(part in text for part in ("private", "a@b.example", "cash", "account", "book"))
+
+
+def test_an_untested_candidate_still_says_it_has_no_scorecard():
+    picked = ai_router.deepseek_payload("strategy_check", {"candidates": [{"strategy": "ema", "scorecard": None}]})
+    assert picked == {"candidates": [{"strategy": "ema", "scorecard": None}]}
+
+
 def test_v9_to_v10_migration_adds_router_tables(tmp_path):
     db = tmp_path / "v9.sqlite3"
     with patch.object(database, "SCHEMA_VERSION", 9):

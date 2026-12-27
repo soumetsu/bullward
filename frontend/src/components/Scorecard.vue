@@ -124,19 +124,20 @@ const metricCells = computed(() => {
 
 <style scoped>
 .scorecard {
-  border: 1px solid #d5e2d7;
+  border: 1px solid var(--term-border);
   border-radius: 8px;
-  background: #ffffff;
+  background: var(--term-surface);
+  color: var(--term-text);
   overflow: hidden;
 }
 .scorecard.passed {
-  border-color: #9bd3ad;
+  border-color: var(--term-pos);
 }
 .scorecard.weak {
   border-color: var(--term-warn-border);
 }
 .scorecard.failed {
-  border-color: #e4a1a1;
+  border-color: var(--term-sell);
 }
 .scorecard-header {
   display: flex;
@@ -145,12 +146,12 @@ const metricCells = computed(() => {
   flex-wrap: wrap;
   gap: 8px 14px;
   padding: 10px 14px;
-  border-bottom: 1px solid #dfe6df;
+  border-bottom: 1px solid var(--term-border);
 }
 .scorecard-header.passed {
-  background: #ecfdf3;
-  border-bottom-color: #b7e4c7;
-  color: #14532d;
+  background: var(--term-buy-soft);
+  border-bottom-color: var(--term-pos);
+  color: var(--term-text);
 }
 .scorecard-header.weak {
   background: var(--term-warn-soft);
@@ -166,9 +167,9 @@ const metricCells = computed(() => {
   border-bottom: 1px solid var(--term-warn-border);
 }
 .scorecard-header.failed {
-  background: #fef2f2;
-  border-bottom-color: #f3b0b0;
-  color: #7f1d1d;
+  background: var(--term-sell-soft);
+  border-bottom-color: var(--term-sell);
+  color: var(--term-text);
 }
 .scorecard-title {
   display: flex;
@@ -218,8 +219,8 @@ const metricCells = computed(() => {
   gap: 6px 16px;
   padding: 8px 14px;
   font-size: 12px;
-  border-bottom: 1px solid #edf1ed;
-  color: #465b50;
+  border-bottom: 1px solid var(--term-border);
+  color: var(--term-text-muted);
 }
 .scorecard-checks {
   list-style: none;
@@ -227,7 +228,7 @@ const metricCells = computed(() => {
   padding: 10px 14px;
   display: grid;
   gap: 5px;
-  border-bottom: 1px solid #edf1ed;
+  border-bottom: 1px solid var(--term-border);
 }
 .scorecard-checks li {
   display: flex;
@@ -242,14 +243,14 @@ const metricCells = computed(() => {
   flex: none;
 }
 .scorecard-checks li.check-ok .check-mark {
-  color: #15803d;
+  color: var(--term-pos);
 }
 .scorecard-checks li.check-fail {
-  color: #991b1b;
+  color: var(--term-neg);
   font-weight: 600;
 }
 .scorecard-checks li.check-fail .check-mark {
-  color: #b91c1c;
+  color: var(--term-neg);
 }
 .scorecard-checks .check-label {
   flex: 1 1 140px;
@@ -264,8 +265,8 @@ const metricCells = computed(() => {
   margin: 0;
   padding: 10px 14px;
   font-size: 12px;
-  color: #6a7b70;
-  border-bottom: 1px solid #edf1ed;
+  color: var(--term-text-muted);
+  border-bottom: 1px solid var(--term-border);
 }
 .scorecard-metrics {
   display: grid;
@@ -282,7 +283,7 @@ const metricCells = computed(() => {
   font-size: 10px;
   text-transform: uppercase;
   letter-spacing: 0.5px;
-  color: #6a7b70;
+  color: var(--term-text-muted);
   margin: 0 0 2px;
 }
 .scorecard-metrics dd {
@@ -294,25 +295,22 @@ const metricCells = computed(() => {
   margin: 0;
   padding: 6px 14px;
   font-size: 11px;
-  color: #6a7b70;
-  border-top: 1px solid #edf1ed;
+  color: var(--term-text-muted);
+  border-top: 1px solid var(--term-border);
 }
 .scorecard-benchmark {
   border-top: none;
   padding-top: 0;
 }
 .scorecard-benchmark.warn {
-  color: #b45309;
-}
-:global([data-theme=dark] #app .scorecard-benchmark.warn) {
-  color: #fbbf24;
+  color: var(--term-warn);
 }
 .scorecard-notes {
   margin: 0;
   padding: 8px 14px 10px 28px;
-  border-top: 1px solid #edf1ed;
+  border-top: 1px solid var(--term-border);
   font-size: 12px;
-  color: #536a5e;
+  color: var(--term-text-muted);
   display: grid;
   gap: 3px;
 }

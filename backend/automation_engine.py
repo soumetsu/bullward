@@ -212,6 +212,8 @@ class EntryEngine:
         live = {run["id"] for run in runs}
         self.attempts = {key: count for key, count in self.attempts.items() if key[0] in live}
         for run in runs:
+            if run["horizon"] == pa.MULTI_SLEEVE:
+                continue
             for symbol in run["symbols"]:
                 sym_interval = symbol_interval(self.db_path, run, symbol)
                 with _reader(self.db_path) as reader:
@@ -244,6 +246,23 @@ class EntryEngine:
                     awaiting.extend(job for job in awaiting_analysis(reader, run, symbol, now, interval=sym_interval)
                                     if job["id"] not in self.analyzing)
         return events, awaiting
+
+    def portfolio_pass(self, now=None):
+        """Daily portfolio work runs independently of the per-ticker and protective exit loops."""
+        from .run_pause import previous_sessions, recovery_blocks_entries
+        now = now or datetime.now(UTC)
+        bounds = trading_bounds(now, "RTH")
+        if not bounds or not bounds[0] + DAILY_LATEST <= now < bounds[0] + MAX_DECISION_AGE:
+            return []
+        prior = previous_sessions(now)
+        if not prior:
+            return []
+        [(opened, closed)] = prior
+        events = []
+        for run in active_runs(self.db_path):
+            if run["horizon"] == pa.MULTI_SLEEVE and not recovery_blocks_entries(self.db_path, run["id"]):
+                events.extend(pa.run_multi_sleeve(self.db_path, run, now, opened, closed, bounds[0]))
+        return events
 
     def heartbeat(self, now=None):
         """Record that the entry engine is alive (short write; detects backend downtime after a restart)."""
@@ -302,7 +321,7 @@ class EntryEngine:
         from . import standing
         now = now or datetime.now(UTC)
         runs = [run for run in active_runs(self.db_path)
-                if not recovery_blocks_entries(self.db_path, run["id"])]
+                if run["horizon"] != pa.MULTI_SLEEVE and not recovery_blocks_entries(self.db_path, run["id"])]
         with _reader(self.db_path) as c:
             if standing.armed(c):
                 if not standing._session_window(now, 60):
@@ -349,9 +368,16 @@ class EntryEngine:
             await asyncio.sleep(delay)
             delay = min(delay * 2, RECOVERY_RETRY_MAX_SECONDS)
         checkpoint = asyncio.create_task(self.checkpoint())
+        portfolio_task = None
         try:
             while True:
                 try:
+                    if portfolio_task is None or portfolio_task.done():
+                        if portfolio_task is not None:
+                            portfolio_events = portfolio_task.result()
+                            if on_events is not None and portfolio_events:
+                                on_events(portfolio_events)
+                        portfolio_task = asyncio.create_task(asyncio.to_thread(self.portfolio_pass))
                     events, awaiting = await asyncio.to_thread(self.claim_pass)
                     if on_events is not None:
                         on_events(events)
@@ -364,6 +390,8 @@ class EntryEngine:
                         task.add_done_callback(tasks.discard)
                 except Exception:
                     logger.exception("Automation entry engine pass failed")
+                    if portfolio_task is not None and portfolio_task.done():
+                        portfolio_task = None
                 try:
                     due = await asyncio.to_thread(self.selection_due)
                     self.selector.schedule(self.db_path, due)
@@ -380,6 +408,8 @@ class EntryEngine:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(checkpoint, *tasks, return_exceptions=True)
+            if portfolio_task is not None:
+                await asyncio.gather(portfolio_task, return_exceptions=True)
             await self.selector.shutdown()
             await self.target_advisor.shutdown()
 

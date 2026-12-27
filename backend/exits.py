@@ -102,8 +102,8 @@ class ExitProfile:
 
     def validated(self):
         """Return self when every field is in range, else raise ValueError."""
-        if self.horizon not in HORIZONS:
-            raise ValueError(f"horizon must be one of {HORIZONS}.")
+        if self.horizon not in _DEFAULTS:
+            raise ValueError(f"horizon must be one of {tuple(_DEFAULTS)}.")
         _finite(self.stop_atr, "stop_atr")
         _finite(self.target_atr, "target_atr", allow_none=True)
         _finite(self.trail_atr, "trail_atr", allow_none=True)
@@ -171,6 +171,8 @@ _DEFAULTS = {
     "swing": dict(stop_atr=2.5, target_atr=None, trail_atr=3.0, breakeven_after_r=1.5, scale_out=((2.0, 0.5),),
                   signal_reversal=True, regime_exit=False, max_hold_bars=20, flatten="none",
                   event_exit="tighten", event_tighten_atr=1.0),
+    "multi_sleeve": dict(stop_atr=2.75, trail_atr=3.0, breakeven_after_r=1.5, scale_out=((2.5, .33),),
+                         flatten="none", event_exit="flatten"),
 }
 
 _GRIDS = {
@@ -184,8 +186,8 @@ _GRIDS = {
 
 
 def default_profile(horizon):
-    if horizon not in HORIZONS:
-        raise ValueError(f"horizon must be one of {HORIZONS}.")
+    if horizon not in _DEFAULTS:
+        raise ValueError(f"horizon must be one of {tuple(_DEFAULTS)}.")
     return ExitProfile(horizon=horizon, **_DEFAULTS[horizon])
 
 
@@ -193,7 +195,7 @@ def profile_grid(horizon):
     """Bounded (<= 24) list of distinct profiles around the default, default first."""
     base = default_profile(horizon)
     out, seen = [base], {base}
-    for change in _GRIDS[horizon]:
+    for change in _GRIDS.get(horizon, ()):
         candidate = replace(base, **change)
         if candidate not in seen:
             seen.add(candidate)
@@ -245,6 +247,7 @@ class ExitContext:
     session_close: datetime | None = None
     time_cutoff: datetime | None = None
     cost_allowance_per_unit: float = 0.0   # round-trip costs per unit added to the break-even stop
+    min_hold_until: datetime | str | None = None
 
     @classmethod
     def of(cls, ctx):
@@ -346,11 +349,18 @@ def regime_ok(label):
 
 
 def signal_exit_reason(profile, ctx):
+    if not signal_exit_allowed(ctx.now, ctx.min_hold_until):
+        return None
     if profile.signal_reversal and ctx.signal_flipped:
         return "signal_reversal"
     if _regime_dead(profile, ctx):
         return "regime_exit"
     return None
+
+
+def signal_exit_allowed(now, min_hold_until):
+    """The minimum hold applies only to exits driven by a change in signal or regime."""
+    return min_hold_until is None or (now is not None and _aware(now) >= _aware(min_hold_until))
 
 
 def _close_reason(profile, state, ctx):

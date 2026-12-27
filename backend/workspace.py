@@ -198,8 +198,18 @@ def _portfolio_balances(connection, portfolio, marks, day_start, price_reference
         cutoff = stamp(day_start)
         funding = sum(Decimal(row["amount"]) for row in contributions if row["added_at"] >= cutoff)
         flow = sum(Decimal(row["value"]) for row in imports if row["applied_at"] >= cutoff)
+        prior_distributions = (
+            sum(
+                (Decimal(str(row["total_amount"])) for row in connection.execute(
+                    "SELECT total_amount FROM distributions WHERE book = ? AND credited_at IS NOT NULL AND credited_at < ?",
+                    (book, cutoff),
+                )),
+                Decimal(0),
+            )
+            if venues.exists(connection, "distributions") else Decimal(0)
+        )
         prior_options=venues.option_baseline(connection,book,cutoff) if options else 0
-        baseline = starting + added - funding + (prior_options or 0)
+        baseline = starting + added - funding + prior_distributions + (prior_options or 0)
         previous, filled = {s: r["shares"] for s, r in opening.items()}, {}
         for row in connection.execute("""
             SELECT o.id, o.symbol, p.shares, f.price, o.side, o.quantity FROM paper_orders o

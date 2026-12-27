@@ -131,11 +131,11 @@ export function riskLevelHelp(level, { options = false, riskPctByLevel: table = 
     ? `Contracts = risk budget ÷ ((premium × stop % + slippage) × 100).`
     : `Shares = risk budget ÷ (stop distance + slippage).`
   const behaviour = {
-    conservative: 'Max 15% per position (up to 3 open). Requires flat position, no opposing active strategy and primary/multi-group confirmation. Locks break-even and trails tighter within hard limits.',
-    balanced: 'Max 20% per position (up to 5 open). Skips entries opposing an active peer strategy. Uses standard exit profile protection.',
-    aggressive: 'Max 20% per position (up to 5 open). Allows complementary entries unless directly conflicted while preserving baseline hard stop, break-even, trailing and time limits.',
+    conservative: 'Max 15% per position, 3 open. Needs confirmation; tighter trailing.',
+    balanced: 'Max 20% per position, 5 open. Skips opposing signals.',
+    aggressive: 'Max 20% per position, 5 open. Allows complementary entries.',
   }[level] ?? ''
-  return `Risks ${percent} of portfolio equity per entry. ${formula} ${unit[0].toUpperCase() + unit.slice(1)} are capped by cash and the max position size in Advanced settings. ${behaviour}`.trim()
+  return `Risks ${percent} of portfolio equity per entry. ${formula} ${unit[0].toUpperCase() + unit.slice(1)} capped by cash and max position size. ${behaviour}`.trim()
 }
 
 /** Resolve the selector value to the {mode, strategy} pair sent to the backend. */
@@ -217,6 +217,96 @@ export function fractionHint(value) {
   return '= ' + new Intl.NumberFormat('en-US', { maximumFractionDigits: 3 }).format(n * 100) + '%'
 }
 
+// ------------------------------------------------------------ human-readable units (display only; requests keep raw values)
+
+const fixed = (value, min, max) => new Intl.NumberFormat('en-US', { minimumFractionDigits: min, maximumFractionDigits: max }).format(value)
+const known = value => value !== null && value !== '' && typeof value !== 'boolean' && Number.isFinite(Number(value))
+
+/** 0.07 -> "7.0%". */
+export function formatPercentValue(fraction) {
+  return known(fraction) ? fixed(Number(fraction) * 100, 1, 2) + '%' : '—'
+}
+
+/** 0.0025 -> "25 bps". */
+export function formatBps(fraction) {
+  return known(fraction) ? fixed(Number(fraction) * 10000, 0, 1) + ' bps' : '—'
+}
+
+/** Basis points below 1%, percent otherwise. */
+export function formatFraction(fraction) {
+  const n = Math.abs(Number(fraction))
+  return known(fraction) && n > 0 && n < 0.01 ? formatBps(fraction) : formatPercentValue(fraction)
+}
+
+/** 30000 -> "30s". */
+export function formatSeconds(ms) {
+  return known(ms) ? fixed(Number(ms) / 1000, 0, 3) + 's' : '—'
+}
+
+/** The unit a threshold is edited in: 'percent', 'seconds' or null (as sent). */
+export function riskUnit(key, defaultValue) {
+  if (typeof defaultValue === 'boolean') return null
+  if (/_ms$/.test(key)) return 'seconds'
+  return /_(pct|fraction)$/.test(key) && !(Number(defaultValue) > 1) ? 'percent' : null
+}
+
+export function riskDisplayLabel(key, defaultValue) {
+  const label = riskLabel(key), unit = riskUnit(key, defaultValue)
+  if (unit === 'percent') return label.replace('(fraction', '(%')
+  return unit === 'seconds' ? label.replace('(ms)', '(s)') : label
+}
+
+const tidy = value => Number(value.toPrecision(12))
+
+/** Raw engine value -> the number shown in the input. Blank and unreadable values pass through for validation. */
+export function toDisplayRisk(key, value, defaultValue) {
+  const unit = riskUnit(key, defaultValue)
+  if (!unit || !known(value)) return value
+  return tidy(unit === 'percent' ? Number(value) * 100 : Number(value) / 1000)
+}
+
+/** The number typed in the input -> raw engine value. */
+export function fromDisplayRisk(key, input, defaultValue) {
+  const unit = riskUnit(key, defaultValue)
+  if (!unit || !known(input)) return input
+  return tidy(unit === 'percent' ? Number(input) / 100 : Number(input) * 1000)
+}
+
+export function formatRiskValue(key, value, defaultValue = value) {
+  if (typeof value === 'boolean') return value ? 'on' : 'off'
+  const unit = riskUnit(key, defaultValue)
+  if (unit === 'percent') return formatFraction(value)
+  return unit === 'seconds' ? formatSeconds(value) : String(value)
+}
+
+// ------------------------------------------------------------ portfolio heat
+
+export const STOP_RISK_CAPS = Object.freeze({ conservative: 0.04, balanced: 0.07, aggressive: 0.10 })
+
+/**
+ * Open stop risk as a fraction of equity: entry to current stop on every open position of the observed run.
+ * heldSymbols are the portfolio's holdings; one without a known stop makes the figure incomplete (`unknown`).
+ * fraction is null when it cannot be computed. Flat is 0.
+ */
+export function openStopRisk(positions, equity, heldSymbols = []) {
+  const open = (Array.isArray(positions) ? positions : []).filter(p => p && !['closed', 'cancelled', 'error'].includes(p.status))
+  const covered = new Set()
+  let dollars = 0, unknown = 0, measured = 0
+  for (const p of open) {
+    const symbol = String(p.instrument).toLowerCase() === 'option' ? p.code ?? p.symbol : p.symbol
+    covered.add(String(symbol))
+    const entry = num(p.entry_price), stop = num(p.active_stop ?? p.exit_plan?.stop_loss), quantity = num(p.quantity)
+    if (entry == null || stop == null || quantity == null) { unknown += 1; continue }
+    const multiplier = num(p.sizing?.multiplier) ?? (String(p.instrument).toLowerCase() === 'option' ? 100 : 1)
+    dollars += Math.max(0, entry - stop) * quantity * multiplier
+    measured += 1
+  }
+  unknown += heldSymbols.filter(symbol => !covered.has(String(symbol))).length
+  if (!open.length && !unknown) return { fraction: 0, unknown: 0 }
+  const total = num(equity)
+  return { fraction: total > 0 && measured ? dollars / total : null, unknown }
+}
+
 export function validateRiskValue(defaultValue, value) {
   if (typeof defaultValue === 'boolean') return typeof value === 'boolean' ? '' : 'Choose on or off.'
   if (value === '' || value == null) return 'Enter a number.'
@@ -251,7 +341,7 @@ export function buildRiskOverrides(values, defaults) {
 /**
  * Adds the engine fields to the start payload. News defaults to automatic. Auto-selected runs (selection 'auto')
  * send ai_review and the owner's confirmations; they never send a strategy, params or the chart image.
- * The server takes scalp, intraday, options and mixed starts only with legacy_mode; legacyMode true or false decides it.
+ * The server takes scalp, intraday, options, mixed and no-overnight starts only with legacy_mode; legacyMode true or false decides it.
  */
 export function buildStartPayload(base, {
   strategy = null, newsMode, ignoreNews, supervisor = false, chartImage, interval, riskOverrides = {},
@@ -306,6 +396,7 @@ export function buildStartPayload(base, {
     }
   }
   const needsLegacy = payload.options === true || payload.mixed === true
+    || payload.allow_overnight === false
     || (!autoHorizon && (payload.horizon === 'scalp' || payload.horizon === 'intraday'))
   if (legacyMode === true || (legacyMode !== false && needsLegacy)) payload.legacy_mode = true
   else delete payload.legacy_mode

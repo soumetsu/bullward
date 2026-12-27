@@ -10,20 +10,23 @@ export const FOCUS_LEVELS = Object.freeze(['high', 'normal', 'low'])
 export const FOCUS_RANK = Object.freeze({ high: 0, normal: 1, low: 2 })
 export const FOCUS_LABELS = Object.freeze({ high: 'High', normal: 'Normal', low: 'Low' })
 
+const UNIVERSE_PRESETS = ['curated', 'multi_sleeve', 'spy_qqq', 'custom']
+
 export const DEFAULT_UNIVERSE_CATALOG = Object.freeze({
   default_preset: 'curated',
-  max_symbols: 30,
+  max_symbols: 45,
   presets: Object.freeze([
     Object.freeze({
       id: 'curated',
       label: 'Curated Universe',
-      description: '24 high-liquidity stocks & ETFs with Precious Metals reviewed first.',
-      symbols: Object.freeze([
-        'GLD', 'SLV', 'GDX', 'NEM', 'WPM', 'AEM',
-        'SPY', 'QQQ', 'IWM',
-        'AAPL', 'MSFT', 'NVDA', 'AMZN', 'GOOGL', 'META', 'TSLA',
-        'AMD', 'AVGO', 'NFLX', 'JPM', 'XOM', 'LLY', 'PLTR', 'TLT',
-      ]),
+      description: '37 liquid stocks and ETFs.',
+      symbols: Object.freeze(['SPY', 'QQQ', 'IWM', 'XLK', 'XLF', 'XLE', 'XLV', 'XLI', 'XLY', 'XLP', 'XLU', 'XLB', 'XLRE', 'XLC', 'SGOV', 'SHY', 'TLT', 'GLD', 'AAPL', 'MSFT', 'NVDA', 'AMZN', 'GOOGL', 'META', 'TSLA', 'AMD', 'AVGO', 'NFLX', 'JPM', 'XOM', 'LLY', 'PLTR', 'SLV', 'GDX', 'NEM', 'WPM', 'AEM']),
+    }),
+    Object.freeze({
+      id: 'multi_sleeve',
+      label: 'Multi-Sleeve',
+      description: 'Broad market, sector and defensive ETFs, and liquid equities.',
+      symbols: Object.freeze(['SPY', 'QQQ', 'IWM', 'XLK', 'XLF', 'XLE', 'XLV', 'XLI', 'XLY', 'XLP', 'XLU', 'XLB', 'XLRE', 'XLC', 'SGOV', 'SHY', 'TLT', 'GLD', 'AAPL', 'MSFT', 'NVDA', 'AMZN', 'GOOGL', 'META', 'TSLA', 'AMD', 'AVGO', 'NFLX', 'JPM', 'XOM', 'LLY', 'PLTR', 'SLV', 'GDX', 'NEM', 'WPM', 'AEM']),
     }),
     Object.freeze({
       id: 'spy_qqq',
@@ -34,21 +37,6 @@ export const DEFAULT_UNIVERSE_CATALOG = Object.freeze({
   ]),
   groups: Object.freeze([
     Object.freeze({
-      id: 'precious_metals',
-      label: 'Precious Metals',
-      badge: 'Reviewed First',
-      description: 'Gold, silver, miners, and royalty leaders. Reviewed first; no ranking bonus.',
-      default_focus: 'normal',
-      tickers: Object.freeze([
-        { symbol: 'GLD', name: 'SPDR Gold Trust' },
-        { symbol: 'SLV', name: 'iShares Silver Trust' },
-        { symbol: 'GDX', name: 'VanEck Gold Miners ETF' },
-        { symbol: 'NEM', name: 'Newmont' },
-        { symbol: 'WPM', name: 'Wheaton Precious Metals' },
-        { symbol: 'AEM', name: 'Agnico Eagle Mines' },
-      ]),
-    }),
-    Object.freeze({
       id: 'broad_market',
       label: 'Broad Market',
       badge: null,
@@ -58,6 +46,39 @@ export const DEFAULT_UNIVERSE_CATALOG = Object.freeze({
         { symbol: 'SPY', name: 'SPDR S&P 500 ETF' },
         { symbol: 'QQQ', name: 'Invesco QQQ Trust' },
         { symbol: 'IWM', name: 'iShares Russell 2000 ETF' },
+      ]),
+    }),
+    Object.freeze({
+      id: 'sector_etfs',
+      label: 'Sector ETFs',
+      badge: null,
+      description: 'SPDR funds covering all 11 equity sectors.',
+      default_focus: 'normal',
+      tickers: Object.freeze([
+        { symbol: 'XLK', name: 'Technology Select Sector SPDR' },
+        { symbol: 'XLF', name: 'Financial Select Sector SPDR' },
+        { symbol: 'XLE', name: 'Energy Select Sector SPDR' },
+        { symbol: 'XLV', name: 'Health Care Select Sector SPDR' },
+        { symbol: 'XLI', name: 'Industrial Select Sector SPDR' },
+        { symbol: 'XLY', name: 'Consumer Discretionary Select Sector SPDR' },
+        { symbol: 'XLP', name: 'Consumer Staples Select Sector SPDR' },
+        { symbol: 'XLU', name: 'Utilities Select Sector SPDR' },
+        { symbol: 'XLB', name: 'Materials Select Sector SPDR' },
+        { symbol: 'XLRE', name: 'Real Estate Select Sector SPDR' },
+        { symbol: 'XLC', name: 'Communication Services Select Sector SPDR' },
+      ]),
+    }),
+    Object.freeze({
+      id: 'defensive_etfs',
+      label: 'Defensive & Cash ETFs',
+      badge: null,
+      description: 'Short- and long-duration Treasuries and gold.',
+      default_focus: 'normal',
+      tickers: Object.freeze([
+        { symbol: 'SGOV', name: 'iShares 0–3 Month Treasury Bond ETF' },
+        { symbol: 'SHY', name: 'iShares 1–3 Year Treasury Bond ETF' },
+        { symbol: 'TLT', name: 'iShares 20+ Year Treasury Bond ETF' },
+        { symbol: 'GLD', name: 'SPDR Gold Trust' },
       ]),
     }),
     Object.freeze({
@@ -80,7 +101,7 @@ export const DEFAULT_UNIVERSE_CATALOG = Object.freeze({
       id: 'high_liquidity',
       label: 'High-Liquidity Leaders',
       badge: null,
-      description: 'Liquid sector leaders across semiconductors, financials, energy, healthcare, and rates.',
+      description: 'Liquid leaders across technology, communication services, finance, energy, and healthcare.',
       default_focus: 'normal',
       tickers: Object.freeze([
         { symbol: 'AMD', name: 'AMD' },
@@ -90,7 +111,20 @@ export const DEFAULT_UNIVERSE_CATALOG = Object.freeze({
         { symbol: 'XOM', name: 'Exxon Mobil' },
         { symbol: 'LLY', name: 'Eli Lilly' },
         { symbol: 'PLTR', name: 'Palantir' },
-        { symbol: 'TLT', name: 'iShares 20+ Yr Treasury ETF' },
+      ]),
+    }),
+    Object.freeze({
+      id: 'precious_metals',
+      label: 'Metals & Miners',
+      badge: null,
+      description: 'Silver, miners, and precious metal royalties.',
+      default_focus: 'normal',
+      tickers: Object.freeze([
+        { symbol: 'SLV', name: 'iShares Silver Trust' },
+        { symbol: 'GDX', name: 'VanEck Gold Miners ETF' },
+        { symbol: 'NEM', name: 'Newmont' },
+        { symbol: 'WPM', name: 'Wheaton Precious Metals' },
+        { symbol: 'AEM', name: 'Agnico Eagle Mines' },
       ]),
     }),
   ]),
@@ -138,8 +172,8 @@ export function normalizeUniverseCatalog(raw) {
       })).filter(p => p.id && p.symbols.length)
     : DEFAULT_UNIVERSE_CATALOG.presets
   return {
-    default_preset: raw.default_preset === 'spy_qqq' ? 'spy_qqq' : 'curated',
-    max_symbols: Number.isInteger(raw.max_symbols) && raw.max_symbols > 0 ? raw.max_symbols : 30,
+    default_preset: UNIVERSE_PRESETS.includes(raw.default_preset) ? raw.default_preset : 'curated',
+    max_symbols: Number.isInteger(raw.max_symbols) && raw.max_symbols > 0 ? raw.max_symbols : DEFAULT_UNIVERSE_CATALOG.max_symbols,
     presets,
     groups,
   }
@@ -166,14 +200,14 @@ export function catalogIndex(catalog = DEFAULT_UNIVERSE_CATALOG) {
 export function presetSymbols(preset, catalog = DEFAULT_UNIVERSE_CATALOG) {
   if (preset === 'spy_qqq') return ['SPY', 'QQQ']
   if (preset === 'custom') return []
-  const found = catalog.presets?.find(p => p.id === 'curated')
+  const found = catalog.presets?.find(p => p.id === preset)
   if (found?.symbols?.length) return [...found.symbols]
   return catalog.groups.flatMap(g => g.tickers.map(t => t.symbol))
 }
 
 export function createUniverseState(raw = null, catalog = DEFAULT_UNIVERSE_CATALOG) {
   const source = raw && typeof raw === 'object' ? raw : {}
-  const preset = ['curated', 'spy_qqq', 'custom'].includes(source.preset)
+  const preset = UNIVERSE_PRESETS.includes(source.preset)
     ? source.preset
     : catalog.default_preset || 'curated'
   const excluded = [...new Set((Array.isArray(source.excluded) ? source.excluded : []).map(normalizeTicker).filter(Boolean))]
@@ -257,9 +291,6 @@ export function resolveUniverseState(state, catalog = DEFAULT_UNIVERSE_CATALOG, 
     const fA = FOCUS_RANK[focusMap[a]] ?? 1
     const fB = FOCUS_RANK[focusMap[b]] ?? 1
     if (fA !== fB) return fA - fB
-    const gA = meta.get(a)?.groupRank ?? 4
-    const gB = meta.get(b)?.groupRank ?? 4
-    if (gA !== gB) return gA - gB
     return (posIndex.get(a) ?? 0) - (posIndex.get(b) ?? 0)
   })
 
@@ -287,7 +318,7 @@ export function resolveUniverseState(state, catalog = DEFAULT_UNIVERSE_CATALOG, 
 }
 
 export function applyPreset(state, preset, catalog = DEFAULT_UNIVERSE_CATALOG, heldSymbols = []) {
-  const nextPreset = preset === 'spy_qqq' ? 'spy_qqq' : 'curated'
+  const nextPreset = UNIVERSE_PRESETS.includes(preset) ? preset : 'curated'
   const baseSet = new Set(presetSymbols(nextPreset, catalog))
   const heldIncluded = [...heldSymbols].map(normalizeTicker).filter(s => s && !baseSet.has(s))
   const keptFocus = {}

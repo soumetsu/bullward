@@ -7,8 +7,7 @@ Priority invariant (owner decision 2026-12-21):
 1. Tickers with an open / active position ALWAYS receive strictly highest priority (Tier 0), above all flat
    candidates, so exits, stops, and position management never wait behind new-entry evaluation.
 2. Among flat tickers, owner-configured ``high`` focus comes first (Tier 1), then ``normal`` (Tier 2), then ``low``
-   (Tier 3). Every curated ticker defaults to ``normal``. Precious Metals are only reviewed first inside a tier; they
-   get no ranking bonus or slot priority unless the owner sets their focus to ``high`` (Prompt 87).
+   (Tier 3). Every curated ticker defaults to ``normal``. Ties follow the input order.
 3. Focus weights guide attention, tie-breaking, ranking order, and slot priority; they NEVER loosen or bypass
    Tier-1 deterministic safety gates (liquidity, spread, freshness, overlap, risk caps, or 0DTE/expiry cutoffs).
 """
@@ -19,45 +18,60 @@ import re
 from typing import Any
 
 TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.-]{0,15}$")
-MAX_RUN_SYMBOLS = 30
+MAX_RUN_SYMBOLS = 45
 
 FOCUS_LEVELS = ("high", "normal", "low")
 FOCUS_RANK = {"high": 0, "normal": 1, "low": 2}
 # Bounded deterministic score modifier on a 0..100 composite scale (never overrides hard disqualifiers).
 FOCUS_SCORE_DELTA = {"high": 12.0, "normal": 0.0, "low": -10.0}
 
-PRESETS = ("curated", "spy_qqq", "custom")
+PRESETS = ("curated", "multi_sleeve", "spy_qqq", "custom")
 
-# Curated default universe: 24 distinct, liquid, optionable instruments with ZERO canonical overlap-group
-# collisions (no GLD+GLDM, SLV+SIVR, SPY+VOO, etc.), leaving 6 free slots inside the 30-ticker run cap.
+# The 37 curated instruments occupy distinct canonical overlap groups.
 CURATED_GROUPS: tuple[dict[str, Any], ...] = (
-    {
-        "id": "precious_metals",
-        "label": "Precious Metals",
-        "badge": "Reviewed First",
-        "description": "Gold, silver, miners, and royalty leaders. Reviewed first; no ranking bonus.",
-        "default_focus": "normal",
-        "priority_rank": 0,
-        "tickers": (
-            {"symbol": "GLD", "name": "SPDR Gold Trust"},
-            {"symbol": "SLV", "name": "iShares Silver Trust"},
-            {"symbol": "GDX", "name": "VanEck Gold Miners ETF"},
-            {"symbol": "NEM", "name": "Newmont"},
-            {"symbol": "WPM", "name": "Wheaton Precious Metals"},
-            {"symbol": "AEM", "name": "Agnico Eagle Mines"},
-        ),
-    },
     {
         "id": "broad_market",
         "label": "Broad Market",
         "badge": None,
         "description": "Core US index ETFs with deep liquidity and tight option spreads.",
         "default_focus": "normal",
-        "priority_rank": 1,
         "tickers": (
             {"symbol": "SPY", "name": "SPDR S&P 500 ETF"},
             {"symbol": "QQQ", "name": "Invesco QQQ Trust"},
             {"symbol": "IWM", "name": "iShares Russell 2000 ETF"},
+        ),
+    },
+    {
+        "id": "sector_etfs",
+        "label": "Sector ETFs",
+        "badge": None,
+        "description": "SPDR funds covering all 11 equity sectors.",
+        "default_focus": "normal",
+        "tickers": (
+            {"symbol": "XLK", "name": "Technology Select Sector SPDR"},
+            {"symbol": "XLF", "name": "Financial Select Sector SPDR"},
+            {"symbol": "XLE", "name": "Energy Select Sector SPDR"},
+            {"symbol": "XLV", "name": "Health Care Select Sector SPDR"},
+            {"symbol": "XLI", "name": "Industrial Select Sector SPDR"},
+            {"symbol": "XLY", "name": "Consumer Discretionary Select Sector SPDR"},
+            {"symbol": "XLP", "name": "Consumer Staples Select Sector SPDR"},
+            {"symbol": "XLU", "name": "Utilities Select Sector SPDR"},
+            {"symbol": "XLB", "name": "Materials Select Sector SPDR"},
+            {"symbol": "XLRE", "name": "Real Estate Select Sector SPDR"},
+            {"symbol": "XLC", "name": "Communication Services Select Sector SPDR"},
+        ),
+    },
+    {
+        "id": "defensive_etfs",
+        "label": "Defensive & Cash ETFs",
+        "badge": None,
+        "description": "Short- and long-duration Treasuries and gold.",
+        "default_focus": "normal",
+        "tickers": (
+            {"symbol": "SGOV", "name": "iShares 0–3 Month Treasury Bond ETF"},
+            {"symbol": "SHY", "name": "iShares 1–3 Year Treasury Bond ETF"},
+            {"symbol": "TLT", "name": "iShares 20+ Year Treasury Bond ETF"},
+            {"symbol": "GLD", "name": "SPDR Gold Trust"},
         ),
     },
     {
@@ -66,7 +80,6 @@ CURATED_GROUPS: tuple[dict[str, Any], ...] = (
         "badge": None,
         "description": "Mega-cap technology and growth leaders.",
         "default_focus": "normal",
-        "priority_rank": 2,
         "tickers": (
             {"symbol": "AAPL", "name": "Apple"},
             {"symbol": "MSFT", "name": "Microsoft"},
@@ -81,9 +94,8 @@ CURATED_GROUPS: tuple[dict[str, Any], ...] = (
         "id": "high_liquidity",
         "label": "High-Liquidity Leaders",
         "badge": None,
-        "description": "Liquid sector leaders across semiconductors, financials, energy, healthcare, and rates.",
+        "description": "Liquid leaders across technology, communication services, finance, energy, and healthcare.",
         "default_focus": "normal",
-        "priority_rank": 3,
         "tickers": (
             {"symbol": "AMD", "name": "AMD"},
             {"symbol": "AVGO", "name": "Broadcom"},
@@ -92,7 +104,20 @@ CURATED_GROUPS: tuple[dict[str, Any], ...] = (
             {"symbol": "XOM", "name": "Exxon Mobil"},
             {"symbol": "LLY", "name": "Eli Lilly"},
             {"symbol": "PLTR", "name": "Palantir"},
-            {"symbol": "TLT", "name": "iShares 20+ Yr Treasury ETF"},
+        ),
+    },
+    {
+        "id": "precious_metals",
+        "label": "Metals & Miners",
+        "badge": None,
+        "description": "Silver, miners, and precious metal royalties.",
+        "default_focus": "normal",
+        "tickers": (
+            {"symbol": "SLV", "name": "iShares Silver Trust"},
+            {"symbol": "GDX", "name": "VanEck Gold Miners ETF"},
+            {"symbol": "NEM", "name": "Newmont"},
+            {"symbol": "WPM", "name": "Wheaton Precious Metals"},
+            {"symbol": "AEM", "name": "Agnico Eagle Mines"},
         ),
     },
 )
@@ -101,9 +126,21 @@ CURATED_SYMBOLS: tuple[str, ...] = tuple(
     item["symbol"] for group in CURATED_GROUPS for item in group["tickers"]
 )
 SPY_QQQ_SYMBOLS: tuple[str, ...] = ("SPY", "QQQ")
-PRECIOUS_METALS_SYMBOLS: frozenset[str] = frozenset(
-    item["symbol"] for item in CURATED_GROUPS[0]["tickers"]
+MULTI_SLEEVE_SYMBOLS = CURATED_SYMBOLS
+SECTOR_ETFS = tuple(item["symbol"] for item in CURATED_GROUPS[1]["tickers"])
+DEFENSIVE_ETFS = tuple(item["symbol"] for item in CURATED_GROUPS[2]["tickers"])
+ETF_SYMBOLS = frozenset(
+    ("SPY", "QQQ", "IWM", "SLV", "GDX", *SECTOR_ETFS, *DEFENSIVE_ETFS)
 )
+PRECIOUS_METALS_SYMBOLS = frozenset(
+    ("GLD", *(item["symbol"] for item in CURATED_GROUPS[-1]["tickers"]))
+)
+SECTOR_BY_SYMBOL = {
+    "AAPL": "XLK", "MSFT": "XLK", "NVDA": "XLK", "AMZN": "XLY",
+    "GOOGL": "XLC", "META": "XLC", "TSLA": "XLY", "AMD": "XLK",
+    "AVGO": "XLK", "NFLX": "XLC", "JPM": "XLF", "XOM": "XLE",
+    "LLY": "XLV", "PLTR": "XLK", "NEM": "XLB", "WPM": "XLB", "AEM": "XLB",
+}
 
 _SYMBOL_META: dict[str, dict[str, Any]] = {
     item["symbol"]: {
@@ -112,13 +149,13 @@ _SYMBOL_META: dict[str, dict[str, Any]] = {
         "category": group["id"],
         "category_label": group["label"],
         "default_focus": group["default_focus"],
-        "priority_rank": group["priority_rank"],
-        "curated_index": idx,
     }
-    for idx, (group, item) in enumerate(
-        (g, t) for g in CURATED_GROUPS for t in g["tickers"]
-    )
+    for group in CURATED_GROUPS for item in group["tickers"]
 }
+
+
+def is_etf(symbol: str) -> bool:
+    return str(symbol or "").strip().upper() in ETF_SYMBOLS
 
 
 def normalize_ticker(value: Any) -> str:
@@ -143,7 +180,12 @@ def default_focus_for(symbol: str) -> str:
 
 
 def category_for(symbol: str) -> str:
-    meta = _SYMBOL_META.get(str(symbol or "").upper())
+    symbol = str(symbol or "").upper()
+    if symbol in PRECIOUS_METALS_SYMBOLS:
+        # GLD appears with the defensive ETFs in the picker. Preserve the
+        # metals fallback cluster when pairwise return history is too thin.
+        return "precious_metals"
+    meta = _SYMBOL_META.get(symbol)
     return meta["category"] if meta else "custom"
 
 
@@ -159,7 +201,7 @@ def prioritize_symbols(
 ) -> list[str]:
     """Deterministically order symbols so open positions ALWAYS go first, followed by High -> Normal -> Low focus.
 
-    Within each focus tier, Precious Metals come before other groups, preserving original order as tie-breaker.
+    Symbols within a priority tier retain their original order.
     """
     held = {str(s).upper() for s in (held_symbols or ()) if s}
     focus_lookup = {str(k).upper(): normalize_focus(v) for k, v in (focus_map or {}).items()}
@@ -170,14 +212,10 @@ def prioritize_symbols(
         if sym and sym not in seen_set:
             seen_set.add(sym)
             seen.append(sym)
-    index = {sym: pos for pos, sym in enumerate(seen)}
-
     def sort_key(sym: str):
         in_pos = 0 if sym in held else 1
         focus = focus_lookup.get(sym, default_focus_for(sym))
-        meta = _SYMBOL_META.get(sym)
-        cat_rank = meta["priority_rank"] if meta else 4
-        return (in_pos, FOCUS_RANK[focus], cat_rank, index[sym])
+        return in_pos, FOCUS_RANK[focus]
 
     return sorted(seen, key=sort_key)
 
@@ -248,6 +286,8 @@ def resolve_universe(
 
     if preset == "curated":
         base = list(CURATED_SYMBOLS)
+    elif preset == "multi_sleeve":
+        base = list(MULTI_SLEEVE_SYMBOLS)
     elif preset == "spy_qqq":
         base = list(SPY_QQQ_SYMBOLS)
     else:
@@ -340,8 +380,11 @@ def catalog_payload() -> dict[str, Any]:
         ],
         "presets": [
             {"id": "curated", "label": "Curated Universe",
-             "description": "24 high-liquidity stocks & ETFs with Precious Metals reviewed first.",
+             "description": "37 liquid stocks and ETFs.",
              "symbols": list(CURATED_SYMBOLS)},
+            {"id": "multi_sleeve", "label": "Multi-Sleeve",
+             "description": "Broad market, sector and defensive ETFs, and liquid equities.",
+             "symbols": list(MULTI_SLEEVE_SYMBOLS)},
             {"id": "spy_qqq", "label": "SPY & QQQ Only",
              "description": "Focus strictly on the two core US market benchmarks.",
              "symbols": list(SPY_QQQ_SYMBOLS)},

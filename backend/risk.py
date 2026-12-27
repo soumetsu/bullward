@@ -385,6 +385,29 @@ DEFAULT_MAX_POSITION_PCT = 0.25
 DEFAULT_REDUCE_FRACTION = 0.5
 
 
+MULTI_SLEEVE_TARGET_VOL = {"conservative": .12, "balanced": .18, "aggressive": .24}
+MULTI_SLEEVE_STOP_RISK = {"conservative": .04, "balanced": .07, "aggressive": .10}
+MULTI_SLEEVE_BOUNDS = {
+    "target_vol": (.18, .06, .30, "float"),
+    "max_open_stop_risk": (.07, .01, .10, "float"),
+    "momentum_stop_atr": (2.75, 2.5, 3.0, "float"),
+    "reversion_stop_atr": (2.5, 2.5, 3.0, "float"),
+    "min_hold_hours": (24, 24, 168, "int"),
+}
+STOP_RISK_EXEMPT = frozenset({"SGOV", "SHY"})
+
+
+def open_stop_risk(symbol, quantity, mark, stop, *, multiplier=STOCK_MULTIPLIER):
+    """Dollar exposure above a protective stop. Unprotected assets reserve their entire marked value.
+
+    Only SGOV and SHY shares are exempt. Options on those funds and other defensive ETFs consume risk.
+    """
+    if multiplier == STOCK_MULTIPLIER and symbol in STOP_RISK_EXEMPT:
+        return 0.0
+    price = max(_num(mark) or 0.0, 0.0)
+    return max(0.0, price - max(_num(stop) or 0.0, 0.0)) * max(_num(quantity) or 0.0, 0.0) * multiplier
+
+
 def size_entry(equity, risk_pct, stop_distance, *, price, cash=None, slippage=0, multiplier=STOCK_MULTIPLIER,
                max_position_pct=DEFAULT_MAX_POSITION_PCT, held_notional=0, max_quantity=None):
     """Risk-based entry size with every cap applied. Pure; returns a dict that is safe to show and store.

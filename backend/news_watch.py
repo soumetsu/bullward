@@ -3,19 +3,21 @@
 ``run(db_path)`` is a backend task (main.py lifespan). From 30 minutes before the regular open to the close it reads
 the symbols that paper automation holds, fetches their headlines through the pooled news client and asks the
 ``held_news`` router task (DeepSeek, OpenAI fallback) whether new headlines are material and whether they are bad or
-good for the side held. Each headline is judged once per symbol and side. Verdicts stay in process memory. The Tier-1
-exit engine only calls ``material()``, a dictionary read, and the one possible effect is the profile's existing
+good for the side held. Each headline is judged once per symbol and side. Verdicts act from process memory and are also
+stored in SQLite (backend/news_store.py); ``run`` restores them before its first pass, so a restart neither ends a
+running window nor judges the same headline again. The Tier-1 exit engine only calls ``material()``, a dictionary read
+without any database access, and the one possible effect is the profile's existing
 ``event_tighten`` stop candidate: a stop can move toward price, never away from it.
 
 A material verdict that is not good news acts for ACT_SECONDS from the first moment the exit engine can use it, and
 only on positions opened before its headlines were published (the entry review saw the older ones). After that the stop
 stays where it is and the normal exit rules continue. No later verdict shortens a running window.
 
-The watch reads paper automation tables only, writes no trading table and never creates, changes or cancels an order.
+The watch reads paper automation and news tables only, writes only news and never creates, changes or cancels an order.
 A failed, slow, capped or invalid check marks nothing as judged and is retried after MIN_JUDGE_SECONDS. Headlines wait
 in memory for their verdict (at most MAX_WAITING per symbol and side, until they leave the news window), so newer news
-cannot push them out, and each is in one of the next MAX_WAITING / 2 requests. A backend restart forgets what was judged
-and what was waiting. BULLWARD_HELD_NEWS_WATCH=0 turns the watch off.
+cannot push them out, and each is in one of the next MAX_WAITING / 2 requests. A backend restart forgets what was
+waiting, and the next pass finds it again while it is in the news window. BULLWARD_HELD_NEWS_WATCH=0 turns the watch off.
 """
 
 from __future__ import annotations
@@ -33,7 +35,7 @@ from typing import Literal
 
 from pydantic import model_validator
 
-from . import ai_router, news
+from . import ai_router, news, news_store
 from .run_pause import next_open, previous_sessions
 from .settings import setting
 from .timeframes import trading_bounds
@@ -147,6 +149,70 @@ def covers(connection, run_id: str) -> bool:
                                   WHERE r.id = ? AND {_WATCHED_RUN}""", (run_id,)).fetchone() is not None
 
 
+# --------------------------------------------------------------------------- restart
+
+def _saved(verdict, symbol, side, model, headline) -> dict:
+    """One verdict as news_store.save_verdict arguments. The context holds what ``_restored`` needs to rebuild it."""
+    acts = verdict["acts"]
+    return {
+        "symbol": symbol, "as_of_utc": verdict["checked_at"], "verdict": verdict["effect"],
+        "materiality": news_store.MATERIAL if verdict["material"] else news_store.NOT_MATERIAL,
+        "action": news_store.TIGHTEN if acts else news_store.NO_ACTION, "tighten_until": acts and acts[1],
+        "summary": f"{news.REASONS[verdict['reason']]}, {verdict['effect']} for a {side} position: {headline}",
+        "article_ids": sorted(verdict["ids"]), "provider": verdict["provider"], "model": model,
+        "context": {"source": TASK, "side": side, "reason": verdict["reason"], "horizon": verdict["horizon"],
+                    "published": verdict["published"], "newest": verdict["newest"],
+                    "checked_at": verdict["checked_at"].isoformat(),
+                    "acts_from": acts and acts[0].isoformat(), "acts_until": acts and acts[1].isoformat()},
+    }
+
+
+def _restored(row) -> tuple[tuple[str, str], dict] | None:
+    """((symbol, side), verdict) from a stored row, or None for a verdict of another task."""
+    context = row["context"]
+    if context.get("source") != TASK:
+        return None
+    acts = context["acts_from"] and tuple(datetime.fromisoformat(context[key]) for key in ("acts_from", "acts_until"))
+    return (row["symbol"], context["side"]), {
+        "material": row["materiality"] == news_store.MATERIAL, "reason": context["reason"],
+        "horizon": context["horizon"], "effect": row["verdict"], "provider": row["provider"],
+        "checked_at": datetime.fromisoformat(context["checked_at"]), "ids": frozenset(row["article_ids"]),
+        "published": float(context["published"]), "newest": float(context["newest"]), "acts": acts or None}
+
+
+def restore(db_path, *, now: datetime | None = None) -> int:
+    """Read the stored verdicts that still matter into memory; returns how many were added. One short read. Verdicts
+    already in memory stay as they are."""
+    now = now or datetime.now(UTC)
+    rows = news_store.recent_verdicts(db_path, since=now - _window(now) - timedelta(days=1), until=now)
+    found: dict[tuple[str, str], list[dict]] = {}
+    for row in rows:
+        try:
+            entry = _restored(row)
+        except (KeyError, TypeError, ValueError) as error:
+            log.warning("A stored news verdict could not be restored (%s).", type(error).__name__)
+            continue
+        if entry:
+            found.setdefault(entry[0], []).append(entry[1])
+    added = 0
+    with _lock:
+        for key, stored in found.items():
+            known = _verdicts.get(key, ())
+            missing = [v for v in stored if not any(v["ids"] == other["ids"] for other in known)]
+            _verdicts[key] = tuple(sorted((*missing, *known), key=lambda v: v["checked_at"]))
+            added += len(missing)
+    _forget(now)
+    return added
+
+
+async def _store_verdict(db_path, **values) -> None:
+    """A storage problem is logged; the verdict in memory acts all the same, until a restart."""
+    try:
+        await asyncio.to_thread(news_store.save_verdict, db_path, **values)
+    except (sqlite3.Error, ValueError) as error:
+        log.warning("The news verdict for %s could not be stored (%s).", values["symbol"], type(error).__name__)
+
+
 # --------------------------------------------------------------------------- watch side
 
 def _connect(db_path):
@@ -241,7 +307,7 @@ def _batch(symbol, items) -> list:
     return batch
 
 
-async def _judge(symbol, side, positions, items, clock) -> None:
+async def _judge(db_path, symbol, side, positions, items, clock) -> None:
     facts = {key: ", ".join(sorted({p[key] for p in positions if p[key]})) or None for key in ("horizon", "interval")}
     items, waiting, turn = _batch(symbol, items), _waiting[symbol, side], next(_turns)
     waiting.update({_marker(item): (turn, item) for item in items})     # without a verdict they queue again, at the end
@@ -260,9 +326,10 @@ async def _judge(symbol, side, positions, items, clock) -> None:
         _verdicts[symbol, side] = (*_verdicts.get((symbol, side), ()), verdict)
     for item in items:
         waiting.pop(_marker(item), None)
+    await _store_verdict(db_path, **_saved(verdict, symbol, side, result.model, max(items, key=_published)["title"]))
 
 
-async def _check_symbol(symbol, positions, clock) -> None:
+async def _check_symbol(db_path, symbol, positions, clock) -> None:
     window = _window(clock())
     lookback = max(news.LOOKBACK, timedelta(days=window.days + 1))     # whole days keep the cache key stable
     results = await asyncio.gather(*(news.fetch_news(ticker, limit=NEWS_LIMIT, lookback=lookback)
@@ -281,7 +348,7 @@ async def _check_symbol(symbol, positions, clock) -> None:
         for concerned, items in _unjudged(symbol, side, own):
             with _lock:
                 _asked[symbol, side] = now
-            await _judge(symbol, side, concerned, items, clock)
+            await _judge(db_path, symbol, side, concerned, items, clock)
 
 
 def _forget(now) -> None:
@@ -317,7 +384,7 @@ async def check(db_path, *, now: datetime | None = None) -> list[str]:
     async def one(symbol):
         async with gate:
             try:
-                await _check_symbol(symbol, positions[symbol], clock)
+                await _check_symbol(db_path, symbol, positions[symbol], clock)
             except Exception as error:   # noqa: BLE001 - one symbol never stops the others
                 log.warning("Held-position news check for %s failed (%s).", symbol, type(error).__name__)
 
@@ -326,13 +393,25 @@ async def check(db_path, *, now: datetime | None = None) -> list[str]:
 
 
 async def run(db_path) -> None:
-    """Backend task (main.py lifespan); cancelled at shutdown."""
+    """Backend task (main.py lifespan); cancelled at shutdown. From here on fetched news is stored in ``db_path``, also
+    when the watch is switched off; then no verdict is restored and none acts."""
+    news.configure(db_path)
     if not enabled():
         log.info("Held-position news watch is off (%s=0).", ENABLE_NAME)
         return
-    while True:
-        try:
-            await check(db_path)
-        except Exception as error:   # noqa: BLE001 - the watch keeps running; stops never depend on it
-            log.error("Held-position news watch pass failed (%s).", type(error).__name__)
-        await asyncio.sleep(WATCH_SECONDS)
+    restored = False
+    try:
+        while True:
+            if not restored:
+                try:
+                    await asyncio.to_thread(restore, db_path)
+                    restored = True
+                except sqlite3.Error as error:       # tried again before the next pass
+                    log.warning("Stored news verdicts could not be read (%s).", type(error).__name__)
+            try:
+                await check(db_path)
+            except Exception as error:   # noqa: BLE001 - the watch keeps running; stops never depend on it
+                log.error("Held-position news watch pass failed (%s).", type(error).__name__)
+            await asyncio.sleep(WATCH_SECONDS)
+    finally:
+        news.configure(None)

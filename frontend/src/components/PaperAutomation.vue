@@ -173,9 +173,9 @@ onBeforeUnmount(() => {
   <FrozenChartCapture ref="exporter" />
   <section v-if="!replay" class="panel tool-panel paper-automation" aria-labelledby="automation-heading" data-testid="live-chart-auto-redirect">
     <h2 id="automation-heading">Paper automation</h2>
-    <p data-testid="chart-rule">Runs server-side in the Paper Trade automation desk.</p>
+    <p data-testid="chart-rule">Runs in Paper Trade automation, even with this page closed.</p>
     <ShowMore storage-key="paper-live-rules" label="Chart automation">
-      <p>The desk selects strategies per ticker and shows horizon exit profiles and risk controls.</p>
+      <p>Strategies, exits and risk controls are set there.</p>
     </ShowMore>
     <div class="automation-controls">
       <a class="primary-action" :href="routeHref('automation', { symbol })">Open Auto trading for {{ symbol }}</a>
@@ -190,13 +190,12 @@ onBeforeUnmount(() => {
     <ExplainButton term="AI trade review" section="Replay automation" />
     <p class="muted">{{ symbol }} · {{ interval }} · SMA {{ windows.short }}/{{ windows.long }} · Simulated orders</p>
     <ShowMore storage-key="paper-replay-rules" label="Replay rules">
-      <p v-if="aiReview">Each completed candle can send chart imagery, SMA values and simulated balances to the AI analyst and reviewer for two paid model calls.</p>
-      <p v-else>Buy on upward crossovers and sell held shares on downward crossovers. No API tokens used.</p>
+      <p v-if="aiReview">Each completed candle may send the chart, SMA values and simulated balances for AI review.</p>
+      <p v-else>Buys on upward crossovers; sells held shares on downward ones. No AI.</p>
     </ShowMore>
     <ShowMore v-if="aiReview" storage-key="paper-replay-scanner" label="Crossover scanner" advanced>
       <label><input type="checkbox" v-model="scanner" :disabled="active || busy"> Screen for SMA crossovers first</label>
-      <p>The scanner checks this symbol with one additional paid model call per completed candle.
-        Only confirmed crossovers go to the analyst and reviewer. Stop automation to change the review setting.</p>
+      <p>Adds one AI screen per candle; only confirmed crossovers are reviewed. Stop to change this.</p>
     </ShowMore>
     <div class="automation-controls">
       <button :disabled="active || busy || stopping || (replay && !replayReady)" @click="start">Start paper automation</button>

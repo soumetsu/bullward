@@ -6,13 +6,15 @@ import pytest
 from backend import ticker_ranking, universe
 
 
-def test_curated_defaults_prioritize_precious_metals_and_have_no_overlap_collisions():
+def test_curated_defaults_cover_all_sleeves_without_priority_or_overlap_collisions():
     resolved = universe.resolve_universe({"preset": "curated"})
     assert resolved["preset"] == "curated"
-    assert len(resolved["symbols"]) == 24
-    # Precious Metals are listed first; like every curated ticker they default to normal focus.
-    pm = ["GLD", "SLV", "GDX", "NEM", "WPM", "AEM"]
-    assert resolved["symbols"][:6] == pm
+    assert len(resolved["symbols"]) == 37
+    assert tuple(resolved["symbols"]) == universe.MULTI_SLEEVE_SYMBOLS
+    assert universe.resolve_universe({"preset": "multi_sleeve"})["symbols"] == resolved["symbols"]
+    assert resolved["symbols"][:3] == ["SPY", "QQQ", "IWM"]
+    assert universe.prioritize_symbols(["SPY", "GLD", "NEM"]) == ["SPY", "GLD", "NEM"]
+    pm = ["SLV", "GDX", "NEM", "WPM", "AEM"]
     for sym in pm:
         assert resolved["focus"][sym] == "normal"
         assert resolved["categories"][sym] == "precious_metals"
@@ -51,8 +53,9 @@ def test_presets_exclude_include_focus_and_validation():
 
     with pytest.raises(ValueError):
         universe.resolve_universe({"preset": "spy_qqq", "excluded": ["SPY", "QQQ"]})
+    assert len(universe.resolve_universe({"preset": "curated", "included": [f"T{i}" for i in range(8)]})["symbols"]) == 45
     with pytest.raises(ValueError):
-        universe.resolve_universe({"preset": "custom", "included": [f"T{i}" for i in range(31)]})
+        universe.resolve_universe({"preset": "custom", "included": [f"T{i}" for i in range(46)]})
     with pytest.raises(ValueError):
         universe.resolve_universe({"preset": "custom", "included": ["BAD TICKER!"]})
     with pytest.raises(ValueError):

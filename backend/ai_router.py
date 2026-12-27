@@ -258,7 +258,7 @@ _DEEPSEEK_FIELDS = {
     "news_relevance": {"symbol", "interval", "signal", "position", "headlines"},
     "held_news": {"symbol", "side", "horizon", "interval", "headlines"},
     "strategy_check": {"symbol", "interval", "horizon", "as_of", "features", "candidates", "pass_bar",
-                       "tax_rate", "news", "scanner", "owner_focus", "category", "in_position"},
+                       "tax_rate", "news", "scanner", "owner_focus", "category", "in_position", "horizon_summary"},
     "strategy_pick": {"symbol", "interval", "horizon", "regime", "catalyst", "max_strategies", "current_active",
                       "shortlist", "owner_focus", "category", "in_position"},
     "rapid_scan": {"tickers"},
@@ -275,18 +275,22 @@ _SELECTION_FIELDS = {
                  "median_atr_pct", "mean_bar_range_pct", "trend_regime_share", "last_regime", "volume_coverage",
                  "session_returns_pct", "volatility_jump"},
     "scorecard": {"passed", "interval", "trades", "net_after_tax", "profit_factor", "max_drawdown_pct", "expectancy",
-                  "folds_positive", "folds_total", "failing_checks", "generated_at"},
+                  "folds_positive", "folds_total", "failing_checks", "generated_at", "auto_eligible", "evidence",
+                  "evidence_warnings"},
     "news": {"material", "category", "summary"},
     "pass_bar": {"min_profit_factor", "max_drawdown_pct", "min_trades", "min_positive_fold_fraction",
                  "require_net_after_tax_positive"},
     "scanner": SCANNER_STATS,
+    "horizon_summary": {"eligible", "passing", "total", "best_interval", "best_strategy", "best_expectancy",
+                        "return_per_session_pct"},
 }
+_SUMMARY_HORIZONS = ("scalp", "intraday", "swing")
 
 
 def _selection_fields(data, fields):
     return {key: value for key, value in data.items() if key in fields and (
         value is None or isinstance(value, (str, int, float, bool))
-        or isinstance(value, list) and key in {"failing_checks", "session_returns_pct"}
+        or isinstance(value, list) and key in {"failing_checks", "session_returns_pct", "evidence_warnings"}
         and all(isinstance(item, (str, int, float)) for item in value)
     )}
 
@@ -307,7 +311,10 @@ def deepseek_payload(task, payload):
                            if field in _ROW_FIELDS and (item is None or isinstance(item, (str, int, float, bool)))}
                           for row in value[:15] if isinstance(row, dict)]
         elif task in ("strategy_check", "strategy_pick"):
-            if key in _SELECTION_FIELDS and isinstance(value, dict):
+            if key == "horizon_summary" and isinstance(value, dict):
+                clean[key] = {name: _selection_fields(value[name], _SELECTION_FIELDS[key])
+                              for name in _SUMMARY_HORIZONS if isinstance(value.get(name), dict)}
+            elif key in _SELECTION_FIELDS and isinstance(value, dict):
                 clean[key] = _selection_fields(value, _SELECTION_FIELDS[key])
             elif key == "current_active" and isinstance(value, list):
                 clean[key] = [item for item in value if isinstance(item, str)]
@@ -316,7 +323,8 @@ def deepseek_payload(task, payload):
                 for item in value:
                     if not isinstance(item, dict):
                         continue
-                    candidate = _selection_fields(item, {"strategy", "label", "kind", "fit", "reason", "scorecard"})
+                    candidate = _selection_fields(item, {"strategy", "label", "kind", "group", "fit", "reason",
+                                                         "scorecard"})
                     if isinstance(item.get("scorecard"), dict):
                         candidate["scorecard"] = _selection_fields(item["scorecard"], _SELECTION_FIELDS["scorecard"])
                     if isinstance(item.get("params"), dict):

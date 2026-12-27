@@ -11,13 +11,18 @@ Endpoint: GET https://api.massive.com/v2/reference/news
 
 The API key is read from the MASSIVE_API_KEY environment setting only. It is sent in the
 Authorization header (never the URL), and it never appears in results, errors, logs or repr output.
+
+With a database (``configure`` or a ``db_path`` argument) every request also stores its articles, their insights and
+what it covered in SQLite (backend/news_store.py). A storage problem is logged and never changes the result.
 """
 
 from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import re
+import sqlite3
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -27,8 +32,10 @@ import weakref
 import httpx2 as httpx  # declared in requirements.txt; same API as httpx
 from pydantic import BaseModel
 
-from . import ai_router
+from . import ai_router, news_store
 from .settings import setting
+
+log = logging.getLogger(__name__)
 
 BASE_URL = "https://api.massive.com"
 NEWS_PATH = "/v2/reference/news"
@@ -45,6 +52,7 @@ LOOKBACK = timedelta(hours=48)
 TIMEOUT = httpx.Timeout(4.0, connect=2.0)
 WAIT_TIMEOUT = 6.0
 MAX_CACHE = 256
+STORE_TIMEOUT_MS = 2000  # a busy database may delay a news result by this much, not by the usual 30 seconds
 MACRO_TERMS = (
     "fed", "fomc", "powell", "rate cut", "rate hike", "interest rate", "cpi", "inflation", "ppi",
     "jobs report", "payroll", "nonfarm", "unemployment", "gdp", "treasury", "yield", "tariff",
@@ -66,6 +74,7 @@ _openai_sync_client: httpx.Client | None = None
 # each keep their own, so alternating callers never replace and leak each other's client.
 _openai_async_clients: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _openai_transport_override: list = [None]  # test hook only (see install_openai_transport)
+_db_path: list = [None]  # where fetched news is stored (see configure)
 
 
 # --------------------------------------------------------------------------- configuration
@@ -102,6 +111,11 @@ def resolve_ignore_news(ignore_news: bool | None) -> bool:
     ignore_news=True to skip the fetch entirely and keep the supervisor prompt short.
     """
     return (not news_enabled_default()) if ignore_news is None else bool(ignore_news)
+
+
+def configure(db_path) -> None:
+    """Store the news of every later request in this database; None stops storing."""
+    _db_path[0] = db_path
 
 
 def configured() -> bool:
@@ -279,8 +293,12 @@ def _result(status, scope, ticker, items=(), error=None, fetched_at=None):
             "fetched_at": fetched_at, "error": error}
 
 
+def _page_size(limit) -> int:
+    return max(1, min(int(limit), MAX_LIMIT))
+
+
 def _params(ticker, limit, now, lookback=LOOKBACK):
-    params = {"order": "desc", "sort": "published_utc", "limit": max(1, min(int(limit), MAX_LIMIT)),
+    params = {"order": "desc", "sort": "published_utc", "limit": _page_size(limit),
               "published_utc.gte": (now - lookback).strftime("%Y-%m-%dT%H:%M:%SZ")}
     if ticker:
         params["ticker"] = ticker
@@ -288,20 +306,42 @@ def _params(ticker, limit, now, lookback=LOOKBACK):
 
 
 def _parse(response, scope, ticker):
+    """(result, raw articles as the provider sent them)."""
     fetched = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     if response.status_code != 200:
         code = response.status_code
         kind = "unauthorized" if code in (401, 403) else "rate_limited" if code == 429 else f"http_{code}"
-        return _result("error", scope, ticker, error=kind, fetched_at=fetched)
+        return _result("error", scope, ticker, error=kind, fetched_at=fetched), []
     try:
         body = response.json()
     except ValueError:
-        return _result("error", scope, ticker, error="malformed", fetched_at=fetched)
+        return _result("error", scope, ticker, error="malformed", fetched_at=fetched), []
     rows = body.get("results") if isinstance(body, dict) else None
     if not isinstance(rows, list):
-        return _result("error", scope, ticker, error="malformed", fetched_at=fetched)
+        return _result("error", scope, ticker, error="malformed", fetched_at=fetched), []
     items = [item for item in map(normalize_item, rows) if item]
-    return _result("ok" if items else "empty", scope, ticker, items, fetched_at=fetched)
+    return _result("ok" if items else "empty", scope, ticker, items, fetched_at=fetched), rows
+
+
+def _persist(db_path, result, rows, *, limit, asked, lookback) -> None:
+    """Store one request's articles and coverage. Runs after the network call and never raises for storage errors."""
+    path = db_path if db_path is not None else _db_path[0]
+    if path is None:
+        return
+    start, note = asked - lookback, result["error"]
+    if result["status"] in ("ok", "empty"):
+        status = news_store.OK
+        times = [when for when in map(_published, result["items"]) if when is not None and when.tzinfo is not None]
+        if len(rows) >= _page_size(limit) and times:
+            start, note = max(start, min(times)), "Full page: older articles in the window were not returned."
+    else:
+        status = news_store.UNAVAILABLE if result["error"] in ("timeout", "network") else news_store.ERROR
+    try:
+        news_store.record_fetch(path, rows, symbol=result["ticker"], fetched_at=datetime.now(UTC),
+                                window_start_utc=min(start, asked), window_end_utc=asked, status=status, note=note,
+                                timeout_ms=STORE_TIMEOUT_MS)
+    except (sqlite3.Error, ValueError) as error:
+        log.warning("News could not be stored (%s).", type(error).__name__)
 
 
 def _key(ticker, limit, lookback=LOOKBACK):
@@ -345,7 +385,8 @@ def _normalize_ticker(ticker):
 
 # --------------------------------------------------------------------------- fetch
 
-def fetch_news_sync(ticker: str | None = None, *, limit: int = DEFAULT_LIMIT, ttl: float = DEFAULT_TTL) -> dict:
+def fetch_news_sync(ticker: str | None = None, *, limit: int = DEFAULT_LIMIT, ttl: float = DEFAULT_TTL,
+                    db_path=None) -> dict:
     """Blocking fetch for sync callers (decision threads). Ticker None means market-wide news."""
     ticker = _normalize_ticker(ticker)
     scope = _scope(ticker)
@@ -368,16 +409,17 @@ def fetch_news_sync(ticker: str | None = None, *, limit: int = DEFAULT_LIMIT, tt
             hit = _cached(key, time.monotonic())
             return hit if hit is not None else _degrade(key, _result("error", scope, ticker, error="busy"),
                                                         time.monotonic())
+    asked, rows = datetime.now(UTC), []
     try:
         try:
             client = _get_sync_client(_transport_override[0])
-            response = client.get(NEWS_PATH, params=_params(ticker, limit, datetime.now(UTC)),
-                                  headers=_headers(api_key))
-            result = _parse(response, scope, ticker)
+            response = client.get(NEWS_PATH, params=_params(ticker, limit, asked), headers=_headers(api_key))
+            result, rows = _parse(response, scope, ticker)
         except httpx.TimeoutException:
             result = _result("error", scope, ticker, error="timeout")
         except httpx.HTTPError:
             result = _result("error", scope, ticker, error="network")
+        _persist(db_path, result, rows, limit=limit, asked=asked, lookback=LOOKBACK)
         now = time.monotonic()
         with _lock:
             _store(key, result, ttl, now)
@@ -389,7 +431,7 @@ def fetch_news_sync(ticker: str | None = None, *, limit: int = DEFAULT_LIMIT, tt
 
 
 async def fetch_news(ticker: str | None = None, *, limit: int = DEFAULT_LIMIT, ttl: float = DEFAULT_TTL,
-                     lookback: timedelta = LOOKBACK) -> dict:
+                     lookback: timedelta = LOOKBACK, db_path=None) -> dict:
     """Async fetch on the pooled AsyncClient. Concurrent identical requests share one call. ``lookback`` widens the
     published-since window (the long-term analyzer reads a week of headlines)."""
     ticker = _normalize_ticker(ticker)
@@ -413,17 +455,19 @@ async def fetch_news(ticker: str | None = None, *, limit: int = DEFAULT_LIMIT, t
             return await asyncio.wait_for(asyncio.shield(future), WAIT_TIMEOUT)
         except (asyncio.TimeoutError, Exception):
             return _degrade(key, _result("error", scope, ticker, error="busy"), time.monotonic())
-    result = None
+    result, asked, rows = None, datetime.now(UTC), []
     try:
         try:
             client = _get_async_client(_transport_override[0])
-            response = await client.get(NEWS_PATH, params=_params(ticker, limit, datetime.now(UTC), lookback),
+            response = await client.get(NEWS_PATH, params=_params(ticker, limit, asked, lookback),
                                         headers=_headers(api_key))
-            result = _parse(response, scope, ticker)
+            result, rows = _parse(response, scope, ticker)
         except httpx.TimeoutException:
             result = _result("error", scope, ticker, error="timeout")
         except httpx.HTTPError:
             result = _result("error", scope, ticker, error="network")
+        if db_path is not None or _db_path[0] is not None:
+            await asyncio.to_thread(_persist, db_path, result, rows, limit=limit, asked=asked, lookback=lookback)
         now = time.monotonic()
         with _lock:
             _store(key, result, ttl, now)
@@ -479,6 +523,8 @@ def summarize_for_prompt(results, *, max_items: int = 6, max_chars: int = 1200, 
         line = f"- {stamp} {item.get('publisher') or '?'}{_sentiment_tag(item, focus)}: {item['title']}"
         if item.get("macro"):
             line += " (macro/catalyst)"
+        if item.get("stale"):
+            line += " (stale feed)"
         if used + len(line) + 1 > max_chars:
             break
         lines.append(line)
@@ -564,14 +610,16 @@ def prefilter(symbol: str | None, results, *, now: datetime | None = None, windo
               limit: int = MAX_CANDIDATES) -> list[dict]:
     """Deterministic, no I/O: recent headlines naming the symbol, plus recent macro/catalyst headlines.
 
-    Returns newest-first candidates (at most ``limit``). An empty list means news cannot matter.
+    Returns newest-first candidates (at most ``limit``). Headlines that only a stale result still holds are returned
+    as copies marked ``stale``, because a newer correction may be missing. An empty list means that news cannot matter
+    only when ``coverage`` calls the same results fresh.
     """
     now = now or datetime.now(UTC)
     focus = _normalize_ticker(symbol)
     seen, picked = set(), []
-    for result in results if isinstance(results, list) else [results]:
-        if not isinstance(result, dict) or result.get("status") not in ("ok", "stale"):
-            continue
+    usable = [result for result in (results if isinstance(results, list) else [results])
+              if isinstance(result, dict) and result.get("status") in ("ok", "stale")]
+    for result in sorted(usable, key=lambda entry: entry["status"] == "stale"):      # a fresh copy of a headline wins
         for item in result.get("items") or []:
             marker = item.get("id") or item.get("title")
             when = _published(item)
@@ -580,13 +628,33 @@ def prefilter(symbol: str | None, results, *, now: datetime | None = None, windo
             if not ((focus and focus in item.get("tickers", [])) or item.get("macro")):
                 continue
             seen.add(marker)
-            picked.append(item)
+            picked.append({**item, "stale": True} if result["status"] == "stale" else item)
     picked.sort(key=lambda i: i.get("published_utc") or "", reverse=True)
     return picked[:limit]
 
 
+def coverage(results) -> str:
+    """How far these results show that nothing else came out: ``fresh`` (every request answered now), ``stale`` (at
+    least one answer is an older one), ``partial`` (some requests failed) or ``unavailable`` (none answered)."""
+    statuses = [result.get("status") for result in results if isinstance(result, dict)]
+    answered = [status for status in statuses if status in ("ok", "empty", "stale")]
+    if not answered:
+        return "unavailable"
+    return "stale" if "stale" in answered else "fresh" if len(answered) == len(statuses) else "partial"
+
+
+def _without_candidates(state, covered) -> dict:
+    """No headline to judge: a fresh search that found nothing, or a search that cannot tell."""
+    if covered == "fresh":
+        return dict(state, status="no_news", reason="No recent ticker or macro headlines; no AI news check needed.")
+    reason = {"stale": "The news feed is stale, so newer headlines may be missing; decided on price data only.",
+              "partial": "Part of the news could not be fetched, so headlines may be missing; decided on price data only.",
+              "unavailable": "News could not be fetched; decided on price data only."}[covered]
+    return dict(state, status="unavailable", reason=reason)
+
+
 def _digest(candidates):
-    return tuple(sorted(str(i.get("id") or i.get("title")) for i in candidates))
+    return tuple(sorted(str(i.get("id") or i.get("title")) + (" (stale)" if i.get("stale") else "") for i in candidates))
 
 
 def _judge_input(symbol, candidates, context):
@@ -618,13 +686,14 @@ def decision_news(symbol: str | None, *, news_mode: str = DEFAULT_NEWS_MODE, jud
                   fetch=None, now: datetime | None = None, ttl: float = RELEVANCE_TTL, limit: int = 8) -> dict:
     """News state for one AI decision. Always returns a dict and never raises.
 
-    {"mode", "used", "status", "reason", "material", "category", "horizon", "summary", "count", "cached"}
+    {"mode", "used", "status", "reason", "material", "category", "horizon", "summary", "count", "cached", "coverage"}
     ``used`` is True only when the AI judge found the recent headlines material; only then is ``summary``
-    non-empty and meant for the decision prompt. status: off, unconfigured, no_news, unavailable, judged,
-    judge_error. ``judge(payload) -> {"material", "reason", "horizon"}``; ``fetch`` defaults to fetch_news_sync.
+    non-empty and meant for the decision prompt. status: off, unconfigured, no_news (a fresh search found nothing),
+    unavailable (nothing found, but the search was stale or incomplete), judged, judge_error. ``judge(payload) -> {"material", "reason", "horizon"}``; ``fetch`` defaults to fetch_news_sync.
     """
     state = {"mode": news_mode, "used": False, "status": "off", "reason": "News is off for this run.",
-             "material": None, "category": None, "horizon": None, "summary": "", "count": 0, "cached": False}
+             "material": None, "category": None, "horizon": None, "summary": "", "count": 0, "cached": False,
+             "coverage": None}
     if news_mode != "auto":
         return state
     ticker = _normalize_ticker(symbol)
@@ -640,16 +709,15 @@ def decision_news(symbol: str | None, *, news_mode: str = DEFAULT_NEWS_MODE, jud
     if statuses and statuses <= {"unconfigured"}:
         return dict(state, status="unconfigured", reason="News is not configured on the backend; price data only.")
     candidates = prefilter(ticker, results, now=now)
+    state["coverage"] = coverage(results)
     if not candidates:
-        if not statuses & {"ok", "stale", "empty"}:
-            return dict(state, status="unavailable", reason="News could not be fetched; decided on price data only.")
-        return dict(state, status="no_news", reason="No recent ticker or macro headlines; no AI news check needed.")
+        return _without_candidates(state, state["coverage"])
     key = (ticker or "", _digest(candidates))
     clock = time.monotonic()
     with _lock:
         hit = _relevance.get(key)
         if hit and hit[0] > clock:
-            return dict(hit[1], cached=True)
+            return dict(hit[1], cached=True, coverage=state["coverage"])
     payload = _judge_input(ticker, candidates, context or {})
     try:
         if judge is None:
@@ -894,7 +962,8 @@ async def decision_news_async(
     Always returns a dict and never raises.
     """
     state = {"mode": news_mode, "used": False, "status": "off", "reason": "News is off for this run.",
-             "material": None, "category": None, "horizon": None, "summary": "", "count": 0, "cached": False}
+             "material": None, "category": None, "horizon": None, "summary": "", "count": 0, "cached": False,
+             "coverage": None}
     if news_mode != "auto":
         return state
     ticker = _normalize_ticker(symbol)
@@ -916,16 +985,15 @@ async def decision_news_async(
     if statuses and statuses <= {"unconfigured"}:
         return dict(state, status="unconfigured", reason="News is not configured on the backend; price data only.")
     candidates = prefilter(ticker, results, now=now, window=window)
+    state["coverage"] = coverage(results)
     if not candidates:
-        if not statuses & {"ok", "stale", "empty"}:
-            return dict(state, status="unavailable", reason="News could not be fetched; decided on price data only.")
-        return dict(state, status="no_news", reason="No recent ticker or macro headlines; no AI news check needed.")
+        return _without_candidates(state, state["coverage"])
     key = (ticker or "", _digest(candidates))
     clock = time.monotonic()
     with _lock:
         hit = _relevance.get(key)
         if hit and hit[0] > clock:
-            return dict(hit[1], cached=True)
+            return dict(hit[1], cached=True, coverage=state["coverage"])
     payload = _judge_input(ticker, candidates, context or {})
     active_judge = judge_relevance_async if judge is None or _routed(judge) is judge_relevance_sync else judge
     try:

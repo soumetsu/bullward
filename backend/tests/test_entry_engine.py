@@ -207,7 +207,7 @@ class EntryEngineTests(unittest.TestCase):
         jobs = self.jobs(run_id)
         self.assertEqual(len(jobs), 3)
         self.assertEqual({j["status"] for j in jobs}, {"no_order"})
-        self.assertEqual(len(self.asked), 2)                         # analyst + reviewer only on the eligible entry
+        self.assertEqual(len(self.asked), 1)                         # analyst only; text-mode wait skips reviewer (93B)
 
 
 if __name__ == "__main__":

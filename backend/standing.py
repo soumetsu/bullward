@@ -87,7 +87,8 @@ def record_version(c, run, data, now):
     row = c.execute("SELECT mode, horizon FROM automation_run_settings WHERE run=?", (run,)).fetchone()
     if row and row["mode"] != "legacy":
         pa.validate_automation_mode(row["mode"], data.get("horizon", row["horizon"]),
-                                    options=data.get("options", False), mixed=data.get("mixed", False))
+                                    options=data.get("options", False), mixed=data.get("mixed", False),
+                                    multi_day_options_sleeve=data.get("multi_day_options_sleeve", False))
         if row["mode"] == "active" and (data.get("allow_overnight") is False or (
                 (data.get("horizon_mode") or "pinned") != "auto" and data.get("horizon") not in ("swing", "multi_sleeve"))):
             raise ValueError("Active automation requires a swing or multi-sleeve horizon with overnight holds.")
@@ -260,6 +261,10 @@ def observe(c, run, now):
 
 
 def entry_refusal(c, book, now, *, job=None):
+    from . import paper_automation as pa
+    refusal = pa.multi_fill_refusal(c, book, job)
+    if refusal:
+        return refusal
     if not armed(c):
         return None
     run = c.execute("SELECT * FROM paper_automation_runs WHERE book=? AND enabled=1 AND replay_start IS NULL",

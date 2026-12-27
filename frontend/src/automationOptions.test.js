@@ -5,6 +5,7 @@ import {
   COMBINED_BASE_MODE,
   buildRiskOverrides,
   buildStartPayload,
+  formatBps, formatFraction, formatPercentValue, formatRiskValue, formatSeconds, fromDisplayRisk, openStopRisk, riskDisplayLabel, toDisplayRisk,
   aiCallsText,
   candidateBadge,
   confirmedMap,
@@ -474,4 +475,44 @@ test('the coverage dot is ready only when a scorecard passes the full bar', () =
   assert.equal(scorecardCoverageBadge(cov({ passing: 0, eligible: 0 })).cls, 'is-scored')
   assert.equal(scorecardCoverageBadge({ horizons: [], passing: 0, total: 0, scored: false }).cls, 'is-unscored')
   assert.equal(scorecardCoverageBadge(null), null)
+})
+
+test('risk units read as percent, basis points and seconds', () => {
+  assert.equal(formatPercentValue(0.07), '7.0%')
+  assert.equal(formatBps(0.001), '10 bps')
+  assert.equal(formatFraction(0.0025), '25 bps')
+  assert.equal(formatFraction(0.01), '1.0%')
+  assert.equal(formatFraction(0), '0.0%')
+  assert.equal(formatSeconds(30000), '30s')
+  assert.equal(formatSeconds(null), '—')
+  assert.equal(formatRiskValue('max_quote_age_ms', 1500), '1.5s')
+  assert.equal(formatRiskValue('stop_pct', 0.07), '7.0%')
+  assert.equal(formatRiskValue('require_spot_sync', true), 'on')
+  assert.equal(riskDisplayLabel('zero_dte_stop_pct', 0.5), '0DTE · Stop loss (%)')
+  assert.equal(riskDisplayLabel('max_spread_pct', 0.1), 'Max spread (% of mid)')
+  assert.equal(riskDisplayLabel('max_quote_age_ms', 5000), 'Max quote age (s)')
+})
+
+test('edited units convert back to the raw engine value', () => {
+  for (const [key, raw, shown] of [['risk_pct', 0.0025, 0.25], ['stop_pct', 0.07, 7], ['max_quote_age_ms', 30000, 30], ['slippage', 0.02, 0.02]]) {
+    assert.equal(toDisplayRisk(key, raw, raw), shown, key)
+    assert.equal(fromDisplayRisk(key, String(shown), raw), key === 'slippage' ? String(shown) : raw, key)
+  }
+  assert.equal(fromDisplayRisk('stop_pct', '', 0.07), '')
+})
+
+test('open stop risk is entry to stop over equity, and says when it cannot know', () => {
+  const stock = { symbol: 'SPY', instrument: 'stock', status: 'open', quantity: 10, entry_price: '100', active_stop: 95 }
+  const option = { symbol: 'QQQ', code: 'QQQ270115C00500000', instrument: 'option', status: 'open', quantity: 1, entry_price: '4', active_stop: 2 }
+  assert.deepEqual(openStopRisk([], 10000), { fraction: 0, unknown: 0 })
+  assert.deepEqual(openStopRisk([stock, option], 10000, ['SPY', option.code]), { fraction: 0.025, unknown: 0 })
+  assert.deepEqual(openStopRisk([stock, { ...stock, status: 'closed' }], 10000, ['SPY', 'AAPL']), { fraction: 0.005, unknown: 1 })
+  assert.deepEqual(openStopRisk(undefined, 10000, ['AAPL']), { fraction: null, unknown: 1 })
+  assert.equal(openStopRisk([{ ...stock, active_stop: 105 }], 10000).fraction, 0)
+  assert.equal(openStopRisk([stock], 0).fraction, null)
+})
+
+test('a start without overnight holds asks for Legacy mode', () => {
+  assert.equal(buildStartPayload({ symbols: ['SPY'] }, { allowOvernight: false }).legacy_mode, true)
+  assert.equal('legacy_mode' in buildStartPayload({ symbols: ['SPY'] }, { allowOvernight: true }), false)
 })

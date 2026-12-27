@@ -1205,12 +1205,11 @@ async function checkListsAndDesk() {
   assert.equal(await evaluate(()=>Boolean(document.querySelector('[data-testid="automation-strategy"]'))),false)
   assert.equal(await evaluate(()=>/OpenAI \+ SMA|Uses OpenAI|⭐/.test(document.querySelector('main').innerText)),false)
   await openDisclosure('[data-testid="automation-review-disclosure"]')
-  await wait('AI trade review and overnight holds default on with curated 24-ticker universe', () =>
+  await wait('AI trade review and overnight holds default on with curated 37-ticker universe', () =>
     document.querySelector('[data-testid="automation-ai-review"]')?.checked === true &&
     document.querySelector('[data-testid="allow-overnight-toggle"]')?.checked === true &&
-    document.querySelector('[data-testid="universe-count"]')?.textContent.includes('24 / 30') &&
-    // Owner decision D6 (Prompt 87): metals are reviewed first but no longer default to high focus.
-    /reviewed first/i.test(document.querySelector('[data-testid="universe-group-precious_metals"]')?.textContent || '') &&
+    document.querySelector('[data-testid="universe-count"]')?.textContent.includes('37 / 45') &&
+    !/reviewed first/i.test(document.querySelector('[data-testid="universe-group-precious_metals"]')?.textContent || '') &&
     /normal/i.test(document.querySelector('[data-testid="focus-toggle-GLD"]')?.textContent || '') &&
     Boolean(document.querySelector('[data-testid="universe-ticker-SPY"] [data-testid="in-position-badge"]')))
   await labeledField('Trade instrument','true')
@@ -1231,14 +1230,14 @@ async function checkListsAndDesk() {
   await labeledField('Risk per entry','balanced')
   await text('.risk-settings','Risks 1% of portfolio equity')
   await text('.paper-balances .positive-change','%')
-  // Switch to SPY & QQQ Only preset, exclude QQQ, include MSFT -> 2 / 30 (SPY held + MSFT custom).
+  // Switch to SPY & QQQ Only preset, exclude QQQ, include MSFT -> 2 / 45 (SPY held + MSFT custom).
   await evaluate(() => document.querySelector('[data-testid="universe-preset-spy_qqq"]').click())
-  await text('[data-testid="universe-count"]', '2 / 30')
+  await text('[data-testid="universe-count"]', '2 / 45')
   await evaluate(() => document.querySelector('[data-testid="exclude-toggle-QQQ"]').click())
-  await text('[data-testid="universe-count"]', '1 / 30')
+  await text('[data-testid="universe-count"]', '1 / 45')
   await field('[data-testid="universe-search-input"]', 'msft')
   await evaluate(() => document.querySelector('[data-testid="universe-add-btn"]').click())
-  await text('[data-testid="universe-count"]', '2 / 30')
+  await text('[data-testid="universe-count"]', '2 / 45')
   assert.equal(await evaluate(() => document.querySelector('[data-testid="exclude-toggle-SPY"]').disabled), true)
   assert.match(await evaluate(()=>document.querySelector('.return-rate').innerText),/\.\d{2}%$/)
   assert.equal(await evaluate(()=>document.querySelectorAll('.return-rate').length),2)
@@ -1867,9 +1866,9 @@ async function checkRecommendationsAndGate() {
 
   await labeledField('Paper portfolio', 'live')
   await evaluate(() => document.querySelector('[data-testid="universe-preset-spy_qqq"]').click())
-  await text('[data-testid="universe-count"]', '2 / 30')
+  await text('[data-testid="universe-count"]', '2 / 45')
   await evaluate(() => document.querySelector('[data-testid="exclude-toggle-QQQ"]').click())
-  await text('[data-testid="universe-count"]', '1 / 30')
+  await text('[data-testid="universe-count"]', '1 / 45')
 
   await openDisclosure('[data-testid="advanced-horizon-override"]')
 
@@ -1917,7 +1916,7 @@ async function checkRecommendationsAndGate() {
   // Prompt 78 E: SPY passes (ema_cross active), MSFT is untested. Python preview first, then the explicit paid AI preview.
   await field('[data-testid="universe-search-input"]', 'MSFT')
   await evaluate(() => document.querySelector('[data-testid="universe-add-btn"]').click())
-  await text('[data-testid="universe-count"]', '2 / 30')
+  await text('[data-testid="universe-count"]', '2 / 45')
   const sel = () => {
     const rows = Object.fromEntries([...document.querySelectorAll('[data-testid="selection-row"]')].map(row => [row.dataset.symbol, {
       text: row.innerText,
@@ -2171,7 +2170,7 @@ async function checkAnalyzerFlow() {
   await wait('Make a paper plan navigates to Automation with AAPL and swing pre-filled and stopped', () =>
     document.querySelector('h1')?.innerText.trim() === 'Paper Trade automation' &&
     Boolean(document.querySelector('[data-testid="universe-ticker-AAPL"]')) &&
-    document.querySelector('[data-testid="universe-count"]')?.innerText.includes('1 / 30') &&
+    document.querySelector('[data-testid="universe-count"]')?.innerText.includes('1 / 45') &&
     document.querySelector('[data-testid="horizon-picker"] button[data-horizon="swing"]')?.getAttribute('aria-pressed') === 'true' &&
     document.querySelector('[data-testid="automation-interval"]')?.value === '1d' &&
     document.querySelector('main [role=status]')?.innerText.includes('Stopped'))

@@ -235,6 +235,13 @@ def _historical_account(connection, symbol, book, cutoff, through_id, at_id):
                     (book, latest[1] if latest else "", cutoff),
                 ):
                     cash = str(Decimal(cash) + Decimal(amount))
+            if connection.execute("SELECT 1 FROM sqlite_master WHERE name='distributions'").fetchone():
+                for amount, in connection.execute(
+                    """SELECT total_amount FROM distributions
+                       WHERE book=? AND credited_at IS NOT NULL AND credited_at>? AND credited_at<=?""",
+                    (book, latest[1] if latest else "", cutoff),
+                ):
+                    cash = str(Decimal(cash) + Decimal(str(amount)))
             shares = fill[1] if fill else 0
             if not fill and connection.execute("SELECT 1 FROM sqlite_master WHERE name='opening_positions'").fetchone():
                 initial = connection.execute("SELECT shares FROM opening_positions WHERE book=? AND symbol=? AND imported<=?",
@@ -805,6 +812,13 @@ def _review_result(result, snapshot, image_url, ask):
         result["visual_comparison"] = {"model": claim, "calculated": actual, "status": visual_status or "matches"}
         evidence += f" The analyst reported {claim}; Python calculated {actual}."
     analyst["explanation"] = evidence
+    if not image_url and not reason and action in ("wait", "hold"):
+        # Nothing to order, so a second opinion could not change the outcome. Chart reviews keep both roles, because
+        # their second reading also checks the visual evidence.
+        reviewer.update(status="skipped_wait", explanation="No order was proposed, so no second review was needed.")
+        result.update(status="valid", quantity=None, eligible_for_paper_order=False,
+                      explanation=f"{evidence} {action.capitalize()} creates no order.")
+        return
     _call_role(reviewer, ask, snapshot, image_url, {
         "proposal": action, "analyst_answers": analyst["answers"], "recorded_evidence": evidence,
         "backend_rule_result": reason or visual_status or "passed",
@@ -944,7 +958,8 @@ def request_decision(db_path, snapshot_id, ask=ask_openai, *, provider="OpenAI",
         result["news"] = {"mode": "auto", "used": used, "status": state.get("status"),
                           "reason": state.get("reason"), "count": state.get("count", 0),
                           "summary": state["summary"] if used else "",
-                          **{k: state.get(k) for k in ("material", "category", "horizon", "cached") if k in state}}
+                          **{k: state.get(k) for k in ("material", "category", "horizon", "cached", "coverage")
+                             if k in state}}
         if used:
             snapshot = {**snapshot, "news": state["summary"]}
     if snapshot and supervised:

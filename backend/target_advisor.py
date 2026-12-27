@@ -49,6 +49,17 @@ def _now(now=None):
     return (now or datetime.now(UTC)).astimezone(UTC)
 
 
+def _target_enabled(reader, run):
+    from . import standing, venues
+    if not venues.exists(reader, "position_theses"):
+        return True
+    settings = reader.execute("SELECT mode,horizon FROM automation_run_settings WHERE run=?",
+                              (run,)).fetchone()
+    if not settings or (settings["mode"], settings["horizon"]) != ("active", "multi_sleeve"):
+        return True
+    return standing.settings(reader, run)[1].get("ai_target_advisor_enabled") is True
+
+
 def _latest_executable_price(reader, row):
     """Read the latest recorded trade/contract executable price and optional spread % for one position."""
     from . import paper_automation as pa
@@ -100,6 +111,8 @@ def _broker_option_prices(db_path, codes, now):
 
 def _position_context(reader, row, now, *, current_price=None, spread_pct=None):
     """Build a scrubbed, purely numeric Tier-2 context dict for one open managed position."""
+    if not _target_enabled(reader, row["run"]):
+        return None
     plan = json.loads(row["exit_plan"])
     sizing = json.loads(row["sizing"])
     exit_state = json.loads(row["exit_state"]) if row.get("exit_state") else None
@@ -113,6 +126,8 @@ def _position_context(reader, row, now, *, current_price=None, spread_pct=None):
         return None
 
     horizon = (exit_state or {}).get("horizon") or ("scalp" if plan.get("zero_dte") else "intraday")
+    if horizon == "multi_sleeve" or sizing.get("multi_sleeve_entry"):
+        horizon = "swing"
     atr = (exit_state or {}).get("atr") or plan.get("premium_atr")
     risk_unit = state.get("initial_risk_per_unit") or abs(entry - float(stop or entry))
     if current_price is None:
@@ -211,6 +226,8 @@ def apply_recommendation_to_position(db_path, position_id, *, proposed_target, c
         row = c.execute("SELECT * FROM automation_positions WHERE id=? AND status='open'", (position_id,)).fetchone()
         if not row:
             return {"applied": False, "code": "not_open", "reason": "Position is no longer open."}
+        if not _target_enabled(c, row["run"]):
+            return {"applied": False, "code": "not_eligible", "reason": "Profit-target advice is disabled for this run."}
         plan = json.loads(row["exit_plan"])
         sizing = json.loads(row["sizing"])
         exit_state = json.loads(row["exit_state"]) if row["exit_state"] else None
@@ -248,6 +265,8 @@ def apply_recommendation_to_position(db_path, position_id, *, proposed_target, c
             return {"applied": False, "code": "no_executable_price", "reason": "Latest executable price is unavailable."}
 
         horizon = (exit_state or {}).get("horizon") or ("scalp" if plan.get("zero_dte") else "intraday")
+        if horizon == "multi_sleeve" or sizing.get("multi_sleeve_entry"):
+            horizon = "swing"
         atr = (exit_state or {}).get("atr") or plan.get("premium_atr")
         risk_unit = state.get("initial_risk_per_unit") or abs(entry - float(plan.get("stop_loss") or entry))
         history = list((exit_state or {}).get("target_adjustments") or sizing.get("target_adjustments") or [])
@@ -331,6 +350,8 @@ async def review_position(db_path, position_id, *, ask=None, now=None, current_p
             with pa._reader(db_path) as reader:
                 found = reader.execute("SELECT * FROM automation_positions WHERE id=? AND status='open'",
                                        (position_id,)).fetchone()
+                if found and not _target_enabled(reader, found["run"]):
+                    return None
             if found and _broker_option(found):
                 price, spread = _broker_option_prices(db_path, [found["code"]], now).get(found["code"], (None, None))
         with pa._reader(db_path) as reader:
@@ -422,11 +443,13 @@ class TargetSupervisor:
                        JOIN paper_automation_runs r ON r.id=p.run
                        JOIN automation_run_settings s ON s.run=p.run
                        WHERE p.status='open' AND r.enabled=1 AND r.replay_start IS NULL
-                         AND (s.ai_review=1 OR s.selection='auto')"""
+                         AND (s.ai_review=1 OR s.selection='auto' OR (s.mode='active' AND s.horizon='multi_sleeve'))"""
                 ).fetchall()]
                 live_ids = {r["id"] for r in rows}
                 ready = []
                 for row in rows:
+                    if not _target_enabled(reader, row["run"]):
+                        continue
                     entry = self.state.setdefault(row["id"], {"last_at": None, "fp": None, "busy": False})
                     if entry["busy"]:
                         continue

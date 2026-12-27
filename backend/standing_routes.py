@@ -21,10 +21,10 @@ Fraction = Annotated[float, Field(ge=.001, le=.10)]
 class SettingsEdit(BaseModel):
     model_config = {"extra": "forbid"}
     expected_version: Annotated[int, Field(ge=1)] | None = None
-    symbols: list[Ticker] | None = Field(default=None, min_length=1, max_length=30)
+    symbols: list[Ticker] | None = Field(default=None, min_length=1, max_length=universe.MAX_RUN_SYMBOLS)
     universe: dict | None = None
     horizon_mode: Literal["auto", "pinned"] | None = None
-    horizon: Literal["scalp", "intraday", "swing"] | None = None
+    horizon: Literal["scalp", "intraday", "swing", "multi_sleeve"] | None = None
     allow_overnight: bool | None = None
     option_expiry_cutoff: Literal["day_before"] | None = None
     small_portfolio_options_override: bool | None = None
@@ -73,7 +73,12 @@ def _require_fixed_evidence(db, saved, changes):
     horizon or interval meets the same evidence check as a start. Added symbols are checked; a new horizon or interval
     checks them all. Auto runs re-select per ticker after any edit. Bounded scorecard reads, before the write lock.
     Returns True when it checked, so the caller can refuse the save if the settings moved before the lock (AC8-2)."""
-    if saved.get("selection") or not {"symbols", "universe", "horizon", "interval"} & changes.keys():
+    horizon_change = changes.get("horizon")
+    multi = saved.get("horizon") == pa.MULTI_SLEEVE
+    if (horizon_change is not None and (horizon_change == pa.MULTI_SLEEVE) != multi) or (
+            multi and changes.get("horizon_mode") == "auto"):
+        raise ValueError("Changing to or from Multi-Sleeve requires starting a new run.")
+    if multi or saved.get("selection") or not {"symbols", "universe", "horizon", "interval"} & changes.keys():
         return False
     if changes.get("universe") is not None:
         symbols = universe.resolve_universe(changes["universe"])["symbols"]
@@ -152,7 +157,8 @@ def update_settings(db, run_id, edit, now=None):
             raise ValueError("Choose distinct symbols.")
         horizon_mode = next_settings.get("horizon_mode") or ("auto" if saved.get("horizon_mode") == "auto" else "pinned")
         horizon, interval = next_settings.get("horizon"), next_settings["interval"]
-        if horizon_mode != "auto" and horizon and interval not in exits.HORIZON_INTERVALS[horizon]:
+        intervals = ("1d",) if horizon == pa.MULTI_SLEEVE else exits.HORIZON_INTERVALS.get(horizon)
+        if horizon_mode != "auto" and intervals and interval not in intervals:
             raise ValueError("Choose an interval supported by this time horizon.")
         if next_settings.get("allow_overnight") is True and pa.overnight_disabled_by_env():
             raise ValueError(pa.OVERNIGHT_REFUSAL)
@@ -178,7 +184,7 @@ def update_settings(db, run_id, edit, now=None):
         switch = c.execute("SELECT managed_json FROM scanner_membership WHERE run=?", (run_id,)).fetchone()
         managed = [ticker for ticker in json.loads(switch[0]) if ticker not in symbols] if switch else []
         active_symbols = symbols + managed
-        if len(active_symbols) > 30:
+        if len(active_symbols) > universe.MAX_RUN_SYMBOLS:
             raise ValueError("The manual and scanner symbols exceed the run limit.")
         held = {row[0] for row in c.execute("""SELECT symbol FROM automation_positions WHERE run=?
                     AND status IN ('pending','open','exiting','error')""", (run_id,))}

@@ -15,12 +15,14 @@ import {
 } from './universe.js'
 import { buildStartPayload, normalizeAutomationOptions, normalizeSelection } from './automationOptions.js'
 
-test('curated default universe has 24 tickers with Precious Metals listed first at Normal focus', () => {
+test('curated and multi-sleeve presets cover 37 tickers at normal focus', () => {
   const state = createUniverseState({ preset: 'curated' })
   const resolved = resolveUniverseState(state, DEFAULT_UNIVERSE_CATALOG)
-  assert.equal(resolved.summary.active, 24)
+  assert.equal(resolved.summary.active, 37)
+  assert.equal(DEFAULT_UNIVERSE_CATALOG.max_symbols, 45)
   assert.equal(resolved.summary.high, 0)
-  assert.deepEqual(resolved.symbols.slice(0, 6), ['GLD', 'SLV', 'GDX', 'NEM', 'WPM', 'AEM'])
+  assert.deepEqual(resolved.symbols.slice(0, 3), ['SPY', 'QQQ', 'IWM'])
+  assert.deepEqual(resolveUniverseState(applyPreset(state, 'multi_sleeve')).symbols, resolved.symbols)
   for (const sym of ['GLD', 'SLV', 'GDX', 'NEM', 'WPM', 'AEM']) {
     assert.equal(resolved.focusMap[sym], 'normal')
   }
@@ -34,7 +36,7 @@ test('SPY & QQQ preset, include/exclude, and focus cycling behave deterministica
 
   state = includeTickers(state, ['GLD', 'fcx'])
   let resolved = resolveUniverseState(state)
-  assert.equal(resolved.symbols[0], 'GLD') // Precious Metals are listed first, ahead of SPY/QQQ
+  assert.deepEqual(resolved.symbols.slice(0, 3), ['SPY', 'QQQ', 'GLD'])
   assert.ok(resolved.symbols.includes('FCX'))
 
   state = setTickerFocus(state, 'SPY', 'low')

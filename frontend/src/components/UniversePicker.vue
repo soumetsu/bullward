@@ -232,7 +232,7 @@ function onSearchKeydown(event) {
           </span>
         </h3>
         <p class="universe-sub">
-          Open positions always take highest priority. Adjust per-stock AI focus or exclude any ticker with one click.
+          Open positions come first. Set focus or exclude a ticker.
         </p>
       </div>
       <div class="preset-switch" role="group" aria-label="Universe preset">
@@ -446,16 +446,15 @@ function onSearchKeydown(event) {
 .universe-alert { margin: 0; font-size: 12.5px; font-weight: 600; color: var(--term-neg); }
 .group-list { display: grid; gap: 10px; }
 .group-card { padding: 10px 12px; border: 1px solid var(--term-border); border-radius: 8px; background: var(--term-surface); display: grid; gap: 8px; }
-.group-card.is-priority { border-color: #d4a12a99; background: linear-gradient(180deg, #d4a12a12 0%, transparent 100%); }
+.group-card.is-priority { border-color: var(--term-warn-border); }
 .group-head { display: grid; gap: 2px; }
 .group-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
-.group-badge { font: 700 10.5px/1.3 var(--term-mono); text-transform: uppercase; letter-spacing: .04em; padding: 2px 7px; border-radius: 999px; background: #d4a12a26; color: #9a6b00; border: 1px solid #d4a12a77; }
-[data-theme=dark] .group-badge { color: #f6c959; background: #d4a12a24; border-color: #d4a12a66; }
+.group-badge { font: 700 10.5px/1.3 var(--term-mono); text-transform: uppercase; letter-spacing: .04em; padding: 2px 7px; border-radius: 999px; background: var(--term-warn-soft); color: var(--term-warn); border: 1px solid var(--term-warn-border); }
 .group-tally { font-family: var(--term-mono); font-size: 11.5px; color: var(--term-text-dim); margin-left: auto; }
 .group-desc { font-size: 11.5px; color: var(--term-text-muted); }
 .ticker-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 205px), 1fr)); gap: 7px; }
 .ticker-chip { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px; border: 1px solid var(--term-border); border-radius: 6px; background: var(--term-surface-alt, transparent); transition: border-color .15s, opacity .15s; min-width: 0; }
-.ticker-chip.is-high { border-color: #d4a12a88; }
+.ticker-chip.is-high { border-color: var(--term-warn-border); }
 .ticker-chip.is-held { border-color: var(--term-buy); background: var(--term-buy-soft); }
 .ticker-chip.is-low { opacity: 0.78; }
 .ticker-chip.is-excluded { opacity: 0.5; border-style: dashed; }
@@ -466,14 +465,13 @@ function onSearchKeydown(event) {
 .chip-sym { font: 700 12.5px/1.2 var(--term-mono); }
 .chip-name { font-size: 11px; color: var(--term-text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cov-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
-.cov-dot.is-ready { background: #1ea874; }
-.cov-dot.is-scored { background: #d49b2a; }
+.cov-dot.is-ready { background: var(--term-pos); }
+.cov-dot.is-scored { background: var(--term-warn-border); }
 .cov-dot.is-unscored { background: var(--term-border-strong); }
 .held-pill { font: 700 9.5px/1.2 var(--term-mono); text-transform: uppercase; padding: 1px 5px; border-radius: 3px; color: var(--term-buy); border: 1px solid var(--term-buy); }
 .chip-actions { display: inline-flex; align-items: center; gap: 4px; flex: none; }
 .focus-pill { font: 600 10.5px/1.2 var(--term-mono); padding: 3px 6px; border-radius: 4px; border: 1px solid var(--term-border-strong); background: transparent; color: var(--term-text-muted); cursor: pointer; white-space: nowrap; }
-.focus-pill.focus-high { border-color: #d4a12a99; color: #9a6b00; background: #d4a12a1f; }
-[data-theme=dark] .focus-pill.focus-high { color: #f6c959; }
+.focus-pill.focus-high { border-color: var(--term-warn-border); color: var(--term-warn); background: var(--term-warn-soft); }
 .focus-pill.focus-low { opacity: 0.72; }
 .excl-btn { font-size: 12px; font-weight: 700; line-height: 1; padding: 3px 6px; border-radius: 4px; border: 1px solid transparent; background: transparent; color: var(--term-text-muted); cursor: pointer; }
 .excl-btn:hover:not(:disabled) { border-color: var(--term-border-strong); color: var(--term-text); }

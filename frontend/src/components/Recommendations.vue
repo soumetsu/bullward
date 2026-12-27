@@ -40,7 +40,7 @@ const emit = defineEmits(['refresh', 'refresh-symbols', 'fetch-symbols', 'previe
 
 const isAutoHorizon = computed(() => String(props.horizon || '').toLowerCase() === 'auto')
 const horizonInfo = computed(() => isAutoHorizon.value
-  ? { id: 'auto', label: 'All Horizons (Auto)', description: 'Evaluates scalp, intraday, and swing setups per ticker.' }
+  ? { id: 'auto', label: 'Auto', description: 'Best-fit horizon per ticker.' }
   : getHorizon(normalizeHorizon(props.horizon)))
 function horizonTag(selection) {
   if (!selection?.horizon) return ''
@@ -144,7 +144,7 @@ function confirm(selection) {
         <button v-if="live && !paused" type="button" class="quiet" :disabled="checking" data-testid="selection-recheck" @click="emit('recheck')">
           {{ checking ? 'Re-check queued…' : 'Re-check now' }}</button>
         <button v-else-if="!paused" type="button" class="quiet" :disabled="disabled || checking || !selections.length" data-testid="selection-preview-ai"
-                title="Runs the AI check and pick now for every ticker (paid model calls)" @click="emit('preview-ai')">
+                title="Run the AI check now for every ticker" @click="emit('preview-ai')">
           {{ checking ? 'Checking with AI…' : 'Check with AI' }}</button>
         <button v-if="available" type="button" class="quiet" :disabled="disabled || loading || refreshing"
                 data-testid="recommendations-refresh" @click="emit('refresh')">{{ refreshing ? refreshProgressLabel : 'Refresh scorecards' }}</button>
@@ -152,7 +152,7 @@ function confirm(selection) {
     </div>
     <ShowMore v-if="!paused || !live" storage-key="recommendations-review" label="AI review and calls">
         <div class="rec-meta">
-          <span v-if="!live">{{ aiPreview ? 'AI check preview (cached 20 min, reused at start)' : 'Python preview from stored scorecards. The AI check runs when the run starts.' }}</span>
+          <span v-if="!live">{{ aiPreview ? 'AI check preview (cached 20 min, reused at start)' : 'Preview from stored scorecards. The AI check runs at start.' }}</span>
           <span v-else-if="!paused">Re-checked automatically every {{ callsPerHour?.recheckMinutes ?? 30 }} min.</span>
         </div>
       <p v-if="!paused" class="sel-calls" data-testid="selection-calls">{{ callsText }}</p>
@@ -162,12 +162,12 @@ function confirm(selection) {
     <p v-if="selectionLoading && !selections.length" class="rec-calm" data-testid="selection-loading">Selecting strategies…</p>
 
     <div v-if="untested.length" class="sel-untested" data-testid="selection-untested">
-      <span>No walk-forward scorecards for <strong>{{ untested.join(', ') }}</strong>. Unconfirmed tickers without scorecards stay watch-only until you confirm a proposal or scorecards exist.</span>
+      <span>No scorecards for <strong>{{ untested.join(', ') }}</strong>. Watch-only until confirmed or scored.</span>
       <div class="sel-untested-actions">
         <button v-if="!paused" type="button" class="quiet" :disabled="refreshing" data-testid="refresh-untested" @click="emit('refresh-symbols', untested)">
           {{ refreshing ? refreshProgressLabel : 'Evaluate cached history' }}</button>
         <button v-if="!paused" type="button" class="quiet" :disabled="refreshing" data-testid="fetch-untested"
-                title="Downloads Schwab historical bars and runs walk-forward sweeps for these tickers"
+                title="Download Schwab history and score these tickers"
                 @click="emit('fetch-symbols', untested)">
           {{ refreshing ? 'Working…' : 'Fetch Schwab history &amp; score' }}</button>
       </div>
@@ -261,7 +261,7 @@ function confirm(selection) {
     <template v-else>
       <div v-if="nonePass" class="rec-none-pass" data-testid="recommendations-none-pass">
         <strong><span aria-hidden="true">ⓘ</span> No strategy passes the bar for this horizon</strong>
-        <p>No candidate met every pass-bar check for {{ horizonInfo.label }}{{ symbol ? ` on ${symbol.toUpperCase()}` : '' }}. That ticker stays watch-only unless you confirm its proposed strategy.</p>
+        <p>{{ horizonInfo.label }}{{ symbol ? ` · ${symbol.toUpperCase()}` : '' }} stays watch-only unless you confirm a proposal.</p>
       </div>
 
       <ShowMore v-if="passingItems.length || failingItems.length" storage-key="recommendations-scorecards"
@@ -286,7 +286,7 @@ function confirm(selection) {
       <ShowMore v-if="failingItems.length" class="rec-failing" storage-key="recommendations-failing"
                 :label="`Failing candidates (not recommended) · ${failingItems.length} failed`" data-testid="recommendations-failing">
         <p class="rec-failing-note">
-          These candidates did not pass the validation bar. One can only run after you confirm it as a ticker's proposal.
+          Did not pass the pass bar. Runs only if you confirm it.
         </p>
         <ul class="rec-list">
           <li v-for="(item, idx) in failingItems" :key="item.id" class="rec-item" data-testid="failing-recommendation-item">
@@ -317,8 +317,7 @@ function confirm(selection) {
 .sel-tag { font: 600 9.5px/1.25 var(--term-mono); padding: 1px 5px; border-radius: 3px; border: 1px solid var(--term-border-strong); color: var(--term-text-muted); white-space: nowrap; }
 .sel-tag.is-pos { font-weight:700; }
 .sel-tag.is-hz { color: var(--term-accent); border-color: var(--term-accent); }
-.sel-tag.is-high { color: #9a6b00; border-color: #d4a12a88; background: #d4a12a1c; }
-[data-theme=dark] .sel-tag.is-high { color: #f6c959; }
+.sel-tag.is-high { color: var(--term-warn); border-color: var(--term-warn-border); background: var(--term-warn-soft); }
 .sel-tag.is-low { opacity: 0.7; }
 .sel-col-source { width: 168px; }
 .sel-col-time { width: 150px; }

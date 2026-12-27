@@ -4,7 +4,9 @@ import { dayChange } from '../portfolioFormatting'
 import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { postJson, requestJson, patchJson, responseErrorMessage } from '../api'
 import { backendRevisionProblem } from '../apiRevision'
+import { IS_LIVE } from '../environment'
 import { startTargetChanged } from '../startGuard'
+import GuidedInvesting from './GuidedInvesting.vue'
 import PaperAccount from './PaperAccount.vue'
 import StockIcon from './StockIcon.vue'
 import AutomationAdvanced from './AutomationAdvanced.vue'
@@ -23,7 +25,8 @@ import {
 import {
   AUTOMATION_INTERVALS, buildRiskOverrides, buildStartPayload, collectRunInsights, confirmedMap,
   normalizeAutomationInterval, normalizeAutomationOptions, normalizeNewsMode, normalizeSelection,
-  normalizeSelectionPayload, pendingConfirmations, riskLabel, riskLevelHelp,
+  normalizeSelectionPayload, pendingConfirmations, riskDisplayLabel, riskLevelHelp,
+  STOP_RISK_CAPS, formatPercentValue, openStopRisk,
 } from '../automationOptions'
 import {
   DEFAULT_HORIZON,
@@ -222,8 +225,8 @@ async function refreshRecommendations(targets, { fetchHistory = false } = {}) {
   recommendationsRefreshProgress.value = null
   const list = Array.isArray(targets) && targets.length ? targets : [primarySymbol.value].filter(Boolean)
   const body = horizonMode.value === 'auto'
-    ? { horizons: allowOvernight.value ? ['swing', 'intraday', 'scalp'] : ['intraday', 'scalp'], symbols: list.slice(0, 30), fetch: fetchHistory === true }
-    : { horizon: horizon.value, symbols: list.slice(0, 30), fetch: fetchHistory === true }
+    ? { horizons: allowOvernight.value ? ['swing', 'intraday', 'scalp'] : ['intraday', 'scalp'], symbols: list.slice(0, universeCatalog.value.max_symbols), fetch: fetchHistory === true }
+    : { horizon: horizon.value, symbols: list.slice(0, universeCatalog.value.max_symbols), fetch: fetchHistory === true }
   try {
     const response = await globalThis.fetch(RECOMMENDATIONS_REFRESH_URL, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, cache: 'no-store', signal: controller.signal,
@@ -505,6 +508,7 @@ async function start() {
       optionExpiryCutoff: optionExpiryCutoff.value,
       smallPortfolioOptionsOverride: Boolean(instrument && isSmallPortfolio.value && smallPortfolioOptionsOverride.value),
       universe: universePayload,
+      legacyMode: legacyChosen.value || undefined,
     })
     const mismatch = await backendRevisionProblem()
     if (mismatch) { error.value = mismatch; return }
@@ -539,6 +543,61 @@ async function start() {
     emit('changed')
   } catch (e) { error.value = e.message } finally { busy.value = false }
 }
+// Mode view. Active and Legacy describe what Start would send; a running or paused run shows its own.
+const guidedView = ref(false), legacyChosen = ref(false)
+const needsLegacy = computed(() => Boolean(aiReview.value && options.value) || !allowOvernight.value
+  || (horizonMode.value === 'pinned' && ['scalp', 'intraday'].includes(horizon.value)))
+const runMode = computed(() => {
+  const run = active.value || paused.value ? state.value?.run : null
+  if (!run) return null
+  return run.legacy_mode || run.automation_mode === 'legacy' ? 'legacy' : run.automation_mode === 'active' ? 'active' : null
+})
+const tradeMode = computed(() => runMode.value ?? (legacyChosen.value || needsLegacy.value ? 'legacy' : 'active'))
+const mode = computed(() => guidedView.value ? 'guided' : tradeMode.value)
+const MODES = [['active', 'Active (24h+)'], ['guided', 'Guided'], ['legacy', 'Legacy']]
+const modeLocked = id => id !== 'guided' && (busy.value || savingRisk.value || (runMode.value !== null && id !== runMode.value))
+function setMode(id) {
+  guidedView.value = id === 'guided'
+  if (id === 'guided' || active.value || paused.value) return
+  legacyChosen.value = id === 'legacy'
+  if (id !== 'active') return
+  // Active takes none of the Legacy-only settings.
+  options.value = false
+  smallPortfolioOptionsOverride.value = false
+  allowOvernight.value = true
+  if (horizonMode.value === 'pinned' && ['scalp', 'intraday'].includes(horizon.value)) setHorizonMode('auto')
+}
+watch(() => props.portfolio.id, () => { legacyChosen.value = false })
+
+const summary = computed(() => {
+  const book = props.portfolio
+  const details = book.position_details ?? []
+  const level = ['conservative', 'balanced', 'aggressive'].includes(book.risk_level) ? book.risk_level : 'balanced'
+  const observed = state.value?.run?.book === book.id || state.value?.run?.book === undefined
+  const risk = openStopRisk(observed ? state.value?.positions : [], book.value, details.map(item => item.symbol))
+  const gains = details.filter(item => item.gain != null)
+  return {
+    level: level[0].toUpperCase() + level.slice(1),
+    holdings: details.length,
+    heat: risk.fraction == null ? '—' : formatPercentValue(risk.fraction),
+    cap: tradeMode.value === 'active' ? formatPercentValue(STOP_RISK_CAPS[level]) : '',
+    over: tradeMode.value === 'active' && risk.fraction > STOP_RISK_CAPS[level],
+    unknown: risk.unknown,
+    open: details.length ? (gains.length ? gains.reduce((sum, item) => sum + Number(item.gain), 0) : null) : 0,
+    total: Number.isFinite(Number(book.gain_loss)) && book.gain_loss != null ? Number(book.gain_loss) : null,
+  }
+})
+const nextAction = computed(() => {
+  if (paused.value) return 'Review the paused run'
+  if (active.value) return phase.value === 'waiting_open' || state.value?.run?.state === 'waiting_open' ? 'Wait for the open' : 'Watch for the next completed candle'
+  if (riskInvalid.value) return 'Correct the risk settings'
+  if (!symbols.value.length) return 'Add a ticker'
+  if (!previewReady.value) return 'Preparing strategy preview'
+  if (pending.value.length) return `Review ${pending.value.length} unconfirmed ticker${pending.value.length === 1 ? '' : 's'}, then start`
+  return 'Start automation'
+})
+const reviewSummary = computed(() => `AI trade review ${aiReview.value ? 'on' : 'off'}`)
+
 function switchPortfolio(id) {
   if (id === props.portfolio.id || busy.value || savingRisk.value || !props.portfolios.some(
     item => item.id === id && item.profile_id === props.profile.id)) return
@@ -640,7 +699,7 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
 </script>
 <template>
   <div v-if="!section" class="page-heading automation-heading"><div><span class="eyebrow">Simulation · Regular session</span><h1>Paper Trade automation</h1>
-    <p>Runs server-side. Closing this page leaves it running.</p></div>
+    <p>Keeps running when this page is closed.</p></div>
     <strong role="status" class="auto-label" :class="{running: deskStatus.startsWith('Running')}">
       (AUTO TRADING) · {{ deskStatus }}
     </strong></div>
@@ -649,6 +708,27 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
     <PortfolioSwitcher v-if="section !== 'positions'" class="popout-switch" compact hide-label label="Pop-out portfolio" :portfolios="portfolios"
                        :model-value="portfolio.id" :disabled="busy || savingRisk" @change="switchPortfolio" />
     <span role="status" class="auto-label" :class="{running: deskStatus.startsWith('Running')}">(AUTO TRADING) · {{ deskStatus }}</span></div>
+  <div v-if="shows('setup')" class="mode-switcher" role="group" aria-label="Automation mode" data-testid="automation-mode-switcher">
+    <button v-for="[id, label] in MODES" :key="id" type="button" :data-mode="id" :aria-pressed="mode === id"
+            :disabled="modeLocked(id)" @click="setMode(id)">{{ label }}</button>
+  </div>
+  <dl v-if="shows('setup') && mode !== 'guided'" class="mode-summary" aria-label="Automation summary" data-testid="automation-summary">
+    <div><dt>Status</dt><dd>{{ deskStatus }}</dd></div>
+    <div><dt>Mode · risk</dt><dd>{{ tradeMode === 'legacy' ? 'Legacy' : 'Active (24h+)' }} · {{ summary.level }}</dd></div>
+    <div><dt>Holdings</dt><dd>{{ summary.holdings }}</dd></div>
+    <div class="heat" :class="{ over: summary.over }" data-testid="portfolio-heat">
+      <dt>Portfolio heat <ExplainButton term="portfolio heat" section="Automation setup" /></dt>
+      <dd>Open stop risk: {{ summary.heat }}<template v-if="summary.cap"> / {{ summary.cap }} cap</template>
+        <small v-if="summary.unknown">{{ summary.unknown }} without a known stop</small></dd></div>
+    <div><dt>Open P&amp;L</dt><dd :class="{ 'positive-change': summary.open > 0, 'negative-change': summary.open < 0 }">{{ summary.open == null ? '—' : signedUSD.format(summary.open) }}</dd></div>
+    <div><dt>Total P&amp;L</dt><dd :class="{ 'positive-change': summary.total > 0, 'negative-change': summary.total < 0 }">{{ summary.total == null ? '—' : signedUSD.format(summary.total) }}</dd></div>
+    <div class="next"><dt>Next</dt><dd>{{ nextAction }}</dd></div>
+  </dl>
+  <div v-if="shows('setup') && mode === 'guided'" data-testid="guided-mode-panel">
+    <slot name="guided">
+      <GuidedInvesting :portfolio="portfolio" :is-live="IS_LIVE" @changed="emit('changed')" />
+    </slot>
+  </div>
   <section v-if="pauseInfo && (shows('setup') || section === 'decisions')" class="panel tool-panel resume-card"
            aria-labelledby="resume-heading" data-testid="automation-resume-card">
     <h2 id="resume-heading">Automation paused · {{ portfolio.name }}</h2>
@@ -686,13 +766,13 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
       <button type="button" :disabled="busy" @click="stop">Stop automation</button>
     </div>
   </section>
-  <section v-if="shows('setup')" class="panel tool-panel automation-setup has-popout">
+  <section v-if="shows('setup')" v-show="mode !== 'guided'" class="panel tool-panel automation-setup has-popout" :data-mode="tradeMode">
     <button v-if="!section" type="button" class="quiet popout-button section-popout" aria-label="Pop out automation setup" title="Pop out automation setup" @click="popOut('setup')">↗</button>
     <div class="setup-col setup-config">
     <section class="auto-horizon-card" data-testid="auto-horizon-card" aria-labelledby="auto-horizon-heading">
       <div class="heading-row">
         <h3 id="auto-horizon-heading">
-          <template v-if="horizonMode === 'auto'">Auto Horizon · Scalp, Intraday &amp; Swing</template>
+          <template v-if="horizonMode === 'auto'">Auto Horizon · {{ tradeMode === 'legacy' ? 'Scalp, Intraday & Swing' : 'Swing (24h+)' }}</template>
           <template v-else>Pinned Horizon · {{ getHorizon(horizon).label }}</template>
         </h3>
         <ExplainButton term="horizon" section="Automation setup" />
@@ -712,23 +792,12 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
       <ExplainButton term="overnight hold" section="Automation setup" />
       </div>
       <p class="exit-cutoff">
-        {{ allowOvernight ? 'Scalp and intraday flatten by the close.' : 'Same-day only. Swing is disabled.' }}
+        {{ !allowOvernight ? 'Same-day only. Swing is off.' : tradeMode === 'legacy' ? 'Scalp and intraday close the same day.' : 'Positions can be held overnight.' }}
         <ExplainButton term="flat by close" section="Automation setup" />
       </p>
-      <ShowMore storage-key="desk-horizon-notes" label="Horizon and exit rules">
-          <p v-if="horizonMode === 'auto'">
-            Evaluates scalp, intraday, and swing setups per ticker automatically and manages each position on its best-fit timeframe.
-          </p>
-          <p v-else>
-            Locked to {{ getHorizon(horizon).label }} ({{ interval }} bars). Switch back to Auto Horizon in the advanced section below anytime.
-          </p>
-          <p>
-            {{ allowOvernight
-              ? 'On. Only swing positions may hold across sessions; scalp and intraday always close by the session end (swing options target 14–45 DTE and auto-flatten at 15:30 ET one trading day before expiry). 0DTE always flattens at 15:30–15:45 ET.'
-              : 'Off. Same-day only — scalp and intraday strategies flatten before the regular close (swing disabled).' }}
-          </p>
-      </ShowMore>
-      <ShowMore class="horizon-override" storage-key="desk-pinned-horizon" label="Pin one horizon" advanced
+      <div class="legacy-frame" role="group" aria-label="Legacy controls">
+        <p><strong>Legacy</strong> Scalp, intraday, options and same-day runs.</p>
+      <ShowMore class="horizon-override" storage-key="desk-pinned-horizon" label="Pin one horizon (scalp and intraday are Legacy)" advanced
                 :default-open="horizonMode === 'pinned'" data-testid="advanced-horizon-override">
         <div class="override-body">
           <div class="override-mode-bar" role="group" aria-label="Horizon mode">
@@ -747,14 +816,12 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
           </template>
         </div>
       </ShowMore>
+      </div>
     </section>
     <fieldset :disabled="active || busy || savingRisk" class="tool-form">
       <PortfolioSwitcher class="setup-portfolio" :portfolios="portfolios" :model-value="portfolio.id" :disabled="busy || savingRisk"
                          @change="switchPortfolio" />
     </fieldset>
-    <ShowMore storage-key="desk-selection-rules" label="Strategy selection">
-      <p class="selection-note" data-testid="automation-selection-note">Strategies and timeframes are chosen per ticker: open positions take highest priority, followed by High-focus tickers. Python ranks walk-forward scorecards across horizons, an AI check scores fit for the current regime, and an AI pick selects 1–3 passing strategies.</p>
-    </ShowMore>
     <p v-if="restoreNote" class="options-note" data-testid="restore-note">{{ restoreNote }}</p>
     <Recommendations
       :horizon="effectiveHorizonLabel"
@@ -781,37 +848,63 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
       @recheck="recheck"
       @confirm="confirmSelection"
     />
-    <ShowMore storage-key="desk-ai-review" :label="`AI trade review ${aiReview ? 'on' : 'off'}`" advanced data-testid="automation-review-disclosure">
-    <fieldset :disabled="active || busy" class="tool-form engine-toggles">
-      <label class="toggle"><input type="checkbox" v-model="aiReview" data-testid="automation-ai-review">
-        <span>AI trade review<small>{{ aiReview ? 'On. When an active strategy signals, an AI analyst and reviewer check it before the order (2 paid calls per signal). Python still sizes, gates and exits every order.' : 'Off. Python signals trade directly. Options and the AI scanner need AI trade review.' }}</small></span></label>
-      <label class="toggle"><input type="checkbox" v-model="supervisor" :disabled="!aiReview" data-testid="automation-supervisor">
-        <span>AI supervisor<small>{{ !aiReview ? 'Needs AI trade review.' : supervisor ? 'Adds regime, strategy and catalyst questions to the AI trade review. May make paid model calls.' : 'Off. No supervisor questions.' }}</small></span></label>
-    </fieldset>
-    </ShowMore>
     <div v-if="riskInvalid" class="decision-notices" role="alert">
-      <strong>Correct the risk overrides before starting.</strong>
-      <ul><li v-for="(message, field) in riskCheck.errors" :key="field">{{ riskLabel(field) }} · {{ message }}</li></ul>
+      <strong>Correct the risk settings before starting.</strong>
+      <ul><li v-for="(message, field) in riskCheck.errors" :key="field">{{ riskDisplayLabel(field, engineOptions.riskDefaults[field]) }} · {{ message }}</li></ul>
     </div>
     <p v-if="optionsError" class="options-note">{{ optionsError }}</p>
     <div class="risk-heading">
       <strong>Risk controls</strong>
       <span>Correlated cluster cap <ExplainButton term="correlated cluster cap" section="Automation setup" /></span>
     </div>
-    <ShowMore :as="AutomationAdvanced" storage-key="desk-risk-thresholds" label="Risk thresholds" advanced v-model="riskValues" :news-mode="newsMode" :news-available="engineOptions.newsAvailable" @update:news-mode="setNewsMode" @gate-saved="onGateSaved" :defaults="engineOptions.riskDefaults" :loaded="engineOptions.loaded && Object.keys(engineOptions.riskDefaults).length>0" :disabled="active || busy"/>
+    <AutomationAdvanced v-model="riskValues" :summary="reviewSummary" :news-mode="newsMode" :news-available="engineOptions.newsAvailable" @update:news-mode="setNewsMode" @gate-saved="onGateSaved" :defaults="engineOptions.riskDefaults" :loaded="engineOptions.loaded && Object.keys(engineOptions.riskDefaults).length>0" :disabled="active || busy">
+      <section class="drawer-section" data-testid="automation-review-disclosure">
+        <h4>AI trade review</h4>
+        <fieldset :disabled="active || busy" class="tool-form engine-toggles">
+          <label class="toggle"><input type="checkbox" v-model="aiReview" data-testid="automation-ai-review">
+            <span>AI trade review<small>{{ aiReview ? 'On. Signals are checked by AI before an order.' : 'Off. Signals trade directly. Options need review.' }}</small></span></label>
+          <label class="toggle"><input type="checkbox" v-model="supervisor" :disabled="!aiReview" data-testid="automation-supervisor">
+            <span>AI supervisor<small>{{ !aiReview ? 'Needs AI trade review.' : supervisor ? 'On. Also reviews market regime, strategy and news.' : 'Off.' }}</small></span></label>
+        </fieldset>
+      </section>
+      <section class="drawer-section">
+        <h4>Strategy selection</h4>
+        <p data-testid="automation-selection-note">Strategies and timeframes are chosen per ticker. Open positions come first, then High-focus tickers. A strategy that has not passed historical tests needs your confirmation.</p>
+      </section>
+      <section class="drawer-section">
+        <h4>Horizon and exits</h4>
+        <p v-if="horizonMode === 'pinned'">Locked to {{ getHorizon(horizon).label }} ({{ interval }} bars).</p>
+        <p v-if="!allowOvernight">Same-day only. Positions close before the regular session ends.</p>
+        <p v-else-if="tradeMode === 'active'">Swing positions may be held overnight. Stops and exit rules apply at all times.</p>
+        <p v-else>Swing positions may hold overnight; scalp and intraday close by the session end. Multi-day options flatten at 15:30 ET one trading day before expiry; 0DTE at 15:30–15:45 ET.</p>
+      </section>
+      <section class="drawer-section">
+        <h4>Risk rules</h4>
+        <p>Risk level is saved for {{ portfolio.name }} and applies to new entries, including during a run. Open orders do not change.</p>
+      </section>
+      <section v-if="aiReview && options" class="drawer-section" data-testid="automation-option-notes">
+        <h4>Options rules</h4>
+        <p v-if="options==='both'">The AI compares shares and long options: at most one order per ticker per candle, or none.</p>
+        <p>Long options only. Up signals open calls, down signals open puts. Near-money contracts expiring after today; 100 shares each. Size follows risk level, premium stop and position cap.</p>
+      </section>
+      <section class="drawer-section">
+        <h4>Execution and restarts</h4>
+        <p v-if="aiReview">No AI review runs on candles without a signal. After a restart the last outcome is reviewed; missed signals are never replayed.</p>
+        <p v-else>Entries are sized from portfolio equity. A position exits on the sell signal of the strategy that opened it.</p>
+        <p v-if="!portfolio.webull && !(aiReview && options)">Orders fill on a later eligible trade.</p>
+        <p v-if="portfolio.webull">Webull PaperTrade: the same signal, quote, sizing and exit checks, sent as DAY limit orders. Last sync {{ new Date(portfolio.synced).toLocaleString() }}.</p>
+      </section>
+    </AutomationAdvanced>
     <div class="risk-settings">
       <label>Risk per entry<select data-testid="automation-risk-level" :value="portfolio.risk_level" :disabled="savingRisk || busy" @change="setRisk">
         <option value="conservative">Conservative</option><option value="balanced">Balanced</option>
         <option value="aggressive">Aggressive</option>
       </select></label>
       <label v-if="aiReview">Trade instrument<select v-model="options" :disabled="active||busy">
-        <option :value="false">Shares</option><option :value="true">Options</option><option value="both">Shares + options</option>
+        <option :value="false">Shares</option><option :value="true">Options · Legacy</option><option value="both">Shares + options · Legacy</option>
       </select></label>
       <div data-testid="automation-risk-help">{{ riskHelp }}
-        <small v-if="preferredRiskPercent != null" data-testid="preferred-risk-hint">Your account preference: {{ preferredRiskPercent }}% per trade. Not applied automatically; adjust Risk per trade in Advanced settings to use it.</small>
-        <ShowMore storage-key="desk-risk-notes" label="Risk rules">
-        <small>Saved for {{ portfolio.name }}. Applies to future entries, including during a run. Existing orders stay unchanged. Exits close the managed position; an AI reduce sells a fraction of it. Crossover, review and balance checks still apply.</small>
-        </ShowMore>
+        <small v-if="preferredRiskPercent != null" data-testid="preferred-risk-hint">Account preference: {{ preferredRiskPercent }}% per trade. Not applied; set it under Technical details.</small>
       </div>
     </div>
     <div v-if="aiReview && options && isSmallPortfolio" class="small-portfolio-warning" data-testid="small-portfolio-options-warning" role="region" aria-label="Small portfolio options warning">
@@ -819,7 +912,7 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
         <strong><span aria-hidden="true">⚠</span> Small portfolio ({{ usd(portfolio.value) }} &lt; {{ usd(smallPortfolioThreshold) }}) · Options risk warning</strong>
       </div>
       <p>
-        Standard risk sizing (0.5%–1.5% risk budget &amp; 15%–20% position cap) typically sizes options to <strong>0 contracts</strong> on portfolios under {{ usd(smallPortfolioThreshold) }} because each contract controls 100 shares. Trading options in a small portfolio carries materially higher per-trade concentration and stop-loss percentage risk.
+        Under {{ usd(smallPortfolioThreshold) }}, normal sizing usually allows <strong>0 contracts</strong>. One contract (100 shares) concentrates much more risk.
       </p>
       <label class="small-override-label">
         <input
@@ -828,33 +921,20 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
           :disabled="active || busy"
           data-testid="small-portfolio-options-override"
         >
-        <span>Override small-portfolio option limit (under {{ usd(smallPortfolioThreshold) }}): allow <strong>1-contract</strong> option entries when cash covers it (capped at 50% of equity per contract). Hard stops, liquidity/spread gates, daily loss limit, and pre-expiry / 0DTE flatten remain active.</span>
+        <span>Allow <strong>1-contract</strong> entries when cash covers it, up to 50% of equity. Stops, spread checks, loss limit and expiry flatten stay on.</span>
       </label>
     </div>
-    <ShowMore v-if="aiReview && options" storage-key="desk-option-notes" label="Options rules" data-testid="automation-option-notes">
-    <p v-if="aiReview&&options==='both'">The AI compares shares and long options. It can submit one checked order per ticker per candle or skip. Risk sizing applies to both.</p>
-    <p v-if="aiReview&&options">Long options only. An up signal can open a call and a down signal can open a put when the active strategies agree. An opposite signal from the strategy that opened the contract exits first. The agent reviews a near-money contract beyond today. Each contract represents 100 shares. Contract counts come from the risk level, the premium stop and the position cap, not a fixed count.</p>
-    </ShowMore>
-    <p v-if="aiReview && options">Sandbox quotes may be delayed. Close local positions before expiry. Multi-day options flatten at 15:30 ET one trading day before expiry. 0DTE flattens at 15:30–15:45 ET.</p>
-    <p v-if="portfolio.webull"><b>Webull PaperTrade</b> · Stop leaves submitted orders at Webull. Manage them there.</p>
-    <ShowMore v-if="portfolio.webull" storage-key="desk-webull-notes" label="Webull PaperTrade">
-      <p>Stock strategies use the same server-side signal, quote, sizing and exit checks as local paper runs, then send DAY limits to the sandbox. Options require AI trade review. Last sync {{new Date(portfolio.synced).toLocaleString()}}.</p>
-    </ShowMore>
+    <p v-if="aiReview && options" class="action-note">Sandbox quotes may be delayed. Options flatten at 15:30 ET the day before expiry; 0DTE at 15:30–15:45 ET.</p>
+    <p v-if="portfolio.webull" class="action-note"><b>Webull PaperTrade</b> · Stop leaves submitted orders at Webull. Manage them there.</p>
     </div>
     <div class="setup-col setup-run">
-    <ShowMore storage-key="desk-execution-notes" label="Execution and restart rules">
-    <p v-if="aiReview">With AI trade review, each Python signal from an active strategy gets an analyst and a reviewer call (your backend keys). With automatic news, recent headlines add one short relevance check per symbol at most every 15 minutes. Candles without a signal make no model call.</p>
-    <p v-else>No trade-review model calls. Entries are risk-sized from portfolio equity. A position exits on the sell signal of the strategy that opened it; shares this run did not open are sold only on the primary strategy's sell signal.</p>
-    <p v-if="!portfolio.webull && !(aiReview && options)">Orders wait for a later eligible trade.</p>
-    <p v-if="aiReview">On restart, the AI reviews the last outcome and available intervening candles for each ticker. Missed signals are never replayed.</p>
-    </ShowMore>
     <div v-if="pending.length" class="gate-warning-banner" data-testid="failing-strategy-banner">
       <div id="start-gate-warning" role="alert">
         <div class="gate-warning-head">
           <strong><span aria-hidden="true">⚠</span> {{ pending.length }} ticker{{ pending.length === 1 ? ' has' : 's have' }} no strategy that passes the full validation bar</strong>
           <ExplainButton term="evidence gate" section="Automation setup" />
         </div>
-        <p>Unconfirmed tickers start watch-only: signals are shown but no entries are made. Confirm to trade the proposed strategy on paper anyway.</p>
+        <p>Unconfirmed tickers start watch-only: signals shown, no entries. Confirm to trade them on paper anyway.</p>
         <ul class="gate-failing-checks" aria-label="Proposed strategies needing confirmation">
           <li v-for="item in pending" :key="item.symbol">
             <span aria-hidden="true">{{ item.verdict === 'Fail' ? '✗' : '!' }}</span> <strong>{{ item.verdict }}</strong> · {{ item.symbol }} · {{ item.label }}<template v-if="item.reasons.length">: {{ item.reasons.join(item.verdict === 'Fail' ? ', ' : ' ') }}</template>
@@ -869,7 +949,7 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
     <p v-if="!portfolio.webull && !(aiReview && options)" class="action-note">Starting replaces the portfolio's active run. Stopping cancels its pending automated orders.</p>
     <div class="automation-actions">
     <button v-if="previous&&!active" :disabled="busy" @click="restore">Restore last settings</button>
-    <button class="primary-action" :disabled="active || busy || savingRisk || !symbols.length || symbols.length>30 || invalid.length || riskInvalid || !previewReady" :aria-describedby="pending.length ? 'start-gate-warning' : undefined" data-testid="automation-start" @click="start()">{{portfolio.webull?'Start Webull paper automation':'Start automation'}}</button>
+    <button class="primary-action" :disabled="active || busy || savingRisk || !symbols.length || symbols.length>universeCatalog.max_symbols || invalid.length || riskInvalid || !previewReady" :aria-describedby="pending.length ? 'start-gate-warning' : undefined" data-testid="automation-start" @click="start()">{{portfolio.webull?'Start Webull paper automation':'Start automation'}}</button>
     <button v-if="!paused" :disabled="!active || busy" @click="runAction('pause')">Pause automation</button>
     <button v-if="!paused" :disabled="!active || busy" @click="stop">Stop automation</button>
     <button v-if="!portfolio.webull" :disabled="busy" @click="liquidate">Liquidate AI positions…</button>
@@ -894,7 +974,7 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
   </section>
   <AccountAutomations v-if="shows('setup')" :portfolios="portfolios" :profile-id="profile.id"
                       :selected="portfolio.id" :disabled="busy || savingRisk" @select="switchPortfolio" />
-  <StandingAutomation v-if="shows('setup')" :run="state?.run" :profile="profile?.id" :book="portfolio.id"
+  <StandingAutomation v-if="shows('setup')" v-show="mode !== 'guided'" :run="state?.run" :profile="profile?.id" :book="portfolio.id"
                       :webull="!!portfolio.webull" :loss-reason="lossEvent?.reason" @changed="emit('changed')" />
   <p v-if="section === 'decisions' && !state" class="panel tool-panel" role="status">No automation run is being observed for {{ portfolio.name }}. Decisions appear here once a run starts.</p>
   <section v-if="state && shows('decisions')" class="panel tool-panel has-popout automation-decisions">
@@ -916,11 +996,11 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
     <p v-for="deadline in flattenDeadlines" :key="deadline" class="exit-cutoff">
       Option flatten · <time :datetime="deadline">{{ flattenTime.format(new Date(deadline)) }} ET</time>
     </p>
-    <ShowMore storage-key="desk-engine" label="Engine and exit profiles" data-testid="automation-engine-disclosure">
+    <ShowMore storage-key="desk-decisions" label="Technical details · exits and history" data-testid="automation-decisions-disclosure">
+    <div data-testid="automation-engine-disclosure">
       <strong>Protective exits <ExplainButton term="protective exit" section="Latest decisions" /></strong>
       <AutomationInsights :state="state" :symbols="state.run.symbols ?? symbols"/>
-    </ShowMore>
-    <ShowMore storage-key="desk-decisions" label="Decision and run history" data-testid="automation-decisions-disclosure">
+    </div>
     <ol v-if="history.length" class="run-events" aria-label="Automation run history">
       <li v-for="event in history" :key="event.key">
         <strong>{{ event.text }}</strong> · {{ event.when }}<p v-if="event.detail">{{ event.detail }}</p>
@@ -1094,7 +1174,6 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
 .engine-toggles .toggle input { width:18px; height:18px; margin-top:2px; }
 .engine-toggles .toggle small { display:block; margin-top:3px; }
 .options-note { font-size:13px; }
-.applied-config { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin:10px 0 0; padding:8px 12px; border:1px solid #bfd3c6; border-radius:6px; background:#eef6f1; font-size:13px; }
 .gate-warning-banner { margin:14px 0; padding:12px 14px; border:2px solid #dc2626; border-left-width:6px; border-radius:8px; background:#fef2f2; color:#7f1d1d; }
 .gate-warning-head { font-size:14px; margin-bottom:4px; }
 .gate-warning-banner p { margin:4px 0 8px; font-size:13px; color:#7f1d1d; }
@@ -1113,7 +1192,7 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
 .risk-settings small { display:block; margin-top:5px; }
 fieldset + fieldset, .risk-settings { margin-block:8px; }
 /* textarea styles live in TickerTextarea.vue */
-.ticker-editor :deep(textarea) { box-sizing:border-box; width:100%; resize:vertical; font:inherit; color:inherit; background:transparent; border:1px solid #82988c; border-radius:6px; padding:10px; }
+.ticker-editor :deep(textarea) { box-sizing:border-box; width:100%; resize:vertical; font:inherit; color:inherit; background:transparent; border:1px solid var(--term-border-strong); border-radius:6px; padding:10px; }
 .ticker-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
 .ticker-actions button { display:inline-flex; align-items:center; gap:7px; padding:6px 12px; overflow-wrap:anywhere; }
 .ticker-actions .stock-icon { width:23px; height:23px; border-radius:5px; font-size:10px; }
@@ -1130,7 +1209,7 @@ section { margin-bottom:18px; }
 .closed-heading select { width:auto; padding:5px 8px; min-height:32px; font-size:0.85rem; }
 .closed-meta { display:flex; align-items:baseline; justify-content:space-between; gap:8px; flex-wrap:wrap; font-variant-numeric:tabular-nums; }
 .positions ul { list-style:none; margin:12px 0 0; padding:0; }
-.positions li { display:flex; justify-content:space-between; gap:12px; padding:15px 0; border-top:1px solid #84958a55; }
+.positions li { display:flex; justify-content:space-between; gap:12px; padding:15px 0; border-top:1px solid var(--term-border); }
 .positions a { font-weight:600; }
 .positions small { display:block; margin-top:4px; font-weight:400; }
 .valuation { text-align:right; font-variant-numeric:tabular-nums; }
@@ -1153,12 +1232,39 @@ section { margin-bottom:18px; }
 .row-actions { display:inline-flex; gap:4px; margin-top:6px; }
 .row-actions button { padding:2px 8px; font-size:12px; }
 .positions .all-positions li { padding:12px 0; }
+.mode-switcher { display:flex; flex-wrap:wrap; gap:0; margin-bottom:10px; }
+#app .mode-switcher button { flex:0 1 auto; min-width:0; padding:5px 16px; border:1px solid var(--term-border-strong); border-radius:0; background:var(--term-surface); color:var(--term-text-muted); font-size:13px; font-weight:600; }
+#app .mode-switcher button + button { border-left-width:0; }
+#app .mode-switcher button[aria-pressed="true"] { background:var(--term-accent-soft); color:var(--term-accent); box-shadow:inset 0 -2px 0 var(--term-accent); }
+.mode-summary { display:flex; flex-wrap:wrap; gap:1px; margin:0 0 14px; border:1px solid var(--term-border); background:var(--term-border); font-variant-numeric:tabular-nums; }
+.mode-summary > div { flex:1 1 130px; min-width:0; padding:6px 10px; background:var(--term-surface); overflow-wrap:anywhere; }
+.mode-summary dt { font:700 10px/1.6 var(--term-mono); letter-spacing:.06em; text-transform:uppercase; color:var(--term-text-muted); }
+.mode-summary dd { margin:0; font-size:13px; font-weight:600; }
+.mode-summary small { display:block; font-weight:400; color:var(--term-warn); }
+.mode-summary > .heat, .mode-summary > .next { flex:2 1 240px; }
+.mode-summary .heat.over dd { color:var(--term-warn); }
+.guided-panel table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; font-size:13px; }
+.guided-panel :is(th, td) { padding:4px 8px; border-bottom:1px solid var(--term-border); text-align:right; }
+.guided-panel tr > :first-child { text-align:left; }
+.legacy-frame { margin-top:8px; padding:6px 10px; border:1px solid var(--term-border-strong); border-radius:var(--term-radius); min-width:0; }
+.automation-setup[data-mode="legacy"] .legacy-frame { border-color:var(--term-warn-border); background:var(--term-warn-soft); }
+.legacy-frame p { margin:0; font-size:12px; color:var(--term-text-muted); }
+.legacy-frame p strong { margin-right:6px; color:var(--term-text); text-transform:uppercase; font:700 10px/1.6 var(--term-mono); letter-spacing:.06em; }
+.drawer-section { margin:10px 0 0; font-size:13px; }
+.drawer-section h4 { margin:0 0 4px; font-size:13px; }
+.drawer-section p { margin:4px 0; color:var(--term-text-muted); }
+@media (max-width:420px) {
+  #app .mode-switcher button { flex:1 1 auto; padding-inline:8px; }
+}
 @media(max-width:850px) {
   .portfolio-grid { grid-template-columns:minmax(0,1fr); gap:12px; }
   .positions-column { grid-row:1; }
 }
 </style>
 <style scoped>
+/* Light theme keeps the fixed banner colors the workstation check reads; dark gets its own. */
+[data-theme=dark] #app .gate-warning-banner { border-color:var(--term-sell); background:var(--term-sell-soft); color:var(--term-text); }
+[data-theme=dark] #app .gate-warning-banner p { color:var(--term-text); }
 [data-theme=dark] #app .row-book, [data-theme=dark] #app .all-sort span, [data-theme=dark] #app .all-totals dt { color: var(--term-text-muted); }
 [data-theme=dark] #app .all-sort button[aria-pressed="true"] { border-color: var(--term-accent); color: var(--term-accent-hover); }
 </style>

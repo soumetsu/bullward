@@ -322,6 +322,11 @@ def _events(c, row, ends):
     flows.append((used, 0, "cash", None, 0, _number(row["starting_cash"])))
     for item in c.execute("SELECT amount, added_at FROM portfolio_contributions WHERE portfolio_id=?", (book,)):
         flows.append((max(used, _ms(item["added_at"])), 0, "cash", None, 0, _number(item["amount"])))
+    if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='distributions'").fetchone():
+        for item in c.execute(
+            "SELECT total_amount, credited_at FROM distributions WHERE book=? AND credited_at IS NOT NULL", (book,),
+        ):
+            flows.append((max(used, _ms(item["credited_at"])), 0, "income", None, 0, _number(item["total_amount"])))
     return sorted(flows + events, key=lambda event: event[:2]), began
 
 
@@ -329,7 +334,7 @@ def _complete(c, book, events):
     """Whether the replayed records end at the cash and shares that the book really has."""
     cash, held = 0.0, {}
     for _, _, kind, holding, quantity, price in events:
-        if kind == "cash":
+        if kind in ("cash", "income"):
             cash += price
             continue
         held[holding[1]] = held.get(holding[1], 0) + quantity
@@ -434,6 +439,9 @@ def replay(events, ends, prices):
         while index < len(events) and events[index][0] <= end:
             at, _, kind, holding, quantity, price = events[index]
             index += 1
+            if kind == "income":        # credited distributions add cash as internal investment return
+                cash += price
+                continue
             if kind == "trade":         # at its own price a trade moves value between cash and shares and changes neither
                 newest[holding] = (at, price, False)
                 cash -= quantity * price * holding[2]

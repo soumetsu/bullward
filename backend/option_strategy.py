@@ -16,12 +16,14 @@ RULES = ("Options mode replaces stock orders. Review the proposed contract, prem
 # Long-premium exit defaults (fractions of premium). 0DTE uses tighter targets.
 EXIT_DEFAULTS = {"stop_pct": 0.35, "take_profit_pct": 0.50, "trail_pct": 0.20}
 ZERO_DTE_EXIT_DEFAULTS = {"stop_pct": 0.25, "take_profit_pct": 0.30, "trail_pct": 0.15}
+EXPERIMENTAL_EXIT_DEFAULTS = {"stop_pct": .45, "take_profit_pct": .50, "trail_pct": None}
 
 # Horizon-aware DTE selection windows (calendar days to expiration).
 HORIZON_DTE_TARGETS = {
     "scalp": {"min_dte": 0, "target_dte": 2, "max_dte": 7, "fallback_min_dte": 1},
     "intraday": {"min_dte": 2, "target_dte": 6, "max_dte": 21, "fallback_min_dte": 2},
     "swing": {"min_dte": 14, "target_dte": 30, "max_dte": 60, "fallback_min_dte": 7},
+    "multi_sleeve": {"min_dte": 30, "target_dte": 45, "max_dte": 60, "fallback_min_dte": None},
 }
 
 
@@ -47,6 +49,8 @@ def choose_expiry(dates, *, now, horizon=None, allow_0dte=False):
     in_window = [item for item in parsed if min_dte <= item[0] <= spec["max_dte"]]
     if in_window:
         return min(in_window, key=lambda item: (abs(item[0] - spec["target_dte"]), item[0]))[1]
+    if spec["fallback_min_dte"] is None:
+        return None
     fallback = [item for item in parsed if item[0] >= spec["fallback_min_dte"]]
     if fallback:
         return min(fallback, key=lambda item: (abs(item[0] - spec["target_dte"]), item[0]))[1]
@@ -88,7 +92,7 @@ def earliest_option_cutoff(expiry, *, now, session_cutoff=None, scalp_cutoff=Non
 def select_contract(contracts, desired, spot, *, now, spot_time_ms=None, allow_0dte=False,
                     limits=risk.OPTION_LIMITS, zero_dte_limits=risk.ZERO_DTE_LIMITS,
                     entry_cutoff=risk.ZERO_DTE_ENTRY_CUTOFF, require_delta=False,
-                    expiry_cutoff_mode=None, session_cutoff=None):
+                    expiry_cutoff_mode=None, session_cutoff=None, multi_day_options_sleeve=False):
     """Pure Tier 1 leg selection: nearest-to-spot contract of ``desired`` kind passing every gate.
 
     Returns (quote or None, gate result dict for the chosen quote, {symbol: [reject codes]}).
@@ -98,6 +102,16 @@ def select_contract(contracts, desired, spot, *, now, spot_time_ms=None, allow_0
     for q in contracts:
         if q.get("kind") != desired:
             continue
+        if multi_day_options_sleeve:
+            dte = (risk._expiry_date(q["expiry"]) - risk.to_eastern(now).date()).days
+            delta = risk._num(q.get("delta"))
+            if not 30 <= dte <= 60:
+                rejected[q["symbol"]] = ["multi_day_dte"]
+                continue
+            if delta is None or not .55 <= abs(delta) <= .70 or (delta > 0) != (desired == "CALL"):
+                rejected[q["symbol"]] = ["multi_day_delta"]
+                continue
+            expiry_cutoff_mode = "day_before"
         reasons = risk.expiry_gate(q["expiry"], now, entry_cutoff)
         zero = risk.is_zero_dte(q["expiry"], now)
         if zero and not allow_0dte and not reasons:
@@ -136,7 +150,7 @@ def select_contract(contracts, desired, spot, *, now, spot_time_ms=None, allow_0
 
 def size_and_plan(q, price, equity, *, risk_pct, now, buying_power=None, max_contracts=None, exits=None,
                   max_position_pct=risk.DEFAULT_MAX_POSITION_PCT, scalp=None, expiry_cutoff_mode=None,
-                  session_cutoff=None, small_portfolio_override=False):
+                  session_cutoff=None, small_portfolio_override=False, multi_day_options_sleeve=False):
     """Risk-sized contract count and exit plan for a long option bought at ``price``.
 
     Contracts = floor((Equity * RiskPct) / ((StopDistance + Slippage) * 100)), capped by premium buying
@@ -152,6 +166,14 @@ def size_and_plan(q, price, equity, *, risk_pct, now, buying_power=None, max_con
     """
     zero = risk.is_zero_dte(q["expiry"], now)
     rules = dict(ZERO_DTE_EXIT_DEFAULTS if zero else EXIT_DEFAULTS, **(exits or {}))
+    if multi_day_options_sleeve:
+        dte = (risk._expiry_date(q["expiry"]) - risk.to_eastern(now).date()).days
+        delta = risk._num(q.get("delta"))
+        if not 30 <= dte <= 60 or delta is None or not .55 <= abs(delta) <= .70:
+            return dict(quantity=0, sizing={"reason": "Experimental options require 30–60 DTE and 0.55–0.70 delta."})
+        rules = EXPERIMENTAL_EXIT_DEFAULTS
+        expiry_cutoff_mode = "day_before"
+        small_portfolio_override = False
     bid, ask = risk._num(q.get("bid")), risk._num(q.get("ask"))
     slippage = max(0.01, round((ask - bid) / 2, 4)) if bid and ask and ask >= bid else 0.01
     effective_cutoff = earliest_option_cutoff(
@@ -181,7 +203,8 @@ def size_and_plan(q, price, equity, *, risk_pct, now, buying_power=None, max_con
     # A trail can already be active at the fill. Size against the same effective stop
     # that the monitor will use on the first quote.
     stop = round(float(price) - (plan.active_stop(float(price))[0] if scalp else plan.stop_loss), 10)
-    sized = risk.size_entry(equity, risk_pct, stop, price=price, cash=buying_power, slippage=slippage,
+    budgeted_loss = float(price) if multi_day_options_sleeve else stop
+    sized = risk.size_entry(equity, risk_pct, budgeted_loss, price=price, cash=buying_power, slippage=slippage,
                             multiplier=risk.OPTION_MULTIPLIER, max_position_pct=max_position_pct,
                             max_quantity=max_contracts)
     qty = sized["quantity"]
@@ -264,6 +287,11 @@ def candidate(db,facts,now=None,*,scalp=None):
         return {"reason": "An option position already exists on this ticker."}
     allow_0dte=bool(facts.get("allow_0dte")) and risk.zero_dte_entry_allowed(now)
     horizon=facts.get("horizon")
+    experimental = horizon == "multi_sleeve"
+    if experimental and facts.get("multi_day_options_sleeve") is not True:
+        return {"reason": "The experimental multi-day options sleeve is disabled."}
+    if experimental:
+        allow_0dte = False
     expiry_cutoff_mode=facts.get("option_expiry_cutoff")
     session_cutoff=facts.get("session_cutoff")
     chain=option_chain.chain(db,symbol,count=5)
@@ -282,7 +310,7 @@ def candidate(db,facts,now=None,*,scalp=None):
     q,gate,rejected=select_contract(contracts,desired,chain["spot"],now=now,
                                     spot_time_ms=_spot_time(chain,symbol),allow_0dte=allow_0dte,
                                     require_delta=bool(scalp), expiry_cutoff_mode=expiry_cutoff_mode,
-                                    session_cutoff=session_cutoff)
+                                    session_cutoff=session_cutoff, multi_day_options_sleeve=experimental)
     if not q:
         codes=sorted({c for v in rejected.values() for c in v})
         return {"reason":"No contract passed the liquidity and freshness gates"+(f": {', '.join(codes)}." if codes else "."),
@@ -296,7 +324,8 @@ def candidate(db,facts,now=None,*,scalp=None):
                         max_contracts=facts.get("max_contracts"),exits=facts.get("option_exits"),
                         max_position_pct=facts.get("max_position_pct",risk.DEFAULT_MAX_POSITION_PCT),
                         scalp=scalp, expiry_cutoff_mode=expiry_cutoff_mode, session_cutoff=session_cutoff,
-                        small_portfolio_override=bool(facts.get("small_portfolio_options_override")))
+                        small_portfolio_override=bool(facts.get("small_portfolio_options_override")),
+                        multi_day_options_sleeve=experimental)
     qty=sized["quantity"]
     if qty<=0:
         reason=sized["sizing"].get("reason") or "Risk budget is smaller than one contract's stop loss."
@@ -305,6 +334,8 @@ def candidate(db,facts,now=None,*,scalp=None):
         return {"reason":reason,"sizing":sized["sizing"]}
     extra=dict(exit_plan=sized["exit_plan"].to_dict(),sizing=sized["sizing"],gates=gate,
                zero_dte=sized["exit_plan"].zero_dte)
+    if experimental:
+        extra.update(experimental=True, risk_basis="full_premium")
     return dict(action="buy", quantity=qty, code=q["symbol"], limit=str(price), premium=str(price * 100 * qty),
                 quote={k: v for k, v in q.items() if k != "history"}, **extra)
 

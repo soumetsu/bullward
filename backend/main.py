@@ -88,6 +88,7 @@ async def poll_order_quotes(application):
             automated |= await asyncio.to_thread(live_automation.symbols, state.feed.db_path)
             automated.discard(SYMBOL)
             wanted.update(automated)
+            wanted.update(await asyncio.to_thread(guided_investing.guided_watch_symbols, state.feed.db_path))
             now = asyncio.get_running_loop().time()
             state.order_views = {key: expiry for key, expiry in state.order_views.items() if expiry > now}
             wanted.update(state.order_views)
@@ -310,12 +311,15 @@ app.include_router(live_routes.router)
 app.include_router(live_order_routes.router)
 app.include_router(live_automation_routes.router)
 app.include_router(broker_routes.router)
+from . import arena_routes, guided_investing, guided_routes  # noqa: E402  Prompt 93C/93D: shadow arena, guided investing
+app.include_router(arena_routes.router)
+app.include_router(guided_routes.router)
 app.dependency_overrides[broker_routes.get_live_scope] = live_routes.live_scope
 app.add_middleware(live_routes.EnvironmentGuard)
 
 # Prompt 87 (G20): bump when the browser/backend contract changes, together with frontend/src/apiRevision.js, so a
 # page served by a newer or older Vite build than the running backend says so instead of failing confusingly.
-API_REVISION = 96
+API_REVISION = 97
 
 
 @app.get("/api/health")

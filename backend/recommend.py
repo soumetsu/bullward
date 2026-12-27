@@ -44,7 +44,7 @@ from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
-from . import horizons as horizon_mod
+from . import horizons as horizon_mod, universe
 from .database import BUSY_TIMEOUT_MS
 from .scorecard import DEFAULT_GATE, GateConfig, evaluate_checks, finalize_benchmark, merge_gate
 from .backtest import DEFAULT_LTCG_SCENARIO_RATE, tax_scenarios
@@ -58,7 +58,7 @@ LIVE_MAX_AGE = timedelta(days=7)     # older evidence or test data never authori
 MAX_FAILING = 5
 MAX_STORED_PNLS = 5_000            # per-trade OOS P&L values kept per scorecard (bounded)
 MAX_STORED_FOLDS = 64
-MAX_REFRESH_SYMBOLS = 30
+MAX_REFRESH_SYMBOLS = universe.MAX_RUN_SYMBOLS
 MAX_JOBS = 20
 SYMBOL_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9.\-]{0,15}$")
 FAIL_NOTE_PREFIX = "Did not pass the bar:"
