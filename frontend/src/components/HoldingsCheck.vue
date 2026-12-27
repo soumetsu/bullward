@@ -162,6 +162,8 @@ tbody { border-top:1px solid rgb(128 128 128 / 30%); }
 @media (max-width:650px) {
   .why div { flex-direction:column; }
   th, td, .why td { padding-inline:5px; }
+  /* Wide system fonts need more room than the screen has. */
+  thead th, tr:not(.why) .status-chip { white-space:normal; }
   /* Three figures less, or the reasons would scroll sideways with the table. The reasons say them. */
   tr:not(.why) > :nth-child(n+5), thead th:nth-child(n+5) { display:none; }
 }
