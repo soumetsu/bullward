@@ -88,6 +88,32 @@ describe('live automation logic', () => {
     assert.deepEqual(logic.protection(opening('3')), { tone: 'bad', text: '3 shares are bought, and no stop protects them yet. It is planned at $598.16.' })
   })
 
+  test('the shares that several working stops sell are added up, and a partly protected buy says how much is not', () => {
+    const stop = (quantity, filled = '0', price = '598.16') => ({ ...LOT.orders[0], purpose: 'Stop at Schwab', state: 'working', quantity, filled, price })
+    const open = { ...LOT, remaining: 10, protected: false }
+    assert.match(logic.protection({ ...open, orders: [stop(3), stop(2)] }).text, /stops at Schwab cover only 5 of 10 shares; 5 unprotected/)
+    assert.doesNotMatch(logic.protection({ ...open, orders: [stop(6, '1'), stop(5)] }).text, /unprotected/)          // 5 + 5
+    assert.match(logic.protection({ ...LOT, orders: [stop(3, '0', '590'), stop(5, '0', '598.16')] }).text, /Stops rest at Schwab at \$590\.00 and \$598\.16/)
+    const buying = stops => ({ ...opening('10'), orders: [...opening('10').orders, ...stops] })
+    assert.deepEqual(logic.protection(buying([stop(3), stop(2)])), { tone: 'bad', text: '5 of 10 shares protected by stop; 5 unprotected. The stop for the rest is planned at $598.16.' })
+    assert.deepEqual(logic.protection(buying([stop(10)])), { tone: 'bad', text: 'A stop is listed for 10 of 10 shares, but the protection is not confirmed. Check at Schwab.' })
+    assert.match(logic.protection(buying([stop(10)]), true).text, /^When Schwab was last read, /)
+  })
+
+  test('a stop that is being cancelled covers nothing, and only a fresh "protected" is green', () => {
+    const stop = (quantity, changes) => ({ ...LOT.orders[0], purpose: 'Stop at Schwab', state: 'working', quantity, filled: '0', price: '598.16', ...changes })
+    const buying = stops => ({ ...opening('10'), orders: [...opening('10').orders, ...stops] })
+    assert.match(logic.protection(buying([stop(10, { cancelling: true })])).text, /10 shares are bought, and no stop protects them/)
+    assert.match(logic.protection(buying([stop(4), stop(6, { cancelling: true })])).text, /4 of 10 shares protected by stop; 6 unprotected/)
+    const open = { ...LOT, remaining: 10, protected: false }
+    assert.match(logic.protection({ ...open, orders: [stop(10, { cancelling: true })] }).text, /No stop is working at Schwab/)
+    for (const lot of [buying([stop(10)]), { ...open, orders: [stop(10)] }, { ...open, protected: null, orders: [stop(10)] }]) {
+      for (const old of [false, true]) assert.notEqual(logic.protection(lot, old).tone, 'good')
+    }
+    assert.notEqual(logic.protection({ ...LOT, protected: true }, true).tone, 'good')
+    assert.equal(logic.protection({ ...LOT, protected: true }).tone, 'good')
+  })
+
   test('M4: a run in danger comes before a newer one', () => {
     const stopped = observing({ id: 'la_' + '1'.repeat(32), state: 'stopped', lot: lost }), danger = [{ level: 'danger', text: 'Look.' }]
     const first = alerts => logic.runsOf(pageOf([observing(), { ...stopped, alerts }]), ACCOUNT.id)[0].state

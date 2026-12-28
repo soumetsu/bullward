@@ -224,6 +224,7 @@ def live_requests(account="lv_" + "a" * 32):
               "/schwab/accounts": {"accounts": [{"fingerprint": "a" * 64}]}, "/class": {"account_class": "taxable"},
               "/release": {"confirm": True}, "/liquidate/confirm": {"batch": "a" * 32},
               "/orders/prepare": dict(side="buy", instrument="AAPL", quantity=1, limit_price="1"),
+              "/modify/prepare": dict(quantity=1, order_type="limit", limit_price="1"),
               "/execution/limits": dict(max_order_notional="1", max_market_notional="1", max_position_pct="1",
                                         max_open_orders=1, daily_loss_pct="1"),
               "/execution/kill": {}, "/execution/rearm": {}, "/execution/activate": {}, "/orders/cancel-all": {},

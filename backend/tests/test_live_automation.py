@@ -659,6 +659,7 @@ def test_a_position_is_not_over_while_its_buy_can_still_fill(desk):
     desk.fills(desk.listed("STOP")[0], price=598.0)
     desk.step(6)
     assert desk.lot("state", "remaining") == ("opening", 0)
+    assert "entry order for SPY still needs a final answer" in desk.alerts()
     buy.update(status="CANCELED", remainingQuantity=0)
     desk.step(6)
     assert desk.lot("state", "bought", "realized") == ("closed", 3, "-6.06")
@@ -1692,6 +1693,7 @@ def test_a_stop_that_is_being_cancelled_does_not_count(desk):
     desk.trade(605)
     desk.step(passes=2)
     assert desk.lot("state") == "closing" and desk.listed("STOP")[0]["status"] == "WORKING" and shown(desk) == (False, {False})
+    assert next(row for row in desk.view()["lot"]["orders"] if row["purpose"] == "Stop at Schwab")["cancelling"]
     assert "The stop at Schwab is being cancelled, so nothing may protect the 8 shares." in desk.view()["lot"]["hand_over_note"]
 
 
@@ -1764,7 +1766,7 @@ def test_a_liquidation_that_sells_nothing_leaves_a_warning(desk, sold):
     assert [("nothing may protect the 8 shares" in text) for text in left(desk)] == ([] if sold else [True])
 
 
-def test_a_closed_position_whose_buy_was_never_answered_stays_an_alert(desk):
+def test_a_position_whose_buy_was_never_answered_stays_open_and_alerts(desk):
     """L4: the shares of a lost buy were adopted and sold by the stop."""
     def lost(body):
         if body["orderType"] == "STOP":
@@ -1778,9 +1780,9 @@ def test_a_closed_position_whose_buy_was_never_answered_stays_an_alert(desk):
     desk.clock.advance(6)
     desk.fills(desk.listed("STOP")[0], price=598.0)
     desk.step(6)
-    assert desk.lot("state", "bought") == ("closed", 3)
+    assert desk.lot("state", "bought", "remaining") == ("open", 3, 0)
     desk.http.ok("post", f"/automation/runs/{desk.run}/stop")
-    words = "The buy of 8 SPY never got a final answer from Schwab."
+    words = "More shares can still arrive before the buy is final."
     assert words in desk.alerts() and words in str(desk.http.ok("get", "/execution")["automation"])
     desk.clock.advance(live.POSITIONS_LAG.total_seconds())
     intent = rows(desk.db, "SELECT id FROM live_order_intents WHERE state='unknown'")[0][0]
@@ -2243,15 +2245,15 @@ def test_a_disconnect_that_fails_hands_nothing_over(desk):
     assert desk.lot("state") == "open"
 
 
-def test_market_data_leaves_requests_only_while_live_automation_trades(desk):
+def test_market_data_reserves_requests_while_live_execution_is_unlocked(desk):
     kept = lambda: (desk.engine and desk.step(), schwab.get_client().limiter.kept)[1]
-    assert kept() == 0
+    assert kept() == schwab.RATE_RESERVE
     desk.create()
-    assert kept() == 0
+    assert kept() == schwab.RATE_RESERVE
     desk.arm()
     assert kept() == schwab.RATE_RESERVE
     desk.http.ok("post", f"/automation/runs/{desk.run}/disarm")
-    assert kept() == 0
+    assert kept() == schwab.RATE_RESERVE
     desk.arm()
     desk.seed()
     desk.candle()
@@ -2259,7 +2261,7 @@ def test_market_data_leaves_requests_only_while_live_automation_trades(desk):
     desk.http.ok("post", f"/automation/runs/{desk.run}/stop")
     assert desk.lot("state") == "open" and kept() == schwab.RATE_RESERVE
     desk.http.ok("post", f"/automation/lots/{desk.lot('id')}/settle", typed="hand over spy")
-    assert kept() == 0
+    assert kept() == schwab.RATE_RESERVE
 
 
 # ------------------------------------------------------------------------------- losses

@@ -47,14 +47,14 @@ def desk(monkeypatch, tmp_path):
         requests, key, identities = seen, fingerprint, ids
         shared = client
 
-        def ask(self, what, *args, answer=None):
+        def ask(self, what, *args, answer=None, **kwargs):
             def reply(request):
                 seen.append(request)
                 if isinstance(answer, Exception):
                     raise answer
                 return answer or httpx.Response(201, headers={"Location": f"{ORIGIN}{PLACE}/123456789"})
             monkeypatch.setattr(orders, "_transport", httpx.MockTransport(reply))
-            return asyncio.run(getattr(orders.SchwabOrders(ids, client), what)(*args))
+            return asyncio.run(getattr(orders.SchwabOrders(ids, client), what)(*args, **kwargs))
     return Desk()
 
 
@@ -78,6 +78,26 @@ def test_cancel_and_preview_have_their_own_paths(desk):
     assert preview.outcome == "accepted" and preview.body == {"orderValidationResult": {}}
     assert [(r.method, r.url.raw_path.decode()) for r in desk.requests] == [
         ("DELETE", PLACE + "/42"), ("POST", PLACE.removesuffix("orders") + "previewOrder")]
+
+
+@pytest.mark.parametrize("answer, expected", [
+    (None, "accepted"), (httpx.Response(400), "refused"), (httpx.Response(201), "unknown"),
+    (httpx.ConnectTimeout("mock"), "unsent"), (httpx.ReadTimeout("mock"), "unknown"),
+])
+def test_replace_sends_one_request_and_parses_the_replacement_id(desk, answer, expected):
+    receipt = desk.ask("replace", desk.key, "42", ORDER, answer=answer)
+    request, = desk.requests
+    assert request.method == "PUT" and request.url.raw_path.decode() == PLACE + "/42"
+    assert receipt.outcome == expected and receipt.order_id == ("123456789" if expected == "accepted" else None)
+
+
+def test_replace_runs_preflight_after_the_limiter_and_can_refuse_without_http(desk):
+    def closed():
+        assert desk.shared.waited == 1
+        return "The switch was pulled."
+
+    receipt = desk.ask("replace", desk.key, "42", ORDER, preflight_check=closed)
+    assert receipt.outcome == "unsent" and not desk.requests
 
 
 @pytest.mark.parametrize("order_id", ["", None, "1/../2", "1?x", "abc", "1\n"])

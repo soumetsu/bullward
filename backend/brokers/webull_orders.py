@@ -38,7 +38,8 @@ log = logging.getLogger("bullward.brokers.webull_orders")
 
 UNAVAILABLE = "Webull live trading is not available for this account."
 PLACE, CANCEL, PREVIEW = "/trading/orders/place", "/trading/orders/cancel", "/trading/orders/preview"
-RATES = {PLACE: (500, 60.0), CANCEL: (500, 60.0), PREVIEW: (120, 10.0)}     # below the documented 600, 600 and 150
+REPLACE = "/trading/orders/replace"
+RATES = {PLACE: (500, 60.0), CANCEL: (500, 60.0), REPLACE: (120, 60.0), PREVIEW: (120, 10.0)}
 MAX_WAIT = 10.0         # seconds one request may wait for its rate limit
 REFUSALS = frozenset({400, 401, 403, 404, 417, 429})        # Webull answered that it did not take the request
 TWICE = re.compile(r"duplicat|repeat|already|client.?order.?id|(?<!not )\bexists?\b", re.I)      # it may have this order: not "refused"
@@ -87,8 +88,10 @@ def order_json(intent) -> dict:
     if intent["asset_type"] == "equity":
         return order
     fields = option_fields(intent["instrument"])
+    strike = fields["strike"]
     return {**order, "symbol": fields["underlying"], "option_strategy": "SINGLE", "position_intent": INTENTS[intent["side"]],
-            "legs": [{**common, "symbol": fields["underlying"], "strike_price": format(fields["strike"], ".2f"),
+            "legs": [{**common, "symbol": fields["underlying"],
+                      "strike_price": format(strike, ".2f" if strike == round(strike, 2) else ".3f"),
                       "option_expire_date": fields["expiry"].isoformat(), "option_type": fields["option_type"]}]}
 
 
@@ -108,6 +111,9 @@ class WebullOrders:
     async def cancel(self, fingerprint: str, reference: str) -> Receipt:
         """``accepted`` means that Webull took the request, not that the order is cancelled or had no fill."""
         return await self._send(CANCEL, fingerprint, reference, {"client_order_id": reference})
+
+    async def replace(self, fingerprint: str, order: dict, reference: str) -> Receipt:
+        return await self._send(REPLACE, fingerprint, reference, {"modify_orders": [{**order, "client_order_id": reference}]})
 
     async def preview(self, fingerprint: str, order: dict) -> Receipt:
         """Only an estimate of the cost and the fee. ``refused`` carries the reason why Webull would not take the order."""

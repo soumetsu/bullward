@@ -4,9 +4,17 @@ import test from 'node:test'
 import {
   buildQuoteStrip,
   buildReviewSummary,
+  canModifyRemote,
   easternDateKey,
   estimateOrderTicket,
+  hoursChoices,
+  localModifyBody,
+  localModifyDraft,
+  localOrderPath,
   midPrice,
+  remoteModifyBody,
+  remoteModifyDraft,
+  webullOrderPath,
   pricePicks,
   sharesHeld,
   formatMoney,
@@ -567,4 +575,61 @@ test('sharesHeld counts one ticker in this account and in all, without contracts
   assert.deepEqual(sharesHeld(all, 'a', 'SPY', { symbol: 'SPY', shares: 4 }), { here: 4, total: 7.5, accounts: 3 }, 'the newer reading of this account counts, once')
   assert.deepEqual(sharesHeld(all, 'a', 'SPY', { symbol: 'QQQ', shares: 4 }), { here: 2, total: 5.5, accounts: 3 }, 'a reading of another ticker does not')
   assert.deepEqual(sharesHeld([], 'a', 'SPY'), { here: 0, total: 0, accounts: 0 })
+})
+
+test('a change of a local paper order sends only what changed since the form opened', () => {
+  const item = { id: 7, quantity: 5, order_type: 'limit', trigger_price: '190', hours: 'all_day' }
+  assert.equal(localOrderPath(item.id), '/api/paper/orders/7/modify')
+  const before = localModifyDraft(item)
+  assert.deepEqual(before, { quantity: '5', type: 'limit', price: '190', hours: 'all_day' })
+  const change = (changes, context) => localModifyBody('live', before, { ...before, ...changes }, context)
+  assert.match(change({}).error, /Change something/)
+  assert.deepEqual(change({ price: '191' }).body, { book: 'live', trigger_price: '191' })
+  assert.deepEqual(change({ quantity: '2' }).body, { book: 'live', quantity: 2 })
+  assert.deepEqual(change({ type: 'market' }).body, { book: 'live', order_type: 'market', trigger_price: null })
+  assert.deepEqual(change({ type: 'stop' }).body, { book: 'live', order_type: 'stop', trigger_price: '190', hours: 'regular' })
+  assert.equal('hours' in change({ type: 'stop' }, { live: false }).body, false)          // a replay order
+  assert.match(change({ quantity: '0' }).error, /whole number/)
+  assert.equal(change({ quantity: '1000000' }).error, '')
+  assert.match(change({ quantity: '1000001' }).error, /1,000,000/)
+  assert.match(change({ price: '' }).error, /limit price/)
+  const close = localModifyDraft({ ...item, quantity: null })
+  assert.equal('quantity' in localModifyBody('live', close, { ...close, price: '1' }).body, false)
+  assert.deepEqual(hoursChoices('limit').map(choice => choice.id), ['regular', 'extended', 'all_day'])
+  assert.deepEqual([hoursChoices('market'), hoursChoices('stop').map(choice => choice.id)], [[], ['regular']])
+})
+
+test('a change of a Webull paper order sends only what was changed, and never trading hours', () => {
+  assert.equal(webullOrderPath('a/b', 'cancel'), '/api/paper/webull/orders/a%2Fb/cancel')
+  const ticket = { ref: 'r', code: 'SPY', qty: '5', status: 'working', hours: 'extended' }
+  const change = (changes, known = ticket) => remoteModifyBody('b', remoteModifyDraft(known), { ...remoteModifyDraft(known), ...changes })
+  assert.match(change({}).error, /Change something/)
+  assert.deepEqual(change({ quantity: '3' }).body, { book: 'b', quantity: 3 })
+  assert.deepEqual(change({ limit: '12.50' }).body, { book: 'b', limit_price: '12.50' })
+  assert.deepEqual(change({ type: 'stop_limit', limit: '9', stop: '10', tif: 'gtc' }).body, { book: 'b', order_type: 'stop_limit', limit_price: '9', stop_price: '10', time_in_force: 'gtc' })
+  assert.match(change({ type: 'limit' }).error, /limit price/)
+  assert.match(change({ limit: '-1' }).error, /above zero/)
+  const stated = { ...ticket, order_type: 'LIMIT', limit_price: '10', time_in_force: 'DAY' }
+  assert.deepEqual(change({ limit: '11' }, stated).body, { book: 'b', limit_price: '11' })
+  assert.equal('hours' in remoteModifyDraft(ticket), false)
+})
+
+test('Webull order type names are read as the form names them, and its caps are the backend’s', () => {
+  const types = ['STOP_LOSS', 'STOP_LOSS_LIMIT', 'LIMIT', 'MARKET'].map(order_type => remoteModifyDraft({ order_type }).type)
+  assert.deepEqual(types, ['stop', 'stop_limit', 'limit', 'market'])
+  const before = remoteModifyDraft({ qty: '2', order_type: 'LIMIT', limit_price: '10' })
+  const change = changes => remoteModifyBody('b', before, { ...before, ...changes })
+  assert.equal(change({ limit: '1000000' }).error, '')
+  assert.match(change({ limit: '1000000.01' }).error, /1,000,000/)
+  assert.match(change({ quantity: '1000001' }).error, /1,000,000/)
+  // A price edit never resends a quantity, whatever the order says by now.
+  assert.deepEqual(change({ limit: '11' }).body, { book: 'b', limit_price: '11' })
+})
+
+test('canModifyRemote allows manual Webull stock orders and hides Modify for options and automated orders', () => {
+  assert.equal(canModifyRemote({ ref: 'r1', code: 'SPY', automated: false }), true)
+  assert.equal(canModifyRemote({ ref: 'r1', code: 'SPY', automated: true }), false)
+  assert.equal(canModifyRemote({ code: 'SPY', automated: false }), false)
+  assert.equal(canModifyRemote({ ref: 'r1', code: 'SPY261221C00500000', automated: false }), false)
+  assert.equal(canModifyRemote({ ref: 'r1', code: 'SPY', instrument: 'OPTION', automated: false }), false)
 })

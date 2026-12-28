@@ -357,7 +357,9 @@ async def refresh(provider: Provider, profile: Profile, path: Database):
         linked = (await asyncio.to_thread(live.scope, path, profile)).get(provider)
         if not linked:
             raise HTTPException(409, f"No {live.PROVIDERS[provider]} account is linked.")
-        asked = _ask(provider, get_service().snapshot(provider, linked=linked, fresh=True))
+        service = get_service()
+        service.refresh_order_windows(provider, linked)
+        asked = _ask(provider, service.snapshot(provider, linked=linked, fresh=True))
     snapshot = await _answer(provider, asked)
     async with _unchanged(provider, asked):
         await asyncio.to_thread(live.record, path, profile, snapshot)

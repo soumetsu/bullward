@@ -6,7 +6,7 @@ import { dayChange } from '../portfolioFormatting'
 import { dropRetry, keepRetry, orderRefused, savedRetry } from '../orderRetry'
 import { DEFAULT_SYMBOL } from '../routes'
 import { marketNote } from '../orderHours'
-import { easternDateKey, formatMoney, formatPrice, formatQty, formatUtcTimestamp, sharesHeld } from '../orderTicket'
+import { easternDateKey, formatMoney, formatPrice, formatQty, formatUtcTimestamp, localOrderPath, sharesHeld, webullOrderPath } from '../orderTicket'
 import OptionChain from './OptionChain.vue'
 import OrderTicket from './OrderTicket.vue'
 import TradingBlotter from './TradingBlotter.vue'
@@ -258,6 +258,34 @@ async function cancel(id) {
   }
 }
 
+/** One change to an open order. The list is read again after it, whatever came of it. */
+async function changeOrder(send, told, done = () => {}) {
+  if (submitting.value || retry.value || props.locked || archived.value) return done(false)
+  submitting.value = true
+  emit('busy', true)
+  error.value = ''
+  notice.value = ''
+  let accepted = false
+  try {
+    notice.value = told(await send())
+    accepted = true
+    emit('ordered')
+  } catch (cause) {
+    error.value = cause.message
+  } finally {
+    await refresh()
+    submitting.value = false
+    emit('busy', false)
+    done(accepted, error.value)
+  }
+}
+const modify = ({ id, body, done }) => changeOrder(() => postJson(localOrderPath(id), body), () => `Paper order #${id} changed.`, done)
+const cancelRemote = ({ ref, automated }) => changeOrder(
+  () => postJson(webullOrderPath(ref, 'cancel'), { book: selectedBook.value, ...(automated ? { allow_automated: true } : {}) }),
+  result => result?.message || `Webull paper cancel: ${result?.status ?? 'requested'}.`)
+const modifyRemote = ({ ref, body, done }) => changeOrder(() => postJson(webullOrderPath(ref, 'modify'), body),
+  result => result?.message || `Webull paper change: ${result?.status ?? 'requested'}.`, done)
+
 async function fillHere(id) {
   submitting.value = true
   emit('busy', true)
@@ -484,6 +512,7 @@ onBeforeUnmount(() => {
           :locked="locked"
           :submitting="submitting"
           :retry="retry"
+          :book="selectedBook"
           :quote="quote"
           :estimated="Boolean(summary?.estimated)"
           :default-tab="defaultBlotterTab"
@@ -491,6 +520,9 @@ onBeforeUnmount(() => {
           :ai-liquidate-state="aiLiquidateState"
           :can-select-symbol="Boolean(ordersOnly && live)"
           @cancel-order="cancel"
+          @modify-order="modify"
+          @cancel-remote-order="cancelRemote"
+          @modify-remote-order="modifyRemote"
           @fill-here="fillHere"
           @update:closed-period="closedPeriod = $event"
           @request-ai-liquidate="requestAiLiquidate"

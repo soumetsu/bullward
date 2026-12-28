@@ -98,6 +98,15 @@ def test_cancel_and_preview_have_their_own_paths(desk):
     assert asked.url.path == "/trading/orders/preview" and len(used) == 32 and used != INTENT
 
 
+def test_replace_preserves_the_third_strike_decimal(desk):
+    modified = orders.order_json(dict(CALL, instrument="SPY270115C00600125"))
+    assert desk.ask("replace", desk.key, modified, INTENT).outcome == "accepted"
+    request, = desk.requests
+    assert request.method == "POST" and request.url.path == "/trading/orders/replace"
+    replaced, = json.loads(request.content)["modify_orders"]
+    assert replaced["client_order_id"] == INTENT and replaced["legs"][0]["strike_price"] == "600.125"
+
+
 @pytest.mark.parametrize("changes, wanted", [
     (dict(side="sell", order_type="stop", limit_price=None, stop_price="180", time_in_force="gtc"),
      dict(side="SELL", order_type="STOP_LOSS", stop_price="180.00", time_in_force="GTC")),

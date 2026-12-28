@@ -1,6 +1,6 @@
 """Paper venues. Only the fixed Webull sandbox can receive an external order."""
 import asyncio
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, UTC
 from decimal import Decimal as D
 from hashlib import sha256
@@ -22,9 +22,12 @@ lock = RLock()  # Compatibility name; used only for short local account-link mut
 _order_locks_guard = RLock()
 _order_locks = {}
 _dispatch_locks = {}
+_buy_locks = {}
+_buy_turns = {}  # (database, book) -> how many purchases have held the buy lock
 _account_keys = {}  # link fingerprint -> account key; memory only, never stored or logged
 _sync_numbers = count(1)
 _placing = set()  # tickets whose PLACE request is still queued or in flight in this process
+_replacing = set()  # orders whose REPLACE request is still queued or in flight in this process
 _synced = {}  # (database, book) -> number of the newest saved refresh
 _detail_turns = {}  # (database, book) -> how many refreshes have asked for order details
 HISTORY_PAGES = 5
@@ -36,6 +39,11 @@ UNCERTAIN_PASSES = 3    # then on every third pass; never more than one such rea
 DETAIL_READS = 5     # order details asked for in one full refresh; more unresolved orders take turns
 ORDER_STATUS = {"partial_filled": "partially_filled"}
 TERMINAL_ORDER_STATUSES = ("filled", "cancelled", "canceled", "rejected", "expired", "failed")
+UNRESOLVED_STATUSES = ("preparing", "unconfirmed", "uncertain")     # tickets whose outcome only Webull's own report settles
+NOT_TAKEN = (400, 401, 403, 417, 429)       # answers that prove Webull did not take a request
+ORDER_TYPES = {"market": "MARKET", "limit": "LIMIT", "stop": "STOP_LOSS", "stop_limit": "STOP_LOSS_LIMIT"}
+FROM_ORDER_TYPE = {theirs: ours for ours, theirs in ORDER_TYPES.items()}
+PENDING = "pending_replacements"    # in the saved snapshot: ref -> the terms a replacement asked for and when it was sent
 now = lambda: datetime.now(UTC).isoformat()
 
 
@@ -54,6 +62,25 @@ def entry_dispatch_lock(db, book):
     """Serialize the final automated BUY dispatch with Pause for its book."""
     with _order_locks_guard:
         return _dispatch_locks.setdefault((db.resolve(), book), RLock())
+
+
+@contextmanager
+def buy_lock(db, book):
+    """One Webull purchase of a book at a time, whatever its symbol: they all spend the same cash. Held from the check of
+    the cash until the purchase is on record. Always taken after the symbol lock and before the dispatch lock."""
+    key = (Path(db).resolve(), book)
+    with _order_locks_guard:
+        lock = _buy_locks.setdefault(key, RLock())
+    with lock:
+        try:
+            yield
+        finally:
+            _buy_turns[key] = buy_turn(db, book) + 1
+
+
+def buy_turn(db, book):
+    """Changes with every purchase. An account read before the turn changed may not show what that purchase spends."""
+    return _buy_turns.get((Path(db).resolve(), book), 0)
 
 
 class Outcome(NamedTuple):
@@ -126,6 +153,8 @@ def unresolved_orders(c, book):
         UNION SELECT id, side, qty, code FROM tickets WHERE book=? AND side='BUY' AND job IS NOT NULL
             AND status NOT IN ('filled','cancelled','canceled','rejected','expired','failed')
             AND status IN ('unconfirmed','uncertain')
+        UNION SELECT t.id, t.side, t.qty, t.code FROM sandbox_book b, json_each(b.snapshot,'$.pending_replacements') s
+            JOIN tickets t ON t.id=s.key AND t.book=b.book WHERE b.book=? AND t.status IN ('unconfirmed','uncertain')
         UNION SELECT t.id, t.side, t.qty, t.code FROM automation_positions p JOIN tickets t ON t.id=p.exit_ref
             WHERE {active} AND p.venue='webull' AND p.status='exiting' AND (t.status IN ('unconfirmed','uncertain')
                 OR (t.status IN ('cancelled','canceled','expired') AND NOT coalesce(
@@ -135,7 +164,7 @@ def unresolved_orders(c, book):
                 AND t.status IN ('unconfirmed','uncertain','cancelled','canceled','expired')
         UNION SELECT json_extract(s.value,'$.ref'), 'SELL', json_extract(s.value,'$.sold'), p.code
             FROM automation_positions p, json_each(p.sizing,'$.exit_uncertain') s WHERE {active}""",
-                     (book, week, book, book, book, book)).fetchall()
+                     (book, week, book, book, book, book, book)).fetchall()
 
 
 def automation_flat(c, book):
@@ -320,6 +349,9 @@ def _orders(group,read_at):
             submitted=o.get("place_time_at"),status=ORDER_STATUS.get(status,status),read_at=read_at))
         if hours:=order_hours.FROM_WEBULL.get(o.get("support_trading_session")):
             rows[-1]["hours"]=hours     # beyond regular hours
+        if kind:=o.get("order_type"):
+            rows[-1]["order_type"]=FROM_ORDER_TYPE.get(kind,str(kind).lower())
+        rows[-1].update({name:o[name] for name in ("limit_price","stop_price","time_in_force") if o.get(name)})
     return rows
 
 
@@ -403,7 +435,25 @@ def _apply_order(c,book,order):
             row["status"] in ("cancelled","canceled","expired") and not outcome.settled
             and not (waiting and outcome.kind=="uncertain")):
         status=row["status"]
+    pending=resized_terms=_pending(c,book).get(order["ref"]) if row["status"] in UNRESOLVED_STATUSES else None
+    resized=pending and "was_qty" in pending
+    if pending:
+        # FILLED without a quantity means the whole order, but which size: the old or the new one? Only Webull can say.
+        if resized and order["status"]=="filled" and risk._dec(order.get("filled_qty")) is None and (
+                risk._dec(order.get("qty"))!=D(pending["qty"])):
+            outcome,status=Outcome("uncertain",None,outcome.price),"uncertain"
+        if resized and outcome.kind=="working" and order["ref"] not in _replacing and _outgrew(order,pending):
+            pending["outgrown"]=str(order["qty"])
+            _set_pending(c,book,order["ref"],pending)
+        if outcome.settled or (row["status"]=="unconfirmed" and outcome.kind=="working" and _shows(order,pending)):
+            _set_pending(c,book,order["ref"],None)
+            pending=None
+        elif outcome.kind=="working":
+            status=row["status"]        # an older report, or one from before the replacement took effect
     c.execute("UPDATE tickets SET status=? WHERE id=?",(status,order["ref"]))
+    if not row["job"] and not pending and row["status"] not in TERMINAL_ORDER_STATUSES:
+        # A size nobody asked for never becomes the ticket's.
+        _apply_terms(c,book,dict(order,qty=None) if resized and _outgrew(order,resized_terms) else order)
     reconcile_exit_fill(c, order)
     if row["job"]:
         if order["side"] == "BUY" and (outcome.kind == "uncertain" or (outcome.filled or 0) >= 1):
@@ -416,11 +466,62 @@ def _apply_order(c,book,order):
     return status
 
 
+def _pending(c,book):
+    """The replacements Webull has not shown yet, by order. Their tickets are unconfirmed or uncertain."""
+    link=linked(c,book)
+    return json.loads(link["snapshot"]).get(PENDING) or {} if link else {}
+
+
+def _set_pending(c,book,ref,terms):
+    data=json.loads(linked(c,book)["snapshot"])
+    waiting=data.pop(PENDING,None) or {}
+    waiting.pop(ref,None)
+    if terms:
+        waiting[ref]=terms
+    if waiting:
+        data[PENDING]=waiting
+    c.execute("UPDATE sandbox_book SET snapshot=? WHERE book=?",(json.dumps(data),book))
+
+
+def _read_since(order,wanted):
+    return bool(order.get("read_at")) and datetime.fromisoformat(order["read_at"])>=datetime.fromisoformat(wanted["sent_at"])
+
+
+def _shows(order,wanted):
+    """Whether a working report proves a replacement: read after it was sent, and with every term it asked for."""
+    return (_read_since(order,wanted) and order.get("order_type")==wanted["order_type"] and (order.get("time_in_force") or "DAY")==wanted["time_in_force"]
+            and all(risk._dec(order.get(field))==D(wanted[field]) for field in ("qty","limit_price","stop_price") if field in wanted))
+
+
+def _outgrew(order,wanted):
+    """Whether a fill that met a change of size left the order larger than asked for. Webull does not document if the new
+    size counts units that filled already. Nothing had filled when the change was sent, so a fill since then with a
+    larger total can trade too much, whether Webull added the two or has not applied the change."""
+    total,filled=risk._dec(order.get("qty")),risk._dec(order.get("filled_qty")) or 0
+    return _read_since(order,wanted) and total is not None and total>D(wanted["qty"]) and (filled>0 or total>D(wanted["was_qty"]))
+
+
+def _apply_terms(c,book,order):
+    """Give a manual ticket the size and limit Webull reports. They differ only after a modification, which is recorded
+    here and nowhere else: the ticket never claims a change that Webull has not shown."""
+    ticket=c.execute("SELECT qty,price FROM tickets WHERE book=? AND id=?",(book,order["ref"])).fetchone()
+    qty,limit=risk._dec(order.get("qty")),risk._dec(order.get("limit_price"))
+    old=risk._dec(ticket["price"])
+    if qty is None or qty<1 or qty%1:
+        qty=ticket["qty"]
+    price=_limit_text(limit) if limit is not None and limit>0 and limit!=old else ticket["price"]
+    if (qty,price)!=(ticket["qty"],ticket["price"]):
+        c.execute("UPDATE tickets SET qty=?,price=? WHERE book=? AND id=?",(int(qty),price,book,order["ref"]))
+
+
 def save(c,book,data):
     previous = linked(c, book)
+    waiting = {}
     if previous:
-        _keep_sell_profit(data, json.loads(previous["snapshot"]))
-    c.execute("UPDATE sandbox_book SET snapshot=? WHERE book=?",(json.dumps(data),book))
+        old = json.loads(previous["snapshot"])
+        _keep_sell_profit(data, old)
+        waiting = {PENDING: old[PENDING]} if old.get(PENDING) else {}
+    c.execute("UPDATE sandbox_book SET snapshot=? WHERE book=?",(json.dumps({**data,**waiting}),book))
     c.execute("UPDATE paper_accounts SET cash=? WHERE id=?",(data["cash"],book))
     for order in data["broker_orders"]:
         _apply_order(c,book,order)
@@ -522,7 +623,12 @@ def check_order(db,book,ref):
         detail=sandbox("orders/get",dict(account_id=key,client_order_id=ref))
     except webull.WebullError as error:
         return "missing" if error.http_status==417 else None
-    if detail.get("client_order_id")!=ref or not detail.get("orders"):
+    return _record_detail(db,book,key,ref,detail,read_at)
+
+
+def _record_detail(db,book,key,ref,detail,read_at):
+    """Reconcile one answered orders/get. Its status, or None when it is not about this order and account."""
+    if not isinstance(detail,dict) or detail.get("client_order_id")!=ref or not detail.get("orders"):
         return None
     status=None
     with transaction(db) as c:
@@ -535,17 +641,417 @@ def check_order(db,book,ref):
     return status
 
 
+def _send_cancel(key,ref):
+    sandbox("orders/cancel",{},json.dumps(dict(account_id=key,client_order_id=ref),separators=(",", ":")).encode())
+
+
 def cancel_order(db,book,ref):
     """Ask Webull to cancel one order. The reply is never proof: the caller confirms with check_order."""
-    key=_account_key(db,book)
-    if not key:
-        return False
-    body=json.dumps(dict(account_id=key,client_order_id=ref),separators=(",", ":")).encode()
     try:
-        sandbox("orders/cancel",{},body)
-    except webull.WebullError:
+        key=_account_key(db,book)
+        if not key:
+            return False
+        _send_cancel(key,ref)
+    except webull.WebullError as error:
+        logging.getLogger(__name__).warning("Webull did not confirm a cancel request (%s, HTTP %s)",error.status,error.http_status)
         return False
     return True
+
+
+# ---------------------------------------------------------------- the owner's own cancel and modify
+
+def _automation_owns(c,book,ref):
+    """Whether automation sent this order. A protective sell has no job, only the position it closes."""
+    return bool(c.execute("SELECT 1 FROM tickets WHERE book=? AND id=? AND job IS NOT NULL",(book,ref)).fetchone()
+                or exists(c,"automation_positions") and c.execute(
+                    """SELECT 1 FROM automation_positions WHERE book=? AND (entry_ref=? OR exit_ref=?
+                       OR json_extract(sizing,'$.exit_dispatch_ref')=?) LIMIT 1""",(book,ref,ref,ref)).fetchone())
+
+
+def _manual_target(db,book,ref,verb,allow_automated=False):
+    """The instrument code of a working order the owner may cancel or modify; ValueError says why not. No network."""
+    from .paper_automation import _reader
+    with _reader(Path(db)) as c:
+        link=linked(c,book)
+        if not link:
+            raise ValueError("This portfolio is not linked to a Webull paper account.")
+        ticket=c.execute("SELECT code,qty,status FROM tickets WHERE book=? AND id=?",(book,ref)).fetchone()
+        data=json.loads(link["snapshot"])
+        rows=[order for order in data.get("broker_orders",()) if order["ref"]==ref]
+        changing=ref in (data.get(PENDING) or {})
+        automated=_automation_owns(c,book,ref)
+    if not ticket and not rows:
+        raise ValueError("Choose a Webull paper order in this portfolio.")
+    if len(rows)>1:
+        raise ValueError("This order is part of a bracket. Change it in Webull.")
+    statuses=[ticket["status"]] if ticket else []
+    statuses+=["uncertain" if order_outcome(order,ticket and ticket["qty"]).kind=="uncertain" else order["status"] for order in rows]
+    if over:=next((status for status in statuses if status in TERMINAL_ORDER_STATUSES),None):
+        raise ValueError(f"This order is already {over}.")
+    if changing and verb=="modify":
+        raise ValueError("Webull has not reported your last change of this order yet. Wait until it does, or cancel the order.")
+    if changing and statuses[0]=="unconfirmed":
+        statuses=statuses[1:]       # Webull showed this order working before the change, so it can be cancelled
+    if ref in _placing or any(status in UNRESOLVED_STATUSES for status in statuses):
+        raise ValueError("Webull has not confirmed the state of this order yet. Wait until it does, then try again.")
+    if automated and not allow_automated:
+        raise ValueError("Stop or pause automation before modifying an automated order." if verb=="modify" else
+                         "Automation sent this order. Confirm that you want to cancel an automated order.")
+    return ticket["code"] if ticket else rows[0]["code"]
+
+
+def _manual_key(db,book):
+    try:
+        key=_account_key(db,book)
+    except webull.WebullError as error:
+        raise ValueError(_failure(error,"Nothing was sent.","")) from None
+    if not key:
+        raise ValueError("The linked Webull paper account could not be confirmed. Nothing was sent.")
+    return key
+
+
+def _failure(error,refused,unknown):
+    """One failed Webull request in words, without identifiers: what is certain (``refused``) or not (``unknown``)."""
+    if not error.sent:
+        return "Webull could not be reached. "+refused
+    if error.http_status==429:
+        return "Webull's request limit was reached. "+refused+" Try again in a minute."
+    if error.http_status==401:
+        return "Webull rejected the paper account's sign-in. "+refused
+    if error.http_status in NOT_TAKEN:
+        words=_said(error)
+        return "Webull refused the request. "+refused+(f' It says: "{words}"' if words else "")
+    return ("Webull did not answer the request. "+(unknown or refused)).strip()
+
+
+def _may_have_changed(error):
+    """Whether the order itself is worth reading after this failure: Webull saw the request and judged the order, or
+    never said what it did with it."""
+    return error.sent and error.http_status not in (401,429)
+
+
+def _reread(db,book,ref):
+    """Best effort after a cancel or modify: read this order, then the account. Returns the status now on record. The
+    monitor repeats both reads, so a failure here loses nothing."""
+    from .paper_automation import _reader
+    try:
+        check_order(db,book,ref)
+        refresh(db,book)
+    except Exception as error:
+        logging.getLogger(__name__).warning("Reading the Webull paper account after an order change failed (%s)",type(error).__name__)
+    with _reader(Path(db)) as c:
+        if ticket:=c.execute("SELECT status FROM tickets WHERE book=? AND id=?",(book,ref)).fetchone():
+            return ticket["status"]
+        orders=json.loads(linked(c,book)["snapshot"]).get("broker_orders",())
+        return next((order["status"] for order in orders if order["ref"]==ref),None)
+
+
+def cancel_manual_order(db,book,ref,*,allow_automated=False):
+    """Ask Webull to cancel one working order for the owner. Its own report, never the reply, ends the order."""
+    code=_manual_target(db,book,ref,"cancel",allow_automated)
+    with webull.priority(webull.ORDER):
+        failure=None
+        with symbol_order_lock(book,code,len(code)>15):
+            _manual_target(db,book,ref,"cancel",allow_automated)    # the order may have ended while this waited
+            key=_manual_key(db,book)
+            try:
+                _send_cancel(key,ref)
+            except webull.WebullError as error:
+                failure=error
+        if failure and not _may_have_changed(failure):
+            raise ValueError(_failure(failure,"The order was not cancelled.",""))
+        status=_reread(db,book,ref)
+    ended={"filled":"The order is already filled.","cancelled":"Webull reports the order as cancelled."}.get(status)
+    if failure and status!="cancelled":
+        words=_failure(failure,"The order was not cancelled.","The cancel may still take effect, so check the order before you try again.")
+        raise ValueError(f"{words} {ended}" if ended else words)
+    return dict(ref=ref,status="cancel_requested",message=ended or
+                "Webull took the cancel request. The order can still fill until Webull reports it as cancelled.")
+
+
+def _tick_price(value,name):
+    price=D(_positive_price(value,name))
+    if price>1_000_000:
+        raise ValueError(f"Invalid {name}.")
+    tick=D(".01") if price>=1 else D(".0001")
+    if price%tick:
+        raise ValueError(f"The {name} must be a multiple of {tick}.")
+    return price
+
+
+def _replacement(order,ref,side,wanted):
+    """(modify_orders item, new size, old size, most a purchase can cost, what the order it replaces already reserves) for
+    one working stock order as Webull just reported it. Every value comes from that report or the owner; nothing is guessed.
+    Webull's documentation does not say whether ``quantity`` counts units that already filled, so a partly filled order
+    keeps its size, and a size that stays is not sent."""
+    total,filled=risk._dec(order.get("total_quantity")),risk._dec(order.get("filled_quantity"))
+    if total is None or total<=0 or total%1:
+        raise ValueError("Webull did not state the size of this order. Nothing was sent.")
+    qty=total if wanted["quantity"] is None else D(wanted["quantity"])
+    if qty!=total and filled is None:
+        raise ValueError("Webull did not state how much of this order has filled, so its quantity cannot be changed.")
+    if qty!=total and filled!=0:
+        raise ValueError("Part of this order has filled, so its quantity cannot be changed. Cancel the rest and place a new order.")
+
+    hours=order_hours.FROM_WEBULL.get(order.get("support_trading_session"),order_hours.REGULAR)
+    if wanted["hours"] not in (None,hours):
+        raise ValueError("Webull cannot change the trading hours of a working order. Cancel it and place a new one.")
+
+    was=FROM_ORDER_TYPE.get(order.get("order_type"))
+    kind=wanted["order_type"] or was
+    if was is None:
+        raise ValueError("Webull reports an order type that cannot be modified here. Cancel it and place a new order.")
+    if hours!=order_hours.REGULAR and kind!="limit":
+        raise ValueError("Only a limit order works outside regular hours. Cancel this order and place a new one.")
+
+    prices={}
+    for field,name,kinds in (("limit_price","limit price",("limit","stop_limit")),("stop_price","stop price",("stop","stop_limit"))):
+        if kind in kinds:
+            value=wanted[field] if wanted[field] is not None else order.get(field) or None
+            if value is None:
+                raise ValueError(f"Enter a {name}.")
+            prices[field]=_tick_price(value,name)
+        elif wanted[field] is not None:
+            raise ValueError(f"A {kind} order takes no {name}.")
+    if kind=="stop_limit" and (prices["limit_price"]>prices["stop_price"] if side=="SELL" else prices["limit_price"]<prices["stop_price"]):
+        raise ValueError("The limit price of a stop-limit sell cannot be above its stop price." if side=="SELL" else
+                         "The limit price of a stop-limit buy cannot be below its stop price.")
+
+    tif=wanted["time_in_force"] or order.get("time_in_force") or "DAY"
+    if tif not in ("DAY","GTC"):
+        raise ValueError("Time in force must be DAY or GTC.")
+    if tif=="GTC" and kind=="market":
+        raise ValueError("A market order works for one day only.")
+
+    before={field:risk._dec(order.get(field)) for field in prices}
+    if (qty,kind,prices,tif)==(total,was,before,order.get("time_in_force") or "DAY"):
+        raise ValueError("The order already has these terms. Nothing was sent.")
+    item=dict(client_order_id=ref,order_type=ORDER_TYPES[kind],time_in_force=tif,
+              **{field:_limit_text(price) for field,price in prices.items()})
+    if qty!=total:
+        item["quantity"]=str(int(qty))
+    if side=="BUY" and "limit_price" not in prices:
+        raise ValueError("A market or stop buy has no highest price, so its cost cannot be checked. Use a limit or stop-limit order.")
+    had=risk._dec(order.get("limit_price")) if was in ("limit","stop_limit") else None
+    cost=(qty-(filled or 0))*prices["limit_price"] if side=="BUY" else D(0)
+    reserved=(total-(filled or 0))*had if side=="BUY" and had is not None and had>0 else D(0)
+    return item,qty,total,cost,reserved
+
+
+def _fresh_account(db,book):
+    """The whole account, read now. Nothing may be sized from an older or incomplete one."""
+    try:
+        return refresh(db,book)[1]
+    except webull.WebullError as error:
+        raise ValueError(_failure(error,"Nothing was sent.","The account could not be read first, so nothing was sent.")) from None
+    except Exception as error:
+        logging.getLogger(__name__).warning("Reading the Webull paper account before an order change failed (%s)",type(error).__name__)
+        raise ValueError("The Webull paper account could not be read completely, so nothing was sent.") from None
+
+
+def _committed_buys(db,book,ref):
+    """What other purchases of this book may spend that Webull's buying power may not show yet: changed orders it has not
+    reported, on any symbol, and orders sent today without an answer. Read it before the account, under the buy lock: a
+    report that settles one of them can arrive after the balance was read."""
+    from .paper_automation import _reader
+    with _reader(Path(db)) as c:
+        waiting=_pending(c,book)
+        rows=c.execute("SELECT id,code,qty,price,status,submitted FROM tickets WHERE book=? AND id<>? AND side='BUY' "
+                       "AND status IN ('unconfirmed','uncertain')",(book,ref)).fetchall()
+    moment=datetime.now(UTC)
+    return sum((D(waiting[row["id"]].get("extra","0")) if row["id"] in waiting else
+                D(row["price"])*row["qty"]*(100 if len(row["code"])>15 else 1)
+                if row["status"]=="unconfirmed" and not _session_over(row["submitted"],moment) else D(0) for row in rows),D(0))
+
+
+@contextmanager
+def _spend(db,book,ref,key,option,cost,turn):
+    """Hold the buy lock while a checked purchase is sent. If another purchase came first since the account was read,
+    read it again: both may have counted on the same cash."""
+    with buy_lock(db,book):
+        if buy_turn(db,book)!=turn:
+            committed=_committed_buys(db,book,ref)
+            fresh,data=refresh(db,book)
+            if fresh!=key:
+                raise ValueError("The linked paper account changed.")
+            if min(D(data["cash"]),D(data["option_power" if option else "buying_power"]))-committed<cost:
+                raise ValueError("Insufficient Webull paper buying power.")
+        yield
+
+
+def _check_cover(db,book,data,committed,ref,code,side,qty,total,cost,reserved):
+    """A change that sells or spends more must be covered by the account just read, beside every other open order. Only
+    the replaced order itself is left out."""
+    from .paper_automation import _reader
+    if side=="SELL" and qty<=total or side=="BUY" and cost<=reserved:
+        return
+    with _reader(Path(db)) as c:
+        waiting=_pending(c,book)
+        marks=",".join("?" for _ in TERMINAL_ORDER_STATUSES)
+        others=c.execute(f"SELECT id,code,side,qty FROM tickets WHERE book=? AND id<>? AND status NOT IN ({marks})",
+                         (book,ref,*TERMINAL_ORDER_STATUSES)).fetchall()
+    if side=="SELL":
+        held=sum(D(str(p["shares"])) for p in data["position_details"] if p["symbol"]==code)
+        promised={}
+        for order in data["broker_orders"]:
+            if order["code"]!=code or order["side"]=="BUY" or order["ref"]==ref or (outcome:=order_outcome(order)).kind!="working":
+                continue
+            units=risk._dec(order["qty"])
+            if units is None:
+                raise ValueError("Webull did not state the size of another open sell order. Nothing was sent.")
+            promised[order["ref"]]=promised.get(order["ref"],D(0))+max(units-(outcome.filled or 0),D(0))
+        for row in others:      # not in Webull's list yet, over without a certain quantity, or being resized itself
+            if row["code"]==code and row["side"]=="SELL":
+                promised.setdefault(row["id"],D(row["qty"]))
+                promised[row["id"]]=max(promised[row["id"]],D(waiting.get(row["id"],{}).get("qty",0)))
+        if qty+(taken:=sum(promised.values()))>held:
+            raise ValueError(f"Insufficient Webull holdings. The account holds {_limit_text(held)}"
+                             +(f" and other open sell orders cover {_limit_text(taken)}." if taken else "."))
+        return
+    cash,power=risk._dec(data["cash"]),risk._dec(data["buying_power"])
+    if cash is None or power is None or cost>cash-committed or cost-reserved>power-committed:
+        raise ValueError("Insufficient Webull paper buying power."+(
+            f" Other buy orders Webull has not confirmed yet may need {_limit_text(committed)}." if committed else ""))
+
+
+def _fence_replacement(db,book,ref,code,side,order,item,qty,total,cost,reserved):
+    """Put the replacement on record before it is sent, for an order placed elsewhere too. Returns the status to go back
+    to if Webull refuses it, and the record. The ticket stays unconfirmed until a later report shows these terms or the
+    end, and until then ``extra`` is what a purchase may spend beyond the order it replaces."""
+    terms=dict(sent_at=now(),qty=str(int(qty)),**{field:item[field] for field in ("limit_price","stop_price","time_in_force") if field in item},
+               order_type=FROM_ORDER_TYPE[item["order_type"]],extra=str(max(cost-reserved,D(0))),
+               **({"was_qty":str(int(total))} if qty!=total else {}))
+    status=order["status"].lower()
+    status=ORDER_STATUS.get(status,status)
+    price=risk._dec(order.get("limit_price")) or risk._dec(order.get("stop_price")) or D(0)
+    marks=",".join("?" for _ in (*TERMINAL_ORDER_STATUSES,*UNRESOLVED_STATUSES))
+    with transaction(db) as c:
+        if not c.execute(f"""INSERT INTO tickets VALUES (?,?,?,?,?,?,'unconfirmed',?,NULL)
+                             ON CONFLICT(id) DO UPDATE SET status='unconfirmed'
+                             WHERE book=excluded.book AND job IS NULL AND status NOT IN ({marks})""",
+                         (ref,book,code,side,int(risk._dec(order["total_quantity"])),_limit_text(price),now(),
+                          *TERMINAL_ORDER_STATUSES,*UNRESOLVED_STATUSES)).rowcount:
+            raise ValueError("The order changed while this was checked. Nothing was sent.")
+        _set_pending(c,book,ref,terms)
+    return status,terms
+
+
+def _lift_fence(db,book,ref,status):
+    """Webull certainly did not take the replacement, so the order is what it was."""
+    with transaction(db) as c:
+        _set_pending(c,book,ref,None)
+        c.execute("UPDATE tickets SET status=? WHERE book=? AND id=? AND status='unconfirmed'",(status,book,ref))
+
+
+def _outgrown(db,book,ref,terms):
+    """The size Webull reports for a resized order that outgrew what was asked for, or None. The order may be over."""
+    from .paper_automation import _reader
+    with _reader(Path(db)) as c:
+        data=json.loads(linked(c,book)["snapshot"])
+    if size:=(data.get(PENDING) or {}).get(ref,{}).get("outgrown"):
+        return size
+    return next((str(order["qty"]) for order in data.get("broker_orders",()) if order["ref"]==ref and _outgrew(order,terms)),None)
+
+
+def _stop_outgrown(db,book):
+    """Cancel what is left of every order that outgrew a change of its size. Repeated with each poll until it ends."""
+    from .paper_automation import _reader
+    with _reader(Path(db)) as c:
+        refs=[ref for ref,terms in _pending(c,book).items() if terms.get("outgrown")]
+    with webull.priority(webull.ORDER):
+        for ref in refs:
+            cancel_order(db,book,ref)
+
+
+def modify_manual_order(db,book,ref,*,quantity=None,order_type=None,limit_price=None,stop_price=None,time_in_force=None,hours=None):
+    """Replace the terms of one working manual order at Webull. None keeps a term. Whatever the reply, the ticket stays
+    unconfirmed until Webull's own report shows the new terms or the end of the order."""
+    wanted=dict(quantity=quantity,order_type=FROM_ORDER_TYPE.get(order_type,order_type),limit_price=limit_price,
+                stop_price=stop_price,time_in_force=time_in_force,hours=hours)
+    if all(value is None for value in wanted.values()):
+        raise ValueError("Choose what to change.")
+    if quantity is not None and (type(quantity) is not int or not 1<=quantity<=1_000_000):
+        raise ValueError("Enter a whole quantity from 1 to 1000000.")
+    if wanted["order_type"] is not None and wanted["order_type"] not in ORDER_TYPES:
+        raise ValueError("Choose a market, limit, stop or stop-limit order.")
+    code=_manual_target(db,book,ref,"modify")
+    if len(code)>15:        # its leg must name a size, and Webull does not say whether that counts contracts that filled
+        raise ValueError("Webull option orders cannot be modified safely in place. Cancel and place a new order.")
+    with webull.priority(webull.ORDER):
+        failure=None
+        with symbol_order_lock(book,code,False):
+            key=_manual_key(db,book)
+            with buy_lock(db,book):     # a sale waits too: the side is only known once Webull has reported the order
+                _manual_target(db,book,ref,"modify")
+                committed=_committed_buys(db,book,ref)
+                account=_fresh_account(db,book)
+                order=_working_report(db,book,key,ref,code)
+                side=order.get("side")
+                if side not in ("BUY","SELL"):
+                    raise ValueError("Webull did not state the side of this order. Nothing was sent.")
+                item,*sizing=_replacement(order,ref,side,wanted)
+                _check_cover(db,book,account,committed,ref,code,side,*sizing)
+                _manual_target(db,book,ref,"modify")        # the reports just read may have settled or changed it
+                was,terms=_fence_replacement(db,book,ref,code,side,order,item,*sizing)
+            body=json.dumps(dict(account_id=key,modify_orders=[item]),separators=(",", ":")).encode()
+            _replacing.add(ref)
+            try:
+                reply=sandbox("orders/replace",{},body)
+                if not isinstance(reply,dict) or not reply or reply.get("client_order_id",ref)!=ref:
+                    failure=webull.WebullError("invalid")
+            except webull.WebullError as error:
+                failure=error
+            finally:
+                _replacing.discard(ref)
+            refused=failure and (not failure.sent or failure.http_status in NOT_TAKEN)
+            if refused:
+                _lift_fence(db,book,ref,was)
+        if failure and not _may_have_changed(failure):
+            raise ValueError(_failure(failure,"The order was not changed.",""))
+        status=_reread(db,book,ref)
+        if not refused and "was_qty" in terms and (size:=_outgrown(db,book,ref,terms)):
+            asked=status not in TERMINAL_ORDER_STATUSES and cancel_order(db,book,ref)
+            if asked:
+                status=_reread(db,book,ref)
+            raise ValueError(f"Part of this order filled during the change, and Webull reports a size of {size} instead of {terms['qty']}. "
+                             +(f"The order is {status}. Check what it filled." if status in TERMINAL_ORDER_STATUSES else
+                               "Webull was asked to cancel the rest but has not confirmed it yet. Check the order." if asked else
+                               "Webull did not confirm the cancel of the rest. It is tried again shortly. Check the order."))
+    ended=f"The order is already {status}." if status in TERMINAL_ORDER_STATUSES else ""
+    waits="" if ended or status not in UNRESOLVED_STATUSES else ("The order stays unconfirmed until Webull reports the new "
+                                                                "terms. Do not place another one. You can still cancel it.")
+    if refused or failure and (ended or waits):
+        words=_failure(failure,"The order was not changed.","The change may still take effect." if waits else "")
+        raise ValueError(" ".join(filter(None,(words,ended or waits))))
+    return dict(ref=ref,status="replace_requested",
+                message=ended or (f"Webull took the change. {waits}" if waits else "Webull reports the new terms."))
+
+
+def _working_report(db,book,key,ref,code):
+    """Webull's own current report of one order, reconciled first. Refuses one that is over, unclear or not a simple order."""
+    read_at=now()
+    try:
+        detail=sandbox("orders/get",dict(account_id=key,client_order_id=ref))
+    except webull.WebullError as error:
+        raise ValueError(_failure(error,"Nothing was sent.","The order could not be read first, so nothing was sent.")) from None
+    unclear=ValueError("Webull did not clearly report this order. Nothing was sent.")
+    try:
+        status=_record_detail(db,book,key,ref,detail,read_at)
+        rows=_orders(detail,read_at) if isinstance(detail,dict) and detail.get("client_order_id")==ref else []
+    except (KeyError,TypeError,AttributeError,ValueError):
+        raise unclear from None
+    if len(rows)!=1 or rows[0]["ref"]!=ref or rows[0]["code"]!=code:
+        raise unclear
+    if status is None:      # an order without a ticket: judge the report itself
+        status=rows[0]["status"]
+    if status in TERMINAL_ORDER_STATUSES:
+        raise ValueError(f"This order is already {status}.")
+    if order_outcome(rows[0]).kind!="working" or status in UNRESOLVED_STATUSES:
+        raise ValueError("Webull has not confirmed the state of this order yet. Wait until it does, then try again.")
+    order=detail["orders"][0]
+    if order.get("combo_type",detail.get("combo_type")) not in (None,"","NORMAL"):
+        raise ValueError("This order is part of a bracket. Change it in Webull.")
+    return order
 
 
 def entry_ttl(interval):
@@ -601,10 +1107,9 @@ def cancel_paused_entries(db, book, key, data):
                 return
             if not _entry_cancel_due(connection, book, ref, moment, partially_filled):
                 continue
-        body = json.dumps(dict(account_id=key, client_order_id=ref), separators=(",", ":")).encode()
         try:
             with webull.priority(webull.ORDER):
-                sandbox("orders/cancel", {}, body)
+                _send_cancel(key, ref)
         except webull.WebullError:
             continue  # The next poll reconciles status and retries any order still open.
 
@@ -614,6 +1119,7 @@ def decorate(c,p):
     row=linked(c,book)
     if row:
         data=json.loads(row["snapshot"])
+        changing=data.pop(PENDING,None) or {}
         p.update(data,webull=True,estimated=False,since_import=False,total_contributed="0")
         base=D(p["value"])-D(p["day_change"])
         p["day_change_percent"]=float(100*D(p["day_change"])/base) if base>0 else None
@@ -627,19 +1133,24 @@ def decorate(c,p):
     p["tickets"]=[]
     if exists(c,"tickets"):
         ids={r[0] for r in c.execute("SELECT id FROM tickets WHERE book=? AND job IS NOT NULL",(book,))}
+        if row and exists(c,"automation_positions"):    # a protective sell has no job
+            ids|={ref for pair in c.execute("SELECT entry_ref,exit_ref FROM automation_positions WHERE book=?",(book,)) for ref in pair if ref}
         refs=json.dumps([order.get("ref") for order in p.get("broker_orders",[])])
-        uncertain={r[0] for r in c.execute("""SELECT id FROM tickets WHERE id IN (SELECT value FROM json_each(?))
-                                              AND book=? AND status='uncertain'""",(refs,book))}
+        unresolved=dict(tuple(r) for r in c.execute("""SELECT id,status FROM tickets WHERE id IN (SELECT value FROM json_each(?))
+                                              AND book=? AND status IN ('uncertain','unconfirmed')""",(refs,book)))
         for order in p.get("broker_orders",[]):
-            if order.get("ref") in uncertain:
-                order["status"]="uncertain"     # Webull's own word for it would read as finished
+            if order.get("ref") in unresolved:      # Webull's own word would read as finished, or as if a change were known
+                order["status"]=unresolved[order["ref"]]
+                if (terms:=changing.get(order["ref"],{})).get("outgrown"):
+                    order["warning"]=f"Larger than the {terms['qty']} you asked for. The rest is being cancelled."
             order["automated"]=order.get("ref") in ids
             order.pop("read_at",None)
-        seen={o.pop("ref",None) for o in p.get("broker_orders",[])}
-        p["tickets"]=[dict({k:r[k] for k in ("code","side","qty","price","status","submitted")},automated=r["id"] in ids,
+        seen={o.get("ref") for o in p.get("broker_orders",[])}      # the cancel and modify routes name the order by it
+        p["tickets"]=[dict({k:r[k] for k in ("code","side","qty","price","status","submitted")},automated=r["id"] in ids,**({"ref":r["id"]} if row else {}),
                            **({"realized_pnl":option_sale_gain(c,book,r["id"])} if not row and r["side"]=="SELL" else {})) for r in
                       c.execute("SELECT * FROM tickets WHERE book=? ORDER BY submitted DESC LIMIT 100",(book,)) if r["id"] not in seen]
     p["tickets"]+=p.pop("broker_orders",[])
+    redaction.register(*(o.get("ref") for o in p["tickets"] if o.get("ref")),orders=True)       # a payload for a model never carries it
     p["tickets"].sort(key=lambda o:o.get("submitted") or "",reverse=True)
     p["exit_alerts"]=exit_alerts(c,book)
 
@@ -663,6 +1174,7 @@ def poll(db):
     for book in books:
         try:
             key, data = refresh(db,book)
+            _stop_outgrown(db, book)
             cancel_paused_entries(db, book, key, data)
         except Exception:
             continue  # Retain timestamped last success. Submission always requires a fresh read.
@@ -966,6 +1478,11 @@ def _same_underlying(code, ticker):
 
 def refusal(error):
     """What Webull said about a paper order it clearly refused, without identifiers, or "" when it gave no reason."""
+    words=_said(error)
+    return f'Webull did not take this order. It says: "{words}"' if words else ""
+
+
+def _said(error):
     if error.http_status not in (400,403,417):
         return ""
     try:
@@ -973,8 +1490,7 @@ def refusal(error):
     except (ValueError,RecursionError):
         return ""
     words=body.get("message") if isinstance(body,dict) else None
-    words=" ".join(redaction.redact(words).split())[:200] if isinstance(words,str) else ""
-    return f'Webull did not take this order. It says: "{words}"' if words else ""
+    return " ".join(redaction.redact(words).split())[:200] if isinstance(words,str) else ""
 
 
 class NoExecutableOptionBid(ValueError):
@@ -1119,9 +1635,11 @@ def _submit(db,book,code,option,side,qty,limit,ref,job,bracket,protective,positi
                     if not _reserve_routed_position(c, row_job["run_id"], job):
                         raise ValueError("A protective exit plan is required for this entry.")
                 return "filled",f"{side} {qty} {code} at {price}"
+        turn=buy_turn(db,book)
+        committed=_committed_buys(db,book,ref) if side=="BUY" else 0
         key,data=refresh(db,book)
         held=sum(D(str(x["shares"])) for x in data["position_details"] if x["symbol"]==code)
-        power=min(D(data["cash"]),D(data["option_power" if option else "buying_power"]))
+        power=min(D(data["cash"]),D(data["option_power" if option else "buying_power"]))-committed
         matching_orders = [order for order in data.get("broker_orders", ()) if order["code"] == code
                            and order_outcome(order).kind == "working"]
         if remote_order_open(data,code,option) and (
@@ -1147,7 +1665,8 @@ def _submit(db,book,code,option,side,qty,limit,ref,job,bracket,protective,positi
             if not q or D(str(q.get("ask") or 0)) > limit:
                 raise ValueError("The current option ask does not cross the checked limit.")
         dispatch, words = entry_dispatch_lock(db,book) if job and side == "BUY" else nullcontext(), ""
-        with dispatch:
+        spending = _spend(db,book,ref,key,option,limit*qty*(100 if option else 1),turn) if side=="BUY" else nullcontext()
+        with spending, dispatch:
             if job and side == "BUY":
                 _standing_entry_check(db, book, job)
                 _warm_entry_returns(db, book, job)
@@ -1202,7 +1721,7 @@ def _submit(db,book,code,option,side,qty,limit,ref,job,bracket,protective,positi
                     status="submitted" if reply else "unconfirmed"
                 except webull.WebullError as e:
                     # Only an unsent request or a definite refusal frees the instrument.
-                    status="rejected" if not e.sent or e.http_status in (400,401,403,417,429) else "unconfirmed"
+                    status="rejected" if not e.sent or e.http_status in NOT_TAKEN else "unconfirmed"
                     words=refusal(e) if manual else ""
                 with transaction(db) as c:
                     c.execute("UPDATE tickets SET status=? WHERE id=? AND status='unconfirmed'",(status,ref))

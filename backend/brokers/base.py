@@ -144,6 +144,7 @@ class Page:
     complete: bool = True
     as_of: datetime | None = None
     ahead: timedelta | None = None
+    warning: str = ""
 
 
 @dataclass(frozen=True)

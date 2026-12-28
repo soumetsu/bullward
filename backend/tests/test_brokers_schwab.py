@@ -406,12 +406,14 @@ def test_an_order_states_its_group_its_end_and_its_underlying(broker):
 
 
 def test_long_ranges_are_read_in_windows_of_60_days_or_less(broker):
-    b, page = read_orders(broker, [order(filledQuantity=0.0)], days=150)
+    assert schwab_accounts.SchwabAccounts.order_days == 180
+    b, page = read_orders(broker, [order(filledQuantity=0.0)], days=180)
     sent = [request.url.params for request in b.mock.requests if request.url.path.endswith("/orders")]
     times = [(datetime.fromisoformat(p["fromEnteredTime"]), datetime.fromisoformat(p["toEnteredTime"])) for p in sent]
-    assert len(times) == 3 and all(timedelta(0) < end - start <= timedelta(days=60) for start, end in times)
-    assert times[0][0] == NOW - timedelta(days=150) and times[-1][1] == NOW
-    assert all(left[1] == right[0] for left, right in itertools.pairwise(times))
+    assert len(times) == 4 and all(timedelta(0) < end - start <= timedelta(days=59) for start, end in times)
+    assert times[0][0] == NOW - timedelta(days=180) and times[-1][1] == NOW
+    assert all(left[1] == right[0] for left, right in itertools.pairwise(times[:3]))
+    assert times[2][1] - times[3][0] == schwab_accounts.ORDER_HISTORY_TTL
     assert sent[0]["toEnteredTime"].endswith(".000Z") and len(page.rows) == 1     # the shared boundary is not doubled
 
 

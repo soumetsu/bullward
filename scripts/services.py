@@ -295,7 +295,7 @@ def _spawn_unit(runner: str, name: str, command: list[str], env: dict[str, str],
             f"--property=StandardOutput=append:{log_path}", f"--property=StandardError=append:{log_path}",
             "--property=Restart=on-failure", "--property=RestartSec=2",
             "--property=StartLimitIntervalSec=60", "--property=StartLimitBurst=4",
-            "--property=TimeoutStopSec=15", *_service_env(env), "--", *command]
+            "--property=TimeoutStopSec=60", *_service_env(env), "--", *command]
     result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False)
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip().splitlines()
@@ -356,7 +356,8 @@ def _spawn(name: str, command: list[str], env: dict[str, str], port: int, tokens
 
 
 def _backend_command(port: int) -> tuple[list[str], list[str]]:
-    command = [sys.executable, "-B", "-m", "uvicorn", "backend.main:app", "--host", "127.0.0.1", "--port", str(port)]
+    command = [sys.executable, "-B", "-m", "uvicorn", "backend.main:app", "--host", "127.0.0.1", "--port", str(port),
+               "--timeout-graceful-shutdown", "10"]
     return command, ["uvicorn", "backend.main:app", "--port", str(port)]
 
 
@@ -453,7 +454,7 @@ def _stop_owned(name: str, quiet: bool = False) -> bool:
     unit = state.get("unit")
     if isinstance(unit, str) and unit.startswith("bullward-") and unit.endswith(".service"):
         try:
-            _systemctl("stop", unit, timeout=40)
+            _systemctl("stop", unit, timeout=65)
         except (OSError, subprocess.SubprocessError) as error:
             raise ServiceError(f"Could not stop {unit}: {error}") from None
         _remove_metadata(name)
@@ -470,7 +471,7 @@ def _stop_owned(name: str, quiet: bool = False) -> bool:
             os.kill(pid, signal.CTRL_BREAK_EVENT)
     except ProcessLookupError:
         pass
-    deadline = time.monotonic() + 8
+    deadline = time.monotonic() + 65
     while _pid_alive(pid) and time.monotonic() < deadline:
         time.sleep(0.1)
     if _pid_alive(pid):

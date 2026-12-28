@@ -62,6 +62,10 @@ MAX_EXPOSURE_PCT = Decimal(100)                 # all positions and open buys, o
 CLOSE_BEFORE, EARLY_CLOSE_LEAD, ALERT_LEAD = time(15, 30), timedelta(minutes=30), timedelta(minutes=10)
 MARKET_CUSHION = Decimal("1.02")                # how far a market buy may move between the review and the confirmation
 MATCH_WINDOW = timedelta(seconds=120)           # around the dispatch, for finding an order whose answer was lost
+MISSING_EXIT_REASON = "Two complete Schwab order lists after the matching window show the sell was never placed."
+MISSING_EXIT_READ_GAP = timedelta(seconds=5)
+LOSS_CANCEL_INTERVAL = timedelta(seconds=30)
+REPLACE_ALERT = "Urgent replacement review:"
 FOLLOW_READS, FOLLOW_SECONDS = 3, 1.0           # until the broker lists an order, and says how a cancelled one ended
 RECORD_WAITS = (0.2, 1.0)                       # before each further try to save the broker's answer
 CLOCK_SLACK = timedelta(seconds=3)              # how far a clock may be off before the times of fills mean nothing
@@ -93,12 +97,19 @@ REFUSED = {"sell_short": "Short selling is not available.", "buy_to_cover": "Sho
 _ready: set[str] = set()                # databases whose unfinished orders were settled after this process started
 _sending: Counter = Counter()           # orders this process is admitting or sending right now
 _tasks: set[asyncio.Task] = set()       # keeps them alive when the request that asked goes away
+_draining = False
 _order_ids: dict[str, tuple] = {}       # intent -> (Schwab's own order id, when): memory only, for ``MATCH_WINDOW``
 _sales: dict[str, dict] = {}            # account -> {instrument: _Sales}, see "what the positions may not show yet"
+_buys: dict[str, dict] = {}             # account -> recently observed buy fills with their costs
 _looked: dict[str, tuple] = {}          # account -> (when its last complete read began, wall clock minus monotonic clock)
 _sales_lock = Lock()
 _missed: Counter = Counter()            # account -> engine reads in a row that lacked an order Schwab should list
 _ledger_lock = Lock()
+_loss_lock = Lock()
+_loss_pending: dict[tuple[str, str], dict] = {}
+_loss_cancel_at: dict[tuple[str, str], datetime] = {}
+_missing_exits: dict[tuple, datetime] = {}
+_liquidation_exits_reviewed: dict[str, frozenset[str]] = {}
 
 
 def _now():
@@ -153,15 +164,19 @@ def limits_of(db, account):
     return row and {**{name: row[name] for name in LIMITS}, "options_allowed": bool(row["options_allowed"])}
 
 
-def _activation_problem(db, account):
+def _activation_problem(db, account, role="entry"):
     row = _state(db, account["id"])
     if row is None or row["activated_at"] is None:
         return "This account is not activated for live orders."
     if row["generation"] != account["generation"]:
         return "The brokerage was connected again. Activate the account again."
-    if json.loads(row["limits"]) != limits_of(db, account["id"]):
+    if role == "entry" and json.loads(row["limits"]) != limits_of(db, account["id"]):
         return "The limits changed. Activate the account again."
     return None
+
+
+def execution_unlocked():
+    return LIVE_EXECUTION_ACTIVATION_ALLOWED is True and settings.file_setting("BULLWARD_LIVE_EXECUTION") == "1"
 
 
 def _locks(path, db, account=None, role="entry"):
@@ -171,7 +186,7 @@ def _locks(path, db, account=None, role="entry"):
             ("setting", "BULLWARD_LIVE_EXECUTION in .env", settings.file_setting("BULLWARD_LIVE_EXECUTION") == "1",
              "BULLWARD_LIVE_EXECUTION is not 1 in the .env file.")]
     if account is not None:
-        problem = _activation_problem(db, account)
+        problem = _activation_problem(db, account, role)
         rows.append(("account", "Account activation", problem is None, problem))
     if role == "entry":
         problem = kill_reason(db)
@@ -180,9 +195,9 @@ def _locks(path, db, account=None, role="entry"):
             state = _state(db, account["id"])
             rows.append(("rearm", "Entries re-armed", bool(state) and not state["rearm_needed"],
                          "Buying stays blocked after an activation, a restart or a kill until you re-arm this account."))
-    if str(path) not in _ready:
+    if role != "cancel" and str(path) not in _ready:
         rows.append(("recovery", "Startup check", False,
-                     "Unfinished orders were not checked since the start. Restart Bullward."))
+                     "Unfinished orders have not passed the startup check. Bullward will retry."))
     return _lock_rows(rows)
 
 
@@ -342,6 +357,46 @@ def recover(path):
     _ready.add(str(path))
 
 
+def resume_claims(path):
+    global _draining
+    _ready.discard(str(path))
+    _draining = False
+
+
+def _require_accepting_claims():
+    if _draining:
+        raise HTTPException(503, "Bullward is shutting down. No new LIVE order can be claimed.")
+
+
+async def drain(timeout):
+    """Fence new claims and give claimed orders time to record their receipt."""
+    global _draining
+    _draining = True
+    if _tasks:
+        _, pending = await asyncio.wait(tuple(_tasks), timeout=max(0, timeout))
+        return not pending
+    return True
+
+
+@contextmanager
+def block_write_transports(on_attempt):
+    """Record and block writes while running the paper-only verification harness."""
+    def blocked(provider):
+        async def send(*args, **kwargs):
+            on_attempt(f"{provider} order transport")
+            raise PermissionError("The broker order transport is blocked during verification.")
+        return send
+
+    schwab_send, webull_send = _schwab_orders.SchwabOrders._send, _webull_orders.WebullOrders._send
+    try:
+        _schwab_orders.SchwabOrders._send = blocked("Schwab")
+        _webull_orders.WebullOrders._send = blocked("Webull")
+        yield
+    finally:
+        _schwab_orders.SchwabOrders._send = schwab_send
+        _webull_orders.WebullOrders._send = webull_send
+
+
 # ------------------------------------------------------------------------------- the ticket
 
 def ticket(side, name, quantity, order_type, limit_price, stop_price, time_in_force, session, legs):
@@ -408,6 +463,8 @@ class Facts:
     spot: dict | None = None
     ahead: timedelta | None = None      # see ``Page.ahead``
     before: tuple = ()          # the orders of an earlier read, when the account was read twice
+    excluded_refs: frozenset = frozenset()
+    replacement_credit: Decimal = Decimal(0)
 
 
 async def _facts(account, order=None, *, owner=True):
@@ -466,7 +523,22 @@ async def _quotes(order):
         return {}
     name, (underlying, expiry) = order["instrument"], _option(order)
     try:
-        found = await schwab.get_client().quotes([name] if expiry is None else [name, underlying], for_order=True)
+        client = schwab.get_client()
+        if expiry is None:
+            found = await client.quotes([name], for_order=True)
+        else:
+            body = await client._get_json(schwab.QUOTES_PATH, {"symbols": f"{schwab.to_schwab_symbol(name)},{underlying}",
+                                          "fields": "quote,reference", "indicative": "false"}, for_order=True)
+            found = {}
+            for key, entry in body.items():
+                if not isinstance(entry, dict) or not isinstance(entry.get("quote"), dict):
+                    continue
+                quote = schwab.normalize_quote(entry, int(_now().timestamp() * 1000))
+                metadata = (entry, entry["quote"], entry.get("reference"))
+                quote["option_multipliers"] = [source[field] for source in metadata if isinstance(source, dict)
+                                               for field in ("multiplier", "contractMultiplier", "optionMultiplier")
+                                               if source.get(field) is not None]
+                found[schwab.compact_symbol(key)] = quote
     except schwab.SchwabError:
         return {}
     return dict(quote=found.get(name), spot=found.get(underlying) if expiry else None)
@@ -494,7 +566,8 @@ def _claims(facts):
     """The orders that count as open. After two reads, one that was open in the first counts as it was then: the positions
     are newer than that list, so its fills are at worst counted twice and never missed."""
     first = {order.ref: order for order in facts.before if order.ref and _is_open(order)}
-    return [first.pop(order.ref, order) for order in facts.orders or ()] + list(first.values())
+    orders = [first.pop(order.ref, order) for order in facts.orders or ()] + list(first.values())
+    return [order for order in orders if order.ref not in facts.excluded_refs]
 
 
 def _fields(symbol):
@@ -680,7 +753,9 @@ def _learn(account, facts, own):
             parts = sales.setdefault(name, _Sales()).parts.setdefault(key, [])
             if units > (known := sum((units for units, _ in parts), Decimal(0))):
                 parts += _dated(order, name, known, units, now, looked)
-        if abs(clock - reference) > CLOCK_SLACK or _clock_problem(facts):
+        clock_skew = abs(clock - reference) > CLOCK_SLACK or bool(_clock_problem(facts))
+        _learn_buys(account, facts, now, looked, clock_skew)
+        if clock_skew:
             looked, reference = now, clock
             for item in sales.values():
                 item.parts = {key: [(units, now) for units, _ in parts] for key, parts in item.parts.items()}
@@ -697,6 +772,55 @@ def _learn(account, facts, own):
             certain = with_sales - sum(units for units, _ in item.recent(begun))
             # A holding that is smaller than the known sells explain lost shares in another way: that is the new ``before``.
             item.before = certain if item.before is None else max(min(item.before, with_sales), certain)
+
+
+def _learn_buys(account, facts, now, looked, clock_skew):
+    """Keep fill increments until the account snapshot has had time to reflect them."""
+    observed = _buys.setdefault(account, {})
+    listed = {}
+    for order in (*facts.before, *facts.orders):
+        if order.ref and ((order.side or "").upper() in BUYS or any(leg.side in BUYS for leg in _legs(order))):
+            old = listed.get(order.ref)
+            if old is None or (order.filled or 0) >= (old.filled or 0):
+                listed[order.ref] = order
+    for ref, order in listed.items():
+        leg = _legs(order)[0]
+        units = order.filled
+        if units is None and _is_open(order):
+            continue
+        units = order.quantity if units is None else units
+        if units == 0:
+            continue
+        previous, known, price, name = observed.get(ref, ([], Decimal(0), None, leg.underlying))
+        stated = order.average_fill_price or order.limit_price
+        if stated and stated > 0 and not order.legs:
+            price = max(price or 0, stated * _units(leg))
+        if units is None:
+            units = EVERYTHING  # No trustworthy fill quantity: exposure must stay unknown during the lag.
+            price = None
+        if units > known:
+            previous += _dated(order, leg.symbol, known, units, now, looked)
+        observed[ref] = previous, max(known, units), price, name
+    for ref, (parts, units, price, name) in list(observed.items()):
+        if clock_skew and ref in listed:
+            parts = [(quantity, now) for quantity, _ in parts]
+        if ref not in listed and not any(at > now - POSITIONS_LAG for _, at in parts):
+            del observed[ref]
+        else:
+            observed[ref] = parts, units, price, name
+
+
+def _buy_costs(account, facts, now):
+    cutoff = min(facts.begun, now) - POSITIONS_LAG
+    with _sales_lock:
+        costs = {}
+        for parts, _, price, name in _buys.get(account, {}).values():
+            quantity = sum(units for units, at in parts if at > cutoff)
+            if quantity:
+                if price is None or name is None:
+                    return None
+                costs[name] = costs.get(name, Decimal(0)) + quantity * price
+        return costs
 
 
 def _certain(facts, account, name, long, now):
@@ -799,16 +923,18 @@ def untradable(account):
     return "Schwab has not reported this as a cash or margin account. Refresh the account first."
 
 
-def _evaluate(db, account, order, facts, now, *, own=None, put_back=False, cancelled_stops=()):
+def _evaluate(db, account, order, facts, now, *, own=None, put_back=False, cancelled_stops=(), protection_fill=0,
+              market_buy=False, loss=None):
     """Every check of one order against fresh facts and the ledger. ``own`` is the order's intent, once it has one.
     ``put_back``: a stop that automation took away a moment ago, see ``_puts_back``."""
     review = _Review()
-    ledger = [row for row in _open_rows(db, account["id"]) if row["id"] != own and row["id"] not in cancelled_stops]
+    ledger = [row for row in _open_rows(db, account["id"]) if row["id"] != own and row["id"] not in cancelled_stops
+              and row["broker_ref"] not in facts.excluded_refs]
     hidden = _hidden(ledger, facts)
     review.gate("fresh_account", facts.positions is not None and facts.orders is not None,
                 "Positions and orders were read just now.",
                 f"Schwab's positions and orders could not be read just now. {facts.message}".strip())
-    if order["order_type"] == "market":
+    if order["order_type"] == "market" or market_buy:
         review.gate("market_hours", _regular_hours(now), "The market is open.",
                     "Market orders are available during regular hours only.")
     _price(review, order, facts, now)
@@ -816,9 +942,9 @@ def _evaluate(db, account, order, facts, now, *, own=None, put_back=False, cance
         review.value = review.price * order["quantity"] * _multiplier(order)
     review.fees = OPTION_FEE_PER_CONTRACT * order["quantity"] if order["asset_type"] == "option" else STOCK_COMMISSION
     if order["role"] == "exit":
-        _exit_gates(review, account, order, facts, hidden, now, put_back)
+        _exit_gates(review, account, order, facts, hidden, now, put_back, protection_fill)
     else:
-        _entry_gates(review, db, account, order, facts, now, ledger, hidden)
+        _entry_gates(review, db, account, order, facts, now, ledger, hidden, market_buy, loss)
     return review
 
 
@@ -845,13 +971,19 @@ def _unstated(name):
             "Sell it at Schwab.")
 
 
-def _exit_gates(review, account, order, facts, hidden, now, put_back):
+def _exit_gates(review, account, order, facts, hidden, now, put_back, protection_fill=0):
     """An exit only has to sell what is held and free: no switch, limit or balance may keep a position open."""
     name = order["instrument"]
     if facts.positions is not None and facts.orders is not None:
         long, short = _held(facts.positions, name) or (Decimal(0), Decimal(0))
         free = _free_to_sell(facts, account["id"], name, hidden, now, put_back)
         certain, seconds = _certain(facts, account["id"], name, long, now)
+        if protection_fill and free is not None and not short:
+            protection_fill = Decimal(protection_fill)
+            working = _working_sells(_claims(facts), name)
+            waiting = sum(row["reserved_quantity"] for row in hidden if row["instrument"] == name)
+            free = max(free, protection_fill - working - waiting)
+            long, certain = max(long, protection_fill), max(certain, protection_fill)
         if problem := _doubt(facts, name, put_back) or _unlisted(facts, name) or (_unstated(name) if free is None else None):
             review.gate("held", False, "", problem)
         elif not long or short:
@@ -868,7 +1000,7 @@ def _exit_gates(review, account, order, facts, hidden, now, put_back):
         review.warnings.append("A stop limit may not sell at all when the price falls through the limit.")
 
 
-def _entry_gates(review, db, account, order, facts, now, ledger, hidden):
+def _entry_gates(review, db, account, order, facts, now, ledger, hidden, market_buy, loss):
     gate, name, (underlying, expiry) = review.gate, order["instrument"], _option(order)
     limits, balances, cost = limits_of(db, account["id"]), facts.balances, None
     if review.value is not None:
@@ -883,7 +1015,7 @@ def _entry_gates(review, db, account, order, facts, now, ledger, hidden):
     if limits and cost is not None:
         most = Decimal(limits["max_order_notional"])
         gate("order_size", review.value <= most, f"Within ${_money(most)} per order.", f"Above the limit of ${_money(most)} per order.")
-        if order["order_type"] == "market":
+        if order["order_type"] == "market" or market_buy:
             most = Decimal(limits["max_market_notional"])
             gate("market_size", review.value <= most, f"Within ${_money(most)} per market order.",
                  f"Above the limit of ${_money(most)} per market order.")
@@ -893,16 +1025,29 @@ def _entry_gates(review, db, account, order, facts, now, ledger, hidden):
         gate("options", bool(limits and limits["options_allowed"]) and _options_approved(facts.options_level),
              "Options are allowed.", "Options are switched off in this account's limits, or Schwab has not approved them.")
         if facts.options_level is None:
-            review.warnings.append("Schwab does not say here whether this account may trade options. It refuses the order if not.")
+            review.warnings.append("Options approval is unstated. Check that Schwab has approved this account for options; "
+                                   "Schwab can refuse the order.")
+        multipliers = list((facts.quote or {}).get("option_multipliers", ()))
+        multipliers += [row.multiplier for row in facts.positions or () if row.symbol == name]
+        multipliers += [leg.multiplier for item in facts.orders or () for leg in _legs(item) if leg.symbol == name]
+        gate("option_multiplier", all(value is None or risk._dec(value) == 100 for value in multipliers),
+             "No non-standard contract multiplier was reported.", "Only options with a standard multiplier of 100 can be bought.")
         today = now.astimezone(EASTERN).date()
         cutoff = close_before(expiry)
-        problems = [reject.message for reject in risk.expiry_gate(expiry, now)]
-        if expiry == today and now >= cutoff:
-            problems = [f"No new contracts that expire today at or after {cutoff:%H:%M} ET."]
+        if expiry == today:
+            bounds = session_bounds(today)
+            if not bounds or now < bounds[0]:
+                problems = ["0DTE entries require a regular trading session."]
+            else:
+                problems = ["This 0DTE contract has reached the end of its trading session."] if now >= bounds[1] else []
+        else:
+            problems = [reject.message for reject in risk.expiry_gate(expiry, now)]
         gate("expiry", not problems, "The contract has not expired.", " ".join(problems))
         if expiry == today:
-            review.warnings.append(f"This contract expires today. Nothing closes it for you: close it before {cutoff:%H:%M} ET.")
-    _money_gates(review, order, facts, limits, hidden, underlying, cost)
+            review.warnings.append(f"This 0DTE contract expires at End of Day (EoD). Manage it before expiration; "
+                                   f"the suggested exit is {cutoff:%H:%M} ET.")
+    _money_gates(review, order, facts, limits, hidden, underlying, cost,
+                 buy_costs=_buy_costs(account["id"], facts, now), loss=loss)
 
 
 def _options_approved(level):
@@ -935,11 +1080,100 @@ def _day_pnl(facts):
     return change if not results or None in results else min(change, sum(results))
 
 
-def _exposure(facts, hidden):
+def _loss_latches(path):
+    return Path(path).with_name(f"{Path(path).stem}.live-daily-loss.json")
+
+
+def _daily_loss(path, account, now, *, facts=None, limits=None):
+    """Latch a confirmed loss for this account and Eastern session, including across restarts."""
+    session = now.astimezone(EASTERN).date().isoformat()
+    with _loss_lock:
+        target = _loss_latches(path)
+        key = str(target), account
+        try:
+            try:
+                saved = json.loads(target.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                saved = {}
+            existing = saved.get(account, {})
+            if existing.get("session") == session:
+                _loss_pending.pop(key, None)
+                return existing["reason"] or "The daily loss limit is latched for this session."
+            entry = _loss_pending.get(key, {})
+            if entry.get("session") == session and facts is None:
+                return entry["reason"]
+            if entry.get("session") != session:
+                _loss_pending.pop(key, None)
+                if not (facts and limits and facts.balances and facts.balances.start_equity):
+                    return None
+                pnl, most = _day_pnl(facts), Decimal(limits["daily_loss_pct"])
+                if pnl is None or pnl > -facts.balances.start_equity * most / 100:
+                    return None
+                entry = {"session": session, "reason": f"Today's loss has reached the limit of {most}%. Buying is stopped for this session."}
+                _loss_pending[key] = entry
+            active = {key: row for key, row in saved.items() if row.get("session", "") >= session}
+            active[account] = entry
+            schwab.write_token_file(target, active)
+            _loss_pending.pop(key, None)
+            return entry["reason"]
+        except (OSError, ValueError, AttributeError, KeyError, TypeError) as error:
+            log.error("The LIVE daily loss latch could not be checked or saved (%s).", type(error).__name__)
+            return "The daily loss latch cannot be verified. Buying is blocked."
+
+
+async def _refresh_daily_loss(path, account, facts):
+    def check():
+        with _reading(path) as db:
+            limits = limits_of(db, account["id"])
+            loss = _daily_loss(path, account["id"], _now(), facts=facts, limits=limits)
+            if not loss or not execution_unlocked():
+                return loss, False
+            orders = facts.orders or ()
+            ledger = _bound(db, orders)
+            roles = _roles(orders, facts.positions, ledger)
+            cancel = any(_is_open(order) and order.broker_order_id and roles[id(order)] == "entry" for order in orders)
+            cancel |= any(row["role"] == "entry" and _order_id(row["id"])
+                          for row in _hidden(_open_rows(db, account["id"]), facts))
+            return loss, cancel
+
+    loss, cancel = await asyncio.to_thread(check)
+    key, now = (str(path), account["id"]), _now()
+    last = _loss_cancel_at.get(key)
+    if cancel and (last is None or abs(now - last) >= LOSS_CANCEL_INTERVAL):
+        _loss_cancel_at[key] = now
+        try:
+            await _cancel_orders(path, account, role="entry", starting_facts=facts)
+        except Exception as error:
+            log.error("Entry cancellation after a LIVE daily loss failed (%s).", type(error).__name__)
+    return loss
+
+
+async def watch_daily_loss(path):
+    """Check accounts with resting entries even when no owner has the Orders page open."""
+    if not execution_unlocked() or not _regular_hours(_now()):
+        return
+
+    def accounts():
+        with _reading(path) as db:
+            return db.execute(f"""SELECT a.*, b.connected_at AS generation FROM live_accounts a
+                                  JOIN live_execution_state s ON s.account=a.id AND s.activated_at IS NOT NULL
+                                  JOIN broker_bindings b ON b.provider=a.provider AND b.token_owner=a.profile
+                                        AND b.connected_at=s.generation
+                                  WHERE a.provider='schwab' AND a.kind='broker' AND a.status='active'
+                                  AND EXISTS (SELECT 1 FROM live_order_intents i INDEXED BY live_intents_open
+                                              WHERE i.account=a.id AND i.role='entry' AND i.state NOT IN {_FINAL}
+                                              AND i.state<>'prepared' AND i.session NOT LIKE 'run:%')""").fetchall()
+
+    for account in await asyncio.to_thread(accounts):
+        facts = await _snapshot(account, owner=False)
+        await _refresh_daily_loss(path, account, facts)
+
+
+def _exposure(facts, hidden, buy_costs=None):
     """{underlying: dollars} of all positions and open buy orders, or None when one of them has no usable value: a price or a
     quantity of zero or less (a credit) must never lower what the others add up to, and the price of an order with several
     legs does not say what it risks."""
-    totals = {}
+    totals = dict(buy_costs or {})
 
     def add(key, value):
         totals[key] = totals.get(key, Decimal(0)) + value
@@ -972,7 +1206,7 @@ def _stated_underlying(facts, root):
     return next((row.underlying for row in rows if row.underlying and _fields(row.symbol)["underlying"] == root), root)
 
 
-def _money_gates(review, order, facts, limits, hidden, underlying, cost):
+def _money_gates(review, order, facts, limits, hidden, underlying, cost, *, buy_costs, loss):
     gate, balances = review.gate, facts.balances
     equity = balances.equity if balances else None
     if not gate("fresh_balances", balances is not None and equity is not None and equity > 0 and cost is not None,
@@ -983,17 +1217,20 @@ def _money_gates(review, order, facts, limits, hidden, underlying, cost):
     if None in (balances.closing_only, balances.in_call):
         review.warnings.append("Schwab does not state every account restriction here.")
     reserved = sum((Decimal(row["reserved_amount"]) for row in hidden if row["role"] == "entry"), Decimal(0))
+    if buy_costs is not None:
+        reserved += sum(buy_costs.values())
     power = balances.buying_power
     if order["asset_type"] == "option" and facts.account_type != "cash":
         power = balances.option_buying_power
-    gate("buying_power", power is not None and cost + reserved <= power, "Buying power covers the order.",
+    gate("buying_power", power is not None and cost + reserved <= power + facts.replacement_credit, "Buying power covers the order.",
          "Buying power is not stated." if power is None else "Buying power does not cover the order.")
     if facts.account_type != "margin":
         settled = balances.settled_cash
         gate("settled_cash", settled is not None and cost + reserved <= settled, "Settled cash covers the order.",
              "Settled cash cannot be read for this cash account, so buying is blocked." if settled is None
              else "Settled cash does not cover the order.")
-    exposure = _exposure(facts, hidden) if facts.positions is not None and facts.orders is not None else None
+    exposure = (_exposure(facts, hidden, buy_costs) if buy_costs is not None and facts.positions is not None
+                and facts.orders is not None else None)
     if gate("exposure_known", exposure is not None, "Positions and open buy orders have values.",
             "A position or an open buy order has no value, or an open order has several legs, so exposure cannot be checked."
             ) and limits:
@@ -1010,17 +1247,25 @@ def _money_gates(review, order, facts, limits, hidden, underlying, cost):
              else "Schwab listed only a part of the orders.")
     if limits:
         pnl, most = _day_pnl(facts), Decimal(limits["daily_loss_pct"])
-        gate("daily_loss", pnl is not None and pnl > -(balances.start_equity or 0) * most / 100,
+        gate("daily_loss", not loss and pnl is not None and pnl > -(balances.start_equity or 0) * most / 100,
              f"Today's result is above the loss limit of {most}%.",
-             "Today's profit or loss cannot be computed, so buying is blocked." if pnl is None
-             else f"Today's loss has reached the limit of {most}%.")
+             loss or ("Today's profit or loss cannot be computed, so buying is blocked." if pnl is None
+                      else f"Today's loss has reached the limit of {most}%."))
 
 
 # ------------------------------------------------------------------------------- prepare
 
-def _payload_hash(account, order):
+def _replacement_ref(row):
+    batch = row["batch"]
+    return batch[4:] if batch and batch.startswith("rep:") else None
+
+
+def _payload_hash(account, order, batch=None):
     """Of the broker's order and where it goes. The confirmation has to repeat it."""
-    text = json.dumps([account["id"], account["generation"], _schwab_orders.order_json(order)], sort_keys=True)
+    terms = [account["id"], account["generation"], _schwab_orders.order_json(order)]
+    if batch and batch.startswith("rep:"):
+        terms.append(batch)
+    text = json.dumps(terms, sort_keys=True)
     return sha256(text.encode()).hexdigest()
 
 
@@ -1028,7 +1273,7 @@ def _save_intent(db, profile, session, account, order, review, typed, now, batch
                  reason="Prepared for the owner's confirmation."):
     entry, moment = order["role"] == "entry", stamp(now)
     row = dict(id=intent or uuid4().hex, profile=profile, account=account["id"], generation=account["generation"], session=session,
-               batch=batch, **order, payload_hash=_payload_hash(account, order), idempotency_key=uuid4().hex,
+               batch=batch, **order, payload_hash=_payload_hash(account, order, batch), idempotency_key=uuid4().hex,
                reserved_amount=_text(review.value * (MARKET_CUSHION if order["order_type"] == "market" else 1) + review.fees)
                if entry else "0",
                reserved_quantity=0 if entry else order["quantity"], typed_text=typed,
@@ -1047,21 +1292,108 @@ async def prepare(path, profile, session, account, order, hand_over=None):
         return {**await _review(path, profile, session, row, order), **handed}
 
 
-async def _review(path, profile, session, row, order):
+def _replace_target(facts, ref, row=None):
+    target = next((item for item in facts.orders or () if item.ref == ref), None)
+    if (not facts.orders_complete or target is None or target.outcome != "working" or not target.broker_order_id or not target.entered_at
+            or target.legs or target.group or not target.symbol or target.asset_type not in ("equity", "option")
+            or target.filled is None or target.remaining is None or target.remaining <= 0
+            or target.side not in ("BUY", "SELL", "BUY_TO_OPEN", "SELL_TO_CLOSE")):
+        raise HTTPException(409, "Only an open, single-leg Schwab order can be modified.")
+    if row is not None and (target.symbol != row["instrument"] or target.asset_type != row["asset_type"]
+                            or target.side != _schwab_orders.INSTRUCTIONS[row["asset_type"], row["side"]]):
+        raise HTTPException(409, "The Schwab order changed. Prepare the modification again.")
+    return target
+
+
+def _replace_reason(target, market_buy):
+    method = "capped marketable limit" if market_buy else "single-leg order"
+    return f"Prepared modification as a {method}. Replaced order filled {_text(target.filled)}."
+
+
+def _replacement_facts(facts, target):
+    credit = Decimal(0)
+    if target.side in BUYS and target.limit_price and target.limit_price > 0:
+        credit = target.remaining * target.limit_price * _units(_legs(target)[0])
+    return replace(facts, excluded_refs=frozenset({target.ref}), replacement_credit=credit)
+
+
+async def prepare_modify(path, profile, session, account, ref, quantity, order_type, limit_price, stop_price, time_in_force,
+                         hand_over=None):
+    row = await asyncio.to_thread(_load, path, profile, account)
+    _refresh_order_windows(row)
+    facts = await _facts(row)
+    target = _replace_target(facts, ref)
+    try:
+        side = "buy" if target.side in BUYS else "sell"
+        order = ticket(side, target.symbol, quantity, order_type, limit_price, stop_price, time_in_force, "normal", None)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+    _replace_target(facts, ref, order)
+    handed = await asyncio.to_thread(release_lot, path, account, order, hand_over)
+    with and_says(handed):
+        return {**await _review(path, profile, session, row, order, replace_ref=ref), **handed}
+
+
+def _capped_limit(db, account, order, facts, now):
+    quote, balances, quantity = facts.quote or {}, facts.balances, order["quantity"]
+    ask = risk._dec(quote.get("ask"))
+    if not ask or ask <= 0 or risk.check_quote_age(quote, now)[0] or not balances or not balances.equity:
+        return order
+    limits = limits_of(db, account["id"])
+    if limits is None:
+        return order
+    hidden = _hidden([row for row in _open_rows(db, account["id"]) if row["broker_ref"] not in facts.excluded_refs], facts)
+    recent = _buy_costs(account["id"], facts, now)
+    exposure = _exposure(facts, hidden, recent)
+    if recent is None or exposure is None:
+        return order
+    reserved = sum(Decimal(row["reserved_amount"]) for row in hidden if row["role"] == "entry") + sum(recent.values())
+    power = balances.buying_power or Decimal(0)
+    power += facts.replacement_credit
+    if facts.account_type != "margin":
+        power = min(power, balances.settled_cash or Decimal(0))
+    equity = balances.equity
+    cap = min(Decimal(limits["max_order_notional"]), Decimal(limits["max_market_notional"]), power - reserved,
+              equity * Decimal(limits["max_position_pct"]) / 100 - exposure.get(order["instrument"], 0),
+              equity * MAX_EXPOSURE_PCT / 100 - sum(exposure.values())) / quantity
+    price = min(ask * MARKET_CUSHION, cap)
+    price = price.quantize(Decimal("0.01") if price >= 1 else Decimal("0.0001"), rounding=ROUND_FLOOR)
+    return {**order, "order_type": "limit", "limit_price": _text(price, 4)} if price >= ask else order
+
+
+async def _review(path, profile, session, row, order, *, replace_ref=None):
     account = row["id"]
     facts = await _facts(row, order)
     await asyncio.to_thread(_sync, path, row, facts)
+    loss = await _refresh_daily_loss(path, row, facts) if order["role"] == "entry" else None
+    if replace_ref:
+        target = _replace_target(facts, replace_ref, order)
+        facts = _replacement_facts(facts, target)
+    market_buy = order["role"] == "entry" and order["order_type"] == "market"
+    if market_buy and order["asset_type"] == "option":
+        raise HTTPException(422, "Use a limit order to buy options.")
+    batch = f"rep:{replace_ref}" if replace_ref else "market" if market_buy else None
+    prepared_reason = _replace_reason(target, market_buy) if replace_ref else "Prepared for the owner's confirmation."
 
     def check():
         with _reading(path) as db:
-            closed = [lock for lock in _locks(path, db, row, order["role"]) if not lock["open"]]
-            return _evaluate(db, row, order, facts, _now()), closed
-    review, closed = await asyncio.to_thread(check)
+            now = _now()
+            chosen = _capped_limit(db, row, order, facts, now) if market_buy else order
+            closed = [lock for lock in _locks(path, db, row, chosen["role"]) if not lock["open"]]
+            review = _evaluate(db, row, chosen, facts, now, market_buy=market_buy, loss=loss)
+            if market_buy and chosen["order_type"] == "limit":
+                review.warnings.append(f"This market buy will be sent as a marketable limit capped at ${chosen['limit_price']} per share.")
+            elif market_buy and not review.failed:
+                review.gate("market_cap", False, "", "The account limits cannot cover a marketable limit at the current ask.")
+            return chosen, review, closed
+    order, review, closed = await asyncio.to_thread(check)
     notice = None
     if review.failed:
         pass
     elif closed:
         notice = "Only local checks ran. Schwab's own preview is not available while live execution is locked."
+    elif replace_ref:
+        notice = "Schwab validates the replacement when you confirm it."
     else:
         notice = await _preview(row, order, review)
 
@@ -1074,13 +1406,14 @@ async def _review(path, profile, session, row, order):
             if again["generation"] != row["generation"]:
                 raise HTTPException(409, "The brokerage was connected again. Prepare the order again.")
             typed = _typed(order, review, facts.balances.equity if facts.balances else None)
-            return _save_intent(db, profile, session, row, order, review, typed, _now()), typed
+            return _save_intent(db, profile, session, row, order, review, typed, _now(), batch=batch, reason=prepared_reason), typed
     intent, typed = await asyncio.to_thread(save)
     sign = 1 if order["role"] == "entry" else -1
     return dict(
         intent=intent and intent["id"], consent=intent and intent["payload_hash"], can_confirm=intent is not None,
         expires_at=intent and intent["consent_expires_at"], confirm_text=typed, order=order, description=_describe(order),
         gates=review.gates, warnings=review.warnings, notice=notice, locks=closed,
+        **({"replaces_ref": replace_ref} if replace_ref else {}),
         estimate=dict(price=_text(review.price, 4), value=_money(review.value), fees=_money(review.fees),
                       total=_money(None if review.value is None else review.value + sign * review.fees),
                       note="Exchange and regulatory fees are not included."))
@@ -1119,14 +1452,17 @@ def _claim(path, profile, session, intent, consent, typed, facts, *, batch=False
         account = _account(db, profile, row["account"])
         if row["state"] != "prepared":
             return account, row, False          # confirmed before, or void: its saved status is the answer
+        _require_accepting_claims()
         _require_locks(path, db, account, row["role"])
         _check_consent(row, session, consent, typed, batch)
         if now >= _deadline(row):
             lapsed = "The confirmation expired."
         elif row["generation"] != account["generation"]:
             lapsed = "The brokerage was connected again."
-        elif row["payload_hash"] != _payload_hash(account, row):
+        elif row["payload_hash"] != _payload_hash(account, row, row["batch"]):
             lapsed = "The order does not match what was reviewed."
+        elif row["role"] == "entry" and row["order_type"] == "market":
+            lapsed = "A market buy needs a capped limit."
         elif (lot := lot_of(db, account["id"])) and lot["symbol"] == _option(row)[0]:
             lapsed = f"Live automation manages {lot['symbol']} in this account now."
         if lapsed:
@@ -1137,19 +1473,37 @@ def _claim(path, profile, session, intent, consent, typed, facts, *, batch=False
                 raise HTTPException(409, "Another order of this account is being sent. Wait for its answer.")
             if _ended_unseen(db, account["id"], facts):
                 raise HTTPException(409, "Another order of this account has just ended. Confirm again.")
-            review = _evaluate(db, account, row, facts, now, own=row["id"])
-            if review.failed:
+            replaced, market_buy = None, row["batch"] == "market"
+            if ref := _replacement_ref(row):
+                if any(item["id"] != intent and _replacement_ref(item) == ref and item["state"] != "prepared"
+                       for item in _open_rows(db, account["id"])):
+                    raise HTTPException(409, "An earlier modification of this order is still unresolved.")
+                replaced = _replace_target(facts, ref, row)
+                prepared = db.execute("SELECT reason FROM live_order_events WHERE intent=? AND from_state IS NULL", (intent,)).fetchone()
+                market_buy = bool(prepared and prepared["reason"] == _replace_reason(replaced, True))
+                if not prepared or prepared["reason"] != _replace_reason(replaced, market_buy):
+                    raise HTTPException(409, "The Schwab order filled further since the review. Prepare the modification again.")
+                facts = _replacement_facts(facts, replaced)
+            loss = _daily_loss(path, account["id"], now) if row["role"] == "entry" else None
+            review = _evaluate(db, account, row, facts, now, own=row["id"], market_buy=bool(market_buy), loss=loss)
+            ask = risk._dec((facts.quote or {}).get("ask"))
+            if market_buy and ask is not None and ask > Decimal(row["limit_price"]):
+                lapsed = "The order's value changed since the review. The ask is above the reviewed cap."
+                _move(db, row, "void", lapsed)
+            elif review.failed:
                 raise HTTPException(409, dict(message="The order no longer passes every check. " + " ".join(review.failed),
                                               gates=review.gates))
-            equity = facts.balances.equity if facts.balances else None
-            grown = row["role"] == "entry" and review.value + review.fees > Decimal(row["reserved_amount"])
-            if not batch and (grown or (row["typed_text"] is None and _typed(row, review, equity))):
-                lapsed = "The order's value changed since the review."
-                _move(db, row, "void", lapsed)
             else:
-                _move(db, row, "dispatching", "Confirmed by the owner.", dispatched_at=stamp(now),
-                      confirmed_at=row["confirmed_at"] or stamp(now))
-                row = _intent(db, profile, intent)
+                equity = facts.balances.equity if facts.balances else None
+                grown = row["role"] == "entry" and review.value + review.fees > Decimal(row["reserved_amount"])
+                if not batch and (grown or (row["typed_text"] is None and _typed(row, review, equity))):
+                    lapsed = "The order's value changed since the review."
+                    _move(db, row, "void", lapsed)
+                else:
+                    _move(db, row, "dispatching", "Confirmed by the owner.", dispatched_at=stamp(now),
+                          confirmed_at=row["confirmed_at"] or stamp(now))
+                    row = dict(_intent(db, profile, intent), dispatch_epoch=_state(db, account["id"])["epoch"],
+                               replacement_target=replaced)
     if lapsed:
         raise HTTPException(409, f"{lapsed} Prepare the order again.")
     return account, row, True
@@ -1177,7 +1531,7 @@ def _check_consent(row, session, consent, typed, batch=False):
         if row["confirmed_at"] is None:
             raise HTTPException(409, "This liquidation was not confirmed.")
         return
-    if row["batch"]:
+    if row["batch"] not in (None, "market") and not _replacement_ref(row):
         raise HTTPException(409, "This order belongs to a liquidation. Confirm that instead.")
     if consent != row["payload_hash"]:
         raise HTTPException(409, "This is not the order that was reviewed. Prepare it again.")
@@ -1210,16 +1564,24 @@ def _status_of(path, profile, intent):
         return _shown(db, _intent(db, profile, intent))
 
 
-async def _admit(path, profile, session, account, row, consent=None, typed=None, *, batch=False):
+async def _admit(path, profile, session, account, row, consent=None, typed=None, *, batch=False, facts=None):
     """Claim an order against fresh facts and send it. From before the claim until its answer is saved the order counts as
     being sent, and it runs to that end even when the request that asked for it goes away."""
-    facts = await _facts(account, row)
-    await asyncio.to_thread(_sync, path, account, facts)
+    _require_accepting_claims()
+    if facts is None or _now() - facts.begun > REQUEST_TIME:
+        if _replacement_ref(row):
+            _refresh_order_windows(account)
+        facts = await _facts(account, row)
+        await asyncio.to_thread(_sync, path, account, facts)
+    if row["role"] == "entry":
+        await _refresh_daily_loss(path, account, facts)
 
     await _to_the_end(path, row["id"], partial(_claim, path, profile, session, row["id"], consent, typed, facts, batch=batch))
 
 
 async def _to_the_end(path, intent, claim):
+    _require_accepting_claims()
+
     async def run():
         _sending[intent] += 1
         try:
@@ -1236,31 +1598,50 @@ async def _to_the_end(path, intent, claim):
     await asyncio.shield(task)
 
 
-def _killed_before_send(path, row):
-    """Recheck entry and strategy-exit locks after the claim and before dispatch."""
+def _dispatch_problem(path, row):
+    """Recheck dispatch authorization after the transport has acquired its token and rate slot."""
     entry = row["role"] == "entry"
-    automation_exit = row["role"] == "exit" and row["session"].startswith("run:")
-    if not (entry or automation_exit):
-        return False
     try:
         with _reading(path) as db:
-            if entry:
-                return kill_reason(db) is not None
-            purpose = db.execute("SELECT purpose FROM live_automation_orders WHERE intent=?", (row["id"],)).fetchone()
-            return (not purpose or purpose["purpose"] != "protect") and halted_sale_reason(db) is not None
-    except sqlite3.Error:
-        return True
+            account = _account(db, row["profile"], row["account"])
+            locks = _locks(path, db, account, row["role"])
+            if not all(lock["open"] for lock in locks):
+                return " ".join(lock["detail"] for lock in locks if not lock["open"])
+            if account["generation"] != row["generation"] or (entry and _state(db, account["id"])["epoch"] != row["dispatch_epoch"]):
+                return "The connection or activation changed before dispatch."
+            if entry and (loss := _daily_loss(path, account["id"], _now())):
+                return loss
+            if row["session"].startswith("run:"):
+                run = db.execute("SELECT * FROM live_automation_runs WHERE id=?", (row["session"][4:],)).fetchone()
+                if run is None:
+                    return "The live automation run is no longer available."
+                purpose = row["dispatch_purpose"]
+                proof = row["dispatch_evidence"](db, run, _now()) if entry else None
+                locks = run_locks(path, db, account, run, proof, entry=entry, selling=purpose == "exit")
+                if row.get("restore_stop"):
+                    locks = [lock for lock in locks if lock["id"] not in ("automation_setting", "lease")]
+                if not all(lock["open"] for lock in locks):
+                    return " ".join(lock["detail"] for lock in locks if not lock["open"])
+                if entry and not timedelta(0) <= _now() - datetime.fromisoformat(row["signal_ended"]) <= SIGNAL_AGE:
+                    return "The candle of this decision is too old."
+    except (sqlite3.Error, HTTPException):
+        return "LIVE dispatch authorization could not be verified."
+    return None
 
 
 async def _send(path, account, row):
     service, ref = get_service(), None
     if not await asyncio.to_thread(_note_ledger, path) and row["role"] == "entry":
         receipt = _schwab_orders.Receipt("unsent", f"Nothing was bought: Bullward could not note this order in {_ledger(path).name}.")
-    elif await asyncio.to_thread(_killed_before_send, path, row):
-        receipt = _schwab_orders.Receipt("unsent", "The kill switch was pulled before this order left.")
     else:
         try:
-            receipt = await _transport(account).place(account["fingerprint"], _schwab_orders.order_json(row))
+            transport = _transport(account)
+            fingerprint, payload = account["fingerprint"], _schwab_orders.order_json(row)
+            preflight = partial(_dispatch_problem, path, row)
+            if target := row.get("replacement_target"):
+                receipt = await transport.replace(fingerprint, target.broker_order_id, payload, preflight_check=preflight)
+            else:
+                receipt = await transport.place(fingerprint, payload, preflight_check=preflight)
         except Exception as error:      # it may have left before this: never "not sent"
             receipt = _schwab_orders.Receipt("unknown", f"Sending failed ({type(error).__name__}).")
     if receipt.order_id:
@@ -1282,9 +1663,9 @@ async def _send(path, account, row):
             if now["state"] in ("dispatching", "unknown") and now["broker_ref"] is None:
                 _move(db, now, state, reason, status, **({"broker_ref": ref} if ref else {}))
 
-    def killed():
+    def risk_stop():
         with _reading(path) as db:
-            return kill_reason(db) is not None
+            return kill_reason(db) or _daily_loss(path, account["id"], _now())
     for wait in (*RECORD_WAITS, None):
         try:
             await asyncio.to_thread(record)
@@ -1296,10 +1677,64 @@ async def _send(path, account, row):
                 await asyncio.sleep(wait)
     service.invalidate(account["provider"], account["fingerprint"])
     try:
-        if row["role"] == "entry" and receipt.order_id and await asyncio.to_thread(killed):
-            await _cancel_sent(path, account, row, receipt.order_id)
+        if row.get("replacement_target") and receipt.outcome == "accepted" and receipt.order_id:
+            if await _check_replaced_fill(path, account, row, receipt.order_id):
+                return
+        if row["role"] == "entry" and receipt.order_id and (stop := await asyncio.to_thread(risk_stop)):
+            await _cancel_sent(path, account, row, receipt.order_id, stop)
     except Exception as error:          # the order's own outcome is recorded; the owner sees it as open
         log.error("An entry sent during a kill could not be cancelled (%s).", type(error).__name__)
+
+
+async def _check_replaced_fill(path, account, row, replacement_id):
+    target = row["replacement_target"]
+    adapter = get_service().adapters[account["provider"]]
+    old = None
+    for attempt in range(FOLLOW_READS):
+        if attempt:
+            await asyncio.sleep(FOLLOW_SECONDS)
+        try:
+            old = await adapter.reviewed_order(account["fingerprint"], target.broker_order_id, target.entered_at)
+        except Exception as error:
+            log.warning("The original Schwab order could not be checked after replacement (%s).", type(error).__name__)
+            old = None
+        if old is None and adapter.older_order(target, _now()):
+            _refresh_order_windows(account)
+        if old and ((old.outcome == "known" and old.filled == target.filled)
+                    or (old.filled is not None and old.filled > target.filled)):
+            break
+
+    if old and old.outcome == "known" and old.filled == target.filled:
+        return False
+
+    proven_increase = bool(old and old.filled is not None and old.filled > target.filled)
+    protective = row["role"] == "exit" and "STOP" in (row["order_type"] or "").upper()
+    if proven_increase:
+        detail = "The original order filled further during replacement."
+        reason = f"{REPLACE_ALERT} {detail}"
+        extra = " Remaining shares have no stop at Schwab." if protective else ""
+        try:
+            await _cancel_sent(path, account, row, replacement_id, reason)
+        except Exception as error:
+            log.error("The replacement safety cancellation could not be confirmed (%s).", type(error).__name__)
+        finally:
+            def record_alert():
+                with transaction(path) as db:
+                    current = _intent(db, row["profile"], row["id"])
+                    _event(db, row["id"], current["state"], current["state"],
+                           f"{reason}{extra} Check the fills and replacement at Schwab before trading this instrument again.")
+            await asyncio.to_thread(record_alert)
+        return True
+
+    reason = (f"{REPLACE_ALERT} The original order's final fill could not be verified after replacement. "
+              "The replacement was left open; check the fills and replacement at Schwab before trading this instrument again.")
+
+    def record_unverified():
+        with transaction(path) as db:
+            current = _intent(db, row["profile"], row["id"])
+            _event(db, row["id"], current["state"], current["state"], reason)
+    await asyncio.to_thread(record_unverified)
+    return False
 
 
 def _remember_id(intent, order_id):
@@ -1312,7 +1747,7 @@ def _order_id(intent):
     return order_id if order_id and _now() - at < MATCH_WINDOW else None
 
 
-async def _cancel_sent(path, account, row, order_id):
+async def _cancel_sent(path, account, row, order_id, reason):
     """The kill switch was pulled while this entry was on its way. Schwab may not list it yet, so it is cancelled by the id
     in Schwab's own answer and followed until the list says that it ended."""
     try:
@@ -1330,8 +1765,8 @@ async def _cancel_sent(path, account, row, order_id):
             with transaction(path) as db:
                 state = db.execute("SELECT state FROM live_order_intents WHERE id=?", (row["id"],)).fetchone()["state"]
                 if state not in FINAL:
-                    _event(db, row["id"], state, state, "The kill switch is on, but Schwab has not confirmed that this order was "
-                                                        "cancelled. Cancel it at Schwab.")
+                    _event(db, row["id"], state, state, f"{reason} Schwab has not confirmed that this order was cancelled. "
+                                                        "Cancel it at Schwab.")
         await asyncio.to_thread(warn)
 
 
@@ -1364,13 +1799,18 @@ def _settle(db, row, order: Order, reason=None, **values):
             values["average_price"] = _text(order.average_fill_price)
     if state != row["state"] or any(row[name] != value for name, value in values.items()):
         _move(db, row, state, " ".join(filter(None, (reason, told))), order.raw_status, **values)
+        if (state == "filled" and filled == row["quantity"] and row["role"] == "exit"
+                and len(row["batch"] or "") == 32 and row["confirmed_at"]):
+            db.execute("""UPDATE live_automation_lots SET left_behind=NULL WHERE account=? AND symbol=? AND left_behind IS NOT NULL
+                          AND remaining<=?""", (row["account"], row["instrument"], row["quantity"]))
 
 
-def _matches(row, order: Order):
+def _matches(row, order: Order, *, require_ref=True):
     """Whether an order at Schwab can be this one, whose answer was lost: the same order, entered around its dispatch."""
     wanted = _schwab_orders.order_json(row)
     sent = datetime.fromisoformat(row["dispatched_at"])
-    return (order.ref is not None and not order.legs and order.symbol == row["instrument"]
+    return ((order.ref is not None or not require_ref) and (not order.ref or order.ref != _replacement_ref(row))
+            and not order.legs and order.symbol == row["instrument"]
             and (order.side or "").upper() == wanted["orderLegCollection"][0]["instruction"]
             and (order.asset_type or "").lower() == row["asset_type"]
             and (order.order_type or "").upper() == wanted["orderType"] and order.quantity == row["quantity"]
@@ -1414,16 +1854,28 @@ def _sync(path, account, facts, last=False):
 
 
 def _settle_all(path, account, facts, last):
-    """One lost order and one matching order find each other; none or several stay unknown for the owner."""
+    """Match lost orders and pick up late fill corrections from the broker."""
+    orders = {order.ref: order for order in facts.orders or () if order.ref}
+    local = facts.begun.astimezone(EASTERN)
+    session = local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
+    cutoff = stamp(min(session, facts.begun - RECENTLY_SENT))
     with _reading(path) as db:
-        if not _open_rows(db, account["id"]):
+        corrections = [row["id"] for row in _bound(db, orders.values()).values()
+                       if row["account"] == account["id"] and row["state"] in ("cancelled", "expired", "filled")
+                       and row["released_at"] >= cutoff and _terminal_fill(row, orders[row["broker_ref"]])]
+        if not corrections and not _open_rows(db, account["id"]):
             return False
     with transaction(path) as db:
         _settle_orphans(db, account["id"])
-        if facts.orders is None:
-            return False
-        orders, missing = {order.ref: order for order in facts.orders if order.ref}, False
-        for row in _open_rows(db, account["id"]):
+        for intent in corrections:
+            row = db.execute("SELECT * FROM live_order_intents WHERE id=?", (intent,)).fetchone()
+            if facts.begun >= datetime.fromisoformat(row["updated_at"]) and (values := _terminal_fill(row, orders[row["broker_ref"]])):
+                db.execute("UPDATE live_order_intents SET filled_quantity=?, average_price=?, updated_at=? WHERE id=?",
+                           (*values, stamp(_now()), intent))
+                _event(db, intent, row["state"], row["state"], "Schwab supplied a late fill correction.")
+        missing = False
+        rows = _open_rows(db, account["id"])
+        for row in rows:
             if row["broker_ref"] in orders:
                 if facts.begun >= datetime.fromisoformat(row["updated_at"]):
                     _settle(db, row, orders[row["broker_ref"]])
@@ -1431,15 +1883,51 @@ def _settle_all(path, account, facts, last):
                 missing = True
                 if last:
                     _move(db, row, "unknown", "Schwab no longer lists this order. Look for it at Schwab, then state how much was filled.")
-        if not facts.orders_complete:
-            return False
-        found = _candidates(db, account, facts.orders)
+        found = _candidates(db, account, facts.orders) if facts.orders_complete and facts.orders is not None else {}
         wanted = [order.ref for options in found.values() for order in options]
-        for intent, options in found.items():
+        for row in rows:
+            intent = row["id"]
+            options = found.get(intent, [])
             if len(options) == 1 and wanted.count(options[0].ref) == 1:
-                row = db.execute("SELECT * FROM live_order_intents WHERE id=?", (intent,)).fetchone()
                 _settle(db, row, options[0], "Found in Schwab's order list.", broker_ref=options[0].ref)
+            _check_missing_exit(db, path, account, facts, row, options)
         return missing
+
+
+def _terminal_fill(row, order):
+    filled, before = order.filled, Decimal(row["filled_quantity"] or 0)
+    if order.outcome != "known" or filled is None or not before <= filled <= row["quantity"]:
+        return None
+    price = _text(order.average_fill_price) if order.average_fill_price is not None else row["average_price"]
+    if filled > before or (filled and row["average_price"] is None and price is not None):
+        return _text(filled), price
+    return None
+
+
+def _check_missing_exit(db, path, account, facts, row, candidates):
+    key = str(path), row["id"]
+    if (account["provider"] != "schwab" or row["state"] != "unknown" or row["role"] != "exit" or row["broker_ref"]
+            or _replacement_ref(row) or candidates or not facts.orders_complete or facts.orders is None or _clock_problem(facts)
+            or facts.begun < datetime.fromisoformat(row["dispatched_at"]) + MATCH_WINDOW
+            or facts.begun - datetime.fromisoformat(row["dispatched_at"]) >=
+            timedelta(days=get_service().adapters[account["provider"]].order_days) - MATCH_WINDOW
+            or any(not order.ref and _matches(row, order, require_ref=False) for order in facts.orders or ())
+            or Decimal(row["filled_quantity"] or 0) != 0):
+        _missing_exits.pop(key, None)
+        return
+    sent = datetime.fromisoformat(row["dispatched_at"])
+    sells = [order for order in facts.orders if (order.entered_at is None or order.entered_at >= sent - CLOCK_SLACK)
+             and any(leg.symbol == row["instrument"] for leg in _sells(order))]
+    bound = _bound(db, sells)
+    if any(order.ref not in bound for order in sells):
+        _missing_exits.pop(key, None)
+        return
+    if before := _missing_exits.get(key):
+        if facts.begun - before >= MISSING_EXIT_READ_GAP:
+            _move(db, row, "rejected", MISSING_EXIT_REASON, filled_quantity="0")
+            del _missing_exits[key]
+    else:
+        _missing_exits[key] = facts.begun
 
 
 def _outlived(account, row, begun):
@@ -1460,6 +1948,10 @@ async def _read(path, account, *, patient=True):
         if not await asyncio.to_thread(_sync, path, account, facts, attempt == FOLLOW_READS - 1):
             break
     return facts
+
+
+def _refresh_order_windows(account):
+    get_service().refresh_order_windows(account["provider"], (account["fingerprint"],))
 
 
 # ------------------------------------------------------------------------------- views
@@ -1499,7 +1991,10 @@ def _expiring(facts, now):
 async def orders(path, profile, account):
     """Open and recent orders from a fresh broker read, and the ledger's own orders of this account."""
     row = await asyncio.to_thread(_load, path, profile, account, trading=False)
-    return await _orders_view(path, row, await _read(path, row))
+    facts = await _read(path, row)
+    if row["provider"] == "schwab" and await _refresh_daily_loss(path, row, facts):
+        facts = await _read(path, row)
+    return await _orders_view(path, row, facts)
 
 
 async def _orders_view(path, account, facts):
@@ -1603,10 +2098,10 @@ def _cancel_allowed(path, account):
     with _reading(path) as db:
         if _read_only(db, account):
             raise HTTPException(409, "This account is read-only here. Cancel at Schwab.")
-        _require_locks(path, db, role="exit", done="Nothing was cancelled. Cancel at Schwab.")
+        _require_locks(path, db, role="cancel", done="Nothing was cancelled. Cancel at Schwab.")
 
 
-async def _cancel_orders(path, account, *, role=None, ref=None):
+async def _cancel_orders(path, account, *, role=None, ref=None, refs=None, preserve_stops=False, starting_facts=None):
     """Ask Schwab to cancel its open orders (all, those of one role or a single one), then read until each one has ended or
     the reads run out. The result is what the broker reports: a cancel request says nothing about fills. An order of ours
     that Schwab does not list yet is cancelled by the id in Schwab's answer. Without that it is looked for a few times, and
@@ -1618,17 +2113,24 @@ async def _cancel_orders(path, account, *, role=None, ref=None):
             ledger = _bound(db, orders)
             roles, listed = _roles(orders, positions, ledger), {order.ref for order in orders if order.ref}
             missing = [row for row in _open_rows(db, account["id"]) if row["broker_ref"] not in listed
-                       and role in (None, row["role"]) and ref in (None, row["broker_ref"])]
-            chosen = [(order, ledger[order.ref]["id"] if order.ref in ledger else None, True) for order in orders
-                      if _is_open(order) and ref in (None, order.ref) and role in (None, roles[id(order)])]
-            return chosen + [(_stand_in(row), row["id"], False) for row in missing if _order_id(row["id"])], missing
+                       and role in (None, row["role"]) and ref in (None, row["broker_ref"])
+                       and (refs is None or row["broker_ref"] in refs)]
+            chosen = [(order, ledger[order.ref]["id"] if order.ref in ledger else None) for order in orders
+                      if _is_open(order) and ref in (None, order.ref) and (refs is None or order.ref in refs)
+                      and role in (None, roles[id(order)])
+                      and not (preserve_stops and _liquidation_protection(order))]
+            return chosen + [(_stand_in(row), row["id"]) for row in missing if _order_id(row["id"])], missing
+    if starting_facts is None or _now() - starting_facts.begun > REQUEST_TIME:
+        _refresh_order_windows(account)
+        starting_facts = None
     transport, results, asked, facts, missing = _transport(account), {}, set(), None, []
+    reader = get_service().adapters[account["provider"]]
     for attempt in range(FOLLOW_READS):
         if attempt:
             await asyncio.sleep(FOLLOW_SECONDS)
-        latest = await _read(path, account, patient=False)
+        latest = starting_facts if attempt == 0 and starting_facts is not None else await _read(path, account, patient=False)
         chosen, missing = await asyncio.to_thread(pick, latest.orders or (), latest.positions)
-        for order, own, listed in chosen:       # each one as soon as it is seen, and once
+        for order, own in chosen:
             key = order.broker_order_id or (order.symbol, order.side, order.quantity, order.limit_price, order.entered_at)
             if key in asked:
                 continue
@@ -1636,26 +2138,41 @@ async def _cancel_orders(path, account, *, role=None, ref=None):
                 receipt = await transport.cancel(account["fingerprint"], order.broker_order_id)
             except Exception as error:
                 receipt = _schwab_orders.Receipt("unknown", f"The cancel request failed ({type(error).__name__}).")
-            if listed or receipt.outcome == "accepted":     # Schwab may not know the id of an unlisted order yet
+            if receipt.outcome in ("accepted", "unknown"):
                 asked.add(key)
             results[key] = order, receipt, own
             if own:
-                await asyncio.to_thread(_note_cancel, path, own, receipt)
+                try:
+                    await asyncio.to_thread(_note_cancel, path, own, receipt)
+                except sqlite3.Error as error:
+                    log.error("The LIVE cancel note could not be saved (%s).", type(error).__name__)
         if latest.orders is None:
             facts = facts or latest
             continue
         facts = latest
-        if not any(row["broker_ref"] or _order_id(row["id"]) for row in missing if _order_id(row["id"]) not in asked):
+        retry = any(receipt.outcome not in ("accepted", "unknown") for _, receipt, _ in results.values())
+        if not retry and not any(row["broker_ref"] or _order_id(row["id"]) for row in missing if _order_id(row["id"]) not in asked):
             break
     if facts.orders is None:
         raise HTTPException(503, f"Schwab's orders could not be read. Cancel at Schwab. {facts.message}".strip())
     get_service().invalidate(account["provider"], account["fingerprint"])
     results = list(results.values())
+    older = {order.broker_order_id: order for order, _, _ in results if order.broker_order_id and order.entered_at
+             and getattr(reader, "older_order", lambda order, at: False)(order, facts.begun)}
     for attempt in range(FOLLOW_READS if results else 0):
         if attempt:
             await asyncio.sleep(FOLLOW_SECONDS)
+        if len(older) >= 3:
+            _refresh_order_windows(account)
+        else:
+            for key, order in older.items():
+                try:
+                    await reader.reviewed_order(account["fingerprint"], key, order.entered_at)
+                except Exception as error:
+                    log.warning("An older Schwab cancellation could not be checked (%s).", type(error).__name__)
         facts = await _read(path, account, patient=False)
         now = {order.broker_order_id: order for order in facts.orders or () if order.broker_order_id}
+        older = {key: order for key, order in older.items() if key not in now or _is_open(now[key])}
         if facts.orders is not None and not any(_is_open(now.get(order.broker_order_id, order)) for order, _, _ in results):
             break
     now = {order.broker_order_id: order for order in facts.orders or () if order.broker_order_id}
@@ -1756,6 +2273,7 @@ def phrase(words, account):
 async def prepare_liquidation(path, profile, session, account):
     """One market sell for each long holding, to be confirmed together. Nothing is sent or cancelled yet."""
     row = await asyncio.to_thread(_load, path, profile, account)
+    _refresh_order_windows(row)
     facts, now, batch = await _read(path, row), _now(), uuid4().hex
     if not _regular_hours(now):
         raise HTTPException(409, "Liquidating uses market orders, which are available during regular hours only.")
@@ -1775,6 +2293,8 @@ async def prepare_liquidation(path, profile, session, account):
         try:
             if short or not 0 < long <= 1_000_000 or kind != _fields(name)["asset_type"]:
                 raise ValueError("Close this position at Schwab.")
+            if _grouped_liquidation_exit(facts, name):
+                raise ValueError("A grouped or multi-leg closing order can sell this holding. Review the group at Schwab.")
             order = ticket("sell", name, quantity, "market", None, None, "day", "normal", None)
             if quantity:
                 items.append((order, value))
@@ -1794,13 +2314,39 @@ async def prepare_liquidation(path, profile, session, account):
             return saved, closed, _bound(db, facts.orders)
     saved, closed, ledger = await asyncio.to_thread(save)
     roles = _roles(facts.orders, facts.positions, ledger)
+    names = {order["instrument"] for order, _ in items}
+    exits = _liquidation_exits(facts, names)
+    if saved:
+        _liquidation_exits_reviewed[batch] = exits
     return dict(
         batch=batch if saved else None, confirm_text=typed, expires_at=saved[0]["consent_expires_at"] if saved else None,
         positions=[dict(intent=intent["id"], instrument=order["instrument"], quantity=order["quantity"], value=_money(value))
                    for intent, (order, value) in zip(saved, items)],
-        skipped=skipped, cancels=[_shown_order(order, roles, ledger) for order in facts.orders if _is_open(order)], locks=closed,
-        warnings=["Every open order is cancelled first, also those that protect your positions.",
+        skipped=skipped, cancels=[_shown_order(order, roles, ledger) for order in facts.orders if _is_open(order)
+                                 and (order.ref in exits or roles[id(order)] == "entry" and not _liquidation_protection(order))], locks=closed,
+        warnings=["Open entry orders are cancelled first. Closing orders are cancelled only for a position being sold.",
                   "Market orders can fill below the values shown."])
+
+
+_OPENING_SIDES = frozenset({"BUY", "BUY_TO_OPEN", "SELL_TO_OPEN", "SELL_SHORT", "SELL_SHORT_EXEMPT"})
+
+
+def _liquidation_protection(order):
+    legs = _legs(order)
+    if any(leg.side in _OPENING_SIDES for leg in legs):
+        return False
+    return bool(_sells(order)) and (order.group or order.legs or "STOP" in (order.order_type or "").upper())
+
+
+def _grouped_liquidation_exit(facts, name):
+    return any(_is_open(order) and (order.group or order.legs) and not any(leg.side in _OPENING_SIDES for leg in _legs(order))
+               and any(leg.symbol in (None, name) for leg in _sells(order))
+               for order in facts.orders or ())
+
+
+def _liquidation_exits(facts, names):
+    return frozenset(order.ref for order in facts.orders or () if order.ref and order.symbol in names and _is_open(order)
+                     and not order.group and not order.legs and order.side in ("SELL", "SELL_TO_CLOSE"))
 
 
 async def confirm_liquidation(path, profile, session, account, batch, typed):
@@ -1816,6 +2362,7 @@ async def confirm_liquidation(path, profile, session, account, batch, typed):
             waiting = [item for item in items if item["state"] == "prepared" and item["confirmed_at"] is None]
             if len(waiting) < len(items):
                 return row, items, False        # confirmed or void before: only its status is returned
+            _require_accepting_claims()
             _require_locks(path, db, row, "exit")
             if items[0]["session"] != session:
                 raise HTTPException(409, "This liquidation was prepared in another session. Prepare it again.")
@@ -1824,45 +2371,96 @@ async def confirm_liquidation(path, profile, session, account, batch, typed):
             if lapsed := _now() >= datetime.fromisoformat(items[0]["consent_expires_at"]):
                 _void(db, "batch=?", (batch,), "The confirmation expired.")
             else:
-                take_over(db, account, "The owner liquidated the account.", stop_goes=True)
+                for run in db.execute("SELECT id FROM live_automation_runs WHERE account=? AND state<>'stopped'", (account,)):
+                    disarm(db, run["id"], "The owner confirmed a liquidation.")
                 db.execute("UPDATE live_order_intents SET confirmed_at=? WHERE batch=?", (stamp(_now()), batch))
         if lapsed:
             raise HTTPException(409, "The confirmation expired. Prepare the liquidation again.")
         return row, items, True
     row, items, admitted = await asyncio.to_thread(admit)
-    results, problem = [], None
+    reviewed_exits = _liquidation_exits_reviewed.pop(batch, frozenset()) if admitted else frozenset()
+    results, problems = [], []
     if admitted:
         try:
-            results, _ = await _cancel_orders(path, row)
-        except HTTPException as error:
-            problem = error.detail
+            results, _ = await _cancel_orders(path, row, role="entry", preserve_stops=True)
+            if any(not result["ended"] for result in results):
+                problems.append("Some entry orders could not be confirmed cancelled. Check them at Schwab.")
+        except Exception as error:
+            problems.append(_liquidation_problem(error))
         for item in items:
-            await _liquidate_one(path, profile, session, row, item)
+            try:
+                await _liquidate_one(path, profile, session, row, item, results, reviewed_exits)
+            except Exception as error:
+                reason = _liquidation_problem(error)
+                problems.append(f"{item['instrument']}: {reason}")
+
+                def void():
+                    with transaction(path) as db:
+                        _void(db, "id=?", (item["id"],), reason)
+                try:
+                    await asyncio.to_thread(void)
+                except Exception as save_error:
+                    log.error("The LIVE liquidation failure could not be saved (%s).", type(save_error).__name__)
     view = await _orders_view(path, row, await _read(path, row))
 
     def on_sale():          # what the owner sells now needs no warning any more
         with transaction(path) as db:
-            db.execute("""UPDATE live_automation_lots SET left_behind=NULL WHERE account=? AND left_behind IS NOT NULL AND symbol IN (
-                          SELECT instrument FROM live_order_intents WHERE batch=? AND state IN ('accepted', 'working', 'partial', 'filled'))""",
+            db.execute("""UPDATE live_automation_lots AS lot SET left_behind=NULL WHERE lot.account=? AND lot.left_behind IS NOT NULL
+                          AND EXISTS (SELECT 1 FROM live_order_intents WHERE batch=? AND state='filled' AND instrument=lot.symbol
+                          AND CAST(filled_quantity AS REAL)>=quantity AND quantity>=lot.remaining)""",
                        (account, batch))
     if admitted:
         await asyncio.to_thread(on_sale)
     statuses = [await asyncio.to_thread(_status_of, path, profile, item["id"]) for item in items]
-    return dict(batch=batch, cancelled=results, problem=problem, orders=statuses, **{name: view[name] for name in SEEN})
+    if admitted:
+        for item in statuses:
+            if item["state"] == "rejected":
+                problems.append(f"The market sale for {item['instrument']} was refused. Check the position and orders at Schwab.")
+            elif item["state"] == "unknown":
+                problems.append(f"Schwab's answer to the market sale for {item['instrument']} is unknown. Check there before retrying.")
+    return dict(batch=batch, cancelled=results, problem=" ".join(problems) or None, orders=statuses,
+                **{name: view[name] for name in SEEN})
 
 
-async def _liquidate_one(path, profile, session, account, item):
-    try:
-        await _admit(path, profile, session, account, item, batch=True)
-    except HTTPException as error:
+def _liquidation_problem(error):
+    if isinstance(error, HTTPException):
         reason = error.detail
-        if isinstance(reason, dict):        # the message names the failed checks already, but not the closed locks
-            reason = " ".join([reason["message"], *(lock["detail"] for lock in reason.get("locks", ()))])
+        return (" ".join([reason["message"], *(lock["detail"] for lock in reason.get("locks", ()))])
+                if isinstance(reason, dict) else str(reason))
+    log.error("A LIVE liquidation step failed (%s).", type(error).__name__)
+    return "A liquidation step failed. Check positions and orders at Schwab."
 
-        def void():
-            with transaction(path) as db:
-                _void(db, "id=?", (item["id"],), reason)
-        await asyncio.to_thread(void)
+
+async def _liquidate_one(path, profile, session, account, item, results, reviewed_exits=frozenset()):
+    facts = await _facts(account, item)
+    await asyncio.to_thread(_sync, path, account, facts)
+    name = item["instrument"]
+    if _grouped_liquidation_exit(facts, name):
+        raise HTTPException(409, "A grouped or multi-leg closing order can sell this holding. Review the group at Schwab.")
+    refs = _liquidation_exits(facts, {name}) & reviewed_exits
+    eligible = replace(facts, excluded_refs=refs)
+
+    def check():
+        with transaction(path) as db:
+            row = _account(db, profile, account["id"])
+            _require_accepting_claims()
+            _require_locks(path, db, row, "exit")
+            if _intent(db, profile, item["id"])["state"] != "prepared":
+                return False
+            review = _evaluate(db, row, item, eligible, _now(), own=item["id"])
+            if review.failed:
+                raise HTTPException(409, " ".join(review.failed))
+            if (lot := lot_of(db, row["id"])) and lot["symbol"] == name:
+                take_over(db, row["id"], "The owner liquidated the account.", stop_goes=bool(refs))
+            return True
+
+    if not await asyncio.to_thread(check):
+        return
+    if refs:
+        cancelled, facts = await _cancel_orders(path, account, refs=refs, starting_facts=facts)
+        results.extend(cancelled)
+        facts = replace(facts, **await _quotes(item))
+    await _admit(path, profile, session, account, item, batch=True, facts=facts)
 
 
 # ------------------------------------------------------------------------------- switches, limits and activation
@@ -1873,6 +2471,14 @@ def status(path, profile):
                           (profile,)).fetchall()
         switch, reason = _state(db, "global"), kill_reason(db)
         locks = [lock for lock in _locks(path, db) if lock["id"] != "kill"]
+        recent = stamp(_now() - timedelta(days=1))
+        alerts = [dict(account=item["account"], name=item["name"], text=item["reason"],
+                       action="Check the original order and replacement at Schwab.")
+                  for account in rows for item in db.execute(
+                      """SELECT i.account, a.name, e.reason FROM live_order_intents i JOIN live_accounts a ON a.id=i.account
+                         JOIN live_order_events e ON e.intent=i.id WHERE i.account=? AND i.profile=? AND i.created_at>=?
+                         AND i.batch LIKE 'rep:%' AND e.reason LIKE ? ORDER BY e.id DESC LIMIT 10""",
+                      (account["id"], profile, recent, REPLACE_ALERT + "%"))]
         return dict(
             locked=not all(lock["open"] for lock in locks), locks=locks, consent_seconds=CONSENT_SECONDS,
             kill=dict(on=reason is not None, reason=reason, by_setting=_killed_by_setting(),
@@ -1881,7 +2487,8 @@ def status(path, profile):
                       rearm_text=REARM),
             fees=dict(option_per_contract=str(OPTION_FEE_PER_CONTRACT), stock=str(STOCK_COMMISSION)),
             typed_above=dict(value=str(TYPED_NOTIONAL), equity_pct=str(TYPED_EQUITY_PCT)),
-            suggested_limits=SUGGESTED_LIMITS, accounts=[_account_status(path, db, profile, row["id"]) for row in rows])
+            suggested_limits=SUGGESTED_LIMITS, accounts=[_account_status(path, db, profile, row["id"]) for row in rows],
+            order_alerts=alerts)
 
 
 def _account_status(path, db, profile, account):
@@ -1894,7 +2501,7 @@ def _account_status(path, db, profile, account):
     state, problem = _state(db, account), _activation_problem(db, row)
     return dict(account=account, provider=row["provider"], name=row["name"], mask=row["mask"],
                 orders_available=row["execution"] == "locked", reason=untradable(row),
-                can_cancel=not _read_only(db, row) and all(lock["open"] for lock in _locks(path, db, role="exit")),
+                can_cancel=not _read_only(db, row) and all(lock["open"] for lock in _locks(path, db, role="cancel")),
                 active=problem is None, problem=problem, activated_at=state and state["activated_at"],
                 rearm_needed=bool(state is None or state["rearm_needed"]), rearm_text=REARM,
                 activation_text=phrase("ACTIVATE LIVE TRADING", row),
@@ -1903,7 +2510,7 @@ def _account_status(path, db, profile, account):
 
 
 def set_limits(path, profile, account, limits, hand_over=None):
-    """Save the limits. A change switches the account off until the owner activates it with the new ones."""
+    """Save the limits and require a fresh activation for entries."""
     values = {name: _text(value) if isinstance(value, Decimal) else int(value) for name, value in limits.items()}
     with transaction(path) as db:
         _account(db, profile, account)
@@ -1913,7 +2520,9 @@ def set_limits(path, profile, account, limits, hand_over=None):
                    (account, *(values[name] for name in LIMITS), stamp(_now())))
         if before != limits_of(db, account):
             handed = _require_no_lot(db, [account], hand_over, "The limits changed.")
-            _switch_off(db, account, "The limits changed.")
+            db.execute("UPDATE live_execution_state SET rearm_needed=1, epoch=epoch+1, updated_at=? WHERE scope=?",
+                       (stamp(_now()), account))
+            _void(db, "account=? AND role='entry'", (account,), "The limits changed.")
         return {**_account_status(path, db, profile, account), **handed}
 
 
@@ -1964,6 +2573,8 @@ def deactivate(path, profile, account, hand_over=None):
 
 
 def _engage(db, reason, mode="halt_all"):
+    if mode == "kill_new_risk" and kill_mode(db) == "halt_all":
+        raise HTTPException(409, "Halt All is already active. Release the kill switch first to switch modes.")
     now = stamp(_now())
     db.execute("""INSERT INTO live_execution_state (scope, killed, killed_at, kill_reason, updated_at, kill_mode)
                   VALUES ('global', 1, ?, ?, ?, ?)
@@ -2030,6 +2641,11 @@ def rearm(path, profile, typed):
     if names := _killed_by_setting():
         raise HTTPException(409, f"{' and '.join(names)} is set. Remove it first.")
     with transaction(path) as db:
+        owned = db.execute("SELECT 1 FROM live_accounts WHERE kind='broker' AND profile=? LIMIT 1", (profile,)).fetchone()
+        activated = db.execute("""SELECT a.profile FROM live_execution_state s JOIN live_accounts a ON a.id=s.account
+                                  WHERE s.activated_at IS NOT NULL""").fetchall()
+        if not owned or (activated and not any(row["profile"] == profile for row in activated)):
+            raise HTTPException(403, "Only the owner of a LIVE broker account can release the kill switch.")
         db.execute("UPDATE live_execution_state SET killed=0, killed_at=NULL, kill_reason=NULL, kill_mode='halt_all', "
                    "updated_at=? WHERE scope='global'",
                    (stamp(_now()),))
@@ -2334,6 +2950,7 @@ async def engine_read(path, account):
     facts = await _facts(account, owner=False)
     missing = await asyncio.to_thread(_sync, path, account, facts, _missed[account["id"]] >= FOLLOW_READS - 1)
     _missed[account["id"]] = _missed[account["id"]] + 1 if missing else 0
+    await _refresh_daily_loss(path, account, facts)
     return facts
 
 
@@ -2343,7 +2960,8 @@ async def evaluate_only(path, account, order, facts):
 
     def check():
         with _reading(path) as db:
-            return _evaluate(db, account, order, facts, _now())
+            now = _now()
+            return _evaluate(db, account, order, facts, now, loss=_daily_loss(path, account["id"], now))
     review = await asyncio.to_thread(check)
     return dict(ok=not review.failed, gates=review.gates, failed=review.failed)
 
@@ -2373,6 +2991,29 @@ def outside_orders(db, run, facts, symbol, since, lot=None):
         own[ref] = db.execute("SELECT run, lot FROM live_automation_orders WHERE intent=?", (row["id"],)).fetchone()
     return [order for order in found if not (mine := own.get(order.ref)) or mine["lot"] != lot and (
         mine["run"] != run or _is_open(order))]
+
+
+def protection_fill(db, lot, facts, now):
+    """A broker-confirmed fill of the lot's own entry can cover an initial stop during position lag."""
+    if not (lot["state"] in ("opening", "open") and lot["bought"] and complete(facts)):
+        return 0
+    orders = lot_orders(db, lot["id"])
+    entry = orders[0]
+    observed = next((order for order in facts.orders if order.ref and order.ref == entry["broker_ref"]), None)
+    sent = datetime.fromisoformat(entry["dispatched_at"])
+    if (not observed or not observed.filled or observed.outcome not in ("working", "known")
+            or observed.symbol != lot["symbol"] or observed.side != "BUY"
+            or outside_orders(db, lot["run"], facts, lot["symbol"], sent, lot["id"])):
+        return 0
+    latest = max((fill.time for fill in observed.fills if fill.time),
+                 default=observed.closed_at or datetime.fromisoformat(entry["updated_at"]))
+    return min(int(observed.filled), lot_left(db, lot)) if now - POSITIONS_LAG <= latest <= now + CLOCK_SLACK else 0
+
+
+def automation_days(db, account, session, *, except_run=None):
+    return db.execute("""SELECT d.* FROM live_automation_days d JOIN live_automation_runs r ON r.id=d.run
+                         WHERE r.account=? AND d.session=? AND (? IS NULL OR r.id<>?) ORDER BY r.created_at, r.id""",
+                      (account, session, except_run, except_run)).fetchall()
 
 
 def not_flat(db, run, facts, symbol):
@@ -2440,7 +3081,7 @@ def _puts_back(db, lot, order):
         order["quantity"] <= left_to_fill(stop))
 
 
-def _entry_problem(db, account, run, job, order, facts, now):
+def _entry_problem(db, account, run, job, order, facts, now, earlier):
     """What an entry needs in place of the owner's confirmation."""
     config = json.loads(run["settings"])
     if job is None or job["run"] != run["id"] or job["planned"] is None:
@@ -2458,8 +3099,11 @@ def _entry_problem(db, account, run, job, order, facts, now):
             db, account["id"]):
         return "The run still has a position."
     session = now.astimezone(EASTERN).date().isoformat()
-    day = db.execute("SELECT entries FROM live_automation_days WHERE run=? AND session=?", (run["id"], session)).fetchone()
-    if day and day["entries"] >= config["max_entries"]:
+    day = db.execute("SELECT * FROM live_automation_days WHERE run=? AND session=?", (run["id"], session)).fetchone()
+    days = [*earlier, *([day] if day else [])]
+    if stopped := next((record["stopped"] for record in days if record["stopped"]), None):
+        return stopped
+    if sum(record["entries"] for record in days) >= config["max_entries"]:
         return "The run has used its entries for today."
     if problem := not_flat(db, run["id"], facts, order["instrument"]):
         return problem
@@ -2467,6 +3111,8 @@ def _entry_problem(db, account, run, job, order, facts, now):
     if any(_option(row)[0] == order["instrument"] for row in _open_rows(db, account["id"]) + waiting):
         return f"Another order in {order['instrument']} is prepared or not finished."
     equity = facts.balances.equity if facts.balances else None
+    if equity and sum(Decimal(record["realized"]) for record in days) <= -equity * Decimal(config["loss_pct"]) / 100:
+        return "The loss limit of the run is reached for today."
     if equity is None or limit * order["quantity"] > equity * Decimal(config["position_pct"]) / 100:
         return "The order is above the run's limit per position."
     risk_taken = (limit - Decimal(planned["stop"])) * order["quantity"]
@@ -2498,22 +3144,28 @@ def _sell_problem(db, account, run, lot, order, purpose):
     return None
 
 
-def _claim_for_run(path, run_id, purpose, lot_id, order, job_id, evidence, intent, facts):
+def _claim_for_run(path, run_id, purpose, lot_id, order, job_id, evidence, intent, facts, allow_position_lag=False):
     """``_claim`` for a run: the order is written, checked and marked as on its way in one transaction, and an entry's lot
     begins in it. Nothing of it is left when a check fails."""
     now, entry = _now(), purpose == "entry"
+    if entry:
+        with _reading(path) as db:
+            account_id = db.execute("SELECT account FROM live_automation_runs WHERE id=?", (run_id,)).fetchone()["account"]
+            earlier = automation_days(db, account_id, now.astimezone(EASTERN).date().isoformat(), except_run=run_id)
     with transaction(path) as db:
+        _require_accepting_claims()
         run = db.execute("SELECT * FROM live_automation_runs WHERE id=?", (run_id,)).fetchone()
         account = run_account(db, run)
         job = db.execute("SELECT * FROM live_automation_jobs WHERE id=?", (job_id,)).fetchone() if entry else None
         lot = None if entry else db.execute("SELECT * FROM live_automation_lots WHERE id=?", (lot_id,)).fetchone()
-        locks = run_locks(path, db, account, run, evidence(db, run, now) if entry else None, entry=entry, selling=purpose == "exit")
+        proof = evidence(db, run, now) if entry else None
+        locks = run_locks(path, db, account, run, proof, entry=entry, selling=purpose == "exit")
         put_back = purpose == "protect" and lot is not None and _puts_back(db, lot, order)
         if put_back and not next(lock["open"] for lock in locks if lock["id"] == "automation_setting"):
             # The owner switched automation off between the cancel of the stop and the sale: the stop goes back all the same.
             locks = [lock for lock in locks if lock["id"] not in ("automation_setting", "lease")]
         _require_open(locks)
-        if problem := (_entry_problem(db, account, run, job, order, facts, now) if entry
+        if problem := (_entry_problem(db, account, run, job, order, facts, now, earlier) if entry
                        else _sell_problem(db, account, run, lot, order, purpose)):
             raise HTTPException(409, problem)
         _settle_orphans(db, account["id"])
@@ -2521,7 +3173,9 @@ def _claim_for_run(path, run_id, purpose, lot_id, order, job_id, evidence, inten
             raise Busy(409, "Another order of this account is being sent.")
         if _ended_unseen(db, account["id"], facts):
             raise Busy(409, "Another order of this account has just ended.")
-        review = _evaluate(db, account, order, facts, now, put_back=put_back)
+        filled = protection_fill(db, lot, facts, now) if purpose == "protect" and allow_position_lag else 0
+        loss = _daily_loss(path, account["id"], now) if entry else None
+        review = _evaluate(db, account, order, facts, now, put_back=put_back, protection_fill=filled, loss=loss)
         if review.failed:
             raise HTTPException(409, dict(message="The order does not pass every check. " + " ".join(review.failed),
                                           gates=review.gates))
@@ -2534,7 +3188,9 @@ def _claim_for_run(path, run_id, purpose, lot_id, order, job_id, evidence, inten
                    (intent, run_id, lot_id, job_id if entry else None, purpose))
         note_run(db, run_id, f"{purpose} order", f"{_describe(row)} {row['order_type']} "
                                                 f"{row['limit_price'] or row['stop_price'] or ''}".strip(), lot_id)
-        return account, _intent(db, run["profile"], intent), True
+        return account, dict(_intent(db, run["profile"], intent), dispatch_epoch=_state(db, account["id"])["epoch"],
+                             dispatch_purpose=purpose, dispatch_evidence=evidence, restore_stop=put_back,
+                             signal_ended=job["ended_at"] if entry else None), True
 
 
 def _begin_lot(db, run, account, job, order, now):
@@ -2551,7 +3207,7 @@ def _begin_lot(db, run, account, job, order, now):
     return lot
 
 
-async def submit_for_run(path, run_id, purpose, lot_id, order, job_id=None, *, evidence=None):
+async def submit_for_run(path, run_id, purpose, lot_id, order, job_id=None, *, evidence=None, allow_position_lag=False):
     """Send one order of a live run: ``entry`` for a decision (``job_id``), ``protect`` or ``exit`` for its lot. Returns the
     saved order. HTTPException: a lock or a check stopped it and nothing was sent. ``evidence`` reads what the arming covers,
     inside the claim. Only ``live_automation`` calls this."""
@@ -2563,11 +3219,14 @@ async def submit_for_run(path, run_id, purpose, lot_id, order, job_id=None, *, e
             return run_account(db, db.execute("SELECT * FROM live_automation_runs WHERE id=?", (run_id,)).fetchone())
     account, intent = await asyncio.to_thread(look), uuid4().hex
     for left in reversed(range(RUN_TRIES)):
+        _require_accepting_claims()
         facts = await _facts(account, order, owner=False)
         await asyncio.to_thread(_sync, path, account, facts)
+        if purpose == "entry":
+            await _refresh_daily_loss(path, account, facts)
         try:
             await _to_the_end(path, intent, partial(_claim_for_run, path, run_id, purpose, lot_id, order, job_id, evidence, intent,
-                                                    facts))
+                                                    facts, allow_position_lag))
             break
         except Busy:
             if not left:
@@ -2576,7 +3235,12 @@ async def submit_for_run(path, run_id, purpose, lot_id, order, job_id=None, *, e
     return await asyncio.to_thread(_status_of, path, account["profile"], intent)
 
 
-async def cancel_for_run(path, run_id, intent, *, selling=True):
+def entry_cancel_addressable(row, facts):
+    return bool(_order_id(row["id"]) or (facts is not None and row["broker_ref"] and any(
+        order.ref == row["broker_ref"] and order.broker_order_id and _is_open(order) for order in facts.orders or ())))
+
+
+async def cancel_for_run(path, run_id, intent, *, selling=True, entry_facts=None):
     """Ask Schwab once to cancel an order of this run. What came of it is for the next reads to say. A stop is taken away only
     while the order that has to follow could be sent: every lock of it is open, and it would pass on what Schwab says now. That
     is a sale, or with ``selling`` False a stop for more shares."""
@@ -2588,9 +3252,11 @@ async def cancel_for_run(path, run_id, intent, *, selling=True):
                 raise HTTPException(404, "This order does not belong to the run.")
             return _account(db, row["profile"], row["account"]), row
     account, row = await asyncio.to_thread(look)
-    await asyncio.to_thread(_cancel_allowed, path, account)
     order_id, protects = _order_id(intent), row["purpose"] == "protect"
-    facts = await engine_read(path, account) if protects or order_id is None else None
+    if order_id is None and not row["broker_ref"]:
+        return False
+    await asyncio.to_thread(_cancel_allowed, path, account)
+    facts = await engine_read(path, account) if protects or (order_id is None and entry_facts is None) else entry_facts
     if order_id is None:
         order_id = next((order.broker_order_id for order in facts.orders or ()
                          if row["broker_ref"] and order.ref == row["broker_ref"] and _is_open(order)), None)

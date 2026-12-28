@@ -78,7 +78,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from zoneinfo import ZoneInfo
 
 from . import ai_router, automation_engine, decisions, exits, live_feed, news, option_chain, paper, paper_automation, risk
-from . import schwab, venues, webull
+from . import live_execution, schwab, venues, webull
+from .brokers.redaction import SECRET_SETTINGS
 from .observations import DEFAULT_DB_PATH, SOURCE, initialize_database
 from .replay_soak import FRESH_MS, InvariantChecker, PassContext
 from .settings import file_setting, setting
@@ -111,10 +112,7 @@ REST_DISAGREE_BP = 5.0
 REST_SYNC_MS = 2_000
 MAX_EVENTS = 2_000                              # bounded decision / event logs
 MAX_SAMPLES = 200_000                           # bounded metric samples per series
-SECRET_NAMES = ("SCHWAB_CLIENT_ID", "SCHWAB_CLIENT_SECRET", "SCHWAB_ACCOUNT_HASH", "WEBULL_API_KEY",
-                "WEBULL_API_SECRET", "WEBULL_ACCESS_TOKEN", "WEBULL_PAPER_API_KEY", "WEBULL_PAPER_API_SECRET",
-                "WEBULL_PAPER_ACCESS_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
-                "MASSIVE_API_KEY", "NEWS_API_KEY")
+SECRET_NAMES = (*SECRET_SETTINGS, "GOOGLE_API_KEY", "NEWS_API_KEY")
 VERSIONED_MODULES = ("automation_engine", "paper_automation", "paper", "exits", "risk", "live_feed", "schwab_stream",
                      "schwab", "webull", "replay_soak", "live_verify")
 
@@ -707,8 +705,8 @@ class Guards:
         # Orders and broker accounts.
         stack.enter_context(patch.object(venues, "submit", order("venues.submit (Webull sandbox order)")))
         stack.enter_context(patch.object(venues, "sandbox", order("venues.sandbox (Webull sandbox trading API)")))
-        # Every Schwab order send (and any other write) goes through SchwabClient.request with a non-GET method;
-        # account endpoints are refused even for GET. Market data, quotes, history and userPreference stay GET.
+        stack.enter_context(live_execution.block_write_transports(lambda label: self._record(self.order_attempts, label)))
+        # Block account endpoints on the reader too. Quotes, history and userPreference stay GET.
         real_request = schwab.SchwabClient.request
         guards = self
 

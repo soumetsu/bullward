@@ -4,9 +4,9 @@ import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { postJson } from '../api'
 import { contractLabel } from '../contractLabel'
 import { createRequestScope } from '../environment'
-import { asOfText, liveAccountPath, moneyText } from '../liveAccounts'
+import { asOfText, killMode, liveAccountPath, moneyText } from '../liveAccounts'
 import { accountRearm, cancelBlock, cancelPlan, closedLocks, consentLeft, countdownText, describeOrder, orderAnswer, orderState, typedMatches } from '../liveOrders'
-import { liveStatus, pullKill, readLiveStatus, untilAnswered } from '../liveStatus'
+import { haltPending, liveStatus, pullKill, readLiveStatus, untilAnswered } from '../liveStatus'
 import { routeHref } from '../routes'
 import ExplainButton from './ExplainButton.vue'
 import LiveAnswer from './LiveAnswer.vue'
@@ -19,6 +19,7 @@ const now = ref(Date.now()), receivedAt = ref(0)
 const path = (...parts) => liveAccountPath(props.account.account, ...parts)
 const kill = computed(() => props.execution.kill)
 const waiting = computed(() => accountRearm(props.account, kill.value))
+const mode = computed(() => killMode(props.execution))
 const entries = computed(() => cancelPlan(props.view?.open ?? [], 'entries'))
 const blocked = computed(() => cancelBlock(props.account, props.execution))
 const known = computed(() => props.view?.read === true)
@@ -100,12 +101,15 @@ onBeforeUnmount(() => { clearInterval(clock); scope.dispose() })
 
 <template>
   <details class="live-emergency" data-testid="live-emergency">
-    <summary>Emergency controls<span v-if="kill.on" class="live-chip" data-tone="bad">Kill switch on</span><span v-else-if="waiting" class="live-chip" data-tone="warn">Re-arm needed</span></summary>
+    <summary>Emergency controls<span v-if="kill.on" class="live-chip" data-tone="bad">Kill switch on{{ mode === 'kill_new_risk' ? ': stop new risk' : ': halt all' }}</span><span v-else-if="waiting" class="live-chip" data-tone="warn">Re-arm needed</span></summary>
     <div class="live-controls">
       <p v-if="execution.locked" class="live-hint">Live execution is locked, so cancelling and selling are refused here. In an emergency, act at the broker. The kill switch works all the same.</p>
-      <div class="live-control"><div><strong>Kill switch <ExplainButton term="kill switch" section="LIVE orders" /></strong>
+      <div class="live-control" data-testid="live-kill-new-risk"><div><strong>Stop new risk</strong>
+        <small>Stops new buy orders in every account, and asks the broker to cancel the open buy orders. Stops that protect a position stay at the broker, and automation still sells and flattens what it holds by its rules.<template v-if="mode === 'halt_all'"> Halt all is on. It cannot be weakened to this without releasing the switch and re-arming.</template></small></div>
+        <button type="button" class="live-danger" :disabled="liveStatus.pulling || mode === 'halt_all'" @click="pullKill(lost, 'kill_new_risk')">{{ mode === 'kill_new_risk' ? 'Stop new risk again' : 'Stop new risk' }}</button></div>
+      <div class="live-control" data-testid="live-kill-halt-all"><div><strong>Kill switch: halt all <ExplainButton term="kill switch" section="LIVE orders" /></strong>
         <small>Stops new buy orders in every account, and asks the broker to cancel the open buy orders. Stops all automation too: it buys nothing and sells nothing. Your sell orders stay, also every stop that protects a position, and you can still sell.{{ kill.on && kill.reason ? ' ' + kill.reason : '' }}<template v-if="kill.on"> Release it at the top of the <a :href="routeHref('accounts')">Accounts page</a>.</template></small></div>
-        <button type="button" class="live-danger" :disabled="liveStatus.pulling" @click="pullKill(lost)">{{ liveStatus.pulling ? 'Stopping…' : kill.on ? 'Pull it again' : 'Pull the kill switch' }}</button></div>
+        <button type="button" class="live-danger" :disabled="haltPending()" @click="pullKill(lost)">{{ haltPending() ? 'Stopping…' : mode === 'kill_new_risk' || liveStatus.pulling ? 'Halt all' : kill.on ? 'Pull it again' : 'Pull the kill switch' }}</button></div>
       <div v-if="waiting" class="live-control" data-testid="live-rearm"><div><strong>Re-arm {{ account.name }}</strong>
         <small>Allows this account to buy again. Needed after an activation, a restart or a kill. Selling does not need it.{{ waiting.wait ? ' ' + waiting.wait : '' }}</small></div>
         <template v-if="!waiting.wait"><label class="term-field">Type “{{ account.rearm_text }}”<input v-model="typed.rearm" autocomplete="off" spellcheck="false" :disabled="!!busy"></label>

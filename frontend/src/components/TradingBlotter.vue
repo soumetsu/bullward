@@ -4,16 +4,24 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { contractLabel } from '../contractLabel'
 import { hoursLabel } from '../orderHours'
 import {
+  LOCAL_ORDER_TYPES,
+  WEBULL_ORDER_TYPES,
+  canModifyRemote,
   easternDateKey,
   formatMoney,
   formatPercent,
   formatPrice,
   formatQty,
   formatUtcTimestamp,
+  hoursChoices,
   isSameEasternDay,
+  localModifyBody,
+  localModifyDraft,
   nextRovingTabIndex,
   normalizeClosedRow,
   normalizePositionRow,
+  remoteModifyBody,
+  remoteModifyDraft,
   sortRows,
 } from '../orderTicket'
 
@@ -31,6 +39,7 @@ const props = defineProps({
   automation: Object,
   live: Boolean,
   archived: Boolean,
+  book: { type: String, default: 'live' },
   remote: Boolean,
   ordersOnly: Boolean,
   historyOnly: Boolean,
@@ -50,6 +59,9 @@ const props = defineProps({
 
 const emit = defineEmits([
   'cancel-order',
+  'modify-order',
+  'cancel-remote-order',
+  'modify-remote-order',
   'fill-here',
   'update:closedPeriod',
   'request-ai-liquidate',
@@ -102,6 +114,51 @@ const openRemoteTickets = computed(() => {
   const terminal = new Set(['filled', 'cancelled', 'canceled', 'rejected', 'expired', 'failed'])
   return (props.tickets ?? []).filter(item => !terminal.has(String(item.status || '').toLowerCase()))
 })
+
+// One form at a time: `{ key, before, draft, terms, problem, sending }` of a change, or the ticket whose cancel asks first.
+const editing = ref(null), asking = ref('')
+const blocked = computed(() => props.locked || props.submitting || Boolean(props.retry))
+/** What an open order says about itself. A form that was opened on other terms has expired. */
+const localTerms = item => JSON.stringify([localModifyDraft(item), item.filled_quantity ?? null])
+const remoteTerms = ticket => JSON.stringify([remoteModifyDraft(ticket), ticket.filled_qty ?? null])
+function edit(key, before, terms) {
+  asking.value = ''
+  editing.value = editing.value?.key === key ? null : { key, before, draft: { ...before }, terms, problem: '', sending: false }
+}
+function send(event, target, { error, body }) {
+  const form = editing.value
+  form.problem = error
+  if (error) return
+  form.sending = true
+  // The form closes only when the change was accepted: a refused one keeps what was typed.
+  emit(event, { ...target, body, done: (accepted, message) => {
+    if (accepted && editing.value === form) editing.value = null
+    else Object.assign(form, { sending: false, problem: message || 'The order was not changed.' })
+  } })
+}
+function sendLocal(item) {
+  if (blocked.value || editing.value.terms !== localTerms(item)) return
+  send('modify-order', { id: item.id }, localModifyBody(props.book, editing.value.before, editing.value.draft, { live: props.live }))
+}
+function sendRemote(ticket) {
+  if (blocked.value || editing.value.terms !== remoteTerms(ticket)) return
+  send('modify-remote-order', { ref: ticket.ref }, remoteModifyBody(props.book, editing.value.before, editing.value.draft))
+}
+/** The row's button. An automated order only opens or closes its confirmation here, and nothing is sent. */
+function cancelTicket(ticket) {
+  if (blocked.value) return
+  editing.value = null
+  if (ticket.automated) { asking.value = asking.value === ticket.ref ? '' : ticket.ref; return }
+  asking.value = ''
+  emit('cancel-remote-order', { ref: ticket.ref, automated: false })
+}
+/** Only the button of the confirmation reaches this. */
+function confirmCancelAutomated(ticket) {
+  if (blocked.value || asking.value !== ticket.ref) return
+  asking.value = ''
+  emit('cancel-remote-order', { ref: ticket.ref, automated: true })
+}
+watch(() => props.book, () => { editing.value = null; asking.value = '' })
 
 const matchingOrders = computed(() => (props.orders ?? []).filter(o =>
   o.symbol.includes(search.value.trim().toUpperCase())
@@ -378,11 +435,8 @@ defineExpose({ setTab, resetFilters })
             </tr>
           </thead>
           <tbody>
-            <tr
-              v-for="item in openOrders"
-              :key="item.id"
-              :class="{ 'pending-order': item.manual }"
-            >
+            <template v-for="item in openOrders" :key="item.id">
+            <tr :class="{ 'pending-order': item.manual }">
               <td class="col-left term-mono">#{{ item.id }}</td>
               <th scope="row" class="col-left term-mono" style="font-weight: 700;">{{ item.symbol }}</th>
               <td class="col-left">
@@ -410,6 +464,18 @@ defineExpose({ setTab, resetFilters })
                   Cancel order #{{ item.id }}
                 </button>
                 <button
+                  v-if="item.manual && !archived"
+                  type="button"
+                  class="term-row-btn"
+                  style="margin-left: 4px;"
+                  :disabled="blocked"
+                  :aria-expanded="editing?.key === item.id"
+                  data-testid="paper-modify"
+                  @click="edit(item.id, localModifyDraft(item), localTerms(item))"
+                >
+                  Modify…
+                </button>
+                <button
                   v-if="!live && !archived && quote && item.manual && item.order_type === 'market'"
                   type="button"
                   class="term-row-btn"
@@ -421,7 +487,23 @@ defineExpose({ setTab, resetFilters })
                 </button>
               </td>
             </tr>
-            <tr v-for="(ticket, idx) in openRemoteTickets" :key="'ticket-' + idx">
+            <tr v-if="editing?.key === item.id && item.manual && !archived">
+              <td colspan="8" class="col-left term-edit-cell">
+                <div class="term-edit" role="group" :aria-label="`Change order #${item.id}`" data-testid="paper-modify-form">
+                  <label v-if="item.quantity != null">Quantity<input v-model="editing.draft.quantity" inputmode="numeric" autocomplete="off"></label>
+                  <label>Order type<select v-model="editing.draft.type"><option v-for="[id, label] in LOCAL_ORDER_TYPES" :key="id" :value="id">{{ label }}</option></select></label>
+                  <label v-if="editing.draft.type !== 'market'">Trigger price<input v-model="editing.draft.price" inputmode="decimal" autocomplete="off"></label>
+                  <label v-if="live && editing.draft.type !== 'market'">Hours<select v-model="editing.draft.hours"><option v-for="choice in hoursChoices(editing.draft.type)" :key="choice.id" :value="choice.id">{{ choice.label }}</option></select></label>
+                  <button type="button" class="term-row-btn" :disabled="blocked || editing.sending || editing.terms !== localTerms(item)" @click="sendLocal(item)">Change order</button>
+                  <button type="button" class="term-row-btn" @click="editing = null">Keep it</button>
+                  <p v-if="editing.terms !== localTerms(item)" role="alert" data-testid="modify-expired">This order changed while the form was open. Close it and open it again.</p>
+                  <p v-if="editing.problem" role="alert">{{ editing.problem }}</p>
+                </div>
+              </td>
+            </tr>
+            </template>
+            <template v-for="(ticket, idx) in openRemoteTickets" :key="ticket.ref ?? 'ticket-' + idx">
+            <tr>
               <td class="col-left term-mono">T{{ idx + 1 }}</td>
               <th scope="row" class="col-left term-mono" :title="ticket.code">{{ contractLabel(ticket.code) }}</th>
               <td class="col-left">
@@ -438,8 +520,65 @@ defineExpose({ setTab, resetFilters })
                 {{ ticket.automated ? 'Auto' : 'Manual' }}
               </td>
               <td class="col-left term-mono">{{ new Date(ticket.submitted).toLocaleString() }}</td>
-              <td><span class="term-quote-meta">Broker</span></td>
+              <td>
+                <template v-if="ticket.ref && !archived">
+                  <button
+                    type="button"
+                    class="term-row-btn term-row-btn-danger"
+                    :disabled="blocked"
+                    data-testid="webull-cancel"
+                    @click="cancelTicket(ticket)"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    v-if="canModifyRemote(ticket)"
+                    type="button"
+                    class="term-row-btn"
+                    style="margin-left: 4px;"
+                    :disabled="blocked"
+                    :aria-expanded="editing?.key === ticket.ref"
+                    data-testid="webull-modify"
+                    @click="edit(ticket.ref, remoteModifyDraft(ticket), remoteTerms(ticket))"
+                  >
+                    Modify…
+                  </button>
+                </template>
+                <span v-else class="term-quote-meta">Broker</span>
+              </td>
             </tr>
+            <tr v-if="ticket.warning">
+              <td colspan="8" class="col-left term-edit-cell">
+                <div class="term-edit">
+                  <p class="term-alert-bar" role="alert" data-testid="webull-ticket-warning">{{ ticket.warning }}</p>
+                </div>
+              </td>
+            </tr>
+            <tr v-if="ticket.ref && asking === ticket.ref && !archived">
+              <td colspan="8" class="col-left term-edit-cell">
+                <div class="term-edit" role="group" aria-label="Confirm cancelling an automated order" data-testid="webull-cancel-confirm">
+                  <p>Automation placed this order. Cancel it anyway?</p>
+                  <button type="button" class="term-row-btn term-row-btn-danger" :disabled="blocked" data-testid="webull-cancel-automated" @click="confirmCancelAutomated(ticket)">Cancel automated order</button>
+                  <button type="button" class="term-row-btn" @click="asking = ''">Keep it</button>
+                </div>
+              </td>
+            </tr>
+            <tr v-if="editing?.key === ticket.ref && canModifyRemote(ticket) && !archived">
+              <td colspan="8" class="col-left term-edit-cell">
+                <div class="term-edit" role="group" :aria-label="`Change the order for ${ticket.code}`" data-testid="webull-modify-form">
+                  <label>Quantity<input v-model="editing.draft.quantity" inputmode="numeric" autocomplete="off"></label>
+                  <label>Order type<select v-model="editing.draft.type"><option value="">As it is</option><option v-for="[id, label] in WEBULL_ORDER_TYPES" :key="id" :value="id">{{ label }}</option></select></label>
+                  <label v-if="!editing.draft.type || editing.draft.type.includes('limit')">Limit price<input v-model="editing.draft.limit" inputmode="decimal" autocomplete="off" placeholder="As it is"></label>
+                  <label v-if="!editing.draft.type || editing.draft.type.startsWith('stop')">Stop price<input v-model="editing.draft.stop" inputmode="decimal" autocomplete="off" placeholder="As it is"></label>
+                  <label>Time in force<select v-model="editing.draft.tif"><option value="">As it is</option><option value="day">Day</option><option value="gtc">GTC</option></select></label>
+                  <button type="button" class="term-row-btn" :disabled="blocked || editing.sending || editing.terms !== remoteTerms(ticket)" @click="sendRemote(ticket)">Change order</button>
+                  <button type="button" class="term-row-btn" @click="editing = null">Keep it</button>
+                  <p v-if="editing.terms !== remoteTerms(ticket)" role="alert" data-testid="modify-expired">This order changed while the form was open. Close it and open it again.</p>
+                  <p v-if="editing.problem" role="alert">{{ editing.problem }}</p>
+                </div>
+              </td>
+            </tr>
+            </template>
           </tbody>
         </table>
       </div>
@@ -561,7 +700,10 @@ defineExpose({ setTab, resetFilters })
                   <span v-if="o.automated" class="term-tag term-tag-auto" style="margin-left: 4px;">AUTO</span>
                 </td>
                 <td class="num">{{ o.qty }}</td>
-                <td class="col-left">{{ o.status }} <small v-if="o.hours" class="term-quote-meta">· {{ hoursLabel(o.hours) }}</small></td>
+                <td class="col-left">
+                  {{ o.status }} <small v-if="o.hours" class="term-quote-meta">· {{ hoursLabel(o.hours) }}</small>
+                  <p v-if="o.warning" class="term-alert-bar" style="margin: 4px 0 0;" role="alert">{{ o.warning }}</p>
+                </td>
                 <td class="num">{{ o.price ? formatPrice(o.price) : '—' }}</td>
                 <td class="col-left term-mono">{{ new Date(o.submitted).toLocaleString() }}</td>
               </tr>
@@ -797,3 +939,13 @@ defineExpose({ setTab, resetFilters })
     </section>
   </div>
 </template>
+
+<style scoped>
+.term-edit-cell { white-space:normal; }
+/* It stays in view while the wide table scrolls under it. */
+.term-edit { position:sticky; left:0; display:flex; flex-wrap:wrap; align-items:end; gap:8px; max-width:min(100%, calc(100vw - 48px)); padding:6px 0; }
+.term-edit label { display:grid; gap:2px; font-size:11.5px; color:var(--term-text-muted); }
+.term-edit :is(input, select) { width:120px; min-height:28px; padding:2px 6px; border:1px solid var(--term-border-strong); border-radius:var(--term-radius); background:var(--term-surface); color:var(--term-text); font:inherit; }
+.term-edit p { flex:1 1 100%; margin:0; }
+.term-edit p[role=alert] { color:var(--term-neg); }
+</style>

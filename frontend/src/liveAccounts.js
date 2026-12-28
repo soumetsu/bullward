@@ -156,10 +156,18 @@ export const archiveNeedsName = (account, holdings) => !holdings || holdings.len
 /** The one rule for the switch: when it is on, that comes before every other state. */
 export const killOn = view => Boolean(view?.kill) && view.kill.on !== false
 
+/**
+ * Which kill switch is on, or null. `halt_all` also stops automation's own sales; `kill_new_risk` leaves its exits running.
+ * A switch that is on without a mode it names is read as the stricter one.
+ */
+export const killMode = view => !killOn(view) ? null : view.kill.mode === 'kill_new_risk' ? 'kill_new_risk' : 'halt_all'
+export const KILL_MODE_NAMES = Object.freeze({ halt_all: 'halt all', kill_new_risk: 'stop new risk' })
+
 /** What the bar of a LIVE page says about orders. Nothing until the backend has said it. */
 export function barStatus(view) {
   if (typeof view?.locked !== 'boolean') return { kill: false, text: '' }
-  return { kill: killOn(view), text: killOn(view) ? 'No new buys, and automation has stopped' : view.locked ? 'Bullward reads balances and positions only' : 'Confirmed orders use real money' }
+  const stopped = killMode(view) === 'kill_new_risk' ? 'No new buys. Automated exits still run' : 'No new buys, and automation has stopped'
+  return { kill: killOn(view), text: killOn(view) ? stopped : view.locked ? 'Bullward reads balances and positions only' : 'Confirmed orders use real money' }
 }
 
 /** What live automation needs the owner for, in one line, or ''. The number comes first: the end can be cut off. */

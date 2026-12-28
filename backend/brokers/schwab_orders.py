@@ -32,7 +32,7 @@ log = logging.getLogger("bullward.brokers.schwab_orders")
 ORIGIN = "https://api.schwabapi.com"
 ACCOUNTS = "/trader/v1/accounts"
 _HASH = "(?:[A-Za-z0-9_-]|%3D)+"        # as the reader accepts it, with "=" quoted: never a dot segment
-REQUESTS = re.compile(rf"POST {ACCOUNTS}/{_HASH}/(?:orders|previewOrder)|DELETE {ACCOUNTS}/{_HASH}/orders/[0-9]+")
+REQUESTS = re.compile(rf"POST {ACCOUNTS}/{_HASH}/(?:orders|previewOrder)|(?:DELETE|PUT) {ACCOUNTS}/{_HASH}/orders/[0-9]+")
 GATEWAY = f"{__package__.rpartition('.')[0]}.live_execution"
 TIMEOUT_SECONDS = 30.0
 CONNECT_SECONDS = 5.0
@@ -87,8 +87,16 @@ class SchwabOrders:
     def client(self) -> SchwabClient:
         return self._client or get_client()
 
-    async def place(self, fingerprint: str, order: dict) -> Receipt:
-        receipt = await self._send("POST", fingerprint, "/orders", order)
+    async def place(self, fingerprint: str, order: dict, *, preflight_check=None) -> Receipt:
+        return await self._submit("POST", fingerprint, "/orders", order, preflight_check)
+
+    async def replace(self, fingerprint: str, order_id: str, order: dict, *, preflight_check=None) -> Receipt:
+        if not re.fullmatch(r"[0-9]+", order_id or ""):
+            return Receipt("unsent", "This order has no usable Schwab id.")
+        return await self._submit("PUT", fingerprint, f"/orders/{order_id}", order, preflight_check)
+
+    async def _submit(self, method, fingerprint, suffix, order, preflight_check):
+        receipt = await self._send(method, fingerprint, suffix, order, preflight_check=preflight_check)
         if receipt.outcome == "accepted" and receipt.order_id is None:
             return Receipt("unknown", "Schwab's answer names no order.", None, receipt.status, receipt.correl_id)
         return receipt
@@ -102,7 +110,7 @@ class SchwabOrders:
     async def preview(self, fingerprint: str, order: dict) -> Receipt:
         return await self._send("POST", fingerprint, "/previewOrder", order)
 
-    async def _send(self, method: str, fingerprint: str, suffix: str, order: dict | None = None) -> Receipt:
+    async def _send(self, method: str, fingerprint: str, suffix: str, order: dict | None = None, *, preflight_check=None) -> Receipt:
         if getattr(sys.modules.get(GATEWAY), "LIVE_EXECUTION_ACTIVATION_ALLOWED", None) is not True:
             return Receipt("unsent", "Live execution is locked in the code.")
         hashed = (self.identities.resolve(self.provider, fingerprint) or {}).get("hash")
@@ -121,6 +129,14 @@ class SchwabOrders:
             async with asyncio.timeout(TIMEOUT_SECONDS), httpx.AsyncClient(
                     transport=_transport or httpx.AsyncHTTPTransport(retries=0), trust_env=False, follow_redirects=False,
                     timeout=httpx.Timeout(TIMEOUT_SECONDS, connect=CONNECT_SECONDS)) as http:
+                if preflight_check is not None:
+                    try:
+                        problem = preflight_check()
+                    except Exception as error:
+                        log.error("Schwab dispatch authorization failed (%s).", type(error).__name__)
+                        return Receipt("unsent", "LIVE dispatch authorization could not be verified.")
+                    if problem:
+                        return Receipt("unsent", problem)
                 response = await http.request(method, ORIGIN + path, json=order, headers={
                     "Authorization": f"Bearer {token}", "Accept": "application/json"})
         except UNSENT as error:
@@ -149,7 +165,10 @@ class SchwabOrders:
         if not 200 <= status < 300:
             return Receipt("unknown", f"Schwab's answer ({status}) does not say what happened.", None, status, correl_id)
         found = re.fullmatch(rf"(?:{re.escape(ORIGIN)})?(/[^?#]+)/([0-9]+)", response.headers.get("Location", ""))
-        order_id = found[2] if found and unquote(found[1]) == unquote(path) else None       # however it quotes the "="
+        collection = path.rsplit("/", 1)[0] if method == "PUT" else path
+        order_id = found[2] if found and unquote(found[1]) == unquote(collection) else None
+        if method == "PUT" and order_id == path.rsplit("/", 1)[1]:
+            order_id = None
         return Receipt("accepted", "Schwab took the request.", order_id, status, correl_id, body)
 
 

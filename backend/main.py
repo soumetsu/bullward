@@ -81,43 +81,46 @@ async def poll_order_quotes(application):
     state.quote_feeds = {}
     try:
         while True:
-            wanted = await asyncio.to_thread(watched_symbols, state.feed.db_path)
-            wanted.update(symbol for symbol, paper in state.chart_feeds if not paper)
-            # Live automation symbols are fed by the backend itself; no browser chart has to stay open.
-            automated = await asyncio.to_thread(automation_symbols, state.feed.db_path)
-            automated |= await asyncio.to_thread(live_automation.symbols, state.feed.db_path)
-            automated.discard(SYMBOL)
-            wanted.update(automated)
-            wanted.update(await asyncio.to_thread(guided_investing.guided_watch_symbols, state.feed.db_path))
-            now = asyncio.get_running_loop().time()
-            state.order_views = {key: expiry for key, expiry in state.order_views.items() if expiry > now}
-            wanted.update(state.order_views)
-            wanted.discard(SYMBOL)
-            for symbol in workers.keys() - wanted:
-                state.quote_feeds.pop(symbol, None)
-                task = workers.pop(symbol)
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-            for symbol in [symbol for symbol, task in workers.items() if task.done()]:
-                # A feed that ended (it should run forever) is restarted below instead of going silent.
-                task = workers.pop(symbol)
-                error = None if task.cancelled() else task.exception()
-                logging.getLogger(__name__).warning("%s quote feed stopped (%s); restarting.", symbol,
-                                                    type(error).__name__ if error else "ended")
-            for symbol in wanted - workers.keys():
-                feed = chart_feed(application, symbol, False)
-                state.quote_feeds[symbol] = feed
-                workers[symbol] = asyncio.create_task(feed.run())
-            # Minute bars for automated symbols, unless an open chart already refreshes them.
-            for symbol in list(bar_workers):
-                if symbol not in automated or bar_workers[symbol].done():
-                    task = bar_workers.pop(symbol)
+            try:
+                wanted = await asyncio.to_thread(watched_symbols, state.feed.db_path)
+                wanted.update(symbol for symbol, paper in state.chart_feeds if not paper)
+                # Live automation symbols are fed by the backend itself; no browser chart has to stay open.
+                automated = await asyncio.to_thread(automation_symbols, state.feed.db_path)
+                automated |= await asyncio.to_thread(live_automation.symbols, state.feed.db_path)
+                automated.discard(SYMBOL)
+                wanted.update(automated)
+                wanted.update(await asyncio.to_thread(guided_investing.guided_watch_symbols, state.feed.db_path))
+                now = asyncio.get_running_loop().time()
+                state.order_views = {key: expiry for key, expiry in state.order_views.items() if expiry > now}
+                wanted.update(state.order_views)
+                wanted.discard(SYMBOL)
+                for symbol in workers.keys() - wanted:
+                    state.quote_feeds.pop(symbol, None)
+                    task = workers.pop(symbol)
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
-            for symbol in automated - bar_workers.keys():
-                viewer = state.chart_feeds.get((symbol, False))
-                if (viewer is None or viewer[1] is None) and symbol in state.quote_feeds:
-                    bar_workers[symbol] = asyncio.create_task(state.quote_feeds[symbol].run_bars())
+                for symbol in [symbol for symbol, task in workers.items() if task.done()]:
+                    # A feed that ended (it should run forever) is restarted below instead of going silent.
+                    task = workers.pop(symbol)
+                    error = None if task.cancelled() else task.exception()
+                    logging.getLogger(__name__).warning("%s quote feed stopped (%s); restarting.", symbol,
+                                                        type(error).__name__ if error else "ended")
+                for symbol in wanted - workers.keys():
+                    feed = chart_feed(application, symbol, False)
+                    state.quote_feeds[symbol] = feed
+                    workers[symbol] = asyncio.create_task(feed.run())
+                # Minute bars for automated symbols, unless an open chart already refreshes them.
+                for symbol in list(bar_workers):
+                    if symbol not in automated or bar_workers[symbol].done():
+                        task = bar_workers.pop(symbol)
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                for symbol in automated - bar_workers.keys():
+                    viewer = state.chart_feeds.get((symbol, False))
+                    if (viewer is None or viewer[1] is None) and symbol in state.quote_feeds:
+                        bar_workers[symbol] = asyncio.create_task(state.quote_feeds[symbol].run_bars())
+            except Exception:
+                logging.getLogger(__name__).exception("Order quote polling failed.")
             await asyncio.sleep(ORDER_QUOTE_POLL_SECONDS)
     finally:
         for task in [*workers.values(), *bar_workers.values()]:
@@ -142,10 +145,22 @@ async def lifespan(app):
     await asyncio.to_thread(migrate_database, paper_database, BARS)
     ai_router.configure(database)  # provider settings and the usage ledger live in the primary database
     await asyncio.to_thread(ai_router.settle_orphan_reservations)   # G22: a previous run's reservations
+    live_execution.resume_claims(database)
+    retry_live_recovery = False
     try:
         await asyncio.to_thread(live_execution.recover, database)
-    except Exception:       # LIVE orders stay refused until this has run; paper trading does not depend on it
-        logging.getLogger(__name__).exception("LIVE order recovery failed; LIVE orders stay blocked.")
+    except Exception:
+        retry_live_recovery = True
+        logging.getLogger(__name__).exception("LIVE order recovery failed; Bullward will retry. Cancels remain available.")
+
+    async def recover_live_orders():
+        while True:
+            await asyncio.sleep(5)
+            try:
+                await asyncio.to_thread(live_execution.recover, database)
+                return
+            except Exception:
+                logging.getLogger(__name__).exception("LIVE order recovery retry failed.")
     try:
         await asyncio.to_thread(live_automation.recover, database)
     except Exception:       # an arming from before the start is void anyway: the gateway's recovery raised the epoch
@@ -205,6 +220,8 @@ async def lifespan(app):
         if stream_venue == "schwab" or os.environ.get("INVEST_SCHWAB_STREAM") == "1":
             # Keep the 30-minute Schwab access token ahead of expiry while streaming (no-op until authorized).
             tasks.append(asyncio.create_task(schwab.get_client().keep_fresh(schwab_stop)))
+    if retry_live_recovery:
+        tasks.append(asyncio.create_task(recover_live_orders()))
     try:
         yield
     finally:
@@ -234,6 +251,10 @@ async def _shutdown(tasks, schwab_stop):
         tasks = [*tasks, refresh]
         for task in tasks:
             task.cancel()
+        remaining_before_live_drain = remaining()
+        if not await live_execution.drain(25.0):
+            log.warning("LIVE orders were still recording their receipts when the drain timed out.")
+        deadline = loop.time() + remaining_before_live_drain
         # A cancelled task may itself wait on its worker thread (the standing supervisor, the scanner): bound it.
         done, pending = await asyncio.wait(tasks, timeout=remaining()) if tasks else (set(), set())
         for task in done:
@@ -294,6 +315,8 @@ app.state.source_label = os.environ.get("INVEST_SOURCE_LABEL", "Webull")
 
 app.include_router(lists_router)
 app.include_router(option_routes.router)
+from . import paper_order_routes  # noqa: E402  Prompt 94: local and Webull paper order modify and cancel
+app.include_router(paper_order_routes.router)
 app.include_router(analyzer_routes.router)
 app.include_router(ai_routes.router)
 from . import selection_routes  # noqa: E402  Prompt 78 E strategy selection routes
@@ -319,7 +342,7 @@ app.add_middleware(live_routes.EnvironmentGuard)
 
 # Prompt 87 (G20): bump when the browser/backend contract changes, together with frontend/src/apiRevision.js, so a
 # page served by a newer or older Vite build than the running backend says so instead of failing confusingly.
-API_REVISION = 98
+API_REVISION = 99
 
 
 @app.get("/api/health")

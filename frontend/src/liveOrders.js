@@ -19,7 +19,7 @@ export function orderPath(intent, action) {
 /** A ticket lives on screen only, under this key. Another environment, account or ticker starts an empty one. */
 export const ticketKey = (env, account, symbol) => `${env}:${account}:${words(symbol)}`
 
-export const newTicket = (symbol = '') => ({ symbol: words(symbol), side: 'buy', kind: 'stock', contract: '', quantity: '', type: 'limit', limit: '', stop: '' })
+export const newTicket = (symbol = '') => ({ symbol: words(symbol), side: 'buy', kind: 'stock', contract: '', quantity: '', type: 'limit', limit: '', stop: '', tif: 'day' })
 
 /** Why market orders are closed, or ''. `session` is the backend's market session. */
 export function sessionReason(session) {
@@ -31,6 +31,23 @@ const TYPES = [['limit', 'Limit'], ['market', 'Market'], ['stop', 'Stop'], ['sto
 export function orderTypes(side, session) {
   return TYPES.filter(([id]) => side === 'sell' || !id.startsWith('stop'))
     .map(([id, label]) => ({ id, label, disabled: id === 'market' && session !== 'RTH' }))
+}
+
+/** Only a sale that rests can be good till cancelled: a buy and a market order are for the day. */
+export const gtcAllowed = (side, type) => side === 'sell' && ['limit', 'stop', 'stop_limit'].includes(type)
+export const TIF_NAMES = Object.freeze({ day: 'Day', gtc: 'GTC' })
+
+/** The price fields of an order, checked, for `body`. Returns why it cannot be sent, or ''. */
+function addPrices(body, type, values, option) {
+  for (const [name, wanted] of [['limit', type === 'limit' || type === 'stop_limit'], ['stop', type.startsWith('stop')]]) {
+    if (!wanted) continue
+    const price = String(values[name] ?? '').trim()
+    if (!price) return `Enter a ${name} price.`
+    const problem = amountError(price, { decimals: option || Number(price) >= 1 ? 2 : 4, positive: true })
+    if (problem) return `${name === 'limit' ? 'Limit' : 'Stop'} price: ${problem}`
+    body[name + '_price'] = price
+  }
+  return type === 'stop_limit' && Number(body.limit_price) > Number(body.stop_price) ? 'The limit price of a protective stop must not be above its stop price.' : ''
 }
 
 const wholeUnits = text => text == null ? null : Number(String(text).split('.')[0]) || 0
@@ -101,19 +118,10 @@ export function ticketBody(draft, { session, positions }) {
   const type = orderTypes(draft.side, session).find(item => item.id === draft.type)
   if (!type) return refuse('Choose an order type.')
   if (type.disabled) return refuse(sessionReason(session))
-  const body = { side: draft.side, instrument, quantity: Number(quantity), order_type: draft.type, time_in_force: 'day' }
-  for (const [name, wanted] of [['limit', draft.type === 'limit' || draft.type === 'stop_limit'], ['stop', draft.type.startsWith('stop')]]) {
-    if (!wanted) continue
-    const price = String(draft[name] ?? '').trim()
-    if (!price) return refuse(`Enter a ${name} price.`)
-    const problem = amountError(price, { decimals: option || Number(price) >= 1 ? 2 : 4, positive: true })
-    if (problem) return refuse(`${name === 'limit' ? 'Limit' : 'Stop'} price: ${problem}`)
-    body[name + '_price'] = price
-  }
-  if (draft.type === 'stop_limit' && Number(body.limit_price) > Number(body.stop_price)) {
-    return refuse('The limit price of a protective stop must not be above its stop price.')
-  }
-  return { error: '', body }
+  const body = { side: draft.side, instrument, quantity: Number(quantity), order_type: draft.type,
+    time_in_force: draft.tif === 'gtc' && gtcAllowed(draft.side, draft.type) ? 'gtc' : 'day' }
+  const problem = addPrices(body, draft.type, draft, option)
+  return problem ? refuse(problem) : { error: '', body }
 }
 
 /** What to do when the backend cannot prove that enough of a holding is free to sell. Its check names the reason. */
@@ -214,10 +222,14 @@ export function cancelOutcome(row) {
   if (['not_sent', 'unsent', 'refused'].includes(row.request)) return 'not cancelled'
   return row.broker_status ? 'still open' : 'not confirmed'
 }
+const KILL_TITLES = {
+  halt_all: 'The kill switch is on. No new buy order can be sent, and automation has stopped.',
+  kill_new_risk: 'The kill switch is on: stop new risk. No new buy order can be sent. Broker stops stay, and automated exits still run.',
+}
 /** What a pulled kill switch did, for all accounts first and then for each one. `unsure`: some of its orders may still be open. */
-export function killAnswers(result, accounts) {
+export function killAnswers(result, accounts, mode = result.status?.kill?.mode) {
   const lines = result.accounts.length ? result.notes : [...result.notes, 'No activated account had orders to cancel.']
-  return [{ kind: 'done', title: 'The kill switch is on. No new buy order can be sent, and automation has stopped.', lines }, ...result.accounts.map(item => {
+  return [{ kind: 'done', title: KILL_TITLES[mode] ?? KILL_TITLES.halt_all, lines }, ...result.accounts.map(item => {
     const name = accounts.find(row => row.account === item.account)?.name ?? 'Account'
     if (!item.problem) return { kind: 'done', title: name, unsure: !item.read || !item.complete || item.cancelled.some(row => !row.ended) || item.open.some(row => row.role !== 'exit'), ...item }
     return { kind: 'done', unsure: true, title: `${name}: ${item.problem.message ?? item.problem}`, lines: closedLocks(item.problem.locks) }
@@ -292,3 +304,37 @@ export function expiryAlerts(rows, now, dismissed = []) {
     return { ...row, late, time: easternTime(row.close_before), key: [row.account, row.instrument, row.close_before, late].join('|') }
   }).filter(row => !dismissed.includes(row.key))
 }
+
+// ---------------------------------------------------------------- changing an open order
+
+/** A broker's open order that this page can change: a single order at Schwab that it names. */
+export const canModify = (row, account) => Boolean(row.ref) && account?.provider === 'schwab' && !row.legs?.length
+
+const buys = row => String(row.side ?? '').toUpperCase().startsWith('BUY')
+const lower = value => String(value ?? '').toLowerCase()
+
+/** The fields a change starts from. The quantity is what has not filled: the filled part cannot be changed. */
+export function modifyDraft(row) {
+  const type = lower(row.order_type)
+  return { quantity: String(row.remaining ?? row.quantity ?? '').replace(/\.0+$/, ''), type: TYPES.some(([id]) => id === type) ? type : 'limit',
+    limit: row.limit_price ?? '', stop: row.stop_price ?? '', tif: ['GOOD_TILL_CANCEL', 'GTC'].includes(String(row.duration ?? '').toUpperCase()) ? 'gtc' : 'day' }
+}
+
+/** Without a session this page does not know the market hours, so the backend's check alone decides a market order. */
+export const modifyTypes = (row, session) => orderTypes(buys(row) ? 'buy' : 'sell', session ?? 'RTH')
+export const modifyGtc = (row, type) => gtcAllowed(buys(row) ? 'buy' : 'sell', type)
+
+export function modifyBody(row, draft, { session } = {}) {
+  const refuse = error => ({ error, body: null })
+  const quantity = String(draft.quantity ?? '').trim()
+  if (!/^\d{1,7}$/.test(quantity) || Number(quantity) < 1 || Number(quantity) > 1_000_000) return refuse('Enter a whole number above zero.')
+  const type = modifyTypes(row, session).find(item => item.id === draft.type)
+  if (!type) return refuse('Choose an order type.')
+  if (type.disabled) return refuse(sessionReason(session))
+  const body = { quantity: Number(quantity), order_type: draft.type, time_in_force: draft.tif === 'gtc' && modifyGtc(row, draft.type) ? 'gtc' : 'day' }
+  const problem = addPrices(body, draft.type, draft, CONTRACT.test(String(row.symbol ?? '').replaceAll(' ', '')))
+  return problem ? refuse(problem) : { error: '', body }
+}
+
+/** A manual market buy is not sent as a market order. */
+export const MARKET_BUY_NOTE = 'A market buy is sent as a capped marketable limit order: it pays at most the cap, and may fill partly or not at all if the price moves above it.'

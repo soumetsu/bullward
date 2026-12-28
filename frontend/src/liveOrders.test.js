@@ -4,8 +4,9 @@ import test from 'node:test'
 import { responseErrorMessage } from './api.js'
 import {
   EXPIRY_READ_MS, accountRearm, cancelBlock, cancelOutcome, cancelPlan, cancelRows, closedLocks, consentLeft, countdownText, easternTime, emptyLimits, exitAdvice, expiryAlerts, heldQuotePath, holdingOf, holdingText, holdingsFor, keepOrders, keepsAnswer, killAnswers, killFailure, limitsBody,
-  matchable, newTicket, orderAnswer, orderPath, orderState, orderTypes, roleText, saleNote, sessionReason, ticketBody, statedPositions, ticketKey, typedMatches, typedRule,
+  matchable, newTicket, canModify, modifyBody, modifyDraft, orderAnswer, orderPath, orderState, orderTypes, roleText, saleNote, sessionReason, ticketBody, statedPositions, ticketKey, typedMatches, typedRule,
 } from './liveOrders.js'
+import { alertBody } from './liveStatus.js'
 
 // Answers of the real routes with Schwab mocked, recorded with every lock closed. `status` is the HTTP status.
 const recorded = JSON.parse(readFileSync(new URL('./liveOrders.fixture.json', import.meta.url), 'utf8'))
@@ -318,7 +319,8 @@ test('an account that cannot cancel says so before anything is pressed', () => {
   assert.equal(cancelBlock({}, view), '')
   const source = read('LiveEmergency.vue')
   for (const action of ['cancelEntries', 'askAll']) assert.match(source, new RegExp(`:disabled="!!busy \\|\\| !!blocked" @click="${action}"`))
-  assert.match(source, /:disabled="liveStatus\.pulling" @click="pullKill\(lost\)"/)          // only another kill holds the kill switch back
+  assert.match(source, /:disabled="haltPending\(\)" @click="pullKill\(lost\)"/)          // only another halt holds the halt back
+  assert.match(source, /:disabled="liveStatus\.pulling \|\| mode === 'halt_all'" @click="pullKill\(lost, 'kill_new_risk'\)"/)
 })
 
 test('an unknown order offers only orders that can be it', () => {
@@ -385,7 +387,7 @@ const components = new URL('./components/', import.meta.url)
 const read = name => readFileSync(new URL(name, components), 'utf8')
 function liveFiles() { return readdirSync(components).filter(name => /^Live(Trade|Ticket|Orders|Reconcile|Emergency|Activation|ChartTrade|Contracts|Answer|ExpiryAlerts)\.vue$/.test(name)) }
 
-test('an order is confirmed by one button and by nothing else', () => {
+test('an order is confirmed by one button on the ticket, one on a change, and by nothing else', () => {
   assert.equal(liveFiles().length, 10)
   const source = read('LiveTicket.vue')
   assert.equal(source.match(/orderPath\([^)]*'confirm'\)/g).length, 1)
@@ -393,14 +395,62 @@ test('an order is confirmed by one button and by nothing else', () => {
   assert.match(source, /@keydown\.enter\.prevent/)
   assert.doesNotMatch(source, /<form|@submit|\.focus\(|addEventListener/)
   for (const name of liveFiles()) assert.doesNotMatch(read(name), /<form|@submit|addEventListener\('key/, name)
+  // Changing an open order has its own review and Confirm change, under the same guards.
+  const change = read('LiveOrders.vue')
+  assert.equal(change.match(/orderPath\([^)]*'confirm'\)/g).length, 1)
+  assert.deepEqual(change.match(/@\w+[.\w]*="confirm\w*\b[^"]*"/g), ['@click="confirmChange"'])
+  assert.equal(change.match(/\bconfirmChange\b/g).length, 2)          // defined, and pressed
+  assert.match(change, /data-testid="live-modify-confirm" @keydown\.enter\.prevent @click="confirmChange"/)
+  assert.match(change, /<input v-model="typedWords"[^>]*@keydown\.enter\.prevent>/)
+  assert.doesNotMatch(change, /<form|@submit|\.focus\(|addEventListener/)
   // Nothing else in the app confirms, liquidates or activates.
   const everywhere = readdirSync(components).map(name => [name, read(name)]).concat([['App.vue', readFileSync(new URL('./App.vue', import.meta.url), 'utf8')]])
   const users = pattern => everywhere.filter(([, text]) => pattern.test(text)).map(([name]) => name)
-  assert.deepEqual(users(/orderPath\([^)]*'confirm'/), ['LiveTicket.vue'])
+  assert.deepEqual(users(/orderPath\([^)]*'confirm'/), ['LiveOrders.vue', 'LiveTicket.vue'])
   assert.deepEqual(users(/'liquidate', 'confirm'/), ['LiveEmergency.vue'])
   assert.deepEqual(users(/'execution', 'activate'/), ['LiveActivation.vue'])
 })
 
 test('the live ticket shares no paper order path or component', () => {
   for (const name of liveFiles()) assert.doesNotMatch(read(name), /\/api\/paper|OrderTicket|PaperAccount|openPopoutWindow|sendTicket/, name)
+})
+
+// ---------------------------------------------------------------- Prompt 94: two kill modes, GTC and changing an open order
+
+test('a kill that only stops new risk says that automated exits still run', () => {
+  const title = (result, mode) => killAnswers({ notes: [], accounts: [], ...result }, [], mode)[0].title
+  assert.match(title({}, 'kill_new_risk'), /stop new risk\. No new buy order can be sent\. Broker stops stay, and automated exits still run/)
+  assert.match(title({ status: { kill: { on: true, mode: 'halt_all' } } }, undefined), /automation has stopped/)
+  assert.match(title({ status: { kill: { on: true, mode: 'kill_new_risk' } } }, undefined), /automated exits still run/)
+  assert.match(title({}, undefined), /automation has stopped/)          // no mode named: the stricter words
+})
+
+test('only a sale that rests can be good till cancelled', () => {
+  const sell = changes => build({ side: 'sell', quantity: '1', stop: '180.00', tif: 'gtc', ...changes }, { positions: [{ instrument: 'AAPL', quantity: '5', free_to_sell: '5' }] }).body.time_in_force
+  assert.deepEqual([sell({ type: 'limit' }), sell({ type: 'stop' }), sell({ type: 'stop_limit', limit: '179.00' }), sell({ type: 'market' })], ['gtc', 'gtc', 'gtc', 'day'])
+  assert.equal(build({ tif: 'gtc' }).body.time_in_force, 'day')          // a buy
+  assert.equal(newTicket('AAPL').tif, 'day')
+})
+
+test('a change starts from the unfilled part of the order and is checked like a ticket', () => {
+  const account = { provider: 'schwab' }, row = { ref: '1'.repeat(64), side: 'SELL', symbol: 'AAPL', quantity: '10', remaining: '6', order_type: 'STOP', stop_price: '180', duration: 'GOOD_TILL_CANCEL' }
+  assert.equal(canModify(row, account), true)
+  for (const [other, who] of [[{ ...row, ref: null }, account], [{ ...row, legs: [{}, {}] }, account], [row, { provider: 'webull' }]]) assert.equal(canModify(other, who), false)
+  assert.deepEqual(modifyDraft(row), { quantity: '6', type: 'stop', limit: '', stop: '180', tif: 'gtc' })
+  assert.deepEqual(modifyBody(row, modifyDraft(row)), { error: '', body: { quantity: 6, order_type: 'stop', time_in_force: 'gtc', stop_price: '180' } })
+  const change = changes => modifyBody(row, { ...modifyDraft(row), ...changes })
+  assert.deepEqual(change({ type: 'market' }).body, { quantity: 6, order_type: 'market', time_in_force: 'day' })
+  assert.match(change({ quantity: '1.5' }).error, /whole number/)
+  assert.match(change({ stop: '' }).error, /stop price/)
+  assert.match(change({ type: 'stop_limit', limit: '181' }).error, /must not be above/)
+  const buy = { ...row, side: 'BUY', order_type: 'LIMIT', limit_price: '190', duration: 'DAY' }
+  assert.equal(modifyBody(buy, { ...modifyDraft(buy), tif: 'gtc' }).body.time_in_force, 'day')
+  assert.match(modifyBody(buy, { ...modifyDraft(buy), type: 'stop', stop: '1' }).error, /order type/)          // a buy has no stop
+  assert.match(modifyBody(buy, { ...modifyDraft(buy), type: 'market' }, { session: 'ATH' }).error, /regular hours/)
+})
+
+test('a LIVE notification says one of three fixed sentences, and nothing of the alert', () => {
+  assert.equal(alertBody('5 SPY have no stop. 125.50 USD at risk, Schwab ••1111.'), 'Unprotected live position — check Bullward')
+  assert.equal(alertBody('BUY 3 AAPL has an unknown outcome.'), 'Live order needs resolution — check Bullward')
+  assert.equal(alertBody('TSLA: $1,234.50 lost, the daily limit is reached.'), 'Live automation alert — check Bullward')
 })

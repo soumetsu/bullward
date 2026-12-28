@@ -24,7 +24,7 @@ describe('the LIVE screens', () => {
   before(async () => {
     kit = await start()
     live = await kit.module('liveStatus.js')
-    for (const name of ['LiveAccounts', 'LiveActivation', 'LiveBar', 'LiveBrokerAccount', 'LiveChartTrade', 'LiveContracts', 'LiveEmergency', 'LiveExecution', 'LiveExpiryAlerts', 'LiveTicket', 'LiveConnect', 'CsvImport']) parts[name] = await kit.component(name)
+    for (const name of ['LiveAccounts', 'LiveActivation', 'LiveBar', 'LiveBrokerAccount', 'LiveChartTrade', 'LiveContracts', 'LiveEmergency', 'LiveExecution', 'LiveExpiryAlerts', 'LiveOrders', 'LiveTrade', 'TradingBlotter', 'LiveTicket', 'LiveConnect', 'CsvImport']) parts[name] = await kit.component(name)
   })
   afterEach(async () => { await closeAll(); live.resetLiveStatus({}); live.keptAnswers.clear(); localStorage.removeItem('bullward-live-account-p') })
   after(() => kit.stop())
@@ -988,6 +988,345 @@ describe('the LIVE screens', () => {
     assert.doesNotMatch(page.text(), /old, from/)
     await pass(t, 30_000)
     assert.match(page.text(), /Confirmed orders use real money · old, from/)
+  })
+
+  // ---------------------------------------------------------------- Prompt 94: two kill modes, and changing an open order
+
+  const NEW_RISK = execution({ kill: { ...ON, mode: 'kill_new_risk' } }), HALT = execution({ kill: { ...ON, mode: 'halt_all' } })
+
+  test('stop new risk and halt all send their own mode, and only halt all can follow the other', async () => {
+    let now = execution()
+    const sent = []
+    backend(routes({ '/execution/kill': body => { sent.push(body); now = body.mode === 'halt_all' ? HALT : NEW_RISK; return { killed: true, accounts: [], notes: [], status: now } }, '/live/execution': () => now }))
+    const bar = mount(parts.LiveBar, { ready: true, profile: 'p' })
+    const shown = await follow('LiveEmergency', { account: status(), execution: execution(), view: orders() })
+    await page.press('Stop new risk')
+    assert.match(bar.id('live-kill-on').text, /Kill switch on · .*stop new risk/)
+    assert.match(bar.id('live-bar').text, /Automated exits still run/)
+    assert.match(bar.id('live-kill-answer').text, /automated exits still run/)
+    shown.execution = NEW_RISK
+    await settle()
+    assert.equal(page.button('Stop new risk again').disabled, false)
+    await bar.press('live-kill')          // the bar always halts all
+    shown.execution = HALT
+    await settle()
+    assert.equal(page.button('Stop new risk').disabled, true)
+    assert.match(page.id('live-kill-new-risk').text, /cannot be weakened/)
+    assert.match(bar.id('live-kill-on').text, /halt all/)
+    assert.deepEqual(sent, [{ mode: 'kill_new_risk' }, { mode: 'halt_all' }])
+  })
+
+  const WORKING = { ref: '2'.repeat(64), side: 'SELL', symbol: 'AAPL', quantity: '5', remaining: '5', filled: '0', order_type: 'STOP', stop_price: '180', duration: 'DAY', role: 'exit', protective: true }
+  const changeable = () => open('LiveOrders', { account: { ...status(), provider: 'schwab' }, execution: execution(), view: orders({ open: [WORKING] }) })
+  const changeReview = changes => review({ order: { instrument: 'AAPL', quantity: 5, order_type: 'stop', stop_price: '181', limit_price: null, time_in_force: 'gtc' }, ...changes })
+
+  test('a change is reviewed first, and Confirm change sends the consent of that review', async () => {
+    const sent = []
+    backend(routes({ '/modify/prepare': body => { sent.push(body); return changeReview({ confirm_text: 'REPLACE', warnings: ['The stop is away for a moment.'] }) },
+      '/confirm': body => { sent.push(body); return outcome('accepted') } }))
+    await changeable()
+    await page.press('live-modify')
+    await page.type('Stop price', '181')
+    await page.type('Time in force', 'gtc')
+    assert.equal(page.has('live-modify-confirm'), false)
+    await page.press('live-modify-review')
+    assert.match(page.id('live-modify-panel').text, /SELL 5 AAPL.*good till cancelled.*The stop is away for a moment\./)
+    assert.equal(page.id('live-modify-confirm').disabled, true)
+    assert.equal(page.id('live-modify-confirm').fire('keydown', { key: 'Enter' }), true)
+    await page.type('Type “REPLACE”', 'REPLACE')
+    assert.equal(page.field('Type “REPLACE”').fire('keydown', { key: 'Enter' }), true)
+    await page.press('live-modify-confirm')
+    assert.deepEqual(sent, [{ quantity: 5, order_type: 'stop', time_in_force: 'gtc', stop_price: '181' }, { consent: 'd'.repeat(64), typed: 'REPLACE' }])
+    assert.match(page.text(), /Accepted by the broker/)
+    assert.equal(page.has('live-modify-form'), false)
+  })
+
+  test('another change of the fields ends the review, and a lost confirmation is never sent twice', async () => {
+    const { calls } = backend(routes({ '/modify/prepare': changeReview(), '/confirm': DOWN, '/discard': DOWN }))
+    await changeable()
+    await page.press('live-modify')
+    await page.press('live-modify-review')
+    await page.type('Stop price', '182')
+    assert.equal(page.has('live-modify-panel'), false)
+    assert.ok(calls.includes(`POST /api/live/orders/${INTENT}/discard`))
+    await page.press('live-modify-review')
+    await page.press('live-modify-confirm')
+    assert.match(page.text(), REACHED)
+    assert.equal(calls.filter(call => call.endsWith('/confirm')).length, 1)
+    assert.equal(page.has('live-modify-form'), false)
+  })
+
+  test('paper open orders can be changed and cancelled', async () => {
+    const got = [], on = name => ({ done, ...value }) => { got.push([name, value]); done?.(true) }
+    const ticket = { ref: 'r1', code: 'SPY', side: 'BUY', qty: '2', status: 'working', submitted: '2026-12-23T15:00:00Z', automated: false }
+    const order = { id: 7, manual: true, status: 'pending', symbol: 'SPY', side: 'buy', action: 'buy', quantity: 5, order_type: 'limit', trigger_price: '190', hours: 'regular', submitted_at: '2026-12-23T15:00:00Z' }
+    await open('TradingBlotter', { live: true, book: 'b', defaultTab: 'open', orders: [order], tickets: [ticket, { ...ticket, ref: 'r2', automated: true }],
+      onModifyOrder: on('modify'), onCancelRemoteOrder: on('cancel'), onModifyRemoteOrder: on('remote') })
+    await page.press('paper-modify')
+    await page.type('Trigger price', '191')
+    await page.press('Change order')
+    await page.press('webull-modify')
+    await page.type('Quantity', '3')
+    await page.press('Change order')
+    await page.press('webull-cancel')
+    assert.deepEqual(got, [['modify', { id: 7, body: { book: 'b', trigger_price: '191' } }],
+      ['remote', { ref: 'r1', body: { book: 'b', quantity: 3 } }], ['cancel', { ref: 'r1', automated: false }]])
+  })
+
+  const AUTOMATED = { ref: 'r2', code: 'SPY', side: 'SELL', qty: '2', status: 'working', submitted: '2026-12-23T15:00:00Z', automated: true }
+  const HAND_PLACED = { ...AUTOMATED, ref: 'r1', side: 'BUY', automated: false, order_type: 'LIMIT', limit_price: '10' }
+
+  test('an automated Webull order is cancelled only by the button of its confirmation', async () => {
+    const sent = []
+    await open('TradingBlotter', { live: true, book: 'b', defaultTab: 'open', tickets: [AUTOMATED], onCancelRemoteOrder: value => sent.push(value) })
+    for (let press = 0; press < 4; press++) await page.press('webull-cancel')
+    assert.deepEqual(sent, [])
+    assert.equal(page.has('webull-cancel-confirm'), false)
+    await page.press('webull-cancel')
+    await page.press('webull-cancel-automated')
+    assert.deepEqual(sent, [{ ref: 'r2', automated: true }])
+  })
+
+  test('a paper change keeps its form until it is accepted, and expires when the order changes under it', async () => {
+    const sent = []
+    const shown = await follow('TradingBlotter', { live: true, book: 'b', defaultTab: 'open', tickets: [HAND_PLACED], onModifyRemoteOrder: value => sent.push(value) })
+    await page.press('webull-modify')
+    await page.type('Limit price', '11')
+    await page.press('Change order')
+    sent[0].done(false, 'Webull refused it.')
+    await settle()
+    assert.match(page.id('webull-modify-form').text, /Webull refused it\./)
+    assert.equal(page.field('Limit price').value, '11')
+    shown.tickets = [{ ...HAND_PLACED, qty: '7' }]
+    await settle()
+    assert.ok(page.has('modify-expired'), 'modify-expired')
+    assert.equal(page.button('Change order').disabled, true)
+    await page.press('webull-modify')
+    await page.press('webull-modify')
+    await page.type('Limit price', '12')
+    await page.press('Change order')
+    assert.deepEqual(sent[1].body, { book: 'b', limit_price: '12' })
+    sent[1].done(true)
+    await settle()
+    assert.equal(page.has('webull-modify-form'), false)
+  })
+
+  test('a Webull option ticket hides Modify while keeping Cancel, and a ticket warning is shown as an alert', async () => {
+    const optionTicket = {
+      ref: 'opt-1',
+      code: 'SPY261221C00500000',
+      side: 'BUY',
+      qty: '2',
+      status: 'working',
+      submitted: '2026-12-23T15:00:00Z',
+      automated: false,
+      warning: 'Larger than the 2 you asked for. The rest is being cancelled.',
+    }
+    const cancelled = []
+    await open('TradingBlotter', {
+      live: true,
+      book: 'b',
+      defaultTab: 'open',
+      tickets: [optionTicket],
+      onCancelRemoteOrder: value => cancelled.push(value),
+    })
+    assert.equal(page.has('webull-modify'), false)
+    assert.equal(page.has('webull-cancel'), true)
+    assert.match(page.id('webull-ticket-warning').text, /Larger than the 2 you asked for/)
+    await page.press('webull-cancel')
+    assert.deepEqual(cancelled, [{ ref: 'opt-1', automated: false }])
+  })
+
+  const trade = busy => open('LiveTrade', { account: { ...status(), provider: 'schwab' }, execution: execution(), symbol: 'AAPL', session: 'RTH', onBusy: value => busy.push(value) })
+
+  test('a change that is being confirmed locks the account, and its unknown outcome is still there afterwards', async () => {
+    const busy = []
+    const { calls, release } = backend(routes({ '/orders': orders({ open: [WORKING] }), '/modify/prepare': changeReview(), '/confirm': HOLD, '/discard': DOWN }))
+    await trade(busy)
+    await page.press('live-modify')
+    await page.press('live-modify-review')
+    await page.press('live-modify-confirm')
+    assert.equal(busy.at(-1), true)
+    page.close()          // the page is left all the same
+    await release(DOWN)
+    await trade(busy)
+    assert.match(page.id('live-modify-answer').text, /Change of SELL 5 AAPL.*may have reached the broker/)
+    assert.equal(calls.filter(call => call.endsWith('/confirm')).length, 1)
+  })
+
+  test('an answered change sends no discard, and frees the account again', async () => {
+    const busy = []
+    const { calls } = backend(routes({ '/orders': orders({ open: [WORKING] }), '/modify/prepare': changeReview(), '/confirm': outcome('accepted') }))
+    await trade(busy)
+    await page.press('live-modify')
+    await page.press('live-modify-review')
+    await page.press('live-modify-confirm')
+    assert.equal(busy.at(-1), false)
+    assert.equal(calls.some(call => call.endsWith('/discard')), false)
+    assert.match(page.id('live-modify-answer').text, /Accepted by the broker/)
+  })
+
+  test('a review that arrives after it was given up is discarded, and the next one waits for it', async () => {
+    const { calls, release } = backend(routes({ '/modify/prepare': HOLD, '/discard': {} }))
+    await changeable()
+    await page.press('live-modify')
+    await page.press('live-modify-review')
+    await page.press('Keep the order')
+    await page.press('live-modify')
+    await page.press('live-modify-review')
+    const prepared = () => calls.filter(call => call.endsWith('/modify/prepare')).length
+    assert.equal(prepared(), 1)          // one at a time for an account
+    await release(changeReview())
+    assert.deepEqual(calls.filter(call => call.includes('/api/live/orders/')), [`POST /api/live/orders/${INTENT}/discard`])
+    assert.equal(prepared(), 2)
+    page.close()          // left while the second one is on its way
+    await release(changeReview())
+    assert.equal(calls.filter(call => call.endsWith('/discard')).length, 2)
+  })
+
+  test('a pending "stop new risk" never holds back halt all, and the stricter outcome stays', async () => {
+    let now = execution()
+    const { calls, release } = backend(routes({ '/execution/kill': HOLD, '/live/execution': () => now }))
+    const bar = mount(parts.LiveBar, { ready: true, profile: 'p' })
+    await open('LiveEmergency', { account: status(), execution: execution(), view: orders() })
+    await page.press('Stop new risk')
+    assert.equal(bar.id('live-kill').disabled, false)
+    assert.equal(page.button('Halt all').disabled, false)
+    await bar.press('live-kill')
+    assert.equal(calls.filter(call => call.endsWith('/kill')).length, 2)
+    assert.deepEqual([bar.id('live-kill').disabled, page.button('Stopping…').disabled], [true, true])
+    now = HALT
+    await release({ killed: true, accounts: [], notes: [], status: HALT }, 1)
+    await release({ killed: true, accounts: [], notes: [], status: NEW_RISK })          // the older, weaker one comes last
+    assert.match(bar.id('live-kill-on').text, /halt all/)
+    assert.match(bar.id('live-kill-answer').text, /automation has stopped/)
+  })
+
+  test('a failed halt is still said when the weaker stop before it worked', async () => {
+    let now = execution()
+    const { release } = backend(routes({ '/execution/kill': HOLD, '/live/execution': () => now }))
+    const bar = mount(parts.LiveBar, { ready: true, profile: 'p' })
+    await settle()
+    const first = live.pullKill(() => {}, 'kill_new_risk')
+    await settle()
+    await bar.press('live-kill')
+    await release(DOWN, 1)
+    now = NEW_RISK
+    await release({ killed: true, accounts: [], notes: [], status: NEW_RISK })
+    await first
+    assert.match(bar.id('live-kill-answer').text, /stop new risk.*No answer arrived\./)
+  })
+
+  /** Notifications that are allowed and only noted; `locks` false: a browser without them. */
+  async function noting(work, { locks = true } = {}) {
+    const said = [], before = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    globalThis.Notification = class { static permission = 'granted'; constructor(title, options) { said.push([title, options.body]) } }
+    if (!locks) Object.defineProperty(globalThis, 'navigator', { configurable: true, value: {} })
+    live.resetLiveStatus('p')
+    try {
+      const otherTab = await kit.module('liveStatus.js?other-tab')
+      otherTab.resetLiveStatus('p')
+      await work(said, otherTab)
+    } finally {
+      delete globalThis.Notification
+      if (!locks) Object.defineProperty(globalThis, 'navigator', before)
+      localStorage.removeItem('bullward-live-alerts:p')
+    }
+  }
+  const alerted = (at, ...texts) => ({ as_of: at, automation: { alerts: texts.map(text => ({ account: A, name: 'Alpha', text })) } })
+  const UNPROTECTED = '5 SPY have no stop. 125.50 USD at risk.', T1 = '2026-12-23T15:00:00Z', T2 = '2026-12-23T15:00:30Z', T3 = '2026-12-23T15:01:00Z'
+
+  test('a notification is fixed words, is said once across tabs, and again when the danger comes back', () => noting(async (said, otherTab) => {
+    await live.notifyDangers(alerted(T1, UNPROTECTED))
+    await otherTab.notifyDangers(alerted(T1, UNPROTECTED))
+    await live.notifyDangers(alerted(T2, UNPROTECTED))
+    assert.deepEqual(said, [['Bullward LIVE alert', 'Unprotected live position — check Bullward']])
+    assert.doesNotMatch(localStorage.getItem('bullward-live-alerts:p'), /SPY|USD|lv_/)
+    await live.notifyDangers(alerted(T2))
+    await live.notifyDangers(alerted(T3, UNPROTECTED))
+    assert.equal(said.length, 2)
+  }))
+
+  test('an older snapshot of a slower tab never ends a danger that a newer one shows', () => noting(async (said, otherTab) => {
+    await live.notifyDangers(alerted(T2, UNPROTECTED))
+    await otherTab.notifyDangers(alerted(T1))          // read before the danger, applied after it
+    await live.notifyDangers(alerted(T3, UNPROTECTED))
+    assert.equal(said.length, 1)
+    // Without the backend's time, the time the read went out decides.
+    const sent = Date.parse(T3) + 1000
+    await live.notifyDangers({ automation: alerted(T3, UNPROTECTED).automation }, sent)
+    await otherTab.notifyDangers({ automation: { alerts: [] } }, sent - 500)
+    await live.notifyDangers({ automation: alerted(T3, UNPROTECTED).automation }, sent + 500)
+    assert.equal(said.length, 1)
+  }))
+
+  for (const locks of [true, false]) {
+    test(`two tabs that see a new danger at the same moment say it once, ${locks ? 'with' : 'without'} locks`, () => noting(async (said, otherTab) => {
+      await Promise.all([live.notifyDangers(alerted(T1, UNPROTECTED)), otherTab.notifyDangers(alerted(T1, UNPROTECTED))])
+      assert.equal(said.length, 1)
+    }, { locks }))
+  }
+
+  test('a ticket review and a change review of one account are prepared one after the other', async () => {
+    const { calls, release } = backend(routes({ '/orders': orders({ open: [WORKING] }), '/prepare': HOLD, '/discard': {} }))
+    await trade([])
+    await page.press('live-modify')
+    await page.press('live-modify-review')
+    await page.type('Shares', '5')
+    await page.type('Limit price', '190.00')
+    await page.press('Review buy')
+    const prepares = () => calls.filter(call => call.endsWith('/prepare'))
+    assert.deepEqual(prepares(), [`POST /api/live/accounts/${A}/orders/${WORKING.ref}/modify/prepare`])
+    await release(changeReview())
+    assert.equal(prepares().at(-1), `POST /api/live/accounts/${A}/orders/prepare`)
+    await release(review())
+    assert.ok(page.has('live-review-panel'), 'live-review-panel')
+  })
+
+  test('a ticket review that was given up is discarded when it arrives', async () => {
+    const { calls, release } = backend(routes({ '/prepare': HOLD, '/discard': {} }))
+    await chart()
+    await fill()
+    await page.type('Shares', '4')
+    await release(review())
+    assert.ok(calls.includes(`POST /api/live/orders/${INTENT}/discard`))
+    assert.equal(page.has('live-review-panel'), false)
+  })
+
+  test('a weaker stop that works never silences a halt that stays without an answer', async t => {
+    clock(t)
+    let now = execution()
+    const { release } = backend(routes({ '/execution/kill': HOLD, '/live/execution': () => now }))
+    const bar = mount(parts.LiveBar, { ready: true, profile: 'p' })
+    await settle()
+    live.pullKill(() => {}, 'kill_new_risk')
+    await settle()
+    await bar.press('live-kill')
+    now = NEW_RISK
+    await release({ killed: true, accounts: [], notes: [], status: NEW_RISK })          // the weaker one, while the halt waits
+    await pass(t, KILL_WAIT_MS)
+    assert.match(bar.id('live-kill-answer').text, /stop new risk.*No answer yet\./)
+    assert.equal(bar.id('live-kill').disabled, false)
+    await release(DOWN)
+    assert.equal(bar.id('live-kill-answer').text.match(/No answer/g).length, 1)
+    assert.match(bar.id('live-kill-answer').text, /No answer arrived\./)
+  })
+
+  test('a late halt is still said when the weaker stop answers after its time ran out', async t => {
+    clock(t)
+    let now = execution()
+    const { release } = backend(routes({ '/execution/kill': HOLD, '/live/execution': () => now }))
+    const bar = mount(parts.LiveBar, { ready: true, profile: 'p' })
+    await settle()
+    live.pullKill(() => {}, 'kill_new_risk')
+    await settle()
+    await bar.press('live-kill')
+    await pass(t, KILL_WAIT_MS)
+    now = NEW_RISK
+    await release({ killed: true, accounts: [], notes: [], status: NEW_RISK })
+    assert.match(bar.id('live-kill-answer').text, /stop new risk.*No answer yet\./)
+    await release({ killed: true, accounts: [], notes: [], status: HALT })
+    assert.doesNotMatch(bar.id('live-kill-answer').text, /No answer/)
   })
 })
 

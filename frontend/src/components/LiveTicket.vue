@@ -7,9 +7,9 @@ import { contractLabel, contractParts } from '../contractLabel'
 import { PAGE_ENVIRONMENT, createRequestScope } from '../environment'
 import { asOfText, liveAccountPath, moneyText, priceText, quantityText } from '../liveAccounts'
 import {
-  closedLocks, consentLeft, countdownText, exitAdvice, handOverAsked, handOverNote, heldQuotePath, holdingText, holdingsFor, keepsAnswer, newTicket, orderAnswer, orderPath, orderTypes, saleNote, sessionReason, ticketBody, ticketKey, typedMatches, typedRule,
+  MARKET_BUY_NOTE, TIF_NAMES, closedLocks, consentLeft, countdownText, exitAdvice, gtcAllowed, handOverAsked, handOverNote, heldQuotePath, holdingText, holdingsFor, keepsAnswer, newTicket, orderAnswer, orderPath, orderTypes, saleNote, sessionReason, ticketBody, ticketKey, typedMatches, typedRule,
 } from '../liveOrders'
-import { keptAnswers, readLiveStatus, untilAnswered } from '../liveStatus'
+import { keptAnswers, queueAccountPrepare, readLiveStatus, untilAnswered } from '../liveStatus'
 import LiveAnswer from './LiveAnswer.vue'
 import LiveContracts from './LiveContracts.vue'
 import LiveHandOver from './LiveHandOver.vue'
@@ -20,7 +20,8 @@ const props = defineProps({
   positions: Array, positionsOld: String, session: String, preset: Object, epoch: { type: Number, default: 0 },
 })
 const emit = defineEmits(['busy', 'answered', 'session-lost'])
-const scope = createRequestScope(), quotes = createRequestScope()
+const quotes = createRequestScope()
+let asked = 0          // the number of the review that this ticket still wants
 const draft = reactive({ ...newTicket(props.symbol), ...props.preset })
 const key = ticketKey(PAGE_ENVIRONMENT, props.account.account, props.symbol), kept = keptAnswers.get(key)
 const review = ref(kept?.review ?? null), answer = ref(kept?.answer ?? null), typed = ref(''), busy = ref(kept && !kept.answer ? 'confirm' : ''), notice = ref(''), taken = ref(''), handOver = ref(null)          // handOver: live automation's position in this account comes first
@@ -46,6 +47,8 @@ const held = computed(() => keepsAnswer(answer.value))
 const advice = computed(() => exitAdvice(review.value?.side, answer.value ? answer.value.gates : review.value?.gates))
 const ready = computed(() => review.value?.can_confirm === true && !answer.value && !busy.value && left.value > 0 && typedMatches(typed.value, review.value.confirm_text))
 const buying = computed(() => draft.side === 'buy')
+const lasting = computed(() => gtcAllowed(draft.side, draft.type))
+const tif = computed(() => review.value?.order.time_in_force ?? review.value?.tif ?? 'day')
 watch(busy, value => emit('busy', value === 'confirm'), { immediate: true })
 
 /** Any change to the ticket ends its review, here at once and at the server as soon as it hears of it. */
@@ -53,7 +56,7 @@ function voidReview(reason = '') {
   if (busy.value === 'confirm' || held.value) return
   const open = review.value?.intent && !answer.value ? review.value.intent : null
   if (review.value) notice.value = reason
-  scope.next()
+  asked += 1
   review.value = answer.value = handOver.value = null
   typed.value = ''
   busy.value = ''
@@ -66,12 +69,12 @@ function newOrder() {
   keptAnswers.delete(key)
   review.value = answer.value = null
   typed.value = ''
-  Object.assign(draft, { quantity: '', limit: '', stop: '' })
+  Object.assign(draft, { quantity: '', limit: '', stop: '', tif: 'day' })
 }
 function setSide(side) {
   if (busy.value || draft.side === side) return
   const first = owned.value[0]?.instrument ?? draft.symbol
-  Object.assign(draft, { side, type: 'limit', quantity: '', limit: '', stop: '', ...(side === 'sell' && first !== draft.symbol
+  Object.assign(draft, { side, type: 'limit', quantity: '', limit: '', stop: '', tif: 'day', ...(side === 'sell' && first !== draft.symbol
     ? { kind: 'option', contract: first } : { kind: 'stock', contract: '' }) })
 }
 async function prepare(words) {
@@ -79,20 +82,25 @@ async function prepare(words) {
   voidReview()
   notice.value = taken.value = ''
   busy.value = 'review'
-  const applied = await scope.run(() => postJson(liveAccountPath(props.account.account, 'orders', 'prepare'), { ...check.value.body, hand_over: words }), result => {
-    review.value = { ...result, side: draft.side }
+  const sent = check.value.body          // what this review was asked for
+  const mine = asked, account = props.account.account
+  const outcome = await queueAccountPrepare(account, { path: liveAccountPath(account, 'orders', 'prepare'), body: { ...sent, hand_over: words }, stale: () => mine !== asked })
+  if (!outcome) return
+  busy.value = ''
+  const { result, cause } = outcome
+  if (result) {
+    review.value = { ...result, side: sent.side, asked: sent.order_type, tif: sent.time_in_force }
     receivedAt.value = now.value = Date.now()
     taken.value = handOverNote(words, result)
-  }, cause => {
-    if (cause.status === 401) return emit('session-lost')
-    handOver.value = handOverAsked(cause)
-    if (handOver.value) return
-    const failure = orderAnswer(cause)
-    notice.value = failure.kind === 'lost' ? `The review did not arrive. ${cause.message}` : failure.message        // nothing can have been sent
-    taken.value = handOverNote(words, null, cause)
-    if (taken.value) readLiveStatus(() => emit('session-lost'))
-  })
-  if (applied) busy.value = ''
+    return
+  }
+  if (cause.status === 401) return emit('session-lost')
+  handOver.value = handOverAsked(cause)
+  if (handOver.value) return
+  const failure = orderAnswer(cause)
+  notice.value = failure.kind === 'lost' ? `The review did not arrive. ${cause.message}` : failure.message        // nothing can have been sent
+  taken.value = handOverNote(words, null, cause)
+  if (taken.value) readLiveStatus(() => emit('session-lost'))
 }
 async function confirm() {
   if (!ready.value) return
@@ -141,7 +149,6 @@ onBeforeUnmount(() => {
   clearInterval(quoteTimer)
   quotes.dispose()
   if (busy.value !== 'confirm') voidReview()
-  scope.dispose()
   emit('busy', false)
 })
 const reviewed = computed(() => {
@@ -169,12 +176,13 @@ const reviewed = computed(() => {
         <label class="term-field">Order type<select v-model="draft.type" :disabled="!!busy"><option v-for="item in types" :key="item.id" :value="item.id" :disabled="item.disabled">{{ item.label }}{{ item.disabled ? ' (closed)' : '' }}</option></select></label>
         <label v-if="draft.type.startsWith('stop')" class="term-field">Stop price<input v-model="draft.stop" inputmode="decimal" autocomplete="off" :disabled="!!busy"></label>
         <label v-if="draft.type === 'limit' || draft.type === 'stop_limit'" class="term-field">Limit price<input v-model="draft.limit" inputmode="decimal" autocomplete="off" :disabled="!!busy"></label>
+        <label v-if="lasting" class="term-field">Time in force<select v-model="draft.tif" :disabled="!!busy" data-testid="live-tif"><option value="day">Day</option><option value="gtc">GTC</option></select></label>
       </div>
       <p v-if="!buying && positionsOld" class="live-warning" data-testid="live-holdings-old">What this account holds could not be read again. It is shown as of {{ asOfText(positionsOld) }}; the review asks the broker.</p>
       <p v-if="sessionReason(session)" class="live-hint">{{ sessionReason(session) }}<template v-if="buying"> Buy orders pass the checks in regular hours only.</template></p>
-      <p v-if="today" class="live-warning" data-testid="live-0dte">This contract expires today. {{ buying ? 'Bullward does not sell it for you: you must close it yourself. The review names the time.' : '' }}</p>
+      <p v-if="today" class="live-warning" data-testid="live-0dte">This contract expires today. {{ buying ? 'Bullward does not sell it for you: you must close it yourself. The review names the time.' : '' }} Left open past today’s close it expires: it can lose all its value, or be exercised or assigned.</p>
       <p v-if="note" class="live-warning" data-testid="live-sale-note">{{ note }}</p>
-      <p class="live-hint">Good for today only. {{ typedRule(execution) }}</p>
+      <p class="live-hint">{{ lasting && draft.tif === 'gtc' ? 'Good till cancelled: it stays at the broker until it fills or you cancel it.' : 'Good for today only.' }} {{ typedRule(execution) }}</p>
       <button type="button" class="term-submit-btn" :class="draft.side" :disabled="!!busy || !!check.error" data-testid="live-review" @click="prepare()">{{ busy === 'review' ? 'Checking…' : 'Review ' + draft.side }}</button>
       <p v-if="check.error && (draft.quantity || draft.limit || draft.stop || draft.contract)" class="live-hint" data-testid="live-ticket-problem">{{ check.error }}</p>
       <LiveHandOver v-if="handOver" :asked="handOver" :busy="!!busy" action="Take it over and review" @repeat="prepare" @close="handOver = null" />
@@ -185,7 +193,8 @@ const reviewed = computed(() => {
     <section v-if="review" class="live-review" aria-label="Order review" data-testid="live-review-panel">
       <h4>{{ held ? 'Your last order' : 'Review' }} · real money</h4>
       <p class="live-order-line">{{ review.side.toUpperCase() }} {{ quantityText(String(review.order.quantity)) }} {{ contractLabel(review.order.instrument) }}<br>
-        <span>{{ reviewed }} · today only</span></p>
+        <span>{{ reviewed }} · {{ tif === 'gtc' ? 'good till cancelled' : 'today only' }}</span></p>
+      <p v-if="review.side === 'buy' && review.asked === 'market'" class="live-hint" data-testid="live-market-cap">{{ MARKET_BUY_NOTE }}</p>
       <dl class="term-estimate-grid">
         <div><dt>{{ review.side === 'buy' ? 'Estimated cost' : 'Estimated proceeds' }}</dt><dd>{{ moneyText(review.estimate.total) }}</dd></div>
         <div><dt>Fees</dt><dd>{{ moneyText(review.estimate.fees) }}</dd></div>

@@ -169,12 +169,26 @@ def _public_order(row):
     return result
 
 
+def _exit_engine_order(connection, book, order_id):
+    """Whether the exit engine sent this order for a position it manages. Those orders have no automation job."""
+    return bool(connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='automation_positions'").fetchone()
+                and connection.execute("SELECT 1 FROM automation_positions WHERE book=? AND (exit_order=? OR entry_order=?) LIMIT 1",
+                                       (book, order_id, order_id)).fetchone())
+
+
+def _own_order(connection, book, order_id):
+    """A manual order of this portfolio, whatever its status."""
+    order = connection.execute("SELECT * FROM paper_orders WHERE id=? AND account_id=?", (order_id, book)).fetchone()
+    if not order:
+        raise ValueError("Choose a manual order in this portfolio.")
+    if _linked_job(connection, order_id) or _exit_engine_order(connection, book, order_id):
+        raise ValueError("Automation manages this order. Choose a manual order in this portfolio.")
+    return order
+
+
 def cancel_manual(db_path, book, order_id):
     with transaction(db_path) as connection:
-        order = connection.execute("SELECT * FROM paper_orders WHERE id=? AND account_id=?",
-                                   (order_id, book)).fetchone()
-        if not order or _linked_job(connection, order_id):
-            raise ValueError("Choose a manual order in this portfolio.")
+        order = _own_order(connection, book, order_id)
         if order["cancelled_at"]:
             return _public_order(order)
         if order["status"] != "pending":
@@ -183,6 +197,84 @@ def cancel_manual(db_path, book, order_id):
         connection.execute("UPDATE paper_orders SET status='rejected', reason='Cancelled by user', "
                            "cancelled_at=? WHERE id=?", (stamp(datetime.now(UTC)), order_id))
         return _public_order(connection.execute("SELECT * FROM paper_orders WHERE id=?", (order_id,)).fetchone())
+
+
+def modify_manual(db_path, book, order_id, *, quantity=None, order_type=None, trigger_price=None, hours=None):
+    """Change a pending manual order in place. None keeps a value. A changed live order counts as sent now, so only a later
+    trade fills it: at its new price an earlier trade could otherwise do so. ``requested_quantity`` stays as it was sent,
+    so a repeated submission is never a second order."""
+    from .venues import linked
+    if (quantity, order_type, trigger_price, hours) == (None,) * 4:
+        raise ValueError("Choose what to change.")
+    with transaction(db_path) as connection:
+        if linked(connection, book):
+            raise ValueError("Use the Webull paper modify route for this portfolio.")
+        order = _own_order(connection, book, order_id)
+        if order["status"] != "pending" or order["cancelled_at"]:
+            raise ValueError("This order is no longer pending.")
+        live = is_live_book(connection, book)
+
+        size = order["quantity"] if quantity is None else _whole_shares(quantity)
+        if order["side"] == "sell" and size != order["quantity"]:
+            _check_sellable(connection, order, size)
+
+        kind = order["order_type"] if order_type is None else order_type
+        if kind not in ("market", "limit", "stop"):
+            raise ValueError("Choose a market, limit or stop order.")
+        changed = kind != order["order_type"]
+        if kind == "market":
+            if trigger_price is not None:
+                raise ValueError("Market orders do not take a trigger price.")
+            trigger = None
+        elif trigger_price is not None:
+            trigger = _trigger_price(trigger_price)
+        elif changed:
+            raise ValueError(f"Enter a {kind} price.")      # the old price meant something else
+        else:
+            trigger = order["trigger_price"]
+
+        session = hours if hours is not None else None if kind == "market" else order["hours"]
+        if session is None and changed and kind != "market" and live:
+            session = order_hours.REGULAR       # without hours a limit order would fill at any time, like automation's own
+        order_hours.check(session, kind, replay=not live)
+
+        # An order that closes the position sells exactly what is held, so with another size it is a plain sale.
+        action = "sell" if order["action"] == "close" and size != order["quantity"] else order["action"]
+        if (size, kind, trigger, session) == tuple(order[name] for name in ("quantity", "order_type", "trigger_price", "hours")):
+            return _public_order(order)
+        submitted, reason = (stamp(datetime.now(UTC)), CHANGED) if live else (order["submitted_at"], order["reason"])
+        return _public_order(connection.execute(
+            """UPDATE paper_orders SET quantity=?, order_type=?, trigger_price=?, hours=?, action=?, submitted_at=?,
+               reason=? WHERE id=? RETURNING *""", (size, kind, trigger, session, action, submitted, reason, order_id)).fetchone())
+
+
+MAX_ORDER_SHARES = 1_000_000
+CHANGED = "Changed by user"     # the reason of a changed live order; _live_fills reads it
+
+
+def _whole_shares(value):
+    amount = None if isinstance(value, bool) else _price(value)
+    if amount is None or amount > MAX_ORDER_SHARES or amount % 1:
+        raise ValueError(f"Enter a whole number of shares from 1 to {MAX_ORDER_SHARES}.")
+    return int(amount)
+
+
+def _check_sellable(connection, order, quantity):
+    held = position(connection, order["account_id"], order["symbol"])["shares"]
+    others, = connection.execute("""SELECT COALESCE(SUM(quantity), 0) FROM paper_orders WHERE account_id=?
+                                    AND status='pending' AND symbol=? AND side='sell' AND id<>?""",
+                                 (order["account_id"], order["symbol"], order["id"])).fetchone()
+    if quantity > held:
+        raise ValueError("The account has fewer shares than requested.")
+    if quantity > order["quantity"] and quantity + others > held:      # a smaller sale never adds to what is promised
+        raise ValueError(f"Other open sell orders already cover {others} of the {held} shares.")
+
+
+def _trigger_price(value):
+    price = _price(value)
+    if price is None or price > Decimal("999999999") or price.as_tuple().exponent < -6:
+        raise ValueError("Enter a positive price up to 999999999 with at most six decimal places.")
+    return format(price.normalize(), "f")
 
 
 def execute_action(db_path, book, symbol, action, request_id, quantity=None, cursor=None, quote_id=None,
@@ -194,10 +286,7 @@ def execute_action(db_path, book, symbol, action, request_id, quantity=None, cur
     elif order_type in ("limit", "stop") and action in ("buy", "sell", "close"):
         if quote_id is not None:
             raise ValueError("Limit and stop orders require a later trade.")
-        price = _price(trigger_price)
-        if price is None or price > Decimal("999999999") or price.as_tuple().exponent < -6:
-            raise ValueError("Enter a positive price up to 999999999 with at most six decimal places.")
-        trigger_price = format(price.normalize(), "f")
+        trigger_price = _trigger_price(trigger_price)
     else:
         raise ValueError("Invalid order type or action.")
     order_hours.check(hours, order_type, replay=cursor is not None)
@@ -565,7 +654,8 @@ def _live_fills(connection, book):
             traded = datetime.fromtimestamp(row["source_time_ms"] / 1000, UTC)
             # The first snapshot after startup can still describe a much older trade. An order with trading hours fills
             # only on a trade made after it, inside those hours: at night the feed repeats the last trade of the evening.
-            if traded < submitted and row["kind"] == "stock_snapshot":
+            # A changed order takes no trade of any kind from before its change, however late it arrives.
+            if traded < submitted and (row["kind"] == "stock_snapshot" or order["reason"] == CHANGED):
                 continue
             if (price := _price(row["price"])) is not None and _matches(order, price) and order_hours.may_fill(
                     order["order_type"], hours, traded, submitted):
@@ -697,7 +787,7 @@ def paper_state(db_path, book, symbol):
             mode = automated.get(order["id"], "manual")
             order["origin"] = {"manual": "Manual", "openai": "OpenAI", None: "OpenAI"}.get(mode) or mode.upper()
             if order["status"] == "pending":
-                order["manual"] = order["id"] not in automated
+                order["manual"] = order["id"] not in automated and not _exit_engine_order(connection, book, order["id"])
     return {"account": account, "orders": orders, "pnl": pnl, "replays": books,
             # in_session: a market order may fill at this trade now
             "last_trade": dict(quote, in_session=_in_session(quote)) if quote and _price(quote["price"]) else None}

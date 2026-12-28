@@ -1,4 +1,5 @@
-import { contractLabel } from './contractLabel.js'
+import { contractLabel, contractParts } from './contractLabel.js'
+import { ORDER_HOURS } from './orderHours.js'
 
 const USD_UNSIGNED = new Intl.NumberFormat('en-US', {
   style: 'currency',
@@ -576,4 +577,93 @@ export function sortRows(rows, { key, dir = 'asc' } = {}) {
     }
     return String(va).localeCompare(String(vb), 'en-US', { numeric: true }) * factor
   })
+}
+
+// ---------------------------------------------------------------- changing and cancelling paper orders
+
+export const LOCAL_ORDER_TYPES = Object.freeze([['market', 'Market'], ['limit', 'Limit'], ['stop', 'Stop']])
+export const WEBULL_ORDER_TYPES = Object.freeze([...LOCAL_ORDER_TYPES, ['stop_limit', 'Stop limit']])
+
+export const localOrderPath = id => `/api/paper/orders/${encodeURIComponent(id)}/modify`
+export const webullOrderPath = (ref, action) => `/api/paper/webull/orders/${encodeURIComponent(ref)}/${action}`
+
+/** Webull option orders cannot be modified safely in place; cancel and place a new order instead. */
+export function canModifyRemote(ticket) {
+  if (!ticket?.ref || ticket.automated) return false
+  if (String(ticket.instrument || '').toUpperCase() === 'OPTION') return false
+  return contractParts(String(ticket.code || '')) === null
+}
+
+/** The hours an order of this type may have. A market order has none, and a stop works in regular hours only. */
+export const hoursChoices = type => type === 'market' ? [] : type === 'stop' || type === 'stop_limit' ? ORDER_HOURS.filter(item => item.id === 'regular') : [...ORDER_HOURS]
+
+const text = value => value === null || value === undefined ? '' : String(value)
+/** The backend's caps: a local order takes prices up to 999,999,999, a Webull one up to 1,000,000. */
+const MOST_SHARES = 1_000_000, MOST_PRICE = 999999999, MOST_WEBULL_PRICE = 1_000_000
+const price = (value, most) => {
+  const number = parseFiniteNumber(value)
+  return number !== null && number > 0 && number <= most ? String(value).trim() : null
+}
+const shares = value => /^\d{1,9}$/.test(String(value).trim()) && Number(value) >= 1 && Number(value) <= MOST_SHARES ? Number(value) : null
+const NOTHING = 'Change something first.'
+
+export const localModifyDraft = item => ({ quantity: text(item.quantity), type: item.order_type ?? 'market', price: text(item.trigger_price), hours: item.hours ?? 'regular' })
+
+/**
+ * The change to a local paper order: only what differs from `before`, the fields as they were when the form opened. A
+ * replay order (`live` false) has no trading hours.
+ */
+export function localModifyBody(book, before, draft, { live = true } = {}) {
+  const refuse = error => ({ error, body: null })
+  const changed = name => String(draft[name] ?? '').trim() !== before[name]
+  const body = { book }
+  if (before.quantity !== '' && changed('quantity')) {
+    body.quantity = shares(draft.quantity)
+    if (body.quantity === null) return refuse('Enter a whole number of shares, from 1 to 1,000,000.')
+  }
+  const retyped = changed('type')
+  if (retyped) body.order_type = draft.type
+  if (draft.type === 'market') {
+    if (retyped) body.trigger_price = null          // the old limit or stop price no longer applies
+  } else {
+    if (retyped || changed('price')) {
+      body.trigger_price = price(draft.price, MOST_PRICE)
+      if (body.trigger_price === null) return refuse(`Enter a ${draft.type} price above zero.`)
+    }
+    if (live && (retyped || changed('hours'))) body.hours = hoursChoices(draft.type).some(choice => choice.id === draft.hours) ? draft.hours : 'regular'
+  }
+  return Object.keys(body).length > 1 ? { error: '', body } : refuse(NOTHING)
+}
+
+/**
+ * A Webull ticket states only part of its order, so a field it leaves out starts empty, meaning "as it is". Webull cannot
+ * change the trading hours of a working order, so they are not among the fields.
+ */
+const WEBULL_TYPES = { stop_loss: 'stop', stop_loss_limit: 'stop_limit' }
+export function remoteModifyDraft(ticket) {
+  const type = text(ticket.order_type).toLowerCase()
+  return { quantity: text(ticket.qty), type: WEBULL_TYPES[type] ?? type, limit: text(ticket.limit_price), stop: text(ticket.stop_price), tif: text(ticket.time_in_force).toLowerCase() }
+}
+
+/** Only what was changed since the form opened is sent: what the ticket did not state is never guessed. */
+export function remoteModifyBody(book, before, draft) {
+  const refuse = error => ({ error, body: null })
+  const changed = name => String(draft[name] ?? '').trim() !== before[name]
+  const body = { book }
+  if (changed('quantity')) {
+    body.quantity = shares(draft.quantity)
+    if (body.quantity === null) return refuse('Enter a whole number, from 1 to 1,000,000.')
+  }
+  if (changed('type') && draft.type) body.order_type = draft.type
+  for (const [name, label] of [['limit', 'Limit'], ['stop', 'Stop']]) {
+    const needed = draft.type && (name === 'limit' ? draft.type === 'limit' || draft.type === 'stop_limit' : draft.type.startsWith('stop'))
+    if (draft.type && !needed) continue
+    const value = String(draft[name] ?? '').trim()
+    if (!value && needed && body.order_type) return refuse(`Enter a ${name} price.`)
+    if (!value || !changed(name)) continue
+    if (price(value, MOST_WEBULL_PRICE) === null) return refuse(`${label} price: enter a price above zero, at most 1,000,000.`)
+    body[name + '_price'] = value
+  }
+  if (changed('tif') && draft.tif) body.time_in_force = draft.tif
+  return Object.keys(body).length > 1 ? { error: '', body } : refuse(NOTHING)
 }

@@ -39,11 +39,13 @@ ARM = "ARM AUTOMATION"
 
 PASS_SECONDS = 2
 READ_SECONDS = 5                                # between two reads of an account with an unfinished lot
+MANUAL_LOSS_READ_SECONDS = 30
 ENTRY_FROM, ENTRY_UNTIL = timedelta(minutes=15), timedelta(minutes=30)          # after the open, before the close
 FLATTEN, LAST_CALL = timedelta(minutes=15), timedelta(minutes=2)                # before the close
 ENTRY_WAIT, CANCEL_AGAIN = timedelta(seconds=20), timedelta(seconds=30)
 NO_BARS = timedelta(seconds=60)                 # how long the prices of a completed candle may take to arrive
 UNPROTECTED = live.UNREAD
+NEW_FILL_UNPROTECTED = timedelta(seconds=15)
 STOP_MISSED = timedelta(seconds=10)             # below the stop at Schwab without a fill
 RETRY = timedelta(seconds=30)                   # after a refused exit
 PROTECT_ESCALATE_AFTER = 3
@@ -515,13 +517,16 @@ class Refused(Exception):
 
 
 def _today(db, run, now):
-    """The run's numbers of this session. ``realized`` is None, and nothing more is bought, once the result of a position is not
-    known: a sale without a price, or a position that left the hands of automation."""
-    row = db.execute("SELECT * FROM live_automation_days WHERE run=? AND session=?", (run["id"], _day(now).isoformat())).fetchone()
-    day, midnight = dict(row) if row else dict(entries=0, realized="0", losing=0, stopped=None), stamp(_midnight(now).astimezone(UTC))
-    if lost := db.execute("""SELECT symbol, state FROM live_automation_lots WHERE run=? AND realized IS NULL AND coalesce(closed_at, ?)>=?
+    """Account session counters, including previous runs. The losing streak remains specific to the run."""
+    rows = live.automation_days(db, run["account"], _day(now).isoformat())
+    day = dict(entries=sum(row["entries"] for row in rows), realized=str(sum(Decimal(row["realized"]) for row in rows)),
+               losing=next((row["losing"] for row in rows if row["run"] == run["id"]), 0),
+               stopped=next((row["stopped"] for row in rows if row["stopped"]), None))
+    midnight = stamp(_midnight(now).astimezone(UTC))
+    if lost := db.execute("""SELECT symbol, state FROM live_automation_lots WHERE account=? AND realized IS NULL
+                             AND (closed_at IS NULL OR closed_at>=?)
                              AND (state='closed' AND bought>0 OR state IN ('lost_track', 'handed_over'))""",
-                          (run["id"], midnight, midnight)).fetchone():
+                          (run["account"], midnight)).fetchone():
         day.update(realized=None, stopped=day["stopped"] or dict(
             closed=f"Schwab did not state the price of a sale of {lost['symbol']}, so the result of the day is not known.",
             handed_over=f"{lost['symbol']} is yours now, so automation does not know the result of the day.",
@@ -684,6 +689,7 @@ def _open_lot(db, lot, entry, bought, average):
     state = signal_core.requantify(signal_core.rebase_state(exit_state["state"], float(price)), bought)
     stop = Decimal(str(state.stop)).quantize(CENT, ROUND_CEILING)
     exit_state["state"] = replace(state, stop=float(stop)).to_dict()
+    exit_state["first_fill_seen_at"] = stamp(_now())
     state_name = "opening" if entry["state"] in RESTING else "open"
     detail = f" at {price:f}." if reported is not None else ". Execution price is pending."
     return _set(db, lot, state_name, f"{bought} of {lot['ordered']} bought{detail}", state=state_name, bought=bought, remaining=bought,
@@ -729,6 +735,8 @@ def _follow(path, run, facts):
     """Bring the lot up to date with a new read. Returns (lot or None when it is over, its orders, whether the read matches)."""
     now, complete = _now(), live.complete(facts)
     fits = complete
+    with _reading(path) as db:
+        day = _today(db, run, now)
     with transaction(path) as db:
         run = db.execute("SELECT * FROM live_automation_runs WHERE id=?", (run["id"],)).fetchone()      # the owner may have acted
         lot = _lot_in(db, run)
@@ -759,9 +767,14 @@ def _follow(path, run, facts):
         elif bought > lot["bought"]:
             lot = _grow_lot(db, lot, entry, bought)
         if not lot["average_price"] and (reported := entry["average_price"] or average):
-            lot = _set(db, lot, average_price=str(reported))
+            data = json.loads(lot["exit_state"])
+            before = data["state"]
+            state = signal_core.rebase_state(before, float(reported))
+            stop = max(Decimal(lot["stop_price"]), Decimal(str(state.stop)).quantize(CENT, ROUND_CEILING))
+            data["state"] = replace(state, stop=float(stop), high_water=max(state.high_water, before["high_water"])).to_dict()
+            lot = _set(db, lot, average_price=str(reported), stop_price=f"{stop:f}", exit_state=json.dumps(data))
         left = live.lot_left(db, lot)
-        if left <= 0 and entry["state"] not in RESTING:
+        if left <= 0 and entry["state"] in live.FINAL:
             _close_lot(db, run, lot, orders, lot["exit_reason"] or "stop_loss", now)
             return None, orders, True
         if left != lot["remaining"]:
@@ -771,14 +784,13 @@ def _follow(path, run, facts):
         if problem := _lost(db, run, lot, orders, facts, now):
             _set(db, lot, "lost_track", problem, state="lost_track", note=problem)
             return None, orders, False
-        _watch_loss(db, run, lot, facts, now)
+        _watch_loss(db, run, lot, facts, now, day)
         return _set(db, lot, checked_at=stamp(facts.begun)), orders, shares == lot["remaining"]
 
 
-def _watch_loss(db, run, lot, facts, now):
+def _watch_loss(db, run, lot, facts, now, day):
     """The loss limit counts the open lot too. It ends the buying of the day and sells nothing."""
     row = next((row for row in facts.positions if row.symbol == lot["symbol"]), None)
-    day = _today(db, run, now)
     if day["stopped"] or not row or not row.market_value or not row.long_quantity or not lot["average_price"] or not facts.balances or not facts.balances.equity:
         return
     result = (row.market_value / row.long_quantity - Decimal(lot["average_price"])) * lot["remaining"]
@@ -817,6 +829,7 @@ def _judge(path, run, lot):
 class Memory:
     """What the engine remembers of a lot between two passes. A restart forgets it, and the lot is matched again first."""
     read_at: float = float("-inf")
+    entry_cancel_at: float = float("-inf")
     facts: object = None                # the last read
     matched: bool = False               # once
     fits: bool = False                  # by the read of this pass
@@ -842,6 +855,7 @@ def _hindered(path, lot):
 class Engine:
     def __init__(self, path):
         self.path, self.memory, self.pruned = path, {}, None
+        self.next_loss_read = float("-inf")
         _memories[str(path)] = self.memory
 
     async def run(self):
@@ -870,12 +884,16 @@ class Engine:
             return _work(db), live.kill_reason(db), db.execute(f"SELECT 1 FROM live_automation_lots WHERE {live.UNFINISHED_LOT}").fetchone()
         runs, killed, held = await self._look(look)
         trading = held or any(run["mode"] == "armed" and _now() < _time(run["armed_until"]) for run in runs)
-        schwab.get_client().limiter.kept = schwab.RATE_RESERVE if trading else 0
+        unlocked = live.execution_unlocked()
+        schwab.get_client().limiter.kept = schwab.RATE_RESERVE if trading or unlocked else 0
         if killed and any(run["mode"] == "armed" for run in runs):
             await self._db(_end_armings)
-        if runs and await asyncio.to_thread(live.take_lease, self.path):
+        if (runs or unlocked) and await asyncio.to_thread(live.take_lease, self.path):
             await asyncio.gather(*(self._one(run) for run in runs))
-            if self.pruned != (today := _day(_now())):
+            if unlocked and monotonic() >= self.next_loss_read:
+                self.next_loss_read = monotonic() + MANUAL_LOSS_READ_SECONDS
+                await live.watch_daily_loss(self.path)
+            if runs and self.pruned != (today := _day(_now())):
                 await self._db(_prune)
                 self.pruned = today
 
@@ -934,12 +952,13 @@ class Engine:
         await self._db(lambda db: _job(db, job, **saved))
         await self._submit(run, "entry", None, order, job)
 
-    async def _submit(self, run, purpose, lot, order, job=None):
+    async def _submit(self, run, purpose, lot, order, job=None, *, allow_position_lag=False):
         """Renews the lease first: the reads before an order can take longer than it lasts."""
         if not await asyncio.to_thread(live.take_lease, self.path):
             raise HTTPException(409, "Another copy of Bullward runs live automation.")
         try:
-            return await live.submit_for_run(self.path, run["id"], purpose, lot, order, job, evidence=evidence_of)
+            return await live.submit_for_run(self.path, run["id"], purpose, lot, order, job, evidence=evidence_of,
+                                             allow_position_lag=allow_position_lag)
         finally:
             if lot:
                 self.memory[lot].read_at = float("-inf")
@@ -950,11 +969,26 @@ class Engine:
         """What is left of a buy is cancelled after a while, whatever became of its lot."""
         def read(db):
             lot = _lot_in(db, run)
-            return (lot and _orders(db, lot["id"])[0], live.kill_reason(db))
-        entry, killed = await self._look(read)
-        if entry and entry["state"] in RESTING and (
+            return lot, (lot and _orders(db, lot["id"])[0]), live.kill_reason(db)
+        lot, entry, killed = await self._look(read)
+        if entry and not _asked(entry) and entry["state"] not in live.FINAL and (
                 killed or _now() - _time(entry["dispatched_at"]) >= ENTRY_WAIT):
-            await self._cancel(run, entry)
+            memory = self.memory.setdefault(lot["id"], Memory())
+            now = monotonic()
+            if now - memory.entry_cancel_at < CANCEL_AGAIN.total_seconds():
+                return
+            if entry["broker_ref"] and (lot["state"] == "lost_track" or memory.facts is None or memory.facts.orders is None):
+                memory.entry_cancel_at = now
+                account = await self._look(live.run_account, run)
+                memory.facts = await live.engine_read(self.path, account)
+                if live.entry_cancel_addressable(entry, memory.facts):
+                    if await live.cancel_for_run(self.path, run["id"], entry["id"], entry_facts=memory.facts):
+                        memory.read_at = float("-inf")
+                return
+            if live.entry_cancel_addressable(entry, memory.facts):
+                memory.entry_cancel_at = now
+                if await live.cancel_for_run(self.path, run["id"], entry["id"], entry_facts=memory.facts):
+                    memory.read_at = float("-inf")
 
     async def _tend(self, run):
         def read(db):
@@ -978,6 +1012,8 @@ class Engine:
             return
         now = _now()
         if not memory.matched:
+            if lot["state"] in ("opening", "open") and await self._look(live.protection_fill, lot, memory.facts, now):
+                return await self._protect(run, lot, orders, memory, allow_position_lag=True)
             return await self._say(lot, "Waiting for a complete read from Schwab that matches this position.")
         bounds = session_bounds(_day(now))
         trading = bool(bounds) and bounds[0] <= now < bounds[1]
@@ -1087,7 +1123,7 @@ class Engine:
         lot = await self._db(lambda db: _set(db, lot, "open", why, state="open", exit_reason=None, note=note))
         await self._protect(run, lot, orders, memory)
 
-    async def _protect(self, run, lot, orders, memory):
+    async def _protect(self, run, lot, orders, memory, *, allow_position_lag=False):
         """Protect the newly filled shares without cancelling working protection for earlier fills."""
         stops = [order for order in orders if order["purpose"] == "protect"]
         reserved = sum(live.left_to_fill(order) for order in stops if order["state"] not in live.FINAL)
@@ -1098,7 +1134,7 @@ class Engine:
         if quantity <= 0 or _alive(orders, "exit"):
             return
         last = stops[-1] if stops else None
-        if last and last["state"] == "rejected" and last["id"] != retry.get("intent"):
+        if last and last["state"] == "rejected" and last["id"] != retry.get("intent") and last["last"] != live.MISSING_EXIT_REASON:
             await self._protection_refused(lot, retry, last["last"] or "Schwab refused the stop.", last["id"])
             return
         if retry.get("next_at") and _now() < _time(retry["next_at"]):
@@ -1107,7 +1143,7 @@ class Engine:
             return  # Keep the first stop while the position read catches up with the additional entry fill.
         order = live.ticket("sell", lot["symbol"], quantity, "stop", None, Decimal(lot["stop_price"]), "gtc", "normal", None)
         try:
-            sent = await self._submit(run, "protect", lot["id"], order)
+            sent = await self._submit(run, "protect", lot["id"], order, allow_position_lag=allow_position_lag)
         except HTTPException as error:
             away = live.taken_away(orders)
             restore = min(quantity, live.left_to_fill(away)) if away else 0
@@ -1131,10 +1167,10 @@ class Engine:
 
     async def _cancel(self, run, order, *, selling=True):
         """Ask once, and again when nothing came of it. The next reads say what happened."""
-        if order["state"] in RESTING and not _asked(order):
-            await live.cancel_for_run(self.path, run["id"], order["id"], selling=selling)
-            for memory in self.memory.values():
-                memory.read_at = float("-inf")
+        if (order["state"] in RESTING or order["purpose"] == "entry" and order["state"] == "unknown") and not _asked(order):
+            if await live.cancel_for_run(self.path, run["id"], order["id"], selling=selling):
+                for memory in self.memory.values():
+                    memory.read_at = float("-inf")
 
     async def _give_up(self, lot):
         """Two minutes before the close and still not sold: the owner has it, and a warning says so."""
@@ -1172,7 +1208,7 @@ OPENS = dict(
     code="A code change that you approve.", setting="Set BULLWARD_LIVE_EXECUTION=1 in the .env file.",
     account="Set the limits of the account and activate it on LIVE Accounts.",
     kill="Release the kill switch at the top of LIVE Accounts.", rearm="Re-arm the account at the top of LIVE Accounts.",
-    recovery="Restart Bullward.", automation_code="A code change that you approve.",
+    recovery="Wait for Bullward to retry, then check its logs if the lock stays closed.", automation_code="A code change that you approve.",
     automation_setting="Set BULLWARD_LIVE_AUTOMATION=1 in the .env file.", lease="Keep exactly one copy of Bullward running.",
     run="Resume the run, take over a position it lost track of, or resolve an unknown order on LIVE Accounts.",
     arming="Arm the run for this session on Live Automation.")
@@ -1211,6 +1247,7 @@ def _lot_view(db, lot, orders):
                 orders=[dict(intent=row["id"], purpose=PURPOSES[row["purpose"]], state=row["state"], quantity=row["quantity"],
                              order_type=row["order_type"], price=row["limit_price"] or row["stop_price"], filled=row["filled_quantity"],
                              average_price=row["average_price"], sent_at=row["dispatched_at"], last=row["last"],
+                             cancelling=bool(row["cancel_requested_at"]),
                              last_known=not followed or lot["state"] != "closed" and not recent) for row in orders])
 
 
@@ -1230,7 +1267,7 @@ def _what(lot):
     return f"{number} {lot['symbol']}" if number else lot["symbol"]
 
 
-def _alerts(run, lot, orders, left_behind, never_settled, exit_locks, hindered, engine, day, ends, now):
+def _alerts(run, lot, orders, left_behind, never_settled, exit_locks, hindered, engine, day, ends, now, stale_quote=False):
     """What the owner has to know or do, the worst first."""
     found = []
 
@@ -1261,17 +1298,31 @@ def _alerts(run, lot, orders, left_behind, never_settled, exit_locks, hindered, 
                                 f"{'stop' if _alive(orders, 'protect') else 'position'} there.", "Look at Schwab yourself until this message is gone.")
         if unknown:
             alert("danger", f"Schwab's answer to an order was lost: {PURPOSES[unknown['purpose']].lower()}, {unknown['quantity']} "
-                            f"{lot['symbol']}. Nothing else is sent for this quantity.", "Resolve the order on LIVE Accounts.")
+                            f"{lot['symbol']}. " + ("More shares can still arrive before the buy is final." if unknown["purpose"] == "entry"
+                                                   else "No other sell is sent for this quantity while the outcome is unknown."),
+                  "Resolve the order on LIVE Accounts.")
+        if lot["bought"] and not lot["remaining"] and entry["state"] not in live.FINAL and entry["state"] != "unknown":
+            alert("danger", f"The entry order for {lot['symbol']} still needs a final answer from Schwab.",
+                  "Check whether the buy is still open at Schwab.")
+        if stale_quote:
+            alert("danger", f"The latest stored quote for {lot['symbol']} is stale. Bullward cannot evaluate its software stop "
+                            "against a current price.", "Check the price and any working stop at Schwab.")
         late = now - _time(entry["dispatched_at"]) > UNPROTECTED
         if lot["state"] == "opening" and not lot["bought"] and late and (_filled(entry) or lot["note"]):
             alert("danger", f"Not protected at Schwab: the buy of {lot['ordered']} {lot['symbol']} has not ended clearly, and what it "
                             "bought has no stop there or here.", "Look at the position and the order at Schwab, then take the position over.")
-        retry = json.loads(lot["exit_state"]).get("protection_retry") or {}
-        if lot["state"] in ("opening", "open", "closing") and lot["remaining"] and not _covered(lot, orders) and (late or retry):
+        data = json.loads(lot["exit_state"])
+        retry = data.get("protection_retry") or {}
+        first_fill = _time(data.get("first_fill_seen_at") or lot["opened_at"] or lot["created_at"])
+        if (lot["state"] in ("opening", "open", "closing") and lot["remaining"] and not _covered(lot, orders)
+                and (now - first_fill >= NEW_FILL_UNPROTECTED or retry)):
             stop = _alive(orders, "protect")
+            uncertain_stop = any(row["purpose"] == "protect" and row["state"] == "unknown" for row in orders)
+            software = ("cannot sell while the protective sell's outcome is unknown" if uncertain_stop
+                        else "does not act under a kill" if killed else "acts only while Bullward runs")
             alert("danger", f"Not protected at Schwab: {what} has no working stop for all of it there"
                             f"{', or its stop is being cancelled' if stop and stop['cancel_requested_at'] else ''}. The software stop at "
-                            f"${lot['stop_price']} {'does not act under a kill' if killed else 'acts only while Bullward runs'}.",
+                            f"${lot['stop_price']} {software}.",
                   "Place a stop at Schwab after you take the position over, or sell it.")
             if retry.get("failures", 0) >= PROTECT_ESCALATE_AFTER:
                 alert("danger", f"Protection for {what} failed {retry['failures']} times. {retry['reason']} "
@@ -1341,8 +1392,15 @@ def _alarms(path, db, run, now):
     """The alerts of a run, without a look at its evidence."""
     lot, exit_locks = _lot_in(db, run), _exit_locks(path, db, run)[0]
     left_behind, never_settled = ([row for row in rows if row["run"] == run["id"]] for rows in (_left_behind(db, now), live.never_settled(db)))
+    bounds = session_bounds(_day(now))
+    stale = False
+    if lot and lot["remaining"] and bounds and bounds[0] <= now < bounds[1]:
+        observed = db.execute("""SELECT source_time_ms FROM observations WHERE source=? AND ticker=?
+                                 ORDER BY source_time_ms DESC, id DESC LIMIT 1""", (SOURCE, lot["symbol"])).fetchone()
+        seen = observed[0] if observed else _time(lot["opened_at"] or lot["created_at"]).timestamp() * 1000
+        stale = now.timestamp() * 1000 - seen > bar_reads.EXIT_QUOTE_MAX_AGE_MS
     return _alerts(run, lot, _orders(db, lot["id"]) if lot else [], left_behind, never_settled, exit_locks, _hindered(path, lot),
-                   live.engine_running(db), _today(db, run, now), _sign_in_ends(), now)
+                   live.engine_running(db), _today(db, run, now), _sign_in_ends(), now, stale)
 
 
 def _let_go(db, now):

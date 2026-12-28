@@ -192,16 +192,23 @@ export const madeIn = (made, account, symbol) => made?.find(row => row.account =
 export function protection(lot, old = false) {
   const acts = lot.halted ? 'does not act while the kill switch is on' : 'acts only while Bullward runs'
   if (lot.state === 'lost_track') return { tone: 'bad', text: 'Automation no longer follows this position. The stop it placed may be gone or may not fit the shares you hold. Check at Schwab.' }
-  const stop = lot.orders.findLast(order => order.purpose === 'Stop at Schwab' && ['working', 'partial'].includes(order.state))
-  if (lot.protected === true && !old) return { tone: 'good', text: `A stop rests at Schwab at ${levelText(stop?.price)}. It also works while Bullward is off.` }
+  const stops = lot.orders.filter(order => order.purpose === 'Stop at Schwab' && ['working', 'partial'].includes(order.state) && order.cancelling !== true)
+  const stop = stops.at(-1), prices = [...new Set(stops.map(order => levelText(order.price)))].join(' and ')
+  /** Shares that the working stops still sell, together. NaN when one of them does not state its quantity. */
+  const covers = stops.reduce((sum, order) => sum + (order.quantity == null ? NaN : Number(order.quantity) - Number(order.filled ?? 0)), 0)
+  if (lot.protected === true && !old) return { tone: 'good', text: `${stops.length > 1 ? `Stops rest at Schwab at ${prices}. They also work` : `A stop rests at Schwab at ${levelText(stop?.price)}. It also works`} while Bullward is off.` }
   if (soldOut(lot)) return { tone: '', text: 'No shares are held, so there is nothing to protect now.' + (lot.can_still_fill ? ' ' + canStillFill(lot) : '') }
   if (lot.state === 'opening') {
-    const bought = lot.orders.find(order => order.purpose === 'Buy')?.filled
-    return Number(bought) ? { tone: 'bad', text: `${shares(bought)} ${Number(bought) === 1 ? 'is' : 'are'} bought, and no stop protects them yet. It is planned at ${levelText(lot.stop_price)}.` }
+    const bought = lot.orders.filter(order => order.purpose === 'Buy').reduce((sum, order) => sum + Number(order.filled ?? 0), 0)
+    if (bought && covers > 0) {
+      const open = Math.max(0, bought - covers), known = old || stop.last_known ? 'When Schwab was last read, ' : ''
+      return { tone: open || !(old || stop.last_known) ? 'bad' : '', text: open ? `${known}${covers} of ${shares(bought)} protected by stop; ${open} unprotected. The stop for the rest is planned at ${levelText(lot.stop_price)}.`
+        : `${known}${known ? 'a' : 'A'} stop is listed for ${bought} of ${shares(bought)}, but the protection is not confirmed. Check at Schwab.` }
+    }
+    return bought ? { tone: 'bad', text: `${shares(bought)} ${Number(bought) === 1 ? 'is' : 'are'} bought, and no stop protects them yet. It is planned at ${levelText(lot.stop_price)}.` }
       : { tone: '', text: `Nothing to protect until shares are bought. The stop is planned at ${levelText(lot.stop_price)}.` }
   }
-  const covers = stop && Number(stop.quantity) - Number(stop.filled ?? 0)
-  if (covers < Number(lot.remaining)) return { tone: 'bad', text: `The stop at Schwab covers only ${covers} of ${shares(lot.remaining)}. The software stop at ${levelText(lot.software_stop)} ${acts}.` }
+  if (stop && covers < Number(lot.remaining)) return { tone: 'bad', text: `The ${stops.length > 1 ? 'stops at Schwab cover' : 'stop at Schwab covers'} only ${covers} of ${shares(lot.remaining)}; ${Number(lot.remaining) - covers} unprotected. The software stop at ${levelText(lot.software_stop)} ${acts}.` }
   if (stop) return { tone: old || stop.last_known ? '' : 'bad', text: `${lot.checked_at ? `When Schwab was last read, ${asOfText(lot.checked_at)}, a` : 'A'} stop rested there at ${levelText(stop.price)}. Check at Schwab whether it is still there.` }
   return { tone: 'bad', text: `No stop is working at Schwab. The software stop at ${levelText(lot.software_stop)} ${acts}.` }
 }

@@ -211,6 +211,11 @@ class BrokerService:
 
     # ----- control
 
+    def refresh_order_windows(self, provider: str, fingerprints=None) -> None:
+        """Expire the historical windows before an explicit account refresh or order control."""
+        if refresh := getattr(self.adapters.get(provider), "refresh_order_windows", None):
+            refresh(fingerprints)
+
     def invalidate(self, provider: str, fingerprint: str) -> bool:
         """This account changed: the next read asks the broker again, unless the broker is being left alone after a
         refusal. A refresh that is already running still answers its own callers but is not cached. False when the
@@ -242,6 +247,7 @@ class BrokerService:
         for kept in (self._cache, self._held, self._refusals):
             kept.pop(provider, None)
         self.adapters[provider].drop_cached()
+        self.refresh_order_windows(provider)
 
     def forget(self, provider: str) -> bool:
         """Disconnect: stop the refresh first, so it cannot bring the identifiers back, then clear them from memory.
@@ -406,6 +412,9 @@ class BrokerService:
             state, message = State.CONNECTED_EMPTY, "Connected. No cash and no positions."
         else:
             state, message = State.CONNECTED, "Connected."
+        order_warnings = dict.fromkeys(row.orders.warning for row in rows if row.orders and row.orders.warning)
+        if order_warnings:
+            message = " ".join([message, *order_warnings])
         severe = (e for e in errors if e.sent and e.state in (State.RATE_LIMITED, State.AUTH_EXPIRED))
         return ProviderSnapshot(provider, state, message, self.now(), tuple(rows)), next(severe, None)
 
@@ -436,7 +445,8 @@ class BrokerService:
                 sections[name] = Section(State.PROVIDER_ERROR, f"The brokerage did not state the {name}.", as_of)
             else:       # the time the read began, unless the data is known to be older
                 reported = getattr(values[name], "as_of", None) or as_of
-                sections[name] = Section(State.CONNECTED, "Connected.", min(reported, as_of))
+                warning = values[name].warning if name == "orders" else ""
+                sections[name] = Section(State.CONNECTED, warning or "Connected.", min(reported, as_of))
         failures = [section for section in sections.values() if section.state is not State.CONNECTED]
         if failures:
             state = _worst(failures).state

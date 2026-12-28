@@ -6,7 +6,7 @@ come from unofficial sources (docs: R0 broker research), so everything is option
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 import re
@@ -23,6 +23,7 @@ from .identity import Identities, mask
 ACCOUNTS = "/trader/v1/accounts"
 ACCOUNT_NUMBERS = ACCOUNTS + "/accountNumbers"
 ORDER_WINDOW = timedelta(days=59)       # one source allows at most 60 days per request
+ORDER_HISTORY_TTL = timedelta(minutes=5)
 MAX_ORDERS = 3000                       # the documented default page; a full page may hide more
 REUSE_SECONDS = 5.0                     # balances and positions of one snapshot come from one response
 HOLDING_VALUES = ("longMarketValue", "shortMarketValue", "longOptionMarketValue", "shortOptionMarketValue", "mutualFundValue",
@@ -30,15 +31,24 @@ HOLDING_VALUES = ("longMarketValue", "shortMarketValue", "longOptionMarketValue"
 OPEN = re.compile(r"accepted|queued|working|new|unknown|(awaiting|pending)_\w+")     # not terminal
 
 
+@dataclass(frozen=True)
+class _OrderHistory:
+    path: str
+    since: datetime
+    read_at: datetime
+    page: Page
+
+
 class SchwabAccounts:
     provider = "schwab"
-    order_days = 59     # Schwab filters by entry time, so an older window start is what keeps resting GTC orders visible
+    order_days = 180    # Schwab filters by entry time, so use the full GTC duration across several API windows
 
     def __init__(self, identities: Identities, client: SchwabClient | None = None):
         self.identities = identities
         self._client = client
         self._recent: dict[str, tuple[float, datetime, dict]] = {}      # fingerprint -> (monotonic, as of, payload)
         self._types: dict[str, str] = {}        # fingerprint -> account type
+        self._order_history: dict[str, _OrderHistory] = {}
         self._ahead: timedelta | None = None    # see ``Page.ahead``, of the last answer
         redaction.guard_http_logs()
 
@@ -48,6 +58,17 @@ class SchwabAccounts:
 
     def drop_cached(self) -> None:
         self._recent, self._types = {}, {}
+
+    def refresh_order_windows(self, fingerprints=None) -> None:
+        if fingerprints is None:
+            self._order_history.clear()
+        else:
+            for fingerprint in fingerprints:
+                self._order_history.pop(fingerprint, None)
+
+    @staticmethod
+    def older_order(order: Order, until: datetime) -> bool:
+        return order.entered_at is None or order.entered_at <= until - ORDER_WINDOW + ORDER_HISTORY_TTL
 
     def login_stamp(self) -> str | None:
         return None         # the shared client looks after its own login
@@ -171,8 +192,42 @@ class SchwabAccounts:
         return Page(tuple(map(_position, rows)), as_of=as_of)
 
     async def orders(self, fingerprint: str, since: datetime, until: datetime) -> Page:
-        path, found, complete = self._path(fingerprint, "/orders"), {}, True
-        start, last = since, newest(until, self._ahead)
+        path = self._path(fingerprint, "/orders")
+        boundary = max(since, until - ORDER_WINDOW)
+        if boundary == since:
+            return await self._order_pages(path, since, until, include_future=True)
+        history = self._order_history.get(fingerprint)
+        if (history is None or history.path != path or history.since > since
+                or not timedelta(0) <= until - history.read_at < ORDER_HISTORY_TTL):
+            # The overlap keeps the 59-day moving window contiguous throughout the cache lifetime.
+            try:
+                old = await self._order_pages(path, since, boundary + ORDER_HISTORY_TTL)
+            except BrokerError as error:
+                if error.http_status != 400:
+                    raise
+                old = Page((), complete=False, warning="Schwab refused the older order windows. Only the recent 59 days are shown.")
+            history = _OrderHistory(path, since, until, old)
+            self._order_history[fingerprint] = history
+        recent = await self._order_pages(path, boundary, until, include_future=True)
+        recent_ids = {order.broker_order_id for order in recent.rows if order.broker_order_id}
+        old_rows = [order for order in history.page.rows if order.broker_order_id not in recent_ids
+                    and (order.entered_at is None or since <= order.entered_at < boundary)]
+        return Page(tuple(old_rows) + recent.rows, history.page.complete and recent.complete, ahead=recent.ahead,
+                    warning=history.page.warning)
+
+    async def reviewed_order(self, fingerprint: str, order_id: str, entered_at: datetime) -> Order | None:
+        """Read one order in its entry-time window and update its historical cache entry."""
+        slop = timedelta(seconds=3)
+        page = await self._order_pages(self._path(fingerprint, "/orders"), entered_at - slop, entered_at + slop)
+        found = next((order for order in page.rows if order.broker_order_id == order_id), None)
+        if found and (history := self._order_history.get(fingerprint)):
+            rows = tuple(found if order.broker_order_id == order_id else order for order in history.page.rows)
+            self._order_history[fingerprint] = replace(history, page=replace(history.page, rows=rows))
+        return found
+
+    async def _order_pages(self, path, since, until, *, include_future=False) -> Page:
+        found, complete = {}, True
+        start, last = since, newest(until, self._ahead) if include_future else until
         while start < last:
             end = min(start + ORDER_WINDOW, until if start < until else last)
             try:

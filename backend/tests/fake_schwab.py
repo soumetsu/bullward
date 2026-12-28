@@ -76,6 +76,7 @@ class FakeSchwab:
         self.ahead = 0          # seconds that our clock is ahead of Schwab's, or None: its answers have no Date
         self.reads, self.writes, self.next_id, self.broken = [], [], 7000000001, set()
         self.place, self.cancel, self.preview = self.accept, self.cancelled, lambda order: httpx.Response(200, json={})
+        self.replace = self.replaced
 
     # ----- reads
 
@@ -84,6 +85,11 @@ class FakeSchwab:
         if self.ahead is not None:
             response.headers["Date"] = format_datetime(self.clock.now() - timedelta(seconds=self.ahead), usegmt=True)
         return response
+
+    def latest_order_window(self, request):
+        """Identify the last page of a current, clock-aligned account snapshot."""
+        return (request.url.path == ACCOUNT + "/orders"
+                and datetime.fromisoformat(request.url.params["toEnteredTime"]) >= self.clock.now() - timedelta(seconds=3))
 
     def answer(self, request):
         path = request.url.path
@@ -104,9 +110,10 @@ class FakeSchwab:
                 body["positions"] = self.positions
             return httpx.Response(200, json={"securitiesAccount": body})
         if path == ACCOUNT + "/orders":
+            since = datetime.fromisoformat(request.url.params["fromEnteredTime"])
             until = datetime.fromisoformat(request.url.params["toEnteredTime"])
-            return httpx.Response(200, json=[       # an order entered later is left out; a group states no time of its own here
-                order for order in self.orders if datetime.fromisoformat(order.get("enteredTime", "2026-01-01T00:00:00Z")) <= until])
+            return httpx.Response(200, json=[order for order in self.orders
+                                            if since <= datetime.fromisoformat(order.get("enteredTime", since.isoformat())) <= until])
         if path == "/marketdata/v1/quotes":
             names = [schwab.compact_symbol(name) for name in request.url.params["symbols"].split(",")]
             return httpx.Response(200, json={name: self.quote(name) for name in names if name in self.quotes})
@@ -126,6 +133,8 @@ class FakeSchwab:
         assert str(request.url).startswith(ORIGIN)
         if request.method == "DELETE":
             reply = self.cancel(re.search(r"/orders/(\d+)$", request.url.path)[1])
+        elif request.method == "PUT":
+            reply = self.replace(re.search(r"/orders/(\d+)$", request.url.path)[1], body)
         elif request.url.path.endswith("/previewOrder"):
             reply = self.preview(body)
         else:
@@ -160,6 +169,10 @@ class FakeSchwab:
     def cancelled(self, order_id):
         self.order(order_id).update(status="CANCELED", remainingQuantity=0)
         return httpx.Response(200)
+
+    def replaced(self, order_id, order):
+        self.order(order_id).update(status="REPLACED", remainingQuantity=0)
+        return self.accept(order)
 
     def order(self, order_id):
         return next(order for order in self.orders if str(order["orderId"]) == str(order_id))

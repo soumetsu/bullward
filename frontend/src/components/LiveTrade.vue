@@ -20,9 +20,9 @@ const props = defineProps({
 const emit = defineEmits(['execution', 'changed', 'busy', 'session-lost'])
 const scope = createRequestScope()
 const view = ref(null), loading = ref(false), error = ref('')
-const entry = ref(''), chosen = ref(''), preset = ref(null), opened = ref(0), epoch = ref(0), sending = ref(false)
+const entry = ref(''), chosen = ref(''), preset = ref(null), opened = ref(0), epoch = ref(0), sending = ref(false), replacing = ref(false)          // a new order, or a change of an open one, is being confirmed
 const ticker = computed(() => props.symbol || chosen.value)
-watch(sending, value => emit('busy', value))
+watch(() => sending.value || replacing.value, value => emit('busy', value))
 
 async function load() {
   scope.next()
@@ -87,7 +87,7 @@ onBeforeUnmount(() => { scope.dispose(); emit('busy', false) })
         </template>
       </div>
       <div class="term-blotter-col">
-        <LiveOrders :account="account" :execution="execution" :view="view" :loading="loading" :error="error" @refresh="refresh" @changed="acted" @session-lost="$emit('session-lost')" />
+        <LiveOrders :account="account" :execution="execution" :view="view" :loading="loading" :error="error" @refresh="refresh" @changed="acted" @busy="replacing = $event" @session-lost="$emit('session-lost')" />
         <LiveEmergency :account="account" :execution="execution" :view="view" @execution="$emit('execution')" @acted="acted" @session-lost="$emit('session-lost')" />
         <LiveActivation v-if="activation" :account="account" :execution="execution" @changed="epoch += 1; $emit('execution')" @session-lost="$emit('session-lost')" />
       </div>

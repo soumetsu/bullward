@@ -1,9 +1,12 @@
 <script setup>
 // The positions that automation made: those it still looks after, and those that are the owner's by now. `rows` null: not readable.
+import { computed } from 'vue'
 import { asOfText } from '../liveAccounts'
 import { madeText } from '../liveAutomation'
 
-defineProps({ rows: { type: Array, default: undefined }, killed: Boolean })
+const props = defineProps({ rows: { type: Array, default: undefined }, killed: Boolean, mode: String })          // mode: of the kill switch
+/** Only a halt stops automation's own sales. */
+const halted = computed(() => props.killed && props.mode !== 'kill_new_risk')
 </script>
 
 <template>
@@ -11,8 +14,8 @@ defineProps({ rows: { type: Array, default: undefined }, killed: Boolean })
     <strong>Positions made by automation</strong>
     <p v-if="rows === null">They could not be read. Look at your positions at the broker.</p>
     <p v-else-if="!rows.length">None.</p>
-    <ul v-else><li v-for="row in rows" :key="row.lot" :data-automation="row.automation"><b>{{ madeText(row) }}</b> · {{ row.name }} <span class="live-chip" :data-tone="row.automation && killed ? 'bad' : 'warn'">{{ row.automation ? killed ? 'Automation stopped' : 'Automation' : row.lost ? 'Automation lost track' : 'Yours now' }}</span>
-      <small>Bought {{ asOfText(row.bought_at) }}. {{ row.text }}{{ row.automation && killed ? ' Automation does not sell it while the switch is on, also not before the close.' : '' }}</small></li></ul>
+    <ul v-else><li v-for="row in rows" :key="row.lot" :data-automation="row.automation"><b>{{ madeText(row) }}</b> · {{ row.name }} <span class="live-chip" :data-tone="row.automation && halted ? 'bad' : 'warn'">{{ row.automation ? halted ? 'Automation stopped' : 'Automation' : row.lost ? 'Automation lost track' : 'Yours now' }}</span>
+      <small>Bought {{ asOfText(row.bought_at) }}. {{ row.text }}{{ !row.automation || !killed ? '' : halted ? ' Automation does not sell it while the switch is on, also not before the close.' : ' Automation still sells it by its rules, also before the close.' }}</small></li></ul>
   </div>
 </template>
 

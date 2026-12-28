@@ -28,6 +28,13 @@ Typed = Annotated[str | None, Field(max_length=80)]
 router = APIRouter(prefix="/api/live", dependencies=[Depends(live_session)])
 
 
+def require_write(request: Request, profile: Profile, path: Database):
+    try:
+        auth.require_profile_write(path, profile, request.cookies.get(auth.COOKIE_NAME))
+    except auth.AuthError as error:
+        raise HTTPException(error.status, str(error)) from error
+
+
 class Body(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -48,6 +55,15 @@ class Ticket(Body):
 class Confirm(Body):
     consent: Fingerprint
     typed: Typed = None
+
+
+class Modification(Body):
+    quantity: int = Field(strict=True, ge=1, le=1_000_000)
+    order_type: Literal["limit", "market", "stop", "stop_limit"]
+    limit_price: Price | None = None
+    stop_price: Price | None = None
+    time_in_force: Literal["day", "gtc"] = "day"
+    hand_over: Typed = None
 
 
 class TypedText(Body):
@@ -87,7 +103,8 @@ class Liquidation(Body):
 
 def _with_automation(status, path, profile):
     """The status with the dangers of live automation and the positions it made, for the bar that every LIVE page has."""
-    return status and dict(status, automation=dict(alerts=live_automation.dangers(path, profile), positions=live_automation.held(path, profile)))
+    return status and dict(status, automation=dict(alerts=status.get("order_alerts", []) + live_automation.dangers(path, profile),
+                                                  positions=live_automation.held(path, profile)))
 
 
 @router.get("/execution")
@@ -101,9 +118,9 @@ async def kill(body: Kill, profile: Profile, path: Database):
     return dict(done, status=await asyncio.to_thread(_with_automation, done["status"], path, profile))
 
 
-@router.post("/execution/rearm")
+@router.post("/execution/rearm", dependencies=[Depends(require_write)])
 def rearm(body: TypedText, profile: Profile, path: Database):
-    return execution.rearm(path, profile, body.typed)
+    return _with_automation(execution.rearm(path, profile, body.typed), path, profile)
 
 
 @router.put("/accounts/{account}/execution/limits")
@@ -143,7 +160,12 @@ async def prepare(account: Account, body: Ticket, profile: Profile, session: Ses
     return await execution.prepare(path, profile, session, account, order, body.hand_over)
 
 
-@router.post("/orders/{intent}/confirm")
+@router.post("/accounts/{account}/orders/{ref}/modify/prepare", dependencies=[Depends(require_write)])
+async def prepare_modify(account: Account, ref: Ref, body: Modification, profile: Profile, session: Session, path: Database):
+    return await execution.prepare_modify(path, profile, session, account, ref, **body.model_dump())
+
+
+@router.post("/orders/{intent}/confirm", dependencies=[Depends(require_write)])
 async def confirm(intent: Intent, body: Confirm, profile: Profile, session: Session, path: Database):
     return await execution.confirm(path, profile, session, intent, body.consent, body.typed)
 

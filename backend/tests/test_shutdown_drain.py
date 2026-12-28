@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 import pytest
 
-from backend import data_source, main
+from backend import data_source, live_execution as live, main, schwab
+from backend.tests.test_live_execution import broker, clock, db, http, linked, rows  # noqa: F401
 
 
 def run_shutdown(make_tasks, *, release_after=None):
@@ -149,5 +150,68 @@ def test_a_running_webull_lane_is_not_waited_on_twice():
             timer.cancel()
             running.result(1)
             webull.close_http_client()
+
+    asyncio.run(scenario())
+
+
+def test_shutdown_drains_an_active_live_send_and_fences_new_claims(http, broker, monkeypatch):
+    review = http.prepare()
+    session, = rows(http.db, "SELECT session FROM live_order_intents WHERE id=?", review["intent"])[0]
+    original = live._transport
+    client = schwab.get_client()
+    order = []
+
+    async def scenario():
+        sending, release = asyncio.Event(), asyncio.Event()
+
+        async def token():
+            sending.set()
+            await release.wait()
+            return await client.access_token()
+
+        def transport(account):
+            writer = original(account)
+            writer._client = type("Client", (), {"limiter": client.limiter, "access_token": staticmethod(token)})()
+            return writer
+
+        async def closed(*args):
+            assert http.saved(review["intent"]) == "accepted"
+            order.append("closed")
+
+        monkeypatch.setattr(live, "_transport", transport)
+        monkeypatch.setattr(main.news, "aclose", closed)
+        monkeypatch.setattr(client, "aclose", closed)
+        monkeypatch.setattr(main.webull, "aclose_http_client", closed)
+        monkeypatch.setattr(main.webull, "close_http_client", lambda timeout: True)
+        monkeypatch.setattr(main, "finish_exit_work", lambda timeout: True)
+        monkeypatch.setattr(data_source.get_resolver(), "bind_loop", lambda loop: None)
+        confirm = asyncio.create_task(live.confirm(http.db, http.owner, session, review["intent"], review["consent"], None))
+        await asyncio.wait_for(sending.wait(), 2)
+        stopping = asyncio.create_task(main._shutdown([], asyncio.Event()))
+        while not live._draining:
+            await asyncio.sleep(0)
+        with pytest.raises(live.HTTPException) as refused:
+            await live._to_the_end(http.db, "next", lambda: pytest.fail("claimed after drain began"))
+        assert refused.value.status_code == 503 and not stopping.done()
+        release.set()
+        await stopping
+        assert (await confirm)["state"] == "accepted"
+
+    asyncio.run(scenario())
+    assert len(broker.placed()) == 1 and order == ["closed"] * 3
+
+
+def test_live_drain_timeout_does_not_cancel_the_send(monkeypatch):
+    monkeypatch.setattr(live, "_draining", False)
+    monkeypatch.setattr(live, "_tasks", set())
+
+    async def scenario():
+        release = asyncio.Event()
+        task = asyncio.create_task(release.wait())
+        live._tasks.add(task)
+        assert not await live.drain(0.001)
+        assert not task.done()
+        release.set()
+        assert await live.drain(1)
 
     asyncio.run(scenario())

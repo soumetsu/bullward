@@ -17,7 +17,19 @@ import pytest
 
 from backend import live_verify as lv
 from backend import order_hours, paper, paper_automation, replay_soak, risk, schwab, settings, venues
+from backend.brokers import schwab_orders, webull_orders
 from backend.observations import initialize_database, record_observation
+
+
+def test_order_attempt_guard_covers_both_live_write_transports(tmp_path):
+    guards = lv.Guards(tmp_path / "verify.sqlite3")
+    with guards.stack():
+        for writer in (schwab_orders.SchwabOrders, webull_orders.WebullOrders):
+            transport = object.__new__(writer)
+            with pytest.raises(PermissionError, match="blocked during verification"):
+                asyncio.run(transport._send())
+    assert guards.order_attempts == ["Schwab order transport", "Webull order transport"]
+    assert {"WEBULL_LIVE_APP_KEY", "WEBULL_LIVE_APP_SECRET", "DEEPSEEK_API_KEY"} <= set(lv.SECRET_NAMES)
 
 
 # --- helpers ------------------------------------------------------------------------------------------------

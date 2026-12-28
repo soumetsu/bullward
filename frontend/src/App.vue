@@ -15,7 +15,8 @@ import ChartTimeControls from './components/ChartTimeControls.vue'
 import ChartDecision from './components/ChartDecision.vue'
 import ChartAgentChat from './components/ChartAgentChat.vue'
 import { explainInChatKey } from './explain'
-import { liveStatus } from './liveStatus'
+import { liveStatus, readLiveStatus, resetLiveStatus } from './liveStatus'
+import { KILL_MODE_NAMES, killMode } from './liveAccounts'
 import EnvironmentSwitch from './components/EnvironmentSwitch.vue'
 import LiveAccounts from './components/LiveAccounts.vue'
 import LiveAutomation from './components/LiveAutomation.vue'
@@ -280,6 +281,27 @@ const portfolioId = ref(null)
 const profile = computed(() => workspace.value?.profiles.find(item => item.id === profileId.value))
 // Local accounts: the session is an HttpOnly cookie; the page only learns which account it belongs to.
 const account = ref(null)
+// A LIVE danger is never hidden behind a PAPER page: there the status of the signed-in profile is read as well. It only reads.
+const LIVE_WATCH_MS = 30_000
+const liveWatched = computed(() => !IS_LIVE && !popout.value && profile.value?.has_credentials && account.value?.id === profile.value.id ? profile.value.id : null)
+const liveDanger = computed(() => {
+  if (!liveWatched.value) return ''
+  const alerts = liveStatus.view?.automation?.alerts ?? [], mode = killMode(liveStatus.view), [first] = alerts
+  if (!first && !mode) return ''
+  return [mode && `Kill switch on: ${KILL_MODE_NAMES[mode]}`, first && `${alerts.length} automation ${alerts.length === 1 ? 'alert' : 'alerts'}: ${first.account ? first.name + ': ' : ''}${first.text}`,
+    liveStatus.error && 'last known'].filter(Boolean).join(' · ')
+})
+const liveDangerLinks = [['LIVE Automation', routeHref('live-automation', { env: LIVE })], ['LIVE Accounts', routeHref('accounts', { env: LIVE })]]
+let liveWatch
+watch(liveWatched, id => {
+  if (IS_LIVE) return          // the LIVE bar reads there
+  clearInterval(liveWatch)
+  resetLiveStatus(id)
+  if (!id) return
+  readLiveStatus()
+  liveWatch = setInterval(() => { if (!document.hidden) readLiveStatus() }, LIVE_WATCH_MS)
+})
+onBeforeUnmount(() => clearInterval(liveWatch))
 const authLoaded = ref(false)
 const accountReads = new AbortController()
 const preferences = ref(null)
@@ -936,6 +958,7 @@ onBeforeUnmount(() => {
 <template>
   <LiveBar v-if="IS_LIVE" :ready="access === 'ok'" :profile="profileId" @session-lost="refreshAccount" />
   <p v-if="environmentMismatch" class="env-mismatch" role="status" data-testid="environment-mismatch">This window stays in {{ PAGE_ENVIRONMENT === LIVE ? 'LIVE' : 'PAPER' }}. The main window now shows {{ mainWindow === LIVE ? 'LIVE' : 'PAPER' }}.</p>
+  <p v-if="liveDanger" class="live-danger-banner" role="alert" data-testid="paper-live-danger"><strong>LIVE · real accounts</strong><span :title="liveDanger">{{ liveDanger }}</span><a v-for="[label, href] in liveDangerLinks" :key="label" :href="href">{{ label }}</a></p>
   <header v-if="!popout" class="app-header">
     <div class="header-start">
       <button ref="menuButton" type="button" class="menu-button" aria-label="Open menu" title="Menu"
@@ -1351,4 +1374,11 @@ onBeforeUnmount(() => {
 .popout-inspector .summary-grid, .popout-inspector .chart-panel { display: none !important; }
 .popout-quote .analysis-grid { display: none !important; }
 .popout-chart .chart-canvas { height: calc(100vh - 250px); min-height: 360px; }
+</style>
+
+<style>
+#app .live-danger-banner { position:sticky; top:0; z-index:95; display:flex; flex-wrap:wrap; align-items:center; justify-content:center; gap:2px 12px; margin:0; padding:4px 12px; border-bottom:1px solid var(--term-sell); background:var(--term-sell-soft); color:var(--term-text); font-size:12.5px; line-height:1.5; }
+#app .live-danger-banner span { min-width:0; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#app .live-danger-banner a { color:inherit; font-weight:700; text-decoration:underline; white-space:nowrap; }
+@media (max-width:560px) { #app .live-danger-banner span { flex:1 1 100%; text-align:center; white-space:normal; } }
 </style>

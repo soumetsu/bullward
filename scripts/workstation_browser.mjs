@@ -2670,7 +2670,7 @@ async function checkLiveEnvironment() {
   await link('Chart')
   await text('[data-testid="live-chart-no-account"]', 'No LIVE ticket')
   assert.equal(await evaluate(() => !!document.querySelector('[data-testid="live-ticket"], [data-testid="live-confirm"]')), false, 'the LIVE Chart must offer no ticket without a connected account')
-  // The kill switch works on every LIVE page, and is released on Accounts, also when only a manual account exists.
+  // The kill switch works on every LIVE page. Releasing it requires owning a LIVE broker account (Prompt 94 M1).
   const killOn = async () => (await call('GET', '/execution')).body.kill.on
   assert.equal(await killOn(), false, 'the kill switch must start released')
   await button('Pull the kill switch')
@@ -2683,9 +2683,8 @@ async function checkLiveEnvironment() {
   await text('[data-testid="live-execution"]', 'Kill switch on')
   await labeledField('Type “RE-ARM”', 'RE-ARM')
   await button('Release the kill switch')
-  await text('[data-testid="live-released"]', 'The kill switch is released.')
-  await wait('no kill switch chip after the release', () => !document.querySelector('[data-testid="live-kill-on"], [data-testid="live-release"]'))
-  assert.equal(await killOn(), false)
+  await text('[data-testid="live-release"] [role="alert"]', 'Only the owner of a LIVE broker account can release the kill switch.')
+  assert.equal(await killOn(), true)
   await text('#live-manual-title', 'Smoke manual', true)
   await button('Archive account')
   // It holds cash and a stock, so archiving asks for its name.
@@ -2696,6 +2695,14 @@ async function checkLiveEnvironment() {
   await text('[data-testid="live-manual-account"] .term-header', 'Archived')
   assert.equal((await accounts()).find(item => item.id === created.id).status, 'archived')
   await checkLiveAutomation()
+  // Now that this profile owns a LIVE broker account, releasing the kill switch succeeds.
+  await link('Accounts')
+  await text('[data-testid="live-kill-on"]', 'Kill switch on')
+  await labeledField('Type “RE-ARM”', 'RE-ARM')
+  await button('Release the kill switch')
+  await text('[data-testid="live-released"]', 'The kill switch is released.')
+  await wait('no kill switch chip after the release', () => !document.querySelector('[data-testid="live-kill-on"], [data-testid="live-release"]'))
+  assert.equal(await killOn(), false)
 
   await button('PAPER')
   await wait('PAPER without the LIVE bar', () => !document.querySelector('[data-testid="live-bar"]') &&

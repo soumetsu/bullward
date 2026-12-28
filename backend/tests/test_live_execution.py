@@ -58,6 +58,7 @@ def broker(clock, monkeypatch, tmp_path):
     fake = FakeSchwab(clock)
     now = clock.now().timestamp()
     client = schwab.SchwabClient(clock=lambda: now, transport=httpx.MockTransport(fake.read), path=tmp_path / "token.json")
+    client.limiter = schwab.RateLimiter(clock=clock.elapsed)
     client._save({"access_token": "ACCESS-TOKEN-1", "refresh_token": "REFRESH-TOKEN-1", "access_expires_at": now + 1700,
                   "refresh_issued_at": now, "refresh_expires_at": now + 6 * 86400})
     schwab.set_client(client)
@@ -145,8 +146,9 @@ def db(temp_db, monkeypatch):
     monkeypatch.setattr(main.app.state, "feed", SimpleNamespace(db_path=temp_db), raising=False)
     auth._failures.clear()
     monkeypatch.setattr(live, "_ready", set())
+    monkeypatch.setattr(live, "_draining", False)
     monkeypatch.setattr(live, "_sending", Counter())
-    for memory in ("_sales", "_looked", "_order_ids"):
+    for memory in ("_sales", "_buys", "_looked", "_order_ids", "_missing_exits"):
         monkeypatch.setattr(live, memory, {})
     monkeypatch.setattr(live, "RECORD_WAITS", (0, 0))
     live.recover(temp_db)
@@ -195,8 +197,11 @@ SECRETS = ("schwab_orders", "webull_orders", "SchwabOrders", "WebullOrders", "_T
 GATEWAY_USE = {"recover", "ticket", "status", "kill", "rearm", "rearm_account", "set_limits", "activate", "deactivate", "orders",
                "prepare", "confirm", "discard", "cancel", "cancel_entries", "cancel_all", "reconcile", "resolve",
                "prepare_liquidation", "confirm_liquidation", "release_accounts"}
+GATEWAY_FILES = {"backend/live_order_routes.py": GATEWAY_USE | {"prepare_modify"}, "backend/live_routes.py": GATEWAY_USE,
+                 "backend/main.py": GATEWAY_USE | {"resume_claims", "drain"}, "backend/live_verify.py": {"block_write_transports"}}
 # The engine of live automation, and nobody else.
 RUN_USE = {"SIGNAL_AGE", "UNFINISHED_LOT", "POSITIONS_LAG", "FINAL", "STOCK_COMMISSION", "run_account", "limits_of", "words", "phrase",
+           "MISSING_EXIT_REASON", "execution_unlocked", "protection_fill", "automation_days", "watch_daily_loss", "entry_cancel_addressable",
            "untradable", "lot_of", "hand_over_text", "note_run", "disarm", "take_over", "take_lease", "engine_running", "arming_hash",
            "arming_problem", "run_locks", "kill_reason", "kill_mode", "halted_sale_reason", "hand_over_note", "engine_read", "evaluate_only", "holding", "complete", "outside_orders", "not_flat", "lot_left",
            "submit_for_run", "cancel_for_run", "ticket", "et", "UNREAD", "lot_orders", "alive", "covered", "can_still_fill", "read_lately",
@@ -284,10 +289,10 @@ def test_only_the_gateway_imports_the_write_transports():
     checked = dict(product_sources())
     assert WRITERS <= checked.keys() and len(checked) > 60
     assert {path: found for path, text in checked.items() if path not in WRITERS
-            and (found := transport_problems(text, DYNAMIC.get(path, ()), RUN_USE if path == ENGINE else GATEWAY_USE))} == {}
+            and (found := transport_problems(text, DYNAMIC.get(path, ()), RUN_USE if path == ENGINE else GATEWAY_FILES.get(path, ())))} == {}
     users = {path for path, text in checked.items() for node in ast.walk(ast.parse(text)) if isinstance(node, (ast.Import, ast.ImportFrom))
              and "live_execution" in ast.unparse(node)}
-    assert users == {"backend/live_order_routes.py", "backend/live_routes.py", "backend/main.py", ENGINE}
+    assert users == {*GATEWAY_FILES, ENGINE}
     engine = {path for path, text in checked.items() for node in ast.walk(ast.parse(text)) if isinstance(node, (ast.Import, ast.ImportFrom))
               and re.search(r"\blive_automation\b", ast.unparse(node))}
     assert engine == {"backend/live_automation_routes.py", "backend/live_order_routes.py", "backend/main.py"}
@@ -459,7 +464,7 @@ def test_every_order_route_is_served_under_live_and_needs_a_session(db):
     """Over what the app really serves, so a route mounted elsewhere, or without the session, is noticed."""
     ours = {(method.lower(), route.path) for route in live_order_routes.router.routes for method in route.methods}
     served = {(method, path) for path, item in main.app.openapi()["paths"].items() for method in item}
-    assert len(ours) == 18 and ours <= served
+    assert len(ours) == 19 and ours <= served
     assert all(path.startswith("/api/live/") for _, path in ours)
     assert not [path for _, path in served if re.search(r"liquidate|/execution|/orders/prepare", path) and not path.startswith("/api/live/")]
     anonymous = TestClient(main.app, base_url="http://127.0.0.1:8001", headers={"X-Bullward-Environment": "live"})
@@ -475,6 +480,7 @@ def test_every_order_route_needs_the_owner(http, broker, db):
              ("put", "/accounts/{a}/execution/limits"), ("post", "/accounts/{a}/execution/activate"),
              ("post", "/accounts/{a}/execution/deactivate"), ("post", "/accounts/{a}/execution/rearm"), ("get", "/accounts/{a}/orders"),
              ("post", "/accounts/{a}/orders/prepare"), ("post", f"/accounts/{{a}}/orders/{'0' * 64}/cancel"),
+             ("post", f"/accounts/{{a}}/orders/{'0' * 64}/modify/prepare"),
              ("post", "/accounts/{a}/orders/cancel-entries"), ("post", "/accounts/{a}/orders/cancel-all"),
              ("get", "/accounts/{a}/reconcile"), ("post", "/accounts/{a}/liquidate/prepare"),
              ("post", "/accounts/{a}/liquidate/confirm"), ("post", f"/orders/{review['intent']}/confirm"),
@@ -488,6 +494,8 @@ def test_every_order_route_needs_the_owner(http, broker, db):
     bodies = {"limits": LIMITS, "prepare": BUY, "confirm": {"consent": review["consent"]}, "resolve": {"resolution": "not_placed"}}
     for method, path in calls:
         body = {} if path.endswith("liquidate/prepare") else bodies.get(path.rsplit("/", 1)[-1], {})
+        if path.endswith("/modify/prepare"):
+            body = dict(quantity=1, order_type="limit", limit_price="190")
         if "liquidate/confirm" in path:
             body = {"batch": "0" * 32}
         assert anonymous.request(method, "/api/live" + path.replace("{a}", key), json=body).status_code == 401, path
@@ -848,7 +856,7 @@ def test_market_orders_need_regular_hours(http, clock, moment):
 
 
 @pytest.mark.parametrize("day, name, cutoff", [(23, TODAY, "15:30"), (24, "SPY261224C00600000", "12:30")])
-def test_same_day_contracts_warn_and_stop_before_the_close(http, broker, clock, day, name, cutoff):
+def test_same_day_contracts_warn_and_remain_available_until_the_close(http, broker, clock, day, name, cutoff):
     """30 minutes before the close: 15:30 ET, and 12:30 ET on an early-close day."""
     broker.quotes[name] = dict(broker.quotes[TODAY])
     hour = datetime(2026, 12, day, int(cutoff[:2]) + 5, 30, tzinfo=UTC)
@@ -856,10 +864,10 @@ def test_same_day_contracts_warn_and_stop_before_the_close(http, broker, clock, 
     clock.set(hour - timedelta(minutes=2))
     review = http.prepare(**ticket)
     assert review["can_confirm"], review["gates"]
-    assert any(f"close it before {cutoff} ET" in warning for warning in review["warnings"])
+    assert any("expires at End of Day" in warning and f"{cutoff} ET" in warning for warning in review["warnings"])
     assert live.close_before(hour.date()).strftime("%H:%M") == cutoff
     clock.set(hour + timedelta(seconds=1))
-    assert failed(http.prepare(**ticket)) == {"expiry"}
+    assert http.prepare(**ticket)["can_confirm"]
     broker.positions = [contract(name, 1, 100.0)]
     assert http.prepare(side="sell", instrument=name, quantity=1, limit_price="1.00")["can_confirm"]
     due = http.orders()["expiring_today"]
@@ -1222,7 +1230,9 @@ def test_another_profile_can_kill_but_neither_sees_nor_rearms_these_accounts(htt
     broker.rest(order())
     done = other.ok("post", "/execution/kill")
     assert done["accounts"] == [] and len(deleted(broker)) == 1
-    other.ok("post", "/execution/rearm", typed="RE-ARM")
+    other.refused("post", "/execution/rearm", 403, typed="RE-ARM")
+    assert http.ok("get", "/execution")["kill"]["on"]
+    assert not http.ok("post", "/execution/rearm", typed="RE-ARM")["kill"]["on"]
     assert {lock["id"] for lock in http.prepare()["locks"]} == {"rearm"}
 
 
@@ -1424,7 +1434,7 @@ def test_the_controls_wait_for_an_order_that_is_not_listed_yet(http, broker, con
     late, lists = [broker.orders.pop()], []
 
     def hook(request):
-        if request.url.path == ACCOUNT + "/orders":
+        if broker.latest_order_window(request):
             lists.append(1)
             if len(lists) > lag and late:
                 broker.orders.append(late.pop())
@@ -1454,10 +1464,11 @@ def test_a_visible_order_does_not_wait_for_a_missing_one(http, broker, failing):
 
     def hook(request):
         if request.url.path == ACCOUNT + "/orders":
-            lists.append(1)
             broker.broken.discard(request.url.path)
-            if len(lists) >= 2 if failing == 2 else len(lists) == 1:
-                broker.broken.add(request.url.path)
+            if broker.latest_order_window(request):
+                lists.append(1)
+                if len(lists) >= 2 if failing == 2 else len(lists) == 1:
+                    broker.broken.add(request.url.path)
     broker.hook = hook
     done = http.ok("post", "/execution/kill")["accounts"][0]["cancelled"]
     assert deleted(broker) == [visible] and len([row for row in done if row["request"] == "unsent"]) == 2
@@ -1509,7 +1520,8 @@ def test_a_rearm_after_another_profiles_leaves_each_account_blocked(http, broker
     """L4: the general switch, the activation and each account's own re-arm are three things."""
     http.ok("post", "/execution/kill")
     other = Http(db, "other@example.test")
-    assert not other.ok("post", "/execution/rearm", typed="RE-ARM")["kill"]["on"]
+    other.refused("post", "/execution/rearm", 403, typed="RE-ARM")
+    assert not http.ok("post", "/execution/rearm", typed="RE-ARM")["kill"]["on"]
     row, = http.ok("get", "/execution")["accounts"]
     assert row["active"] and row["rearm_needed"]
     http.ok("post", "/accounts/{a}/execution/activate", typed="ACTIVATE LIVE TRADING 4321")
@@ -1687,6 +1699,7 @@ def test_the_view_shows_what_an_exit_may_sell(http, broker, clock):
     broker.rest(order("SELL_TO_CLOSE", CALL, 2, price="9.00"))
     assert (shown_free(http), shown_free(http, CALL)) == ("70", "0")
     http.send(SELL, quantity=20)                                        # our own, listed
+    clock.advance(61)
     assert shown_free(http) == "50"
     lose(broker, copies=0)
     http.send(SELL, quantity=10, order_type="market", limit_price=None)     # and one with a lost answer
@@ -1758,7 +1771,8 @@ def test_a_cancel_needs_neither_the_activation_nor_a_released_kill_switch(http):
     assert can_cancel(http)
     assert http.ok("post", "/accounts/{a}/execution/deactivate")["can_cancel"] and can_cancel(http)
     live._ready.clear()
-    assert not can_cancel(http)
+    assert can_cancel(http)
+    assert {lock["id"] for lock in http.prepare(SELL)["locks"]} == {"account", "recovery"}
 
 
 def test_a_read_only_account_can_cancel_only_when_it_traded_before(db, broker, monkeypatch):
@@ -2144,7 +2158,7 @@ def test_no_order_of_events_frees_more_than_is_held(seed):
 # ------------------------------------------------------------------------------- round 5: orders Schwab stopped listing
 
 @pytest.mark.parametrize("ticket, days, seconds, over", [
-    (dict(STOP, time_in_force="gtc"), 58, 0, False), (dict(STOP, time_in_force="gtc"), 60, 0, True),
+    (dict(STOP, time_in_force="gtc"), 60, 0, False), (dict(STOP, time_in_force="gtc"), 181, 0, True),
     (STOP, 0, 6 * 3600, False), (STOP, 0, 6 * 3600 + 145, True), (BUY, 0, 6 * 3600, False), (BUY, 0, 6 * 3600 + 145, True)])
 def test_an_order_that_schwab_no_longer_lists_waits_for_the_owner(http, broker, clock, ticket, days, seconds, over):
     """N2: a stop older than Schwab's list, and a day order after its session. Its quantity stays reserved until the owner
@@ -2156,7 +2170,7 @@ def test_an_order_that_schwab_no_longer_lists_waits_for_the_owner(http, broker, 
     clock.advance(days * 86400 + seconds)
     before = broker.reads.count(ACCOUNT + "/orders")
     assert http.state(sent["id"]) == ("unknown" if over else "accepted")
-    assert broker.reads.count(ACCOUNT + "/orders") - before == (live.FOLLOW_READS if over else 1)
+    assert broker.reads.count(ACCOUNT + "/orders") - before == (4 + live.FOLLOW_READS - 1 if over else 4)
     if ticket is not BUY:
         assert http.orders()["positions"][0]["free_to_sell"] == "95"
     if over:
@@ -2173,7 +2187,7 @@ def test_a_missing_order_is_given_up_only_after_several_complete_lists(http, bro
     clock.advance(7 * 3600)
 
     def hook(request):
-        if request.url.path == ACCOUNT + "/orders":
+        if broker.latest_order_window(request):
             lists.append(1)
             if doubt == "it comes back" and len(lists) == live.FOLLOW_READS:
                 broker.orders.append(row)
@@ -2191,7 +2205,7 @@ def test_the_kill_does_not_wait_for_a_missing_old_order(http, broker, clock):
     broker.orders.clear()
     clock.advance(7 * 3600)
     entry, lists = broker.rest(order()), []
-    broker.hook = lambda request: lists.append(len(deleted(broker))) if request.url.path == ACCOUNT + "/orders" else None
+    broker.hook = lambda request: lists.append(len(deleted(broker))) if broker.latest_order_window(request) else None
     http.ok("post", "/execution/kill")
     assert deleted(broker) == [entry] and lists[:2] == [0, 1]
 
@@ -2284,7 +2298,7 @@ def test_a_cancel_that_came_too_early_is_repeated_once_schwab_lists_the_order(ht
     late, lists = [broker.orders.pop()], []
 
     def hook(request):
-        if request.url.path == ACCOUNT + "/orders":
+        if broker.latest_order_window(request):
             lists.append(1)
             if len(lists) == 2:
                 broker.orders.append(late.pop())
