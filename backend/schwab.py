@@ -75,7 +75,7 @@ REFRESH_TTL = 7 * 86400.0
 REFRESH_MARGIN = 300.0  # refresh the access token when fewer than 5 minutes remain
 EXPIRING_WINDOW = 86400.0
 RATE_LIMIT = 120  # requests per rolling minute (Schwab app limit)
-RATE_RESERVE = 20  # of them that market data leaves for orders and account reads while live automation trades
+RATE_RESERVE = 64  # left by market data for LIVE orders/account reads (36/min 5s held-lot polls + 28/min liquidate/exit headroom)
 RATE_WINDOW = 60.0
 RATE_MAX_WAIT = 2.0
 TIMEOUT = httpx.Timeout(6.0, connect=3.0)

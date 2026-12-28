@@ -2,7 +2,7 @@
 import { contractLabel } from '../contractLabel'
 import { computed, ref,watch,onMounted,onBeforeUnmount } from 'vue'
 import { requestJson } from '../api'
-import { exitAlertRows } from '../exitAlerts'
+import { collectNewTicketFills, exitAlertRows } from '../exitAlerts'
 import { claimLease, releaseLease } from '../pollLease'
 import { money } from '../portfolioFormatting'
 const props=defineProps({profile:String,desk:Boolean,portfolios:Array})
@@ -19,7 +19,7 @@ const signedMoney = new Intl.NumberFormat('en-US', { style: 'currency', currency
 const dismissed = ref(new Set())
 const exitAlerts = computed(() => exitAlertRows(props.portfolios, dismissed.value))
 let timer, ageTimer, closed=false, announced
-const seen=new Map()
+const ticketState = { seen: new Map(), open: new Map() }
 
 function addMessage(id, name, side, trade, realizedPnl, orderTime, sentAt) {
   clock.value = sentAt
@@ -40,17 +40,12 @@ function age(sentAt) {
 watch(()=>props.portfolios,books=>{
   const sentAt = Date.now()
   for(const book of books??[]){
-    const fills=(book.tickets??[]).filter(o=>o.status==='filled')
-    const previous=seen.get(book.id)
-    const ids=fills.map(o=>[book.id,o.submitted,o.code,o.side,o.qty].join('/'))
-    if(previous)fills.forEach((o,i)=>{
-      if(previous.has(ids[i]))return
+    for(const { id, ticket: o } of collectNewTicketFills(book, ticketState, sentAt)){
       const body=book.name+' · '+o.side+' '+o.qty+' '+contractLabel(o.code)+' at '+money(o.price)
-      addMessage(ids[i], book.name, o.side, o.qty+' '+contractLabel(o.code)+' at '+money(o.price),
+      addMessage(id, book.name, o.side, o.qty+' '+contractLabel(o.code)+' at '+money(o.price),
         o.realized_pnl, o.submitted, sentAt)
-      if(enabled.value)try{new Notification('Paper trade filled',{body,tag:ids[i]})}catch{enabled.value=false}
-    })
-    seen.set(book.id,new Set(ids))
+      if(enabled.value)try{new Notification('Paper trade filled',{body,tag:id})}catch{enabled.value=false}
+    }
   }
 },{immediate:true})
 watch(()=>exitAlertRows(props.portfolios),rows=>{

@@ -440,12 +440,41 @@ async function checkProfilesAndPortfolios() {
   await link('User accounts')
   await text('h1', 'User accounts', true)
   await wait('right-aligned portfolios and avatar-only user account', () => {
+    const header = document.querySelector('.app-header')
     const actions = document.querySelector('.header-actions')
     const avatar = actions?.querySelector('.profile-button')
     const nav = actions?.closest('nav')
-    return avatar?.children.length === 1 && actions.firstElementChild.classList.contains('paper-nav') &&
+    if (!header || !actions || !avatar || !nav) return false
+    const box = header.getBoundingClientRect()
+    const items = [...nav.children, ...header.querySelectorAll('.header-start, nav a, .header-actions > *')]
+    const inside = items.every(el => {
+      const rect = el.getBoundingClientRect()
+      return rect.width === 0 || (rect.top >= box.top - 1 && rect.bottom <= box.bottom + 1)
+    })
+    return inside && avatar.children.length === 1 && actions.firstElementChild.classList.contains('paper-nav') &&
       Math.abs(actions.getBoundingClientRect().right - nav.getBoundingClientRect().right) < 2
   })
+  try {
+    await send('Emulation.setDeviceMetricsOverride', { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false })
+    await wait('wide desktop top nav stays on one aligned row without clipping', () => {
+      const header = document.querySelector('.app-header')
+      const actions = document.querySelector('.header-actions')
+      const links = [...document.querySelectorAll('.app-header nav > a')]
+      if (!header || !actions || !links.length) return false
+      const box = header.getBoundingClientRect()
+      const firstMid = links[0].getBoundingClientRect().top + links[0].getBoundingClientRect().height / 2
+      const actBox = actions.getBoundingClientRect()
+      const actMid = actBox.top + actBox.height / 2
+      return box.height <= 84 &&
+        links.every(el => {
+          const r = el.getBoundingClientRect()
+          return r.top >= box.top - 1 && r.bottom <= box.bottom + 1 && Math.abs((r.top + r.height / 2) - firstMid) < 8
+        }) &&
+        actBox.top >= box.top - 1 && actBox.bottom <= box.bottom + 1 && Math.abs(actMid - firstMid) < 10
+    })
+  } finally {
+    await send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false })
+  }
   await link('Manage paper portfolios')
   await text('h1', 'Paper portfolios', true)
   await button('New paper portfolio')

@@ -738,3 +738,32 @@ def test_end_buy_still_cancels_resting_entry_on_lost_track_lot_after_restart(des
     desk.engine.memory.clear()
     desk.step(auto.ENTRY_WAIT.total_seconds() + 1)
     assert any(method == "DELETE" for method, _, _ in desk.broker.writes)
+
+
+def test_rate_reserve_covers_held_lot_polling_and_exit_under_market_data_saturation(http, broker, clock):
+    limiter = schwab.get_client().limiter
+    assert schwab.RATE_RESERVE >= 64 and limiter.limit == 120 and limiter.window == 60
+    broker.positions = [stock("AAPL", 5, 950)]
+    broker.rest(order("SELL", "AAPL", kind="STOP", price=None, stop="180", duration="GOOD_TILL_CANCEL"),
+                enteredTime=(clock.now() - timedelta(days=120)).isoformat())
+    # Warm the 5-minute historical order cache before the busy minute begins.
+    http.ok("post", "/brokers/schwab/refresh")
+    clock.advance(61)
+    limiter.kept = schwab.RATE_RESERVE
+    # Market data consumes every non-reserved request allowed in the minute.
+    market_calls = 0
+    while limiter.reserve(limiter.kept) == 0:
+        market_calls += 1
+    assert market_calls == schwab.RATE_LIMIT - schwab.RATE_RESERVE
+    assert limiter.reserve(limiter.kept) > 0
+    assert limiter.remaining == schwab.RATE_RESERVE
+    # A full minute of 5-second held-lot engine reads (12 x 3 = 36 requests) plus a cancel/sell exit stays within budget.
+    account = live._load(http.db, http.owner, http.account)
+    for _ in range(12):
+        facts = asyncio.run(live.engine_read(http.db, account))
+        assert facts.orders_complete and len(facts.orders) == 1
+    broker.place = broker.filled
+    plan = http.ok("post", "/accounts/{a}/liquidate/prepare")
+    done = http.ok("post", "/accounts/{a}/liquidate/confirm", batch=plan["batch"], typed=plan["confirm_text"])
+    assert not done["problem"] and done["orders"][0]["state"] == "filled"
+    assert limiter.remaining >= 0
