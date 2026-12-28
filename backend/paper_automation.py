@@ -40,6 +40,7 @@ class AutomationStart(BaseModel):
     mode: Literal["sma", "ema", "rsi", "macd", "openai"] = "openai"
     automation_mode: Literal["active", "guided", "legacy"] | None = None
     legacy_mode: bool = False
+    require_empty: bool = False
     webull_paper: bool = False
     options: bool = False
     mixed: bool = False
@@ -405,8 +406,11 @@ def start_automation(db_path, settings, *, replace_paused=None, standing_limits=
             from .run_pause import _pending_webull
             if _pending_webull(connection, replace_paused):
                 raise ValueError("Webull paper still has unresolved automated entries.")
-        if active and require_empty:
-            raise ValueError("Stop the current automation before starting a template.")
+        if active and (require_empty or settings.require_empty):
+            raise ValueError(
+                "Stop the current automation before starting a template."
+                if require_empty else "Stop the current automation before starting a new run."
+            )
         if active:
             _stop(connection, active["id"], "A new automation run replaced this run.")
         run_id = str(uuid4())

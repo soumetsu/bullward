@@ -1,7 +1,7 @@
 <script setup>
 import AutomationBadge from './AutomationBadge.vue'
 import ComparePanel from './ComparePanel.vue'
-import { automationCounts } from '../accounts.js'
+import { accountKind, automationCounts, recommendedInvestingMode } from '../accounts.js'
 import NewsPanel from './NewsPanel.vue'
 import SchwabStatus from './SchwabStatus.vue'
 import StockIcon from './StockIcon.vue'
@@ -15,7 +15,6 @@ import {
   DASHBOARD_MARKET_LIMIT, defaultMarketKeys, normalizeMarketKeys, parseMarketKey,
   parseStockDraft, portfolioMarketKey, stockMarketKey,
 } from '../dashboardMarkets'
-import { accountKind } from '../accounts.js'
 import { marketClock, marketDays } from '../marketDays'
 
 const props = defineProps({
@@ -24,6 +23,7 @@ const props = defineProps({
   currentPortfolioId: String,
   // Account onboarding tickers; used as market cards only until this browser saves its own card selection.
   preferredSymbols: { type: Array, default: null },
+  preferences: { type: Object, default: null },
 })
 const emit = defineEmits(['select', 'refresh-telemetry'])
 const expanded = ref(false)
@@ -45,6 +45,10 @@ const replayHref = routeHref('replay')
 const backtestHref = routeHref('backtest')
 const technicalHref = routeHref('technical')
 const paperHref = routeHref('paper')
+const automationHref = routeHref('automation')
+const guidedHref = routeHref('guided')
+const investingRecommendation = computed(() => recommendedInvestingMode(props.preferences))
+const guidedDefault = computed(() => investingRecommendation.value?.mode === 'guided')
 const paperResult = ref(null)
 const checkingPaper = ref(false)
 const paperError = ref('')
@@ -263,6 +267,23 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
     </template>
     <template v-else>
       <SchwabStatus mode="compact" />
+      <section class="panel investing-cta" :data-recommended="guidedDefault ? 'guided' : 'active'" data-testid="dashboard-investing-cta" aria-labelledby="investing-cta-heading">
+        <div>
+          <p class="eyebrow">{{ guidedDefault ? 'RECOMMENDED FOR YOUR PREFERENCES' : 'PAPER INVESTING' }}</p>
+          <h2 id="investing-cta-heading">{{ guidedDefault ? `Guided Investing · ${investingRecommendation.tierLabel}` : 'Automated & Guided Investing' }}</h2>
+          <p v-if="guidedDefault">
+            {{ investingRecommendation.reason }} Opt in per local paper portfolio; regular automated trading is disabled on opted-in portfolios.
+          </p>
+          <p v-else>
+            Run rule-based Active (24h+) or Legacy strategies in Paper Trade automation, or opt a local paper portfolio into passive Guided Investing.
+          </p>
+        </div>
+        <div class="cta-actions">
+          <a v-if="guidedDefault" class="primary" :href="guidedHref" data-testid="dashboard-primary-cta">Open Guided Investing ({{ investingRecommendation.tierLabel }}) →</a>
+          <a v-else class="primary" :href="automationHref" data-testid="dashboard-primary-cta">Open Paper Trade automation →</a>
+          <a :href="guidedDefault ? automationHref : guidedHref" data-testid="dashboard-secondary-cta">{{ guidedDefault ? 'Paper Trade automation' : 'Guided Investing' }}</a>
+        </div>
+      </section>
       <section aria-labelledby="markets-heading" class="panel markets">
         <div class="line"><h2 id="markets-heading">Markets</h2><div class="market-actions"><button type="button" @click="beginMarketEdit">Edit</button><a :href="technicalHref">Service details</a></div></div>
         <div v-if="editingMarkets" class="market-editor">
@@ -315,6 +336,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
           <a v-for="book in portfolios" :key="book.id" class="panel book" :class="{ current: book.id === currentPortfolioId }" :href="paperHref"
              :aria-current="book.id === currentPortfolioId ? 'true' : undefined" @click="$emit('select', book.id)">
             <span class="book-kind" :data-kind="accountKind(book).id">{{ accountKind(book).short }}<template v-if="book.id === currentPortfolioId"> · CURRENT</template></span>
+            <span v-if="book.guided_plan?.status === 'active'" class="book-guided" data-testid="guided-plan-badge">GUIDED · {{ book.guided_plan.tier.toUpperCase() }}</span>
             <h2><img v-if="book.webull" class="webull-logo" src="/webull.png" alt="Webull"><template v-else>{{ book.symbol }}</template> {{ book.name }} <AutomationBadge :automation="book.automation" /> <span>↗</span></h2>
             <div class="price">{{ money(book.value) }}</div>
             <strong v-if="book.day_change != null" :class="tone(book.day_change)">Daily {{ signed(book.day_change) }}
@@ -371,6 +393,12 @@ p { color:#52665b; }
 p.eyebrow { font-size:11px; text-transform:uppercase; }
 .actions { display:flex; flex-wrap:wrap; gap:15px; margin-top:18px; }
 .primary { padding:12px 20px; background:#245640; color:white; text-decoration:none; border-radius:8px; font-weight:600; }
+.investing-cta { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:16px; border-left:4px solid #285940; }
+.investing-cta h2 { margin:4px 0 6px; }
+.investing-cta p { margin:0; max-width:64ch; }
+.cta-actions { display:flex; flex-wrap:wrap; align-items:center; gap:14px; }
+.book-guided { display:inline-block; margin-left:6px; margin-bottom:6px; padding:1px 6px; border:1px solid #286b55; border-radius:2px; font:700 10px/1.5 var(--term-mono); letter-spacing:.06em; color:#245640; background:#e9f3eb; }
+[data-theme=dark] #app .book-guided { color:#86efac; border-color:#2e6f52; background:#0d2118; }
 .books { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr)); gap:16px; }
 .book { text-decoration:none; color:inherit; margin:0; }
 .book.current { border-color:var(--term-accent); box-shadow:inset 0 3px 0 var(--term-accent); }

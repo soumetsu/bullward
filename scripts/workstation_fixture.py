@@ -103,6 +103,9 @@ def serve(port, database):
             "interval": settings.interval,
             "horizon": settings.horizon,
             "horizon_mode": settings.horizon_mode,
+            "automation_mode": settings.automation_mode,
+            "legacy_mode": settings.legacy_mode,
+            "multi_day_options_sleeve": settings.multi_day_options_sleeve,
             "allow_overnight": settings.allow_overnight,
             "option_expiry_cutoff": settings.option_expiry_cutoff,
             "universe": dict(settings.universe) if isinstance(settings.universe, dict) else settings.universe,
@@ -561,8 +564,12 @@ def check_accounts_sqlite(database):
         version, raw = connection.execute(
             "SELECT version, preferences_json FROM account_preferences WHERE profile_id=?", (profile,)).fetchone()
         saved = json.loads(raw)
-        assert version == 1 and saved["completed"] and saved["default_horizon"] == "swing"
+        assert version == 1 and saved["completed"] and saved["default_horizon"] == "long_term"
         assert saved["preferred_tickers"] == ["NVDA", "MSFT"]
+        guided_row = connection.execute(
+            "SELECT tier, status FROM guided_plans WHERE profile_id=?", (profile,)
+        ).fetchone()
+        assert guided_row == ("growth", "paused"), guided_row
         default_profile = connection.execute(
             "SELECT count(*) FROM profile_credentials WHERE profile_id='00000000-0000-4000-8000-000000000001'").fetchone()[0]
         assert default_profile == 0

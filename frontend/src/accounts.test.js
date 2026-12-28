@@ -4,7 +4,8 @@ import {
   ALL_PORTFOLIOS, accountAutomationRows, accountKind, aggregatePositions, analyzerHorizon, authErrorField, automationHorizon,
   automationCountLabel, automationCounts, automationLabel, portfolioAutomation,
   dashboardSymbols, defaultPreferences, normalizePreferences, parseTickers, passwordStrength, portfolioTotals,
-  preferenceSummary, preferencesPayload, readPositionsScope, resolveActiveProfile, sortPositionRows,
+  preferenceSummary, preferencesPayload, readPositionsScope, recommendedGuidedTier, recommendedInvestingMode,
+  resolveActiveProfile, sortPositionRows,
   switcherOptions, toggleChoice, validateSignIn, validateSignUp, writePositionsScope,
 } from './accounts.js'
 
@@ -108,6 +109,33 @@ test('preference uses stay light: only completed answers apply and long-term map
   assert.deepEqual(dashboardSymbols(prefs), ['NVDA'])
   assert.equal(automationHorizon({ ...prefs, completed: false }), null)
   assert.equal(dashboardSymbols({ ...prefs, dashboard_markets: false }), null)
+})
+
+test('recommendedInvestingMode defaults to Guided Investing when account preferences favor passive investing', () => {
+  assert.equal(recommendedInvestingMode({ ...defaultPreferences(), completed: false }), null)
+  const longTerm = {
+    ...defaultPreferences(), completed: true, goals: ['growth'], horizons: ['long_term'], default_horizon: 'long_term',
+    risk_tolerance: 'balanced', experience: { stocks: 'beginner', options: 'none', algorithmic: 'none' },
+  }
+  assert.equal(recommendedInvestingMode(longTerm).mode, 'guided')
+  assert.equal(recommendedInvestingMode(longTerm).tier, 'growth')
+  assert.equal(recommendedGuidedTier(longTerm), 'growth')
+
+  const preservation = {
+    ...defaultPreferences(), completed: true, goals: ['capital_preservation', 'income'],
+    horizons: ['swing'], default_horizon: 'swing', risk_tolerance: 'conservative',
+    instruments: ['etfs'], experience: { stocks: 'beginner', options: 'none', algorithmic: 'none' },
+  }
+  assert.equal(recommendedInvestingMode(preservation).mode, 'guided')
+  assert.equal(recommendedInvestingMode(preservation).tier, 'conservative')
+
+  const activeTrader = {
+    ...defaultPreferences(), completed: true, goals: ['active_trading', 'growth'],
+    horizons: ['swing', 'intraday'], default_horizon: 'swing', risk_tolerance: 'aggressive',
+    experience: { stocks: 'advanced', options: 'intermediate', algorithmic: 'intermediate' },
+  }
+  assert.equal(recommendedInvestingMode(activeTrader).mode, 'active')
+  assert.equal(recommendedInvestingMode(longTerm, { includeDraft: true }).mode, 'guided')
 })
 
 const books = [

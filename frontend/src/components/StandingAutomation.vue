@@ -6,7 +6,7 @@ import { createChart, LineSeries } from 'lightweight-charts'
 import { postJson, putJson, requestJson } from '../api'
 import { getHorizon } from '../horizons'
 
-const props = defineProps({ run: Object, profile: String, book: String, webull: Boolean, lossReason: String })
+const props = defineProps({ run: Object, profile: String, book: String, webull: Boolean, guidedLocked: Boolean, lossReason: String })
 const emit = defineEmits(['changed'])
 const history = ref(null)
 const edit = ref(null)
@@ -252,7 +252,7 @@ function templateAction(kind) {
         <div class="standing-actions">
           <button :disabled="busy || !name.trim() || !run" @click="templateAction('save')">Save as template</button>
           <button :disabled="busy || !name.trim() || !selected" @click="templateAction('rename')">Rename</button>
-          <button :disabled="busy || !selected || run?.enabled" @click="templateAction('start')">Start template</button>
+          <button :disabled="busy || !selected || run?.enabled || guidedLocked" @click="templateAction('start')">Start template</button>
           <button :disabled="busy || !selected" @click="templateAction('delete')">Delete template</button>
         </div>
       </div>

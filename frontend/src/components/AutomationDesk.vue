@@ -4,9 +4,7 @@ import { dayChange } from '../portfolioFormatting'
 import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { postJson, requestJson, patchJson, responseErrorMessage } from '../api'
 import { backendRevisionProblem } from '../apiRevision'
-import { IS_LIVE } from '../environment'
 import { startTargetChanged } from '../startGuard'
-import GuidedInvesting from './GuidedInvesting.vue'
 import PaperAccount from './PaperAccount.vue'
 import StockIcon from './StockIcon.vue'
 import AutomationAdvanced from './AutomationAdvanced.vue'
@@ -62,6 +60,14 @@ const initialInterval = initialPlan.interval || (startHorizon ? getHorizon(start
 const horizonMode = ref(planned ? 'pinned' : 'auto')
 const horizon = ref(initialPlan.horizon || startHorizon || horizonForInterval(initialInterval) || DEFAULT_HORIZON)
 const allowOvernight = ref(true)
+const guidedHref = routeHref('guided')
+const guidedPlan = computed(() => props.portfolio?.guided_plan?.status === 'active' ? props.portfolio.guided_plan : null)
+const guidedOptedIn = computed(() => Boolean(guidedPlan.value))
+const selectedMode = ref(planned && ['scalp', 'intraday'].includes(initialPlan.horizon) ? 'legacy' : 'active')
+const activeEngine = ref(planned || urlSymbol ? 'swing_auto' : 'multi_sleeve')
+const multiDayOptionsSleeve = ref(false)
+const mode = computed(() => selectedMode.value)
+const isMultiSleeve = computed(() => mode.value === 'active' && activeEngine.value === 'multi_sleeve')
 const optionExpiryCutoff = ref('day_before')
 const smallPortfolioOptionsOverride = ref(false)
 const smallPortfolioThreshold = computed(() => engineOptions.value.smallPortfolioOptionThreshold || 6000)
@@ -101,6 +107,8 @@ const validSymbols = computed(() => symbols.value)
 const validSymbolsKey = computed(() => validSymbols.value.join(','))
 const focusKey = computed(() => JSON.stringify(resolvedUniverse.value.focusMap))
 const primarySymbol = computed(() => symbols.value[0] || '')
+const activeHorizonOptions = [getHorizon('swing')]
+const activeIntervalChoices = [{ value: '1d', label: '1 day' }]
 const intervalChoices = computed(() => {
   const base = AUTOMATION_INTERVALS.filter(item => engineOptions.value.intervals.includes(item.value))
   if (horizon.value === 'swing' || interval.value === '1d' || engineOptions.value.intervals.includes('1d')) {
@@ -135,17 +143,20 @@ const selections = computed(() => active.value && runIsAuto.value ? liveSelectio
 const pending = computed(() => active.value ? [] : pendingConfirmations(preview.value.items))
 const pendingSymbols = computed(() => pending.value.map(p => p.symbol).join(', '))
 // Prompt 87 (G17): a preview counts as ready only for the exact book and settings it was computed for.
-const previewContext = computed(() => JSON.stringify([props.portfolio.id, horizonMode.value, horizon.value, interval.value,
+const previewContext = computed(() => JSON.stringify([props.portfolio.id, selectedMode.value, activeEngine.value, horizonMode.value, horizon.value, interval.value,
   allowOvernight.value, validSymbolsKey.value, focusKey.value]))
 const previewFor = ref('')
 const previewReady = computed(() => !previewLoading.value && previewFor.value === previewContext.value
   && preview.value.items.length === validSymbols.value.length)
+const attaching = ref(true), attachedBook = ref('')
+const runAttached = computed(() => !attaching.value && attachedBook.value === props.portfolio.id)
+const startReady = computed(() => runAttached.value && !portfolioAutomation(props.portfolio) && (isMultiSleeve.value || previewReady.value))
 let previewTimer, previewSeq = 0
 async function loadPreview(useAi = false) {
   clearTimeout(previewTimer)
   const seq = ++previewSeq
   const context = previewContext.value
-  if (!validSymbols.value.length || active.value) {
+  if (!validSymbols.value.length || active.value || isMultiSleeve.value) {
     if (!active.value) { preview.value = normalizeSelectionPayload(null); previewFor.value = context }
     return
   }
@@ -153,14 +164,16 @@ async function loadPreview(useAi = false) {
   if (useAi) checking.value = true
   previewError.value = ''
   try {
+    const pinnedActive = mode.value === 'active' && horizonMode.value === 'pinned'
     const body = {
       book: props.portfolio.id,
       symbols: validSymbols.value.slice(0, universeCatalog.value.max_symbols),
-      horizon: horizonMode.value === 'auto' ? 'auto' : horizon.value,
+      horizon: horizonMode.value === 'auto' ? 'auto' : (pinnedActive ? 'swing' : horizon.value),
       horizon_mode: horizonMode.value,
-      allow_overnight: allowOvernight.value,
+      automation_mode: mode.value,
+      allow_overnight: mode.value === 'active' ? true : allowOvernight.value,
       focus: resolvedUniverse.value.focusMap,
-      interval: interval.value === '1d' ? '1d' : normalizeAutomationInterval(interval.value),
+      interval: pinnedActive ? '1d' : (interval.value === '1d' ? '1d' : normalizeAutomationInterval(interval.value)),
       ai: useAi === true,
     }
     const data = await postJson('/api/automation/selection/preview', body)
@@ -290,8 +303,8 @@ watch(interval, value => {
 watch([horizonMode, horizon, allowOvernight, validSymbolsKey], () => {
   loadRecommendations()
 }, { immediate: true })
-// The selection preview follows tickers, horizon mode, overnight toggle and focus weights (deterministic, no model call).
-watch([() => props.portfolio.id, horizonMode, horizon, interval, allowOvernight, validSymbolsKey, focusKey], schedulePreview, { immediate: true })
+// The selection preview follows tickers, mode, engine, horizon mode, overnight toggle and focus weights (deterministic, no model call).
+watch([() => props.portfolio.id, selectedMode, activeEngine, horizonMode, horizon, interval, allowOvernight, validSymbolsKey, focusKey], schedulePreview, { immediate: true })
 const riskCheck=computed(()=>buildRiskOverrides(riskValues.value,engineOptions.value.riskDefaults))
 const riskInvalid=computed(()=>Object.keys(riskCheck.value.errors).length>0)
 async function loadEngineOptions(){
@@ -314,6 +327,7 @@ const active=computed(()=>!!state.value?.run.enabled)
 const phase=computed(()=>runPhase(state.value?.run))
 const paused=computed(()=>phase.value==='paused')
 const deskStatus=computed(()=>{
+  if (guidedOptedIn.value) return 'Guided Investing · automation disabled'
   const status = state.value?.run?.state || portfolioAutomation(props.portfolio)?.state
   return ({ running: 'Running', paused: 'Paused', waiting_open: 'Waiting for the open', stopped: 'Stopped' })[status]
     || statusLabel({ phase:phase.value, popout:!!props.section })
@@ -332,13 +346,30 @@ function restore() {
   } else if (Array.isArray(saved.symbols) && saved.symbols.length) {
     universeState.value = universeStateFromSymbols(saved.symbols, universeCatalog.value)
   }
-  if (saved.horizon_mode === 'auto') {
-    horizonMode.value = 'auto'
-  } else if (saved.horizon) {
+  if (saved.horizon === 'multi_sleeve') {
+    selectedMode.value = 'active'
+    activeEngine.value = 'multi_sleeve'
+    multiDayOptionsSleeve.value = saved.multi_day_options_sleeve === true
     horizonMode.value = 'pinned'
-    horizon.value = normalizeHorizon(saved.horizon)
+    horizon.value = 'swing'
+    interval.value = '1d'
+    allowOvernight.value = true
+  } else {
+    multiDayOptionsSleeve.value = false
+    if (saved.automation_mode === 'legacy' || saved.legacy_mode) {
+      selectedMode.value = 'legacy'
+    } else {
+      selectedMode.value = 'active'
+      activeEngine.value = 'swing_auto'
+    }
+    if (saved.horizon_mode === 'auto') {
+      horizonMode.value = 'auto'
+    } else if (saved.horizon) {
+      horizonMode.value = 'pinned'
+      horizon.value = normalizeHorizon(saved.horizon)
+    }
   }
-  if (typeof saved.allow_overnight === 'boolean') allowOvernight.value = saved.allow_overnight
+  if (typeof saved.allow_overnight === 'boolean' && saved.horizon !== 'multi_sleeve') allowOvernight.value = saved.allow_overnight
   if (saved.option_expiry_cutoff === 'day_before') {
     optionExpiryCutoff.value = 'day_before'
   }
@@ -378,7 +409,7 @@ async function setRisk(event) {
 }
 // The backend entry engine claims and analyzes each completed candle. This page only starts, stops and polls.
 const base='/api/paper/automation/'
-let timer, disposed=false, observation=0, checkSequence=0
+let timer, disposed=false, observation=0, checkSequence=0, attachSequence=0, attachController
 function current(id) { return !disposed && state.value?.run.id===id }
 function stopPolling() { clearInterval(timer); timer=undefined }
 async function refresh(id) {
@@ -394,31 +425,50 @@ async function refresh(id) {
 }
 function observe(next) {
   observation++
+  attachSequence++
+  attachController?.abort()
   stopPolling()
   state.value=next
+  if (next?.run?.book === props.portfolio.id) {
+    attachedBook.value = props.portfolio.id
+    attaching.value = false
+  }
   if (next?.run.enabled) {
     const id=next.run.id
     timer=setInterval(()=>refresh(id),2500)
   }
 }
 async function attach(book) {
+  attachController?.abort()
+  const controller = attachController = new AbortController()
+  const seq = ++attachSequence
+  attaching.value = true
+  attachedBook.value = ''
   if (state.value && state.value.run.book!==book) { stopPolling(); state.value=null }
   previous.value=null
   const encoded=encodeURIComponent(book)
   const [run, settings]=await Promise.allSettled([
-    requestJson(base+'active/'+encoded), requestJson(base+'settings/'+encoded),
+    requestJson(base+'active/'+encoded, { signal: controller.signal }),
+    requestJson(base+'settings/'+encoded, { signal: controller.signal }),
   ])
-  if(disposed || book!==props.portfolio.id)return
+  if(disposed || seq !== attachSequence || controller.signal.aborted || book!==props.portfolio.id)return
   if(settings.status==='fulfilled')previous.value=settings.value
-  if(run.status==='fulfilled' && run.value && !active.value){
-    observe(run.value)
-    if(previous.value)restore()
+  if(run.status==='fulfilled'){
+    attachedBook.value = book
+    if(run.value && (!active.value || run.value.run.id !== state.value?.run?.id)){
+      observe(run.value)
+      if(previous.value)restore()
+    }
   }
   if(run.status==='rejected' || settings.status==='rejected'){
     error.value=(run.reason ?? settings.reason).message
   }
+  attaching.value = false
 }
 watch(()=>props.portfolio.id,attach,{immediate:true})
+watch([() => props.portfolio?.automation?.run_id, busy], ([runId, isBusy]) => {
+  if (runId && runId !== state.value?.run?.id && !isBusy) attach(props.portfolio.id)
+})
 const pausedKey=computed(()=>paused.value ? state.value.run.id+'|'+state.value.run.paused_at : null)
 watch(pausedKey, key=>{
   checkSequence++
@@ -482,92 +532,151 @@ async function start() {
   try {
     const riskOverrides = riskCheck.value.overrides
     const isAutoHorizon = horizonMode.value === 'auto'
-    const runInterval = isAutoHorizon ? '15m' : (interval.value === '1d' ? '1d' : normalizeAutomationInterval(interval.value))
-    const instrument = aiReview.value ? options.value : false
+    const pinnedActive = !isMultiSleeve.value && mode.value === 'active' && !isAutoHorizon
+    const runHorizon = isAutoHorizon ? undefined : (pinnedActive ? 'swing' : horizon.value)
+    const runInterval = isMultiSleeve.value || pinnedActive
+      ? '1d'
+      : (isAutoHorizon ? '15m' : (interval.value === '1d' ? '1d' : normalizeAutomationInterval(interval.value)))
+    const instrument = mode.value === 'legacy' && aiReview.value ? options.value : false
     const confirmed = confirmProposals.value ? confirmedMap(pending.value) : {}
     const universePayload = buildUniversePayload(universeState.value, universeCatalog.value, heldSymbols.value)
-    const payload = buildStartPayload({
-      symbol: symbols.value[0],
-      symbols: symbols.value,
-      webull_paper: !!props.portfolio.webull,
-      options: !!instrument,
-      mixed: instrument === 'both',
-      interval: runInterval,
-      book: props.portfolio.id,
-    }, {
-      selection: 'auto',
-      aiReview: aiReview.value,
-      confirmed,
-      newsMode: newsMode.value,
-      supervisor: supervisor.value,
-      interval: runInterval,
-      riskOverrides,
-      horizon: isAutoHorizon ? undefined : horizon.value,
-      horizonMode: horizonMode.value,
-      allowOvernight: allowOvernight.value,
-      optionExpiryCutoff: optionExpiryCutoff.value,
-      smallPortfolioOptionsOverride: Boolean(instrument && isSmallPortfolio.value && smallPortfolioOptionsOverride.value),
-      universe: universePayload,
-      legacyMode: legacyChosen.value || undefined,
-    })
+    const payload = isMultiSleeve.value
+      ? buildStartPayload({
+        symbol: symbols.value[0],
+        symbols: symbols.value,
+        webull_paper: !!props.portfolio.webull,
+        interval: '1d',
+        book: props.portfolio.id,
+      }, {
+        horizon: 'multi_sleeve',
+        newsMode: newsMode.value,
+        riskOverrides,
+        universe: universePayload,
+        multiDayOptionsSleeve: !props.portfolio.webull && multiDayOptionsSleeve.value,
+        requireEmpty: true,
+      })
+      : buildStartPayload({
+        symbol: symbols.value[0],
+        symbols: symbols.value,
+        webull_paper: !!props.portfolio.webull,
+        options: !!instrument,
+        mixed: instrument === 'both',
+        interval: runInterval,
+        book: props.portfolio.id,
+      }, {
+        selection: 'auto',
+        aiReview: aiReview.value,
+        confirmed,
+        newsMode: newsMode.value,
+        supervisor: supervisor.value,
+        interval: runInterval,
+        riskOverrides,
+        horizon: runHorizon,
+        horizonMode: horizonMode.value,
+        allowOvernight: mode.value === 'active' ? true : allowOvernight.value,
+        optionExpiryCutoff: optionExpiryCutoff.value,
+        smallPortfolioOptionsOverride: Boolean(instrument && isSmallPortfolio.value && smallPortfolioOptionsOverride.value),
+        universe: universePayload,
+        legacyMode: mode.value === 'legacy' ? true : false,
+        requireEmpty: true,
+      })
     const mismatch = await backendRevisionProblem()
     if (mismatch) { error.value = mismatch; return }
     if (startTargetChanged({ book: startBook, context: startContext },
-        { disposed, book: props.portfolio.id, context: previewContext.value, ready: previewReady.value })) {
+        { disposed, book: props.portfolio.id, context: previewContext.value, ready: startReady.value })) {
       if (!disposed) error.value = 'The portfolio or its settings changed while starting. Review the strategy preview and press Start again.'
       return
     }
     const result = await postJson(base + 'start', payload)
     if (disposed || props.portfolio.id !== startBook) { emit('changed'); return }   // started for the book it named
-    previous.value = {
-      symbols: [...symbols.value],
-      universe: universePayload,
-      selection: 'auto',
-      ai_review: aiReview.value,
-      horizon_mode: horizonMode.value,
-      horizon: isAutoHorizon ? null : horizon.value,
-      allow_overnight: allowOvernight.value,
-      option_expiry_cutoff: optionExpiryCutoff.value,
-      small_portfolio_options_override: Boolean(instrument && isSmallPortfolio.value && smallPortfolioOptionsOverride.value),
-      interval: runInterval,
-      options: !!instrument,
-      mixed: instrument === 'both',
-      news_mode: newsMode.value,
-      ignore_news: newsMode.value === 'off',
-      supervisor: supervisor.value && aiReview.value,
-      risk_overrides: { ...riskOverrides },
-    }
+    previous.value = isMultiSleeve.value
+      ? {
+        symbols: [...symbols.value],
+        universe: universePayload,
+        automation_mode: 'active',
+        horizon: 'multi_sleeve',
+        horizon_mode: 'pinned',
+        allow_overnight: true,
+        interval: '1d',
+        news_mode: newsMode.value,
+        ignore_news: newsMode.value === 'off',
+        multi_day_options_sleeve: !props.portfolio.webull && multiDayOptionsSleeve.value,
+        risk_overrides: { ...riskOverrides },
+      }
+      : {
+        symbols: [...symbols.value],
+        universe: universePayload,
+        automation_mode: mode.value,
+        legacy_mode: mode.value === 'legacy',
+        selection: 'auto',
+        ai_review: aiReview.value,
+        horizon_mode: horizonMode.value,
+        horizon: isAutoHorizon ? null : runHorizon,
+        allow_overnight: mode.value === 'active' ? true : allowOvernight.value,
+        option_expiry_cutoff: optionExpiryCutoff.value,
+        small_portfolio_options_override: Boolean(instrument && isSmallPortfolio.value && smallPortfolioOptionsOverride.value),
+        interval: runInterval,
+        options: !!instrument,
+        mixed: instrument === 'both',
+        news_mode: newsMode.value,
+        ignore_news: newsMode.value === 'off',
+        supervisor: supervisor.value && aiReview.value,
+        risk_overrides: { ...riskOverrides },
+      }
     restoreNote.value = ''
     if (disposed) return
     observe(result)
     emit('changed')
   } catch (e) { error.value = e.message } finally { busy.value = false }
 }
-// Mode view. Active and Legacy describe what Start would send; a running or paused run shows its own.
-const guidedView = ref(false), legacyChosen = ref(false)
-const needsLegacy = computed(() => Boolean(aiReview.value && options.value) || !allowOvernight.value
-  || (horizonMode.value === 'pinned' && ['scalp', 'intraday'].includes(horizon.value)))
+// Mode switcher: Active (24h+) and Legacy. Guided Investing lives on its own top-level page and disables automation when opted in.
 const runMode = computed(() => {
   const run = active.value || paused.value ? state.value?.run : null
   if (!run) return null
   return run.legacy_mode || run.automation_mode === 'legacy' ? 'legacy' : run.automation_mode === 'active' ? 'active' : null
 })
-const tradeMode = computed(() => runMode.value ?? (legacyChosen.value || needsLegacy.value ? 'legacy' : 'active'))
-const mode = computed(() => guidedView.value ? 'guided' : tradeMode.value)
-const MODES = [['active', 'Active (24h+)'], ['guided', 'Guided'], ['legacy', 'Legacy']]
-const modeLocked = id => id !== 'guided' && (busy.value || savingRisk.value || (runMode.value !== null && id !== runMode.value))
-function setMode(id) {
-  guidedView.value = id === 'guided'
-  if (id === 'guided' || active.value || paused.value) return
-  legacyChosen.value = id === 'legacy'
-  if (id !== 'active') return
-  // Active takes none of the Legacy-only settings.
+const tradeMode = computed(() => runMode.value ?? selectedMode.value)
+const modeConflict = computed(() => Boolean(runMode.value && selectedMode.value !== runMode.value))
+const MODES = [['active', 'Active (24h+)'], ['legacy', 'Legacy']]
+const modeLocked = () => busy.value || savingRisk.value
+function normalizeActiveState() {
   options.value = false
   smallPortfolioOptionsOverride.value = false
   allowOvernight.value = true
-  if (horizonMode.value === 'pinned' && ['scalp', 'intraday'].includes(horizon.value)) setHorizonMode('auto')
+  if (horizonMode.value === 'pinned' && (horizon.value !== 'swing' || interval.value !== '1d')) {
+    horizon.value = 'swing'
+    interval.value = '1d'
+  }
 }
-watch(() => props.portfolio.id, () => { legacyChosen.value = false })
+function setMode(id) {
+  selectedMode.value = id
+  if (active.value || paused.value) return
+  if (id === 'active') {
+    normalizeActiveState()
+  } else {
+    multiDayOptionsSleeve.value = false
+  }
+}
+watch([mode, active, paused], ([currentMode, isActive, isPaused]) => {
+  if (currentMode === 'active' && !isActive && !isPaused) normalizeActiveState()
+})
+function setActiveEngine(engine) {
+  if (active.value || paused.value || busy.value || savingRisk.value) return
+  activeEngine.value = engine
+  if (engine === 'multi_sleeve') {
+    allowOvernight.value = true
+    options.value = false
+    smallPortfolioOptionsOverride.value = false
+  }
+}
+watch([() => props.portfolio.id, runMode], ([bookId, running], [prevBook, prevRunning]) => {
+  if (bookId !== prevBook) {
+    selectedMode.value = running || (planned && ['scalp', 'intraday'].includes(initialPlan.horizon) ? 'legacy' : 'active')
+    multiDayOptionsSleeve.value = false
+  } else if (running && running !== prevRunning) {
+    selectedMode.value = running
+  }
+})
 
 const summary = computed(() => {
   const book = props.portfolio
@@ -588,15 +697,19 @@ const summary = computed(() => {
   }
 })
 const nextAction = computed(() => {
+  if (guidedOptedIn.value) return 'Guided Investing active (automation disabled)'
   if (paused.value) return 'Review the paused run'
   if (active.value) return phase.value === 'waiting_open' || state.value?.run?.state === 'waiting_open' ? 'Wait for the open' : 'Watch for the next completed candle'
   if (riskInvalid.value) return 'Correct the risk settings'
   if (!symbols.value.length) return 'Add a ticker'
+  if (isMultiSleeve.value) return 'Start Active (24h+) Multi-Sleeve'
   if (!previewReady.value) return 'Preparing strategy preview'
   if (pending.value.length) return `Review ${pending.value.length} unconfirmed ticker${pending.value.length === 1 ? '' : 's'}, then start`
   return 'Start automation'
 })
-const reviewSummary = computed(() => `AI trade review ${aiReview.value ? 'on' : 'off'}`)
+const reviewSummary = computed(() => isMultiSleeve.value
+  ? 'Deterministic daily allocator (no LLM in entry path)'
+  : `AI trade review ${aiReview.value ? 'on' : 'off'}`)
 
 function switchPortfolio(id) {
   if (id === props.portfolio.id || busy.value || savingRisk.value || !props.portfolios.some(
@@ -695,7 +808,7 @@ onMounted(async()=>{
   catch(e) { error.value=e.message }
 })
 // Leaving the page does not stop a run: the backend keeps trading until Stop.
-onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracker.abort();disposed=true;stopPolling();emit('busy',false)})
+onBeforeUnmount(()=>{attachController?.abort();closedRead?.abort();recReadTracker.abort();recRefreshTracker.abort();disposed=true;stopPolling();emit('busy',false)})
 </script>
 <template>
   <div v-if="!section" class="page-heading automation-heading"><div><span class="eyebrow">Simulation · Regular session</span><h1>Paper Trade automation</h1>
@@ -710,11 +823,20 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
     <span role="status" class="auto-label" :class="{running: deskStatus.startsWith('Running')}">(AUTO TRADING) · {{ deskStatus }}</span></div>
   <div v-if="shows('setup')" class="mode-switcher" role="group" aria-label="Automation mode" data-testid="automation-mode-switcher">
     <button v-for="[id, label] in MODES" :key="id" type="button" :data-mode="id" :aria-pressed="mode === id"
-            :disabled="modeLocked(id)" @click="setMode(id)">{{ label }}</button>
+            :disabled="modeLocked(id)" @click="setMode(id)">{{ label }}<span v-if="runMode === id" class="mode-running-tag"> · {{ paused ? 'Paused' : 'Running' }}</span></button>
   </div>
-  <dl v-if="shows('setup') && mode !== 'guided'" class="mode-summary" aria-label="Automation summary" data-testid="automation-summary">
+  <p v-if="shows('setup') && guidedOptedIn" role="status" class="mode-notice guided-lock-notice" data-testid="automation-guided-lock">
+    <strong>Guided Investing ({{ guidedPlan.tier }}) is active on {{ portfolio.name }}.</strong>
+    Regular automated trading is disabled while this portfolio is opted into Guided Investing.
+    <a :href="guidedHref">Manage in Guided Investing →</a>
+  </p>
+  <p v-else-if="shows('setup') && modeConflict" role="status" class="mode-notice" data-testid="mode-conflict-notice">
+    <strong>{{ portfolio.name }} is currently {{ paused ? 'paused in' : 'running' }} {{ runMode === 'legacy' ? 'Legacy' : 'Active (24h+)' }} automation.</strong>
+    Stop that run or switch portfolios to start {{ mode === 'active' ? 'Active (24h+)' : 'Legacy' }} automation.
+  </p>
+  <dl v-if="shows('setup')" class="mode-summary" aria-label="Automation summary" data-testid="automation-summary">
     <div><dt>Status</dt><dd>{{ deskStatus }}</dd></div>
-    <div><dt>Mode · risk</dt><dd>{{ tradeMode === 'legacy' ? 'Legacy' : 'Active (24h+)' }} · {{ summary.level }}</dd></div>
+    <div><dt>Mode · risk</dt><dd>{{ tradeMode === 'legacy' ? 'Legacy' : isMultiSleeve ? 'Active · Multi-Sleeve' : 'Active (24h+)' }} · {{ summary.level }}</dd></div>
     <div><dt>Holdings</dt><dd>{{ summary.holdings }}</dd></div>
     <div class="heat" :class="{ over: summary.over }" data-testid="portfolio-heat">
       <dt>Portfolio heat <ExplainButton term="portfolio heat" section="Automation setup" /></dt>
@@ -724,11 +846,6 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
     <div><dt>Total P&amp;L</dt><dd :class="{ 'positive-change': summary.total > 0, 'negative-change': summary.total < 0 }">{{ summary.total == null ? '—' : signedUSD.format(summary.total) }}</dd></div>
     <div class="next"><dt>Next</dt><dd>{{ nextAction }}</dd></div>
   </dl>
-  <div v-if="shows('setup') && mode === 'guided'" data-testid="guided-mode-panel">
-    <slot name="guided">
-      <GuidedInvesting :portfolio="portfolio" :is-live="IS_LIVE" @changed="emit('changed')" />
-    </slot>
-  </div>
   <section v-if="pauseInfo && (shows('setup') || section === 'decisions')" class="panel tool-panel resume-card"
            aria-labelledby="resume-heading" data-testid="automation-resume-card">
     <h2 id="resume-heading">Automation paused · {{ portfolio.name }}</h2>
@@ -766,57 +883,116 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
       <button type="button" :disabled="busy" @click="stop">Stop automation</button>
     </div>
   </section>
-  <section v-if="shows('setup')" v-show="mode !== 'guided'" class="panel tool-panel automation-setup has-popout" :data-mode="tradeMode">
+  <section v-if="shows('setup')" class="panel tool-panel automation-setup has-popout" :data-mode="mode">
     <button v-if="!section" type="button" class="quiet popout-button section-popout" aria-label="Pop out automation setup" title="Pop out automation setup" @click="popOut('setup')">↗</button>
     <div class="setup-col setup-config">
     <section class="auto-horizon-card" data-testid="auto-horizon-card" aria-labelledby="auto-horizon-heading">
-      <div class="heading-row">
-        <h3 id="auto-horizon-heading">
-          <template v-if="horizonMode === 'auto'">Auto Horizon · {{ tradeMode === 'legacy' ? 'Scalp, Intraday & Swing' : 'Swing (24h+)' }}</template>
-          <template v-else>Pinned Horizon · {{ getHorizon(horizon).label }}</template>
-        </h3>
-        <ExplainButton term="horizon" section="Automation setup" />
-      </div>
-      <div class="overnight-row">
-      <label class="overnight-toggle">
-        <input
-          type="checkbox"
-          v-model="allowOvernight"
-          :disabled="active || busy || savingRisk"
-          data-testid="allow-overnight-toggle"
-        >
-        <span>
-          <strong>Hold swing positions overnight</strong>
-        </span>
-      </label>
-      <ExplainButton term="overnight hold" section="Automation setup" />
-      </div>
-      <p class="exit-cutoff">
-        {{ !allowOvernight ? 'Same-day only. Swing is off.' : tradeMode === 'legacy' ? 'Scalp and intraday close the same day.' : 'Positions can be held overnight.' }}
-        <ExplainButton term="flat by close" section="Automation setup" />
-      </p>
-      <div class="legacy-frame" role="group" aria-label="Legacy controls">
-        <p><strong>Legacy</strong> Scalp, intraday, options and same-day runs.</p>
-      <ShowMore class="horizon-override" storage-key="desk-pinned-horizon" label="Pin one horizon (scalp and intraday are Legacy)" advanced
-                :default-open="horizonMode === 'pinned'" data-testid="advanced-horizon-override">
-        <div class="override-body">
-          <div class="override-mode-bar" role="group" aria-label="Horizon mode">
-            <button type="button" class="quiet" :aria-pressed="horizonMode === 'auto'" :disabled="active || busy || savingRisk"
-                    data-testid="horizon-mode-auto" @click="setHorizonMode('auto')">Auto (All Horizons)</button>
-            <button type="button" class="quiet" :aria-pressed="horizonMode === 'pinned'" :disabled="active || busy || savingRisk"
-                    data-testid="horizon-mode-pinned" @click="setHorizonMode('pinned')">Pin single horizon</button>
-          </div>
-          <template v-if="horizonMode === 'pinned'">
-            <HorizonPicker :model-value="horizon" :disabled="active || busy || savingRisk" @update:model-value="pickHorizon" />
+      <template v-if="mode === 'active'">
+        <div class="heading-row">
+          <h3 id="auto-horizon-heading">
+            <template v-if="isMultiSleeve">Active (24h+) · Multi-Sleeve (Daily)</template>
+            <template v-else-if="horizonMode === 'auto'">Auto Horizon · Swing (24h+)</template>
+            <template v-else>Pinned Horizon · {{ getHorizon(horizon).label }}</template>
+          </h3>
+          <ExplainButton term="horizon" section="Automation setup" />
+        </div>
+        <div class="engine-picker" role="group" aria-label="Active strategy engine" data-testid="active-engine-picker">
+          <button type="button" class="quiet" data-testid="engine-multi-sleeve" :aria-pressed="activeEngine === 'multi_sleeve'"
+                  :disabled="active || busy || savingRisk || guidedOptedIn" @click="setActiveEngine('multi_sleeve')">Multi-Sleeve (24h+ daily)</button>
+          <button type="button" class="quiet" data-testid="engine-swing-auto" :aria-pressed="activeEngine === 'swing_auto'"
+                  :disabled="active || busy || savingRisk || guidedOptedIn" @click="setActiveEngine('swing_auto')">Auto-Horizon · Swing</button>
+        </div>
+        <p v-if="isMultiSleeve" class="active-engine-note" data-testid="multi-sleeve-summary">
+          Causal daily allocator over the 37-ticker universe: cross-sectional momentum, sector-relative mean reversion, and SGOV/SHY defensive rotation. Enforces a 24h minimum hold (hard stops and adverse news always override), {{ summary.cap || '7.0%' }} aggregate stop-risk cap, and 2-trading-day FOMC/earnings blackout.
+        </p>
+        <div class="overnight-row">
+        <label class="overnight-toggle">
+          <input
+            type="checkbox"
+            :checked="true"
+            disabled
+            data-testid="allow-overnight-toggle"
+          >
+          <span>
+            <strong>Hold positions overnight (24h+ required)</strong>
+          </span>
+        </label>
+        <ExplainButton term="overnight hold" section="Automation setup" />
+        </div>
+        <p class="exit-cutoff">
+          Active (24h+) holds overnight with hard stops and trailing exits always active. Switch to <strong>Legacy</strong> for same-day, scalp, intraday, or 0DTE option runs.
+        </p>
+        <label v-if="isMultiSleeve && !portfolio.webull" class="overnight-toggle experimental-options-toggle">
+          <input type="checkbox" v-model="multiDayOptionsSleeve" :disabled="active || busy || savingRisk || guidedOptedIn" data-testid="multi-day-options-sleeve">
+          <span>Experimental 30–60 DTE options sleeve <small>(paper only, full-premium sizing, off by default)</small></span>
+        </label>
+        <ShowMore v-if="!isMultiSleeve && horizonMode === 'pinned'" class="horizon-override" storage-key="desk-pinned-horizon" label="Pinned swing horizon" advanced
+                  :default-open="true" data-testid="advanced-horizon-override">
+          <div class="override-body">
+            <div class="override-mode-bar" role="group" aria-label="Horizon mode">
+              <button type="button" class="quiet" :aria-pressed="horizonMode === 'auto'" :disabled="active || busy || savingRisk"
+                      data-testid="horizon-mode-auto" @click="setHorizonMode('auto')">Auto (Swing)</button>
+              <button type="button" class="quiet" :aria-pressed="horizonMode === 'pinned'" :disabled="active || busy || savingRisk"
+                      data-testid="horizon-mode-pinned" @click="setHorizonMode('pinned')">Pin single horizon</button>
+            </div>
+            <HorizonPicker :model-value="horizon" :options="activeHorizonOptions" :disabled="active || busy || savingRisk" @update:model-value="pickHorizon" />
             <label class="override-interval">Candle interval
               <select v-model="interval" :disabled="active || busy || savingRisk" data-testid="automation-interval">
-                <option v-for="item in intervalChoices" :key="item.value" :value="item.value">{{ item.label }}</option>
+                <option v-for="item in activeIntervalChoices" :key="item.value" :value="item.value">{{ item.label }}</option>
               </select>
             </label>
-          </template>
+          </div>
+        </ShowMore>
+      </template>
+      <template v-else>
+        <div class="heading-row">
+          <h3 id="auto-horizon-heading">
+            <template v-if="horizonMode === 'auto'">Auto Horizon · Scalp, Intraday &amp; Swing (Legacy)</template>
+            <template v-else>Pinned Horizon · {{ getHorizon(horizon).label }} (Legacy)</template>
+          </h3>
+          <ExplainButton term="horizon" section="Automation setup" />
         </div>
-      </ShowMore>
-      </div>
+        <div class="overnight-row">
+        <label class="overnight-toggle">
+          <input
+            type="checkbox"
+            v-model="allowOvernight"
+            :disabled="active || busy || savingRisk || guidedOptedIn"
+            data-testid="allow-overnight-toggle"
+          >
+          <span>
+            <strong>Hold swing positions overnight</strong>
+          </span>
+        </label>
+        <ExplainButton term="overnight hold" section="Automation setup" />
+        </div>
+        <p class="exit-cutoff">
+          {{ !allowOvernight ? 'Same-day only. Swing is off.' : 'Scalp and intraday close the same day.' }}
+          <ExplainButton term="flat by close" section="Automation setup" />
+        </p>
+        <div class="legacy-frame" role="group" aria-label="Legacy controls">
+          <p><strong>Legacy</strong> Scalp, intraday, options and same-day runs.</p>
+        <ShowMore class="horizon-override" storage-key="desk-pinned-horizon" label="Pin one horizon (scalp and intraday are Legacy)" advanced
+                  :default-open="horizonMode === 'pinned'" data-testid="advanced-horizon-override">
+          <div class="override-body">
+            <div class="override-mode-bar" role="group" aria-label="Horizon mode">
+              <button type="button" class="quiet" :aria-pressed="horizonMode === 'auto'" :disabled="active || busy || savingRisk"
+                      data-testid="horizon-mode-auto" @click="setHorizonMode('auto')">Auto (All Horizons)</button>
+              <button type="button" class="quiet" :aria-pressed="horizonMode === 'pinned'" :disabled="active || busy || savingRisk"
+                      data-testid="horizon-mode-pinned" @click="setHorizonMode('pinned')">Pin single horizon</button>
+            </div>
+            <template v-if="horizonMode === 'pinned'">
+              <HorizonPicker :model-value="horizon" :disabled="active || busy || savingRisk" @update:model-value="pickHorizon" />
+              <label class="override-interval">Candle interval
+                <select v-model="interval" :disabled="active || busy || savingRisk" data-testid="automation-interval">
+                  <option v-for="item in intervalChoices" :key="item.value" :value="item.value">{{ item.label }}</option>
+                </select>
+              </label>
+            </template>
+          </div>
+        </ShowMore>
+        </div>
+      </template>
     </section>
     <fieldset :disabled="active || busy || savingRisk" class="tool-form">
       <PortfolioSwitcher class="setup-portfolio" :portfolios="portfolios" :model-value="portfolio.id" :disabled="busy || savingRisk"
@@ -824,6 +1000,7 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
     </fieldset>
     <p v-if="restoreNote" class="options-note" data-testid="restore-note">{{ restoreNote }}</p>
     <Recommendations
+      v-if="!isMultiSleeve"
       :horizon="effectiveHorizonLabel"
       :symbol="primarySymbol"
       :recommendations="recommendations"
@@ -860,7 +1037,10 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
     <AutomationAdvanced v-model="riskValues" :summary="reviewSummary" :news-mode="newsMode" :news-available="engineOptions.newsAvailable" @update:news-mode="setNewsMode" @gate-saved="onGateSaved" :defaults="engineOptions.riskDefaults" :loaded="engineOptions.loaded && Object.keys(engineOptions.riskDefaults).length>0" :disabled="active || busy">
       <section class="drawer-section" data-testid="automation-review-disclosure">
         <h4>AI trade review</h4>
-        <fieldset :disabled="active || busy" class="tool-form engine-toggles">
+        <p v-if="isMultiSleeve" data-testid="multi-sleeve-ai-note">
+          Multi-Sleeve uses deterministic daily signals, ATR stops, and risk caps with no LLM in the entry path. AI trade review and supervisor toggles apply to Auto-Horizon Swing and Legacy runs.
+        </p>
+        <fieldset v-else :disabled="active || busy" class="tool-form engine-toggles">
           <label class="toggle"><input type="checkbox" v-model="aiReview" data-testid="automation-ai-review">
             <span>AI trade review<small>{{ aiReview ? 'On. Signals are checked by AI before an order.' : 'Off. Signals trade directly. Options need review.' }}</small></span></label>
           <label class="toggle"><input type="checkbox" v-model="supervisor" :disabled="!aiReview" data-testid="automation-supervisor">
@@ -900,7 +1080,7 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
         <option value="conservative">Conservative</option><option value="balanced">Balanced</option>
         <option value="aggressive">Aggressive</option>
       </select></label>
-      <label v-if="aiReview">Trade instrument<select v-model="options" :disabled="active||busy">
+      <label v-if="mode === 'legacy' && aiReview">Trade instrument<select v-model="options" :disabled="active||busy||guidedOptedIn">
         <option :value="false">Shares</option><option :value="true">Options · Legacy</option><option value="both">Shares + options · Legacy</option>
       </select></label>
       <div data-testid="automation-risk-help">{{ riskHelp }}
@@ -928,7 +1108,7 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
     <p v-if="portfolio.webull" class="action-note"><b>Webull PaperTrade</b> · Stop leaves submitted orders at Webull. Manage them there.</p>
     </div>
     <div class="setup-col setup-run">
-    <div v-if="pending.length" class="gate-warning-banner" data-testid="failing-strategy-banner">
+    <div v-if="!isMultiSleeve && pending.length" class="gate-warning-banner" data-testid="failing-strategy-banner">
       <div id="start-gate-warning" role="alert">
         <div class="gate-warning-head">
           <strong><span aria-hidden="true">⚠</span> {{ pending.length }} ticker{{ pending.length === 1 ? ' has' : 's have' }} no strategy that passes the full validation bar</strong>
@@ -946,10 +1126,10 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
         <span>I understand {{ pendingSymbols }} did not pass (or were never tested against) the full validation bar and want to trade the proposed strategies on paper anyway.</span>
       </label>
     </div>
-    <p v-if="!portfolio.webull && !(aiReview && options)" class="action-note">Starting replaces the portfolio's active run. Stopping cancels its pending automated orders.</p>
+    <p v-if="!portfolio.webull && !(aiReview && options)" class="action-note">Stop any active run before starting a new one. Stopping cancels pending automated orders.</p>
     <div class="automation-actions">
     <button v-if="previous&&!active" :disabled="busy" @click="restore">Restore last settings</button>
-    <button class="primary-action" :disabled="active || busy || savingRisk || !symbols.length || symbols.length>universeCatalog.max_symbols || invalid.length || riskInvalid || !previewReady" :aria-describedby="pending.length ? 'start-gate-warning' : undefined" data-testid="automation-start" @click="start()">{{portfolio.webull?'Start Webull paper automation':'Start automation'}}</button>
+    <button class="primary-action" :disabled="active || busy || savingRisk || guidedOptedIn || !symbols.length || symbols.length>universeCatalog.max_symbols || invalid.length || riskInvalid || !startReady" :aria-describedby="!isMultiSleeve && pending.length ? 'start-gate-warning' : undefined" data-testid="automation-start" @click="start()">{{portfolio.webull?'Start Webull paper automation':isMultiSleeve?'Start Active (24h+) Multi-Sleeve':'Start automation'}}</button>
     <button v-if="!paused" :disabled="!active || busy" @click="runAction('pause')">Pause automation</button>
     <button v-if="!paused" :disabled="!active || busy" @click="stop">Stop automation</button>
     <button v-if="!portfolio.webull" :disabled="busy" @click="liquidate">Liquidate AI positions…</button>
@@ -974,8 +1154,8 @@ onBeforeUnmount(()=>{closedRead?.abort();recReadTracker.abort();recRefreshTracke
   </section>
   <AccountAutomations v-if="shows('setup')" :portfolios="portfolios" :profile-id="profile.id"
                       :selected="portfolio.id" :disabled="busy || savingRisk" @select="switchPortfolio" />
-  <StandingAutomation v-if="shows('setup')" v-show="mode !== 'guided'" :run="state?.run" :profile="profile?.id" :book="portfolio.id"
-                      :webull="!!portfolio.webull" :loss-reason="lossEvent?.reason" @changed="emit('changed')" />
+  <StandingAutomation v-if="shows('setup')" :run="state?.run" :profile="profile?.id" :book="portfolio.id"
+                      :webull="!!portfolio.webull" :guided-locked="guidedOptedIn" :loss-reason="lossEvent?.reason" @changed="emit('changed')" />
   <p v-if="section === 'decisions' && !state" class="panel tool-panel" role="status">No automation run is being observed for {{ portfolio.name }}. Decisions appear here once a run starts.</p>
   <section v-if="state && shows('decisions')" class="panel tool-panel has-popout automation-decisions">
     <button v-if="!section" type="button" class="quiet popout-button section-popout" aria-label="Pop out latest decisions" title="Pop out latest decisions" @click="popOut('decisions')">↗</button>
@@ -1236,6 +1416,15 @@ section { margin-bottom:18px; }
 #app .mode-switcher button { flex:0 1 auto; min-width:0; padding:5px 16px; border:1px solid var(--term-border-strong); border-radius:0; background:var(--term-surface); color:var(--term-text-muted); font-size:13px; font-weight:600; }
 #app .mode-switcher button + button { border-left-width:0; }
 #app .mode-switcher button[aria-pressed="true"] { background:var(--term-accent-soft); color:var(--term-accent); box-shadow:inset 0 -2px 0 var(--term-accent); }
+.mode-running-tag { font-weight:500; font-size:11.5px; opacity:.85; }
+.mode-notice { margin:0 0 12px; padding:9px 12px; border:1px solid var(--term-warn-border); border-left:3px solid var(--term-warn-border); border-radius:var(--term-radius); background:var(--term-warn-soft); font-size:13px; color:var(--term-text); }
+.mode-notice.guided-lock-notice { border-color:var(--term-accent); border-left-color:var(--term-accent); background:var(--term-accent-soft); }
+.mode-notice a { margin-left:6px; font-weight:600; }
+.engine-picker { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0; }
+.engine-picker button[aria-pressed="true"] { border-color:var(--term-accent); background:var(--term-accent-soft); color:var(--term-accent); font-weight:600; }
+.active-engine-note { margin:4px 0 8px; font-size:12.5px; line-height:1.45; color:var(--term-text-muted); }
+.experimental-options-toggle { margin-top:8px; }
+.experimental-options-toggle small { font-weight:400; color:var(--term-text-muted); }
 .mode-summary { display:flex; flex-wrap:wrap; gap:1px; margin:0 0 14px; border:1px solid var(--term-border); background:var(--term-border); font-variant-numeric:tabular-nums; }
 .mode-summary > div { flex:1 1 130px; min-width:0; padding:6px 10px; background:var(--term-surface); overflow-wrap:anywhere; }
 .mode-summary dt { font:700 10px/1.6 var(--term-mono); letter-spacing:.06em; text-transform:uppercase; color:var(--term-text-muted); }

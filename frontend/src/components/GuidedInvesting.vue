@@ -8,9 +8,15 @@ import {
   tierById, weight,
 } from '../guided.js'
 import { money } from '../portfolioFormatting.js'
+import { routeHref } from '../routes'
 
-const props = defineProps({ portfolio: { type: Object, default: null }, isLive: Boolean })
+const props = defineProps({
+  portfolio: { type: Object, default: null },
+  isLive: Boolean,
+  preferredTier: { type: String, default: null },
+})
 const emit = defineEmits(['changed'])
+const automationHref = routeHref('automation')
 
 const overview = ref(null), proposal = ref(null)
 const form = reactive({ ...DEFAULT_SETTINGS })
@@ -21,6 +27,8 @@ const blocked = computed(() => props.isLive ? 'Guided Investing is paper-only. S
   : !props.portfolio ? 'Choose a paper portfolio.'
     : props.portfolio.webull ? 'Guided Investing uses the local paper ledger. This portfolio is linked to Webull paper.' : '')
 const plan = computed(() => overview.value?.plan ?? null)
+const automationConflict = computed(() => Boolean(props.portfolio?.automation) && plan.value?.status !== 'active')
+const suggestedTier = computed(() => (props.preferredTier && tierById(props.preferredTier) ? props.preferredTier : DEFAULT_SETTINGS.tier))
 const rows = computed(() => allocationRows(overview.value, form.tier))
 const totals = computed(() => proposalTotals(proposal.value))
 const stale = computed(() => staleSymbols(proposal.value, overview.value?.quotes))
@@ -28,14 +36,16 @@ const unsaved = computed(() => Boolean(plan.value) && (form.tier !== plan.value.
   || Number(form.drift_band_pct) !== plan.value.drift_band_pct || form.rebalance_cadence !== plan.value.rebalance_cadence
   || form.auto_deploy_cash !== plan.value.auto_deploy_cash))
 const status = computed(() => {
-  if (!plan.value) return 'No plan'
+  if (!plan.value) return 'Not opted in'
   const last = plan.value.last_rebalanced_at
   return [tierById(plan.value.tier)?.label, plan.value.status === 'active' ? 'Active' : 'Paused',
     last ? `Last rebalanced ${last.slice(0, 10)}` : 'Not funded yet'].join(' · ')
 })
 
 function fillForm(saved) {
-  for (const key of Object.keys(DEFAULT_SETTINGS)) form[key] = saved?.[key] ?? DEFAULT_SETTINGS[key]
+  for (const key of Object.keys(DEFAULT_SETTINGS)) {
+    form[key] = saved?.[key] ?? (key === 'tier' ? suggestedTier.value : DEFAULT_SETTINGS[key])
+  }
 }
 
 async function load({ resetForm = false } = {}) {
@@ -69,8 +79,14 @@ async function act(name, work, done, { resetForm = false } = {}) {
   else done?.(result)
 }
 
-const save = () => act('save', book => saveGuidedPlan(book, form), () => { message.value = 'Plan saved.' }, { resetForm: true })
-const pause = () => act('pause', book => pauseGuidedPlan(book), () => { message.value = 'Plan paused.' })
+const save = () => act('save', book => saveGuidedPlan(book, form), () => {
+  message.value = 'Guided Investing active on this portfolio. Regular automated trading is disabled while this plan is active.'
+  emit('changed')
+}, { resetForm: true })
+const pause = () => act('pause', book => pauseGuidedPlan(book), () => {
+  message.value = 'Guided Investing paused. Regular automated trading can now be used on this portfolio.'
+  emit('changed')
+})
 const review = () => act('review', book => proposeRebalance(book), result => {
   if (!result.needs_action) message.value = 'No trades needed.'
 })
@@ -86,6 +102,9 @@ watch([() => props.portfolio?.id, () => props.isLive], () => {
   fillForm(null)
   load({ resetForm: true })
 }, { immediate: true })
+watch(() => props.preferredTier, () => {
+  if (!plan.value && !busy.value) form.tier = suggestedTier.value
+})
 watch(() => props.portfolio?.cash, (cash, before) => { if (before !== undefined && cash !== before && !busy.value) load() })
 onBeforeUnmount(() => request?.abort())
 </script>
@@ -99,7 +118,17 @@ onBeforeUnmount(() => request?.abort())
 
     <p v-if="blocked" role="status" data-testid="guided-blocked">{{ blocked }}</p>
     <template v-else>
-      <p class="guided-note">Index funds and bonds in a paper portfolio. Whole shares only. Nothing trades until you apply a review.</p>
+      <p class="guided-note">
+        Passive index funds and bonds in a local paper portfolio. Whole shares only; nothing trades until you apply a review.
+        <strong>Opt in per portfolio:</strong> while Guided Investing is active on {{ portfolio.name }}, regular automated trading is disabled for it.
+      </p>
+      <p v-if="automationConflict" role="status" class="guided-conflict" data-testid="guided-automation-conflict">
+        Regular automated trading is currently active on {{ portfolio.name }}. Stop it in
+        <a :href="automationHref">Paper Trade automation</a> before opting this portfolio into Guided Investing.
+      </p>
+      <p v-else-if="!plan && preferredTier" class="guided-note" data-testid="guided-preferred-tier-note">
+        Pre-selected from your account preferences: <strong>{{ tierById(suggestedTier)?.label }}</strong>. Choose any tier and click Opt in to start.
+      </p>
 
       <fieldset class="tiers" data-testid="guided-tier-selector" :disabled="Boolean(busy)">
         <legend>Target mix</legend>
@@ -121,7 +150,7 @@ onBeforeUnmount(() => request?.abort())
         </select></label>
         <label class="check"><input v-model="form.auto_deploy_cash" type="checkbox"> Put idle cash into underweight funds</label>
         <span class="guided-actions">
-          <button type="submit" :disabled="Boolean(busy)" data-testid="guided-save-btn">{{ busy === 'save' ? 'Saving…' : plan ? plan.status === 'paused' ? 'Resume plan' : 'Save changes' : 'Start plan' }}</button>
+          <button type="submit" :disabled="Boolean(busy) || automationConflict" data-testid="guided-save-btn">{{ busy === 'save' ? 'Saving…' : plan ? plan.status === 'paused' ? 'Resume plan' : 'Save changes' : 'Opt in & start plan' }}</button>
           <button v-if="plan?.status === 'active'" type="button" :disabled="Boolean(busy)" data-testid="guided-pause-btn" @click="pause">Pause</button>
         </span>
       </form>
@@ -201,6 +230,7 @@ onBeforeUnmount(() => request?.abort())
 .guided-head p { margin:0; font-size:13px; }
 h3 { margin:0; font-size:14px; }
 .guided-note { margin:8px 0; font-size:12px; line-height:1.5; opacity:.8; }
+.guided-conflict { margin:8px 0 12px; padding:8px 12px; border-left:3px solid #d97706; background:rgb(217 119 6 / 10%); font-size:13px; }
 .tiers { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 140px), 1fr)); gap:8px; margin:14px 0; padding:0; border:0; min-width:0; }
 .tiers legend { padding:0; margin-bottom:6px; font-size:13px; font-weight:600; }
 .tier { display:grid; align-content:start; gap:5px; min-width:0; padding:10px 12px; border:1px solid rgb(128 128 128 / 30%); border-radius:4px; cursor:pointer; }

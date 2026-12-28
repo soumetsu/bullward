@@ -564,3 +564,83 @@ def test_credited_distribution_reconciles_workspace_compare_and_decisions(db, ow
                                             next_day, price_reference=next_day)
         assert Decimal(bal["day_change"]) == Decimal("0")
         assert Decimal(bal["gain_loss"]) >= Decimal(str(dist["total_amount"])) - Decimal("200")
+
+
+def test_workspace_exposes_guided_plan_state(db, owned):
+    profile, book = owned
+    before = workspace.workspace(db, profile_id=profile, account_id=profile)
+    row = next(p for p in before["portfolios"] if p["id"] == book)
+    assert row["guided_plan"] is None
+    plan_for(db, owned, tier="moderate")
+    # Switching tiers archives the old row; workspace must ignore archived rows and report the active plan.
+    plan_for(db, owned, tier="growth")
+    after = workspace.workspace(db, profile_id=profile, account_id=profile)
+    row = next(p for p in after["portfolios"] if p["id"] == book)
+    assert row["guided_plan"]["tier"] == "growth" and row["guided_plan"]["status"] == "active"
+    guided.pause_plan(db, book)
+    paused = workspace.workspace(db, profile_id=profile, account_id=profile)
+    row = next(p for p in paused["portfolios"] if p["id"] == book)
+    assert row["guided_plan"]["status"] == "paused"
+
+
+def test_run_handoff_preserves_mode_and_multi_sleeve_opt_in(db, owned, monkeypatch):
+    from backend import paper_automation as pa, run_handoff
+    monkeypatch.delenv("INVEST_DISABLE_OVERNIGHT", raising=False)
+    _, book = owned
+    pa.start_automation(db, pa.AutomationStart(
+        book=book, horizon="multi_sleeve", symbol="SPY", multi_day_options_sleeve=True,
+    ))
+    with guided._reader(db) as con:
+        restored = run_handoff.settings(con, book)
+    assert restored["horizon"] == "multi_sleeve"
+    assert restored["automation_mode"] == "active"
+    assert restored["legacy_mode"] is False
+    assert restored["multi_day_options_sleeve"] is True
+
+
+def test_selection_preview_accepts_37_symbols_and_respects_active_mode(db, owned):
+    from backend import selection_routes, universe
+    profile, book = owned
+    app = FastAPI()
+    app.include_router(selection_routes.router)
+    app.state.feed = SimpleNamespace(db_path=db)
+    http = client(app, db, profile)
+    resp = http.post("/api/automation/selection/preview", json={
+        "book": book,
+        "symbols": list(universe.CURATED_SYMBOLS),
+        "horizon": "auto",
+        "horizon_mode": "auto",
+        "automation_mode": "active",
+        "allow_overnight": True,
+        "interval": "15m",
+        "ai": False,
+    })
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert len(body["items"]) == len(universe.CURATED_SYMBOLS)
+    assert all(item["horizon"] == "swing" for item in body["items"])
+    # Omitting automation_mode preserves Legacy multi-horizon preview semantics (e.g. intraday when allow_overnight=False).
+    legacy_resp = http.post("/api/automation/selection/preview", json={
+        "book": book, "symbols": ["SPY"], "horizon": "auto", "horizon_mode": "auto",
+        "allow_overnight": False, "interval": "15m", "ai": False,
+    })
+    assert legacy_resp.status_code == 200
+    assert legacy_resp.json()["items"][0]["horizon"] in ("intraday", "scalp")
+
+
+def test_require_empty_blocks_concurrent_run_replacement(db, owned, monkeypatch):
+    from backend import paper_automation as pa
+    monkeypatch.delenv("INVEST_DISABLE_OVERNIGHT", raising=False)
+    _, book = owned
+    first = pa.start_automation(db, pa.AutomationStart(
+        book=book, symbol="SPY", horizon="intraday", interval="15m", legacy_mode=True,
+    ))
+    with pytest.raises(ValueError, match="Stop the current automation before starting a new run"):
+        pa.start_automation(db, pa.AutomationStart(
+            book=book, horizon="multi_sleeve", symbol="SPY", require_empty=True,
+        ))
+    pa.stop_automation(db, first["run"]["id"])
+    second = pa.start_automation(db, pa.AutomationStart(
+        book=book, horizon="multi_sleeve", symbol="SPY", require_empty=True,
+    ))
+    assert second["run"]["enabled"] and second["horizon"] == "multi_sleeve"

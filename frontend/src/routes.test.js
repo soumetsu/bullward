@@ -38,7 +38,7 @@ test('parseRoute resolves root and every supported workstation view', () => {
     symbolNotice: '',
   })
 
-  for (const view of ['dashboard', 'live', 'automation', 'watchlists', 'replay', 'backtest', 'analyzer', 'voice', 'technical', 'paper', 'profile']) {
+  for (const view of ['dashboard', 'live', 'automation', 'guided', 'watchlists', 'replay', 'backtest', 'analyzer', 'voice', 'technical', 'paper', 'profile']) {
     const parsed = parseRoute(`http://127.0.0.1:5175/?source=${view}`)
     assert.equal(parsed.view, view)
     assert.equal(parsed.invalid, false)
@@ -144,12 +144,15 @@ test('routeHref and chartHref build canonical query URLs', () => {
   assert.equal(chartHref({ symbol: 'AAPL', regular: true }), '/?source=live&symbol=AAPL&session=RTH')
   assert.equal(chartHref({ symbol: 'BRK.B', session: 'PRE' }), '/?source=live&symbol=BRK.B&session=PRE')
 
+  assert.equal(routeHref('guided'), '/?source=guided')
+  assert.equal(viewEnvironment('guided'), 'paper')
   assert.deepEqual(
     PRIMARY_NAV_ITEMS.map((item) => [item.label, item.href]),
     [
       ['Dashboard', '/'],
       ['Chart', '/?source=live'],
       ['Paper Trade automation', '/?source=automation'],
+      ['Guided Investing', '/?source=guided'],
       ['Watchlists', '/?source=watchlists'],
       ['Analyzer', '/?source=analyzer'],
       ['Technical', '/?source=technical'],

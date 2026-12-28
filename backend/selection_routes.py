@@ -20,7 +20,7 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from . import auth, strategy_selection
+from . import auth, strategy_selection, universe
 from .decisions import Interval
 
 router = APIRouter(prefix="/api")
@@ -29,9 +29,10 @@ Ticker = Annotated[str, Field(pattern=r"^[A-Z][A-Z0-9.-]{0,15}$")]
 
 class PreviewRequest(BaseModel):
     book: UUID | Literal["live"] = "live"
-    symbols: list[Ticker] = Field(min_length=1, max_length=30)
+    symbols: list[Ticker] = Field(min_length=1, max_length=universe.MAX_RUN_SYMBOLS)
     horizon: Literal["auto", "scalp", "intraday", "swing"] | None = None
     horizon_mode: Literal["auto", "pinned"] | None = None
+    automation_mode: Literal["active", "legacy"] | None = None
     allow_overnight: bool = True
     focus: dict[Ticker, Literal["high", "normal", "low"]] | None = None
     interval: Interval = "1m"
@@ -105,7 +106,7 @@ async def selection_preview(body: PreviewRequest, request: Request):
             db_path, list(dict.fromkeys(body.symbols)), book=book,
             horizon=body.horizon, interval=body.interval, use_ai=body.ai,
             horizon_mode=body.horizon_mode, allow_overnight=body.allow_overnight,
-            focus_map=body.focus,
+            focus_map=body.focus, automation_mode=body.automation_mode,
         )
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error

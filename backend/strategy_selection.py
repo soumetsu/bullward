@@ -1227,11 +1227,12 @@ def preview_cached(db_path, book, symbol, horizon, interval, now=None):
 
 
 async def preview(db_path, symbols, *, horizon, interval, use_ai=False, ask=None, now=None, book="live",
-                  horizon_mode=None, allow_overnight=True, focus_map=None):
+                  horizon_mode=None, allow_overnight=True, focus_map=None, automation_mode=None):
     """What a run would select. Deterministic by default (no model call). ``use_ai`` runs check + pick now (explicit
     owner button only) and caches each result for PREVIEW_TTL so a start right after reuses it."""
     from . import universe
     now = _now(now)
+    effective_mode = automation_mode or "legacy"
     auto_horizon = (str(horizon or "").strip().lower() == "auto") or (str(horizon_mode or "").strip().lower() == "auto")
     pinned_horizon = None if auto_horizon else horizon_for(horizon, interval)
     focus_lookup = {str(k).upper(): universe.normalize_focus(v) for k, v in (focus_map or {}).items()}
@@ -1240,7 +1241,8 @@ async def preview(db_path, symbols, *, horizon, interval, use_ai=False, ask=None
         symbol = str(symbol).upper()
         if auto_horizon:
             sym_horizon, sym_interval, _ = await asyncio.to_thread(
-                resolve_multi_horizon, db_path, symbol, allow_overnight=allow_overnight, fallback_interval=interval
+                resolve_multi_horizon, db_path, symbol, allow_overnight=allow_overnight,
+                fallback_interval=interval, automation_mode=effective_mode,
             )
         else:
             sym_horizon, sym_interval = pinned_horizon, interval

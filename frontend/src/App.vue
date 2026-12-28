@@ -2,6 +2,7 @@
 import { nextTick, computed, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import Watchlists from './components/Watchlists.vue'
 import AutomationDesk from './components/AutomationDesk.vue'
+import GuidedInvesting from './components/GuidedInvesting.vue'
 import WatchlistScanner from './components/WatchlistScanner.vue'
 import FillAlerts from './components/FillAlerts.vue'
 import StockSearch from './components/StockSearch.vue'
@@ -44,7 +45,8 @@ import OnboardingWizard from './components/OnboardingWizard.vue'
 import PortfolioSwitcher from './components/PortfolioSwitcher.vue'
 import {
   AUTH_CHANGED_KEY, PROFILE_KEY, analyzerHorizon, automationHorizon, broadcastAuthChange, dashboardSymbols,
-  fetchCurrentAccount, loadPreferences, onboardingSkippedKey, portfolioAutomation, portfolioKey, resolveActiveProfile, signOut,
+  fetchCurrentAccount, loadPreferences, onboardingSkippedKey, portfolioAutomation, portfolioKey, recommendedGuidedTier,
+  resolveActiveProfile, signOut,
 } from './accounts.js'
 import {
   IS_LIVE, LIVE, MAIN_ENVIRONMENT_KEY, PAGE_ENVIRONMENT, PAPER, announceEnvironment, chatAllowed, endEnvironment, liveAccess, mainEnvironment,
@@ -202,6 +204,7 @@ const automationBusy = ref(false)
 const smaWindows = ref({ short: 2, long: 3 })
 const restored = savedReplay()
 const desk = computed(() => view.value === 'automation')
+const guidedPage = computed(() => view.value === 'guided')
 const listsPage = computed(() => view.value === 'watchlists')
 const replay = computed(() => view.value === 'replay')
 const backtest = computed(() => view.value === 'backtest')
@@ -1011,11 +1014,24 @@ onBeforeUnmount(() => {
                     @select="selectPortfolio" @changed="refreshWorkspace()" @busy="automationBusy = $event"/>
     <p v-else-if="desk && !workspaceError" role="status">Loading workspace…</p>
   </main>
+  <main v-else-if="guidedPage">
+    <p v-if="workspaceError" role="alert">{{ workspaceError }}</p>
+    <div class="page-heading">
+      <div><span class="eyebrow">Simulation · Passive allocation</span><h1>Guided Investing</h1>
+        <p>Long-term index funds and bonds. Manual opt-in per local paper portfolio; regular automated trading is disabled while active.</p></div>
+      <PortfolioSwitcher v-if="portfolio" class="book-picker portfolio-picker"
+                         :portfolios="portfolios" :model-value="portfolio.id" :disabled="portfolioLocked"
+                         @change="selectPortfolio" />
+    </div>
+    <GuidedInvesting v-if="portfolio" :key="profile.id" :portfolio="portfolio" :is-live="IS_LIVE"
+                     :preferred-tier="activePreferences?.completed ? recommendedGuidedTier(activePreferences) : null" @changed="refreshWorkspace()" />
+    <p v-else-if="!workspaceError" role="status">Loading workspace…</p>
+  </main>
   <main v-else-if="dashboard || technical">
     <p v-if="invalidRoute" class="notice route-notice" role="status">{{ invalidRoute }} <a :href="dashboardHref">Open Dashboard</a></p>
     <p v-if="workspaceError" role="alert">Workspace unavailable. {{ workspaceError }} <button @click="refreshWorkspace()">Retry</button></p>
     <Overview :holdings="workspace?.holdings" :technical="technical" :market="workspace?.market" :profile="profile" :portfolios="portfolios"
-              :current-portfolio-id="portfolioId" :preferred-symbols="dashboardSymbols(activePreferences)"
+              :current-portfolio-id="portfolioId" :preferred-symbols="dashboardSymbols(activePreferences)" :preferences="activePreferences"
               :sessions="sessions" :labels="feedLabels" :resume="!!restored" :engine-telemetry="engineTelemetry" :symbol="symbol"
               @select="selectPortfolio" @refresh-telemetry="refreshEngineTelemetry" />
     <WatchlistScanner v-if="dashboard && profile" :profile="profile.id" :book="portfolioId" />

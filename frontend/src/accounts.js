@@ -259,10 +259,68 @@ export function dashboardSymbols(preferences) {
     : null
 }
 
+const GUIDED_TIER_LABELS = Object.freeze({
+  conservative: 'Conservative',
+  moderate: 'Moderate',
+  growth: 'Growth',
+  aggressive: 'Aggressive',
+})
+const PASSIVE_GOALS = new Set(['growth', 'income', 'capital_preservation'])
+
+/** Suggested Guided Investing tier from onboarding risk tolerance and goals (never auto-starts a plan). */
+export function recommendedGuidedTier(preferences) {
+  if (!preferences || typeof preferences !== 'object') return 'moderate'
+  const p = normalizePreferences(preferences)
+  if (p.risk_tolerance === 'conservative' || p.goals.includes('capital_preservation')) return 'conservative'
+  if (p.risk_tolerance === 'aggressive') {
+    return p.goals.includes('growth') && !p.goals.includes('income') ? 'aggressive' : 'growth'
+  }
+  if (p.goals.includes('growth') && !p.goals.includes('income')) return 'growth'
+  return 'moderate'
+}
+
+/**
+ * Whether an account's onboarding answers benefit more from passive Guided Investing than active automated trading.
+ * Returns null when onboarding has not been completed (unless includeDraft is true, for the onboarding Review step).
+ */
+export function recommendedInvestingMode(preferences, { includeDraft = false } = {}) {
+  if (!preferences || typeof preferences !== 'object') return null
+  if (!includeDraft && !preferences.completed) return null
+  const p = normalizePreferences(preferences)
+  const tier = recommendedGuidedTier(p)
+  const tierLabel = GUIDED_TIER_LABELS[tier] ?? 'Moderate'
+  const wantsActive = p.goals.includes('active_trading')
+  const shortHorizon = p.default_horizon === 'scalp' || p.default_horizon === 'intraday'
+  const hasPassiveGoal = p.goals.some(g => PASSIVE_GOALS.has(g))
+  const lowAlgo = p.experience.algorithmic === 'none' || p.experience.algorithmic === 'beginner'
+  const guided = (p.default_horizon === 'long_term' && !wantsActive)
+    || (!wantsActive && !shortHorizon && hasPassiveGoal && lowAlgo && !p.instruments.includes('options'))
+  if (guided) {
+    return {
+      mode: 'guided',
+      tier,
+      tierLabel,
+      label: `Guided Investing (${tierLabel})`,
+      reason: p.default_horizon === 'long_term'
+        ? 'Your long-term horizon fits passive index funds and bonds with scheduled rebalancing.'
+        : 'Your growth, income, or preservation goals fit passive index funds and bonds without active trading rules.',
+    }
+  }
+  return {
+    mode: 'active',
+    tier,
+    tierLabel,
+    label: 'Active (24h+) automated trading',
+    reason: 'Your trading horizon and goals fit rule-based active automation.',
+  }
+}
+
 export function preferenceSummary(preferences) {
   const p = normalizePreferences(preferences)
+  const rec = recommendedInvestingMode(p, { includeDraft: true })
   const label = (options, id) => options.find(item => item.id === id)?.label ?? id
   return [
+    ['Recommended default', rec ? rec.label : 'Active (24h+) automated trading'],
     ['Goals', p.goals.map(id => label(GOAL_OPTIONS, id)).join(', ') || 'Not set'],
     ['Horizons', p.horizons.map(id => label(HORIZON_OPTIONS, id)).join(', ') || 'Not set'],
     ['Default horizon', label(HORIZON_OPTIONS, p.default_horizon)],

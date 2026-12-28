@@ -347,11 +347,32 @@ export function buildStartPayload(base, {
   strategy = null, newsMode, ignoreNews, supervisor = false, chartImage, interval, riskOverrides = {},
   horizon, horizonMode, allowOvernight, optionExpiryCutoff, smallPortfolioOptionsOverride, universe,
   gateAcknowledged, exitProfile, params, selection, aiReview, confirmed, legacyMode,
+  multiDayOptionsSleeve, aiTargetAdvisorEnabled, requireEmpty,
 } = {}) {
+  const cleanHorizon = typeof horizon === 'string' ? horizon.trim().toLowerCase() : ''
+  const multiSleeve = cleanHorizon === 'multi_sleeve'
   const payload = { ...base, news_mode: normalizeNewsMode(newsMode, ignoreNews), supervisor: supervisor === true }
-  const auto = selection === 'auto'
+  const auto = !multiSleeve && selection === 'auto'
   const autoHorizon = auto && horizonMode === 'auto'
-  if (auto) {
+  if (multiSleeve) {
+    payload.automation_mode = 'active'
+    payload.horizon = 'multi_sleeve'
+    payload.horizon_mode = 'pinned'
+    payload.interval = '1d'
+    payload.allow_overnight = true
+    payload.options = false
+    payload.mixed = false
+    payload.supervisor = false
+    delete payload.selection
+    delete payload.mode
+    delete payload.strategy
+    delete payload.params
+    delete payload.confirmed
+    delete payload.exit_profile
+    delete payload.legacy_mode
+    if (multiDayOptionsSleeve === true) payload.multi_day_options_sleeve = true
+    if (aiTargetAdvisorEnabled === true) payload.ai_target_advisor_enabled = true
+  } else if (auto) {
     payload.selection = 'auto'
     payload.ai_review = aiReview !== false
     payload.supervisor = payload.ai_review && supervisor === true
@@ -361,45 +382,50 @@ export function buildStartPayload(base, {
     const map = confirmedMap(confirmed)
     if (Object.keys(map).length) payload.confirmed = map
   }
-  if (autoHorizon) {
-    payload.horizon_mode = 'auto'
-    delete payload.horizon
-  } else if (horizonMode === 'pinned') {
-    payload.horizon_mode = 'pinned'
+  if (!multiSleeve) {
+    if (autoHorizon) {
+      payload.horizon_mode = 'auto'
+      delete payload.horizon
+    } else if (horizonMode === 'pinned') {
+      payload.horizon_mode = 'pinned'
+    }
+    if (typeof allowOvernight === 'boolean') payload.allow_overnight = allowOvernight
   }
-  if (typeof allowOvernight === 'boolean') payload.allow_overnight = allowOvernight
   if (optionExpiryCutoff === 'day_before') {
     payload.option_expiry_cutoff = 'day_before'
   }
-  if (smallPortfolioOptionsOverride === true) {
+  if (!multiSleeve && smallPortfolioOptionsOverride === true) {
     payload.small_portfolio_options_override = true
   }
   if (universe && typeof universe === 'object' && !Array.isArray(universe)) {
     payload.universe = { ...universe }
   }
-  if (interval !== undefined) {
+  if (!multiSleeve && interval !== undefined) {
     const rawInterval = typeof interval === 'string' ? interval.trim().toLowerCase() : ''
     payload.interval = rawInterval === '1d' ? '1d' : normalizeAutomationInterval(interval)
   }
-  if (chartImage !== undefined && !auto) payload.chart_image = payload.mode === 'openai' && chartImage === true
-  if (strategy && !auto) payload.strategy = strategy
+  if (chartImage !== undefined && !auto && !multiSleeve) payload.chart_image = payload.mode === 'openai' && chartImage === true
+  if (strategy && !auto && !multiSleeve) payload.strategy = strategy
   if (riskOverrides && Object.keys(riskOverrides).length) payload.risk_overrides = { ...riskOverrides }
-  if (!autoHorizon && typeof horizon === 'string' && ['scalp', 'intraday', 'swing'].includes(horizon.trim().toLowerCase())) {
-    payload.horizon = horizon.trim().toLowerCase()
+  if (!multiSleeve && !autoHorizon && ['scalp', 'intraday', 'swing'].includes(cleanHorizon)) {
+    payload.horizon = cleanHorizon
   }
-  if (typeof gateAcknowledged === 'boolean' && !auto) payload.gate_acknowledged = gateAcknowledged
-  if (params && typeof params === 'object' && !Array.isArray(params) && !auto) payload.params = { ...params }
-  if (!autoHorizon && exitProfile && typeof exitProfile === 'object' && !Array.isArray(exitProfile) && Object.keys(exitProfile).length) {
+  if (typeof gateAcknowledged === 'boolean' && !auto && !multiSleeve) payload.gate_acknowledged = gateAcknowledged
+  if (params && typeof params === 'object' && !Array.isArray(params) && !auto && !multiSleeve) payload.params = { ...params }
+  if (!multiSleeve && !autoHorizon && exitProfile && typeof exitProfile === 'object' && !Array.isArray(exitProfile) && Object.keys(exitProfile).length) {
     const profileHorizon = typeof exitProfile.horizon === 'string' ? exitProfile.horizon.trim().toLowerCase() : ''
     if (!profileHorizon || !payload.horizon || profileHorizon === payload.horizon) {
       payload.exit_profile = { ...exitProfile }
     }
   }
-  const needsLegacy = payload.options === true || payload.mixed === true
-    || payload.allow_overnight === false
-    || (!autoHorizon && (payload.horizon === 'scalp' || payload.horizon === 'intraday'))
-  if (legacyMode === true || (legacyMode !== false && needsLegacy)) payload.legacy_mode = true
-  else delete payload.legacy_mode
+  if (!multiSleeve) {
+    const needsLegacy = payload.options === true || payload.mixed === true
+      || payload.allow_overnight === false
+      || (!autoHorizon && (payload.horizon === 'scalp' || payload.horizon === 'intraday'))
+    if (legacyMode === true || (legacyMode !== false && needsLegacy)) payload.legacy_mode = true
+    else delete payload.legacy_mode
+  }
+  if (requireEmpty === true) payload.require_empty = true
   return payload
 }
 

@@ -31,6 +31,8 @@ def settings(c,book):
             keys=saved.keys()
             result.update(interval=row["interval"],news_mode="off" if saved["ignore_news"] else "auto",
                           horizon=saved["horizon"] if "horizon" in keys else None,
+                          automation_mode=saved["mode"] if "mode" in keys else "legacy",
+                          legacy_mode=("mode" not in keys or saved["mode"] == "legacy"),
                           chart_image=bool(saved["chart_image"]) if "chart_image" in keys else False,
                           params=json.loads(saved["params_json"]) if "params_json" in keys and saved["params_json"] else None,
                           exit_profile=json.loads(saved["exit_profile"]) if "exit_profile" in keys and saved["exit_profile"] else None,
@@ -47,7 +49,11 @@ def settings(c,book):
                 vdata = json.loads(vrow[0]) or {}
             except ValueError:
                 vdata = {}
-            for extra_key in ("horizon_mode", "allow_overnight", "option_expiry_cutoff", "small_portfolio_options_override", "universe"):
+            for extra_key in (
+                "horizon_mode", "allow_overnight", "option_expiry_cutoff",
+                "small_portfolio_options_override", "universe",
+                "multi_day_options_sleeve", "ai_target_advisor_enabled",
+            ):
                 if extra_key in vdata and vdata[extra_key] is not None:
                     result[extra_key] = vdata[extra_key]
     return result

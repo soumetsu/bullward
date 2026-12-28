@@ -40,6 +40,7 @@ export const WORKSTATION_VIEWS = Object.freeze([
   'live-automation',
   'live',
   'automation',
+  'guided',
   'watchlists',
   'replay',
   'backtest',
@@ -56,7 +57,7 @@ export const WORKSTATION_VIEWS = Object.freeze([
 export const ACCOUNT_VIEWS = Object.freeze(['signin', 'signup', 'onboarding'])
 
 // Pages that exist in one environment only. The others (chart, watchlists, Analyzer, user accounts) work in both.
-const PAPER_VIEWS = new Set(['dashboard', 'automation', 'replay', 'backtest', 'technical', 'paper', 'voice'])
+const PAPER_VIEWS = new Set(['dashboard', 'automation', 'guided', 'replay', 'backtest', 'technical', 'paper', 'voice'])
 const LIVE_VIEWS = new Set(['accounts', 'live-automation'])
 export const viewEnvironment = view => PAPER_VIEWS.has(view) ? PAPER : LIVE_VIEWS.has(view) ? LIVE : null
 
@@ -71,6 +72,7 @@ export const PRIMARY_NAV_ITEMS = Object.freeze([
   { view: 'dashboard', label: 'Dashboard', href: routeHref('dashboard', { env: PAPER }) },
   { view: 'live', label: 'Chart', href: routeHref('live', { env: PAPER }) },
   { view: 'automation', label: 'Paper Trade automation', href: routeHref('automation', { env: PAPER }) },
+  { view: 'guided', label: 'Guided Investing', href: routeHref('guided', { env: PAPER }) },
   { view: 'watchlists', label: 'Watchlists', href: routeHref('watchlists', { env: PAPER }) },
   { view: 'analyzer', label: 'Analyzer', href: routeHref('analyzer', { env: PAPER }) },
   { view: 'technical', label: 'Technical', href: routeHref('technical', { env: PAPER }) },

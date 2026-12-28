@@ -6,7 +6,7 @@ import TickerTextarea from './TickerTextarea.vue'
 import {
   AI_OPTIONS, BROKERAGE_OPTIONS, EXPERIENCE_AREAS, EXPERIENCE_LEVELS, GOAL_OPTIONS, HORIZON_OPTIONS,
   INSTRUMENT_OPTIONS, ONBOARDING_STEPS, RISK_OPTIONS, RISK_PERCENT_MAX, RISK_PERCENT_MIN,
-  normalizePreferences, parseTickers, preferenceSummary, savePreferences, toggleChoice,
+  normalizePreferences, parseTickers, preferenceSummary, recommendedInvestingMode, savePreferences, toggleChoice,
 } from '../accounts.js'
 
 const props = defineProps({
@@ -30,6 +30,7 @@ const horizonChoices = computed(() => draft.value.horizons.length
   ? HORIZON_OPTIONS.filter(item => draft.value.horizons.includes(item.id)) : HORIZON_OPTIONS)
 const linkable = computed(() => draft.value.brokerages.some(id => id === 'webull' || id === 'schwab'))
 const summary = computed(() => preferenceSummary({ ...draft.value, preferred_tickers: parseTickers(tickerText.value) }))
+const recommendation = computed(() => recommendedInvestingMode({ ...draft.value, preferred_tickers: parseTickers(tickerText.value) }, { includeDraft: true }))
 
 // Reload the draft only for a different saved record. A refreshed copy of the same record, or the unsaved default a
 // new account reads, arrives whenever the account or workspace is read again; it must not erase choices made here.
@@ -201,10 +202,20 @@ async function finish() {
 
         <template v-else>
           <h1 :id="'onb-step-title-' + uid" tabindex="-1">Review your setup</h1>
+          <div v-if="recommendation" class="onb-rec" :data-mode="recommendation.mode" data-testid="onboarding-recommendation">
+            <strong>{{ recommendation.mode === 'guided' ? 'Recommended default: ' + recommendation.label : 'Default workspace: ' + recommendation.label }}</strong>
+            <p>{{ recommendation.reason }}</p>
+            <small v-if="recommendation.mode === 'guided'">
+              Guided Investing will be highlighted as your primary Dashboard option with the {{ recommendation.tierLabel }} tier pre-selected. Each paper portfolio still requires manual opt-in, and regular automated trading is disabled on opted-in portfolios.
+            </small>
+            <small v-else>
+              Paper Trade automation stays your primary Dashboard option, and Guided Investing remains available in the top navigation whenever you want a passive portfolio.
+            </small>
+          </div>
           <dl class="onb-review">
             <div v-for="[label, value] in summary" :key="label"><dt>{{ label }}</dt><dd>{{ value }}</dd></div>
           </dl>
-          <p class="onb-note">Saving never starts automation, links a brokerage or changes paper or live execution settings.</p>
+          <p class="onb-note">Saving never starts automation, opts a portfolio into Guided Investing, links a brokerage, or changes paper or live execution settings.</p>
         </template>
 
         <p v-if="error" class="auth-alert" role="alert">{{ error }}</p>
@@ -261,6 +272,10 @@ async function finish() {
 .onb-card .auth-field label small { font-weight: 400; color: var(--term-text-dim); }
 .onb-card textarea { box-sizing: border-box; width: 100%; padding: 8px 10px; border: 1px solid var(--term-border-strong); border-radius: var(--term-radius); background: var(--term-surface); color: var(--term-text); font: 14px var(--term-mono); resize: vertical; }
 .onb-note { margin: 6px 0 0; padding: 8px 10px; border-left: 3px solid var(--term-warn-border); background: var(--term-warn-soft); font-size: 12.5px; color: var(--term-text); }
+.onb-rec { margin: 0 0 14px; padding: 10px 12px; border: 1px solid var(--term-border-strong); border-left: 3px solid var(--term-accent); border-radius: var(--term-radius); background: var(--term-accent-soft); }
+.onb-rec strong { display: block; font-size: 13.5px; color: var(--term-text); }
+.onb-rec p { margin: 4px 0; font-size: 13px; color: var(--term-text); }
+.onb-rec small { display: block; font-size: 12px; color: var(--term-text-muted); line-height: 1.45; }
 .onb-review { display: grid; margin: 0; border: 1px solid var(--term-border); border-radius: var(--term-radius); }
 .onb-review div { display: grid; grid-template-columns: 150px 1fr; gap: 12px; padding: 8px 12px; border-top: 1px solid var(--term-border); font-size: 13px; }
 .onb-review div:first-child { border-top: 0; }

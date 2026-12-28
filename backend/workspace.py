@@ -275,6 +275,20 @@ def _automations(reader, books, now):
     return automation
 
 
+def _guided_plans(reader, books):
+    if not books or not venues.exists(reader, "guided_plans"):
+        return {}
+    placeholders = ",".join("?" for _ in books)
+    rows = reader.execute(
+        f"""SELECT id, book, tier, status, drift_band_pct, rebalance_cadence
+            FROM guided_plans
+            WHERE book IN ({placeholders}) AND status <> 'archived'
+            ORDER BY updated_at ASC, rowid ASC""",
+        books,
+    )
+    return {row["book"]: dict(row) for row in rows}
+
+
 def _pause_column(reader):
     return ",paused_at" if any(row[1] == "paused_at" for row in reader.execute(
         "PRAGMA table_info(paper_automation_runs)")) else ""
@@ -316,10 +330,12 @@ def workspace(db_path, *, profile_id=None, account_id=None):
         if reader.execute("SELECT 1 FROM sqlite_master WHERE name='paper_risk'").fetchone():
             risks = dict(reader.execute("SELECT book,level FROM paper_risk"))
         automations = _automations(reader, [book["id"] for book in summaries], now)
+        guided_plans = _guided_plans(reader, [book["id"] for book in summaries])
         counts = dict.fromkeys(("running", "waiting_open", "paused"), 0)
         holdings = {}
         for book in summaries:
             automation = book["automation"] = automations.get(book["id"])
+            book["guided_plan"] = guided_plans.get(book["id"])
             paused = automation and automation["state"] == "paused"
             book["automated_symbols"] = automation["tickers"] if automation and not paused else []
             book["paused_symbols"] = automation["tickers"] if paused else []

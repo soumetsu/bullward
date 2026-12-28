@@ -1199,19 +1199,46 @@ async function checkListsAndDesk() {
   await wait('weekly excludes 10-day-old AMD', () => !document.querySelector('.closed-positions').innerText.includes('AMD'))
   await labeledField('Closed positions range','daily')
   await text('.paper-balances','Since import')
-  // Prompt 78 E + Auto-Horizon UniversePicker: no Strategy dropdown or Short/Long inputs; curated universe defaults on.
+  // Prompt 93: Paper Trade automation keeps Active (24h+) and Legacy only (Guided is its own top-level page).
+  await wait('Active (24h+) Multi-Sleeve default with curated 37-ticker universe and no Guided tab inside automation', () => {
+    const modeButtons = [...document.querySelectorAll('[data-testid="automation-mode-switcher"] button')]
+    return modeButtons.length === 2 &&
+      modeButtons.map(b => b.dataset.mode).join(',') === 'active,legacy' &&
+      modeButtons[0].getAttribute('aria-pressed') === 'true' &&
+      document.querySelector('[data-testid="engine-multi-sleeve"]')?.getAttribute('aria-pressed') === 'true' &&
+      document.querySelector('[data-testid="allow-overnight-toggle"]')?.checked === true &&
+      document.querySelector('[data-testid="multi-day-options-sleeve"]')?.checked === false &&
+      document.querySelector('[data-testid="universe-count"]')?.textContent.includes('37 / 45') &&
+      !/reviewed first/i.test(document.querySelector('[data-testid="universe-group-precious_metals"]')?.textContent || '') &&
+      /normal/i.test(document.querySelector('[data-testid="focus-toggle-GLD"]')?.textContent || '') &&
+      Boolean(document.querySelector('[data-testid="universe-ticker-SPY"] [data-testid="in-position-badge"]'))
+  })
+  await button('Start Active (24h+) Multi-Sleeve')
+  await standingEnabledBadge()
+  const multiStart = (await fixture('state')).automation_starts.at(-1)
+  assert.equal(multiStart.automation_mode, 'active')
+  assert.equal(multiStart.horizon, 'multi_sleeve')
+  assert.equal(multiStart.interval, '1d')
+  assert.equal(multiStart.allow_overnight, true)
+  // Switching to the other mode while a run is active must switch visibly and show a clear notice (never silent no-op).
+  await evaluate(() => document.querySelector('[data-testid="automation-mode-switcher"] button[data-mode="legacy"]').click())
+  await text('[data-testid="mode-conflict-notice"]', 'currently running Active (24h+) automation')
+  await evaluate(() => document.querySelector('[data-testid="automation-mode-switcher"] button[data-mode="active"]').click())
+  await wait('mode conflict notice clears on active mode', () => !document.querySelector('[data-testid="mode-conflict-notice"]'))
+  await button('Stop automation')
+  await text('main [role=status]', 'Stopped')
+  console.log('Browser PASS: Active (24h+) Multi-Sleeve starts cleanly and mode switching explains running-mode conflicts.')
+
+  // Prompt 78 E + Legacy options quarantine: switch to Legacy to inspect legacy options & small-portfolio warning.
+  await evaluate(() => document.querySelector('[data-testid="automation-mode-switcher"] button[data-mode="legacy"]').click())
   await openDisclosure('[data-testid="automation-selection-note"]')
   await text('[data-testid="automation-selection-note"]','Strategies and timeframes are chosen per ticker')
   assert.equal(await evaluate(()=>Boolean(document.querySelector('[data-testid="automation-strategy"]'))),false)
   assert.equal(await evaluate(()=>/OpenAI \+ SMA|Uses OpenAI|⭐/.test(document.querySelector('main').innerText)),false)
   await openDisclosure('[data-testid="automation-review-disclosure"]')
-  await wait('AI trade review and overnight holds default on with curated 37-ticker universe', () =>
+  await wait('AI trade review and overnight holds default on in Legacy setup', () =>
     document.querySelector('[data-testid="automation-ai-review"]')?.checked === true &&
-    document.querySelector('[data-testid="allow-overnight-toggle"]')?.checked === true &&
-    document.querySelector('[data-testid="universe-count"]')?.textContent.includes('37 / 45') &&
-    !/reviewed first/i.test(document.querySelector('[data-testid="universe-group-precious_metals"]')?.textContent || '') &&
-    /normal/i.test(document.querySelector('[data-testid="focus-toggle-GLD"]')?.textContent || '') &&
-    Boolean(document.querySelector('[data-testid="universe-ticker-SPY"] [data-testid="in-position-badge"]')))
+    document.querySelector('[data-testid="allow-overnight-toggle"]')?.checked === true)
   await labeledField('Trade instrument','true')
   await openDisclosure('[data-testid="automation-option-notes"]')
   await text('main','Long options only')
@@ -1225,6 +1252,9 @@ async function checkListsAndDesk() {
   await labeledField('Trade instrument','both')
   await text('main','The AI compares shares and long options')
   await labeledField('Trade instrument','false')
+  // Return to Active (24h+) -> Auto-Horizon Swing for per-ticker scorecard preview and start checks.
+  await evaluate(() => document.querySelector('[data-testid="automation-mode-switcher"] button[data-mode="active"]').click())
+  await evaluate(() => document.querySelector('[data-testid="engine-swing-auto"]').click())
   await labeledField('Risk per entry','aggressive')
   await text('.risk-settings','Risks 1.5% of portfolio equity')
   await labeledField('Risk per entry','balanced')
@@ -1280,6 +1310,81 @@ async function checkListsAndDesk() {
   await button('Stop automation')
   await text('main [role=status]','Stopped')
   await evaluate(() => document.querySelector('[data-testid="automation-ai-review"]').click())
+
+  // Isolated overlapping-attach race test: hold Run A's already-fetched settings response after Run A's active snapshot
+  // resolves, stop Run A and start Run B (simulating another tab), let Run B attach, then release the delayed Run A settings.
+  const raceBook = await evaluate(() => document.querySelector('.setup-portfolio select')?.value)
+  assert.ok(raceBook)
+  await evaluate(() => {
+    window.__origFetch = window.fetch
+    window.__runAId = null
+    window.__runAActiveResolved = false
+    window.__slowSettingsReady = false
+    let heldSettings = false
+    window.fetch = (input, init) => {
+      const url = typeof input === 'string' ? input : input?.url || ''
+      if (url.includes('/api/paper/automation/active/')) {
+        return window.__origFetch(input, init).then(async res => {
+          try {
+            const copy = await res.clone().json()
+            if (window.__runAId && copy?.run?.id === window.__runAId) window.__runAActiveResolved = true
+          } catch {}
+          return res
+        })
+      }
+      if (!heldSettings && url.includes('/api/paper/automation/settings/')) {
+        heldSettings = true
+        return window.__origFetch(input).then(res => new Promise(resolve => {
+          window.__slowSettingsReady = true
+          window.__releaseSlowSettings = () => resolve(res)
+        }))
+      }
+      return window.__origFetch(input, init)
+    }
+  })
+  const runA = await evaluate(async book => {
+    const res = await window.__origFetch('/api/paper/automation/start', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ book, symbol: 'SPY', symbols: ['SPY'], horizon: 'multi_sleeve', horizon_mode: 'pinned', interval: '1d', allow_overnight: true, automation_mode: 'active' }),
+    })
+    const id = (await res.json()).run.id
+    window.__runAId = id
+    return id
+  }, raceBook)
+  await wait('first attach resolved Run A active snapshot and holds delayed settings', () =>
+    window.__runAActiveResolved === true && window.__slowSettingsReady === true)
+  const runB = await evaluate(async (book, oldId) => {
+    await window.__origFetch('/api/paper/automation/' + oldId + '/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+    const res = await window.__origFetch('/api/paper/automation/start', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ book, symbol: 'SPY', symbols: ['SPY'], horizon: 'multi_sleeve', horizon_mode: 'pinned', interval: '1d', allow_overnight: true, automation_mode: 'active' }),
+    })
+    return (await res.json()).run.id
+  }, raceBook, runA)
+  assert.notEqual(runA, runB)
+  await wait('second attach observes Run B with Stop enabled', () => {
+    const stopBtn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Stop automation')
+    return Boolean(stopBtn && !stopBtn.disabled)
+  })
+  await evaluate(() => {
+    window.__releaseSlowSettings()
+    window.fetch = window.__origFetch
+    delete window.__origFetch
+    delete window.__releaseSlowSettings
+    delete window.__runAId
+    delete window.__runAActiveResolved
+    delete window.__slowSettingsReady
+  })
+  await delay(250)
+  await wait('delayed old Run A settings response does not clobber Run B or disable Stop', () => {
+    const stopBtn = [...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Stop automation')
+    return Boolean(stopBtn && !stopBtn.disabled)
+  })
+  await button('Stop automation')
+  await text('main [role=status]', 'Stopped')
+  assert.equal(await evaluate(async book => (await (await fetch('/api/paper/automation/active/' + book)).json()), raceBook), null)
+  console.log('Browser PASS: overlapping attach discards delayed old Run A settings after Run B attaches.')
+
   await link('Chart')
   await text('.auto-label','(AUTO TRADING) · Off')
   await text('.chart-positions .viewer-row', 'SPY')
@@ -1839,7 +1944,8 @@ async function checkStrategyGateSettings() {
 }
 
 async function checkHorizonPicker() {
-  // Expand the collapsed Advanced single-horizon override and pin to verify scalp/intraday/swing synchronization.
+  // Expand the collapsed Legacy single-horizon override and pin to verify scalp/intraday/swing synchronization.
+  await evaluate(() => document.querySelector('[data-testid="automation-mode-switcher"] button[data-mode="legacy"]')?.click())
   await openDisclosure('[data-testid="advanced-horizon-override"]')
   await evaluate(() => {
     document.querySelector('[data-testid="horizon-mode-pinned"]')?.click()
@@ -1865,6 +1971,7 @@ async function checkRecommendationsAndGate() {
   assert.equal(seeded.failing_strategy, 'rsi')
 
   await labeledField('Paper portfolio', 'live')
+  await evaluate(() => document.querySelector('[data-testid="automation-mode-switcher"] button[data-mode="legacy"]')?.click())
   await evaluate(() => document.querySelector('[data-testid="universe-preset-spy_qqq"]').click())
   await text('[data-testid="universe-count"]', '2 / 45')
   await evaluate(() => document.querySelector('[data-testid="exclude-toggle-QQQ"]').click())
@@ -2645,11 +2752,102 @@ async function checkAccountsAndOnboarding() {
   await wait('Analyzer preselects the account horizon', () =>
     document.querySelector('[data-testid="horizon-picker"] button[data-horizon="swing"]')?.getAttribute('aria-pressed') === 'true')
   await link('Paper Trade automation')
-  await wait('Automation opens on Unified Auto-Horizon with overnight enabled and stopped', () =>
-    document.querySelector('#auto-horizon-heading')?.innerText.includes('Auto Horizon') &&
+  await wait('Automation opens on Active (24h+) with overnight enabled and stopped', () =>
+    document.querySelector('#auto-horizon-heading')?.innerText.includes('Active (24h+)') &&
     document.querySelector('[data-testid="allow-overnight-toggle"]')?.checked === true &&
     document.querySelector('main [role=status]')?.innerText.includes('Stopped'))
   assert.equal((await fixture('state')).automation_starts.length, startsBefore, 'onboarding must never start automation')
+
+  // Guided Investing: passive onboarding preferences highlight Guided Investing as default, pre-select matching tier,
+  // live on dedicated top-level Guided Investing page, require manual opt-in per portfolio, and disable automation while active.
+  await link('User accounts')
+  await wait('Edit preferences link on User accounts', () => {
+    const el = document.querySelector('[data-testid="edit-preferences"]')
+    if (!el) return false
+    el.click()
+    return true
+  })
+  await text('[data-testid="onboarding"] h1', 'What are you trading for?', true)
+  await wait('saved preferences loaded into onboarding form', () => {
+    const tile = label => [...document.querySelectorAll('.onb-tile')]
+      .find(item => item.querySelector('strong')?.innerText.trim() === label)?.querySelector('input')
+    return document.querySelector('.auth-back')?.innerText.trim() === 'Trading preferences' &&
+      tile('Active trading')?.checked === true &&
+      tile('Intraday')?.checked === true &&
+      tile('Swing')?.checked === true
+  })
+  await evaluate(() => {
+    const tile = label => [...document.querySelectorAll('.onb-tile')]
+      .find(item => item.querySelector('strong')?.innerText.trim() === label).querySelector('input')
+    for (const label of ['Active trading', 'Intraday', 'Swing']) {
+      const box = tile(label)
+      if (box.checked) box.click()
+    }
+    for (const label of ['Long-term growth', 'Long-term']) {
+      const box = tile(label)
+      if (!box.checked) box.click()
+    }
+  })
+  await wait('default horizon Long-term', () => {
+    const radio = [...document.querySelectorAll('.onb-segment label')].find(item => item.innerText.trim() === 'Long-term')?.querySelector('input')
+    if (!radio) return false
+    radio.click()
+    return radio.checked
+  })
+  for (const title of ['How much experience do you have?', 'Do you already use a brokerage?', 'Risk and instruments', 'Tickers and AI assistance', 'Review your setup']) {
+    await button('Next')
+    await text('[data-testid="onboarding"] h1', title, true)
+  }
+  await wait('Onboarding review highlights Guided Investing (Growth)', () => {
+    const rec = document.querySelector('[data-testid="onboarding-recommendation"]')
+    return rec?.dataset.mode === 'guided' && rec.innerText.includes('Guided Investing (Growth)')
+  })
+  await button('Save preferences')
+  await wait('Dashboard defaults primary CTA to Guided Investing (Growth) without auto-starting a plan', () => {
+    const cta = document.querySelector('[data-testid="dashboard-investing-cta"]')
+    const primary = document.querySelector('[data-testid="dashboard-primary-cta"]')
+    return location.search === '' && cta?.dataset.recommended === 'guided' &&
+      primary?.getAttribute('href') === '/?source=guided' &&
+      primary.innerText.includes('Open Guided Investing (Growth)') &&
+      !document.querySelector('[data-testid="guided-plan-badge"]')
+  })
+  await wait('open Guided Investing from Dashboard primary CTA', () => {
+    const el = document.querySelector('[data-testid="dashboard-primary-cta"]')
+    if (!el) return false
+    el.click()
+    return true
+  })
+  await text('h1', 'Guided Investing', true)
+  await wait('Guided Investing pre-selects Growth tier and waits for manual opt-in', () =>
+    document.querySelector('[data-testid="guided-status"]')?.innerText.includes('Not opted in') &&
+    document.querySelector('[data-testid="guided-preferred-tier-note"]')?.innerText.includes('Growth') &&
+    document.querySelector('[data-testid="guided-tier-selector"] input[value="growth"]')?.checked === true)
+  await wait('click Opt in & start plan', () => {
+    const btn = document.querySelector('[data-testid="guided-save-btn"]')
+    if (!btn || btn.disabled) return false
+    btn.click()
+    return true
+  })
+  await text('[data-testid="guided-status"]', 'Growth · Active')
+  await link('Dashboard')
+  await text('[data-testid="guided-plan-badge"]', 'GUIDED · GROWTH')
+  await link('Paper Trade automation')
+  await wait('Automation is disabled while portfolio is opted into Guided Investing', () =>
+    Boolean(document.querySelector('[data-testid="automation-guided-lock"]')) &&
+    document.querySelector('[data-testid="automation-start"]')?.disabled === true)
+  await link('Guided Investing')
+  await wait('click Pause on Guided Investing', () => {
+    const btn = document.querySelector('[data-testid="guided-pause-btn"]')
+    if (!btn || btn.disabled) return false
+    btn.click()
+    return true
+  })
+  await text('[data-testid="guided-status"]', 'Growth · Paused')
+  await link('Paper Trade automation')
+  await wait('Automation unlocks after pausing Guided Investing', () =>
+    !document.querySelector('[data-testid="automation-guided-lock"]') &&
+    document.querySelector('#auto-horizon-heading')?.innerText.includes('Active (24h+)'))
+  console.log('Browser PASS: dedicated Guided Investing page, passive onboarding default + tier preselection, manual opt-in disabling automation, and unlock on pause.')
 
   await link('User accounts')
   await text('[data-testid="account-security"]', 'smoke.trader')

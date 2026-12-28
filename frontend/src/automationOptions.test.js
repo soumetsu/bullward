@@ -516,3 +516,25 @@ test('a start without overnight holds asks for Legacy mode', () => {
   assert.equal(buildStartPayload({ symbols: ['SPY'] }, { allowOvernight: false }).legacy_mode, true)
   assert.equal('legacy_mode' in buildStartPayload({ symbols: ['SPY'] }, { allowOvernight: true }), false)
 })
+
+test('buildStartPayload builds clean Multi-Sleeve active payloads without legacy fields', () => {
+  const payload = buildStartPayload(
+    { symbol: 'SPY', symbols: ['SPY', 'QQQ'], book: 'live', options: true, mixed: true },
+    {
+      horizon: 'multi_sleeve', selection: 'auto', aiReview: true, supervisor: true,
+      allowOvernight: false, legacyMode: true, multiDayOptionsSleeve: true,
+      universe: { preset: 'multi_sleeve', included: [], excluded: [], focus: {} },
+    },
+  )
+  assert.equal(payload.automation_mode, 'active')
+  assert.equal(payload.horizon, 'multi_sleeve')
+  assert.equal(payload.horizon_mode, 'pinned')
+  assert.equal(payload.interval, '1d')
+  assert.equal(payload.allow_overnight, true)
+  assert.equal(payload.options, false)
+  assert.equal(payload.mixed, false)
+  assert.equal(payload.multi_day_options_sleeve, true)
+  assert.equal('selection' in payload, false)
+  assert.equal('legacy_mode' in payload, false)
+  assert.equal(buildStartPayload({ symbols: ['SPY'] }, { horizon: 'multi_sleeve', requireEmpty: true }).require_empty, true)
+})
