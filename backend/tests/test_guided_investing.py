@@ -456,6 +456,126 @@ def requests_for(book, proposal_id):
              {"symbol": "BND", "kind": "dividend", "pay_date": "2026-12-22", "amount_per_share": "0.2"})]
 
 
+def test_overview_check_follows_the_plan_through_its_states(db, owned):
+    _, book = owned
+
+    def check(at=OPEN):
+        return guided.plan_overview(db, book, as_of_utc=at)["check"]
+
+    assert check() is None                                                   # no plan yet
+    plan = plan_for(db, owned)
+    first = check()
+    assert first["state"] == "not_funded" and first["needs_action"] and Decimal(first["buy_total"]) > 9000
+    assert first["next_rebalance_on"] is None
+    apply(db, review(db, plan))
+    settled = check()
+    assert (settled["state"], settled["needs_action"], settled["trigger"]) == ("on_target", False, None)
+    assert settled["next_rebalance_on"] == "2027-03-23"                      # 90 days after December 23
+
+    run(db, "UPDATE paper_accounts SET cash=? WHERE id=?", str(cash_of(db, book) + 500), book)
+    cash = check()
+    assert (cash["state"], cash["trigger"]) == ("cash_ready", "cash_deployment") and Decimal(cash["buy_total"]) > 0
+    later = OPEN + timedelta(minutes=30)
+    seed_trades(db, later, VTI="400")
+    moved = check(later)
+    assert (moved["state"], moved["trigger"]) == ("rebalance", "drift_band")
+    guided.pause_plan(db, book)
+    assert check(later)["state"] == "paused" and check(later)["needs_action"] is False
+
+
+@pytest.mark.parametrize("vti", ["300", "303", "330", "400"])
+@pytest.mark.parametrize("days", [0, 89, 90])
+@pytest.mark.parametrize("options", [{}, {"rebalance_cadence": "drift_only"}, {"auto_deploy_cash": False}])
+def test_overview_check_agrees_with_the_review(db, owned, vti, days, options):
+    _, book = owned
+    plan = funded(db, owned, **options)
+    at = OPEN + timedelta(days=days, minutes=30)
+    seed_trades(db, at, VTI=vti)
+    check = guided.plan_overview(db, book, as_of_utc=at)["check"]
+    proposal = review(db, plan, {**PRICES, "VTI": vti}, at)
+    assert (check["needs_action"], check["trigger"]) == (proposal["needs_action"], proposal["trigger_reason"])
+    assert check["state"] == {None: "on_target", "cash_deployment": "cash_ready"}.get(check["trigger"], "rebalance")
+    saved = guided.get_plan(db, book)
+    step = guided.evaluate_guided_step(at, shares_of(db, book), {**PRICES, "VTI": vti}, cash_of(db, book), tier="moderate",
+                                       last_rebalanced_at=saved["last_rebalanced_at"], rebalance_cadence=saved["rebalance_cadence"],
+                                       auto_deploy_cash=saved["auto_deploy_cash"])
+    assert check["rebalance_due"] is step["rebalance_due"] is (days == 90 and "rebalance_cadence" not in options)
+    assert guided.plan_overview(db, book, as_of_utc=at)["check"]["open_review"] == proposal["id"]
+
+
+@pytest.mark.parametrize("held, cash", [({"VTI": 2, "VXUS": 2, "BND": 3}, "55"), ({"VTI": 1}, "0")])
+def test_a_fund_past_its_limit_without_a_whole_share_trade_is_not_on_target(db, held, cash):
+    profile, book = make_owner(db, cash=cash)
+    seed_trades(db)
+    for symbol, shares in held.items():
+        run(db, "INSERT INTO paper_positions VALUES (?, ?, ?, ?)", book, symbol, shares, PRICES[symbol])
+    plan = guided.create_or_update_plan(db, book=book, profile_id=profile, tier="moderate")
+    seen = guided.plan_overview(db, book, as_of_utc=OPEN)
+    assert seen["drift"]["breach"] is True and seen["check"]["state"] == "no_trade"
+    assert seen["check"]["needs_action"] is False and review(db, plan)["trades"] == []
+
+
+def test_an_overdue_plan_says_so_while_a_price_is_missing(db, owned):
+    _, book = owned
+    funded(db, owned)
+    run(db, "DELETE FROM observations WHERE ticker='BND'")
+    check = guided.plan_overview(db, book, as_of_utc=OPEN + timedelta(days=89))["check"]
+    assert (check["state"], check["rebalance_due"]) == ("no_price", False)
+    check = guided.plan_overview(db, book, as_of_utc=OPEN + timedelta(days=90))["check"]
+    assert (check["state"], check["rebalance_due"], check["next_rebalance_on"]) == ("no_price", True, "2027-03-23")
+
+
+@pytest.mark.parametrize("vti", ["296.99", "297", "300", "303", "303.01"])
+def test_an_open_review_is_offered_exactly_while_it_can_be_applied(db, owned, vti):
+    _, book = owned
+    proposal = review(db, plan_for(db, owned))
+    later = OPEN + timedelta(minutes=5)
+    seed_trades(db, later, VTI=vti)
+    offered = guided.plan_overview(db, book, as_of_utc=later)["check"]["open_review"]
+    try:
+        apply(db, proposal, {**PRICES, "VTI": vti}, later)
+        applied = proposal["id"]
+    except ValueError as refused:
+        assert "moved more than 1%" in str(refused)
+        applied = None
+    assert offered == applied == (proposal["id"] if vti in ("297", "300", "303") else None)
+    assert guided.plan_overview(db, book, as_of_utc=later)["check"]["open_review"] is None or applied is None
+
+
+def test_an_outdated_review_is_not_offered(db, owned):
+    _, book = owned
+
+    def offered(at=OPEN):
+        return guided.plan_overview(db, book, as_of_utc=at)["check"]["open_review"]
+
+    plan = funded(db, owned)
+    before = cash_of(db, book)
+    run(db, "UPDATE paper_accounts SET cash=? WHERE id=?", str(before + 400), book)
+    purchase = review(db, plan)
+    assert purchase["trigger_reason"] == "cash_deployment" and offered() == purchase["id"]
+    run(db, "UPDATE paper_accounts SET cash=? WHERE id=?", str(before + 500), book)
+    assert offered() is None                                                 # more cash than the review spends
+    run(db, "UPDATE paper_accounts SET cash=? WHERE id=?", str(before + 400) + "0", book)
+    assert offered() == purchase["id"]                                       # the same amount, written differently
+    run(db, "UPDATE paper_positions SET shares=shares+1 WHERE account_id=? AND symbol='SGOV'", book)
+    assert offered() is None                                                 # other holdings
+    run(db, "UPDATE paper_positions SET shares=shares-1 WHERE account_id=? AND symbol='SGOV'", book)
+    assert offered(OPEN + timedelta(days=90)) is None                        # the scheduled rebalance is due now
+    assert offered() == purchase["id"]
+    guided.pause_plan(db, book)
+    assert offered() is None
+
+
+def test_overview_check_waits_for_prices_and_stores_nothing(db):
+    profile, book = make_owner(db)
+    guided.create_or_update_plan(db, book=book, profile_id=profile, tier="growth", rebalance_cadence="drift_only")
+    seen = guided.plan_overview(db, book, as_of_utc=OPEN)
+    assert seen["check"]["state"] == "no_price" and seen["check"]["next_rebalance_on"] is None
+    seed_trades(db)
+    assert guided.plan_overview(db, book, as_of_utc=OPEN)["check"]["state"] == "not_funded"
+    assert query(db, "SELECT * FROM guided_rebalance_proposals") == []
+
+
 def test_routes_run_the_whole_flow_for_the_owner(app, db, owned):
     profile, book = owned
     http = client(app, db, profile)

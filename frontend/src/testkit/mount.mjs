@@ -108,14 +108,23 @@ class Handle {
     for (const listener of this.#node.listeners[type] ?? []) listener({ target: this.#node, currentTarget: this.#node, preventDefault() { prevented = true }, stopPropagation() {}, ...event })
     return prevented
   }
-  /** Like a browser, a button of a form sends the form, unless it has another type. */
+  /** Like a browser, a button of a form sends the form, unless it has another type. A `form` attribute names a form elsewhere on the page. */
   press() {
     if (this.fire('click') || (this.#node.attrs.type ?? 'submit') !== 'submit') return
-    for (let node = this.#node.parentNode; node; node = node.parentNode) if (node.tag === 'form') return new Handle(node).fire('submit')
+    const named = this.#node.attrs.form
+    for (let node = this.#node.parentNode; node; node = node.parentNode) {
+      const form = named ? walk(node).find(inner => inner.tag === 'form' && inner.attrs.id === named) : node.tag === 'form' && node
+      if (form) return new Handle(form).fire('submit')
+    }
   }
   set(value) {
     this.#node.value = value
     this.fire('input')
+    this.fire('change')
+  }
+  /** Ticks a checkbox, or unticks it. */
+  check(on = true) {
+    this.#node.checked = on
     this.fire('change')
   }
 }

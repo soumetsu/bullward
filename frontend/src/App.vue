@@ -1040,8 +1040,8 @@ onBeforeUnmount(() => {
   <main v-else-if="guidedPage">
     <p v-if="workspaceError" role="alert">{{ workspaceError }}</p>
     <div class="page-heading">
-      <div><span class="eyebrow">Simulation · Passive allocation</span><h1>Guided Investing</h1>
-        <p>Long-term index funds and bonds. Manual opt-in per local paper portfolio; regular automated trading is disabled while active.</p></div>
+      <div><span class="eyebrow">Paper money · Long-term</span><h1>Guided Investing</h1>
+        <p>Choose a mix of index funds and bonds. This page shows when it needs attention, and you approve every trade.</p></div>
       <PortfolioSwitcher v-if="portfolio" class="book-picker portfolio-picker"
                          :portfolios="portfolios" :model-value="portfolio.id" :disabled="portfolioLocked"
                          @change="selectPortfolio" />

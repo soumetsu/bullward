@@ -567,6 +567,53 @@ def list_distributions(db_path, book, *, limit=50):
 
 # ---------------------------------------------------------------- what the page shows
 
+def _open_review(check, proposals, held, prices, cash):
+    """The id of the stored review that still answers what the plan needs, or None.
+
+    One made for other shares, other cash, another kind of trade, or prices further away than an apply accepts would be
+    refused or would contradict the status, so the page offers a new review instead."""
+    found = next((item for item in proposals if item["status"] == "proposed"), None)
+    if found is None or not check["needs_action"]:
+        return None
+    seen = found["drift"]
+    current = ((found["trigger_reason"] == "cash_deployment") == (check["trigger"] == "cash_deployment")
+               and {symbol: position["shares"] for symbol, position in seen["positions"].items()} == held
+               and _decimal(seen["cash"], "Cash") == _decimal(cash, "Cash")
+               and all(abs(_decimal(prices[item["symbol"]], "The price") - Decimal(item["price"]))
+                       <= Decimal(item["price"]) * MAX_PRICE_MOVE for item in found["trades"]))
+    return found["id"] if current else None
+
+
+def plan_check(plan, held, prices, cash, missing, proposals=(), *, as_of=None):
+    """Where the plan stands and what a review would propose now. Decides exactly like a review; stores nothing.
+
+    ``state`` is paused, no_price, not_funded, rebalance, cash_ready, no_trade or on_target. ``no_trade``: a fund is past
+    the drift limit but no whole-share trade fits, as in a small portfolio. ``next_rebalance_on`` is the first day the
+    calendar asks for a rebalance: None before the first one and on a plan without a calendar."""
+    moment, days, last = _moment(as_of), CADENCE_DAYS[plan["rebalance_cadence"]], plan["last_rebalanced_at"]
+    next_on = _moment(last).date() + timedelta(days=days) if last and days else None
+    check = {"state": "paused", "trigger": None, "needs_action": False, "buy_total": "0", "open_review": None,
+             "rebalance_due": days is not None and (next_on is None or moment.date() >= next_on),
+             "next_rebalance_on": next_on and next_on.isoformat()}
+    if plan["status"] != "active":
+        return check
+    if missing:
+        return {**check, "state": "no_price"}
+    step = evaluate_guided_step(
+        moment, held, prices, cash, tier=plan["tier"], targets=plan["targets"],
+        drift_band_pct=plan["drift_band_pct"], last_rebalanced_at=last,
+        rebalance_cadence=plan["rebalance_cadence"], auto_deploy_cash=plan["auto_deploy_cash"])
+    if not any(held.values()):
+        state = "not_funded"
+    elif step["needs_action"]:
+        state = "cash_ready" if step["trigger"] == "cash_deployment" else "rebalance"
+    else:
+        state = "no_trade" if step["drift"]["breach"] else "on_target"
+    buys = sum((Decimal(item["estimated_value"]) for item in step["trades"] if item["side"] == "buy"), Decimal(0))
+    check.update(state=state, trigger=step["trigger"], needs_action=step["needs_action"], buy_total=str(buys))
+    return {**check, "open_review": _open_review(check, proposals, held, prices, cash)}
+
+
 def plan_overview(db_path, book, *, as_of_utc=None):
     """The plan, the funds held against it, recent reviews and distributions. Read only."""
     book, moment = str(book), _moment(as_of_utc)
@@ -579,11 +626,12 @@ def plan_overview(db_path, book, *, as_of_utc=None):
         proposals = [_proposal(row) for row in connection.execute(
             "SELECT * FROM guided_rebalance_proposals WHERE book=? ORDER BY created_at DESC, rowid DESC LIMIT 10", (book,))]
     prices = {symbol: quote["price"] for symbol, quote in quotes.items() if quote}
-    drift, missing = None, []
+    drift, missing, check = None, [], None
     if plan:
         missing = [s for s in GUIDED_SYMBOLS if s not in prices and (held[s] or plan["targets"].get(s, 0))]
         if not missing:
             drift = compute_drift(held, prices, cash, plan["targets"], drift_band_pct=plan["drift_band_pct"])
-    return {"book": book, "plan": plan, "cash": cash, "holdings": held, "other_holdings": other, "quotes": quotes,
-            "drift": drift, "missing_prices": missing, "proposals": proposals,
+        check = plan_check(plan, held, prices, cash, missing, proposals, as_of=moment)
+    return {"book": book, "plan": plan, "check": check, "cash": cash, "holdings": held, "other_holdings": other,
+            "quotes": quotes, "drift": drift, "missing_prices": missing, "proposals": proposals,
             "distributions": list_distributions(db_path, book)}

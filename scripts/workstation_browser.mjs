@@ -2855,16 +2855,25 @@ async function checkAccountsAndOnboarding() {
   })
   await text('h1', 'Guided Investing', true)
   await wait('Guided Investing pre-selects Growth tier and waits for manual opt-in', () =>
-    document.querySelector('[data-testid="guided-status"]')?.innerText.includes('Not opted in') &&
+    document.querySelector('[data-testid="guided-status"]')?.innerText.includes('Not started') &&
     document.querySelector('[data-testid="guided-preferred-tier-note"]')?.innerText.includes('Growth') &&
     document.querySelector('[data-testid="guided-tier-selector"] input[value="growth"]')?.checked === true)
-  await wait('click Opt in & start plan', () => {
+  await wait('click Start plan', () => {
     const btn = document.querySelector('[data-testid="guided-save-btn"]')
     if (!btn || btn.disabled) return false
     btn.click()
     return true
   })
   await text('[data-testid="guided-status"]', 'Growth · Active')
+  await wait('an active plan leads with its status, folds the settings away and flags no fund before the first purchase', () => {
+    const page = document.querySelector('[data-testid="guided-investing"]')
+    const settings = page.querySelector('[data-testid="guided-settings"]')
+    return page.querySelector('[data-testid="guided-state"]')?.innerText.trim().length > 0 &&
+      settings?.tagName === 'DETAILS' && settings.open === false &&
+      settings.querySelector('[data-testid="guided-advanced"]')?.open === false &&
+      page.querySelectorAll('[data-testid="guided-allocation-table"] .outside').length === 0 &&
+      page.scrollWidth <= page.clientWidth + 1
+  })
   await link('Dashboard')
   await text('[data-testid="guided-plan-badge"]', 'GUIDED · GROWTH')
   await link('Paper Trade automation')
@@ -2879,11 +2888,28 @@ async function checkAccountsAndOnboarding() {
     return true
   })
   await text('[data-testid="guided-status"]', 'Growth · Paused')
+  await evaluate(() => {
+    const limit = document.querySelector('#guided-drift')
+    limit.value = '99'
+    limit.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await wait('a refused setting inside two closed folds is shown instead of sent', () => {
+    const save = document.querySelector('[data-testid="guided-unsaved-save"]')
+    if (save?.innerText.trim() !== 'Save and resume') return false
+    const folds = ['guided-settings', 'guided-advanced'].map(id => document.querySelector(`[data-testid="${id}"]`))
+    for (const fold of folds) fold.open = false
+    save.click()
+    return folds.every(fold => fold.open) && document.activeElement?.id === 'guided-drift'
+  })
+  await button('Discard changes')
+  await wait('discarding brings the saved settings and Resume back', () =>
+    document.querySelector('#guided-drift')?.value === '5' && !document.querySelector('[data-testid="guided-unsaved"]') &&
+    document.querySelector('[data-testid="guided-resume-btn"]')?.innerText.trim() === 'Resume plan')
   await link('Paper Trade automation')
   await wait('Automation unlocks after pausing Guided Investing', () =>
     !document.querySelector('[data-testid="automation-guided-lock"]') &&
     document.querySelector('#auto-horizon-heading')?.innerText.includes('Active (24h+)'))
-  console.log('Browser PASS: dedicated Guided Investing page, passive onboarding default + tier preselection, manual opt-in disabling automation, and unlock on pause.')
+  console.log('Browser PASS: dedicated Guided Investing page, passive onboarding default + tier preselection, manual opt-in disabling automation, refused hidden setting shown, and unlock on pause.')
 
   await link('User accounts')
   await text('[data-testid="account-security"]', 'smoke.trader')

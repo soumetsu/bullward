@@ -73,7 +73,7 @@ const glossary = {
 }
 // A term that means something else in one place.
 const overrides = {
-  'Guided Investing': { 'drift band': ['Drift band', 'A fund is rebalanced when its weight is 5 points or more from target, and each quarter.'] },
+  'Guided Investing': { 'drift band': ['Drift limit', 'How far a fund may move from its target before a rebalance is suggested. At 5 points, a 60% fund can sit anywhere between 55% and 65%. Most people never need to change it.'] },
 }
 
 /** {title, summary} for a registered term, or null. */
