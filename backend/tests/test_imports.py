@@ -1441,9 +1441,11 @@ def test_watchlist_keeps_the_500_symbol_limit(http, temp_db):
 # ---------------------------------------------------------------------------- lookups under the write lock
 
 def test_guard_lookups_use_indexes(temp_db):
+    # Two indexes start with the same columns over the same rows, and which one is taken depends on the SQLite version.
+    managed = ("automation_positions_book_symbol_active", "scanner_active_positions")
     with closing(sqlite3.connect(temp_db)) as c:
         for sql, index in ((imports.ORDERS, "scanner_pending_orders"), (imports.TICKETS, "tickets_working"),
-                           (imports.MANAGED, "automation_positions_book_symbol_active"),
+                           (imports.MANAGED, managed),
                            (imports.LAST_BATCH["portfolio"], "import_batches_book"),
                            (imports.LAST_BATCH["watchlist"], "import_batches_watchlist"),
                            (imports.LAST_FILLS, "scanner_last_fill"),
@@ -1451,4 +1453,5 @@ def test_guard_lookups_use_indexes(temp_db):
                            (imports.LATEST_EVENTS[1], "portfolio_adjustments_time"),
                            (imports.LATEST_EVENTS[2], "standing_portfolio_days")):
             plan = " ".join(row[-1] for row in c.execute("EXPLAIN QUERY PLAN " + sql, ("a",) * sql.count("?")))
-            assert index in plan and "SCAN" not in plan and "TEMP B-TREE" not in plan, plan
+            names = (index,) if isinstance(index, str) else index
+            assert any(name in plan for name in names) and "SCAN" not in plan and "TEMP B-TREE" not in plan, plan
