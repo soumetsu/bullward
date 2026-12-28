@@ -316,6 +316,28 @@ def _parse_ts(raw) -> datetime:
     return dt.astimezone(UTC)
 
 
+MIN_MINUTE_COVERAGE_RATIO = 0.80
+
+_STRATEGY_WINDOWS: dict[str, tuple[dtime, dtime]] = {
+    "open_dip_reclaim": (dtime(9, 35), dtime(12, 0)),
+    "gap_and_go": (dtime(9, 45), dtime(12, 0)),
+    "squeeze_breakout": (dtime(10, 0), dtime(14, 45)),
+    "vwap_trend_pullback": (dtime(10, 0), dtime(14, 45)),
+    "ibs_flush_snapback": (dtime(9, 50), dtime(14, 45)),
+}
+
+
+def _bar_has_coverage(obs: int | None, exp: int | None) -> bool:
+    """Require >=80% minute coverage for multi-minute buckets (4/5 on 5m, 12/15 on 15m, 48/60 on 1h)
+    so occasional zero-trade minutes on quieter tickers do not lock out the session, while severely
+    truncated buckets remain rejected."""
+    if obs is None or exp is None:
+        return True
+    if exp <= 1:
+        return obs >= exp
+    return obs >= math.ceil(exp * MIN_MINUTE_COVERAGE_RATIO)
+
+
 def _normalize_bars(bars: list[dict], candle_timestamp: str) -> list[dict]:
     """Strictly causal bar list up to and including ``candle_timestamp`` (completed bars only)."""
     cutoff_ts = _parse_ts(candle_timestamp)
@@ -338,7 +360,7 @@ def _normalize_bars(bars: list[dict], candle_timestamp: str) -> list[dict]:
         exp = bar.get("expected_minutes")
         obs_i = int(obs) if isinstance(obs, (int, float)) and not isinstance(obs, bool) else None
         exp_i = int(exp) if isinstance(exp, (int, float)) and not isinstance(exp, bool) else None
-        complete = True if (obs_i is None or exp_i is None) else (obs_i >= exp_i)
+        complete = _bar_has_coverage(obs_i, exp_i)
         et = ts.astimezone(EASTERN)
         out.append({
             "timestamp": ts, "et": et, "open": o, "high": max(h, o, c),
@@ -873,6 +895,21 @@ def evaluate_ensemble(
 
     winners = sorted(bullish or bearish, key=lambda item: (-item[0], item[1]))
     if not winners:
+        clock = last["et"].time()
+        in_window = any(
+            lo <= clock <= hi
+            for name in config.strategies
+            for lo, hi in (_STRATEGY_WINDOWS[name],)
+        )
+        if not in_window and config.strategies:
+            earliest = min(_STRATEGY_WINDOWS[name][0] for name in config.strategies)
+            latest = max(_STRATEGY_WINDOWS[name][1] for name in config.strategies)
+            no_setup_msg = (
+                f"Outside active playbook entry windows "
+                f"({earliest.strftime('%H:%M')}–{latest.strftime('%H:%M')} ET; bar {clock.strftime('%H:%M')} ET)."
+            )
+        else:
+            no_setup_msg = f"No high-risk intraday setup triggered across {len(config.strategies)} active strategies."
         return {
             "strategy": HIGH_RISK_INTRADAY_STRATEGY,
             "candle": candle_timestamp,
@@ -890,7 +927,7 @@ def evaluate_ensemble(
             "vwap": round(vw, 6) if vw is not None else None,
             "atr": round(atr, 6) if atr else None,
             "rvol": round(rvol, 3) if rvol is not None else None,
-            "explanation": f"No high-risk intraday setup triggered across {len(config.strategies)} active strategies.",
+            "explanation": no_setup_msg,
             "components": components,
         }
 

@@ -528,6 +528,7 @@ test('AutomationDesk defaults Legacy to classic engine and includes high-risk in
   // PortfolioSwitcher on AutomationDesk must stay enabled while an automation is active so owners can switch books
   assert.doesNotMatch(src, /<fieldset[^>]*:disabled="[^"]*\bactive\b[^"]*"[^>]*>\s*<PortfolioSwitcher/, 'PortfolioSwitcher must not sit inside a fieldset disabled by active')
   assert.match(src, /<PortfolioSwitcher class="setup-portfolio"[^>]*:disabled="busy \|\| savingRisk"/)
+  assert.match(src, /data-testid="hr-instrument">[\s\S]*?Options \(CALL \/ PUT\)[\s\S]*?Shares \+ options<\/option>/)
 })
 
 test('a proposal that passes the base bar only is never called a failure and shows why', () => {

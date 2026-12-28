@@ -1238,9 +1238,9 @@ onBeforeUnmount(()=>{attachController?.abort();closedRead?.abort();recReadTracke
               </label>
               <label>Instrument
                 <select v-model="options" :disabled="active || paused || busy || savingRisk || guidedOptedIn" data-testid="hr-instrument">
-                  <option :value="false">Shares</option>
-                  <option :value="true">Options · Legacy</option>
-                  <option value="both">Shares + options · Legacy</option>
+                  <option :value="false">Shares (long only)</option>
+                  <option :value="true">Options (CALL / PUT)</option>
+                  <option value="both">Shares + options</option>
                 </select>
               </label>
               <label v-if="options" class="hr-0dte">

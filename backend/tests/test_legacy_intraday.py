@@ -324,7 +324,7 @@ class LegacyIntradayUnitTests(unittest.TestCase):
         self.assertFalse(live_execution.LIVE_AUTOMATION_ACTIVATION_ALLOWED)
 
     def test_incomplete_bucket_zero_volume_truncated_gap_and_ibs_single_pulse(self):
-        # 1. Incomplete decision bucket (1/5 observed minutes) MUST be skipped
+        # 1. Incomplete decision bucket (1/5 observed minutes) MUST be skipped; 80%+ quiet-minute coverage (4/5, 12/15) passes
         bars, candle = _open_dip_reclaim_bars(1)
         bars[-1] = dict(bars[-1], observed_minutes=1, expected_minutes=5)
         res_inc = legacy_intraday.evaluate_ensemble(
@@ -333,6 +333,37 @@ class LegacyIntradayUnitTests(unittest.TestCase):
         self.assertFalse(res_inc["ready"])
         self.assertEqual(res_inc["signal"], 0)
         self.assertIn("incomplete minute coverage", res_inc["explanation"])
+
+        self.assertTrue(legacy_intraday._bar_has_coverage(4, 5))
+        self.assertFalse(legacy_intraday._bar_has_coverage(3, 5))
+        self.assertTrue(legacy_intraday._bar_has_coverage(12, 15))
+        self.assertTrue(legacy_intraday._bar_has_coverage(14, 15))
+        self.assertFalse(legacy_intraday._bar_has_coverage(11, 15))
+        self.assertTrue(legacy_intraday._bar_has_coverage(1, 1))
+        self.assertFalse(legacy_intraday._bar_has_coverage(0, 1))
+
+        bars_quiet, candle_quiet = _open_dip_reclaim_bars(1)
+        bars_quiet[-1] = dict(bars_quiet[-1], observed_minutes=4, expected_minutes=5)
+        res_quiet = legacy_intraday.evaluate_ensemble(
+            bars_quiet, candle_quiet, {"tier": "very_high", "strategies": ["open_dip_reclaim"]}, horizon="scalp", interval="5m",
+        )
+        self.assertTrue(res_quiet["ready"])
+        self.assertEqual(res_quiet["signal"], 1)
+
+        # Outside playbook entry window (e.g. 15:15 ET) explains the active window clearly
+        late_bars = [
+            _bar(datetime(2026, 12, 14, 9, 30, tzinfo=EASTERN) + timedelta(minutes=5 * i), 100.0, 100.5, 99.5, 100.0)
+            for i in range(55)
+        ] + [
+            _bar(datetime(2026, 12, 15, 9, 30, tzinfo=EASTERN) + timedelta(minutes=5 * i), 100.0, 100.5, 99.5, 100.0)
+            for i in range(70)
+        ]
+        res_late = legacy_intraday.evaluate_ensemble(
+            late_bars, late_bars[-1]["timestamp"], {"tier": "max_risk"}, horizon="scalp", interval="5m",
+        )
+        self.assertTrue(res_late["ready"])
+        self.assertEqual(res_late["signal"], 0)
+        self.assertIn("Outside active playbook entry windows", res_late["explanation"])
 
         # 2. Zero/missing volume produces vwap=None & rvol=None and does not trigger VWAP or squeeze strategies
         bars_zv, candle_zv = _open_dip_reclaim_bars(1)
