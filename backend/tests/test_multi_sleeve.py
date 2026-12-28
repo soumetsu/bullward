@@ -177,7 +177,7 @@ def test_paper_entry_reserves_risk_and_records_thesis_at_actual_fill(temp_db, mo
         for symbol in ("AAPL", "SPY"):
             candles = bars(days=len(sessions))
             connection.executemany(
-                """INSERT INTO history_bars (symbol,interval,ts_ms,source,open,high,low,close,volume,session,fetched_at_ms)
+                """INSERT OR REPLACE INTO history_bars (symbol,interval,ts_ms,source,open,high,low,close,volume,session,fetched_at_ms)
                    VALUES (?,'1d',?,'schwab',?,?,?,?,?,'regular',?)""",
                 [(symbol, risk.to_ms(opened), bar["open"], bar["high"], bar["low"], bar["close"], bar["volume"],
                   risk.to_ms(closed)) for (opened, closed), bar in zip(sessions, candles)])
@@ -223,3 +223,186 @@ def test_explicit_paper_opt_in_survives_standing_settings_round_trip(temp_db, mo
     assert restored["multi_day_options_sleeve"]
     assert restored["ai_target_advisor_enabled"]
     assert not restored["allow_0dte"]
+
+
+def _seed_schwab_daily(db_path, symbols, through_as_of):
+    dates = [through_as_of.date() - timedelta(days=i) for i in reversed(range(380))]
+    sessions = [bounds for day in dates if (bounds := session_bounds(day)) and bounds[1] <= through_as_of]
+    with paper.transaction(db_path) as connection:
+        for symbol in symbols:
+            candles = bars(days=len(sessions), as_of=through_as_of)
+            connection.executemany(
+                """INSERT OR REPLACE INTO history_bars (symbol,interval,ts_ms,source,open,high,low,close,volume,session,fetched_at_ms)
+                   VALUES (?,'1d',?,'schwab',?,?,?,?,?,'regular',?)""",
+                [(symbol, risk.to_ms(opened), bar["open"], bar["high"], bar["low"], bar["close"], bar["volume"],
+                  risk.to_ms(closed)) for (opened, closed), bar in zip(sessions, candles)])
+
+
+def test_overnight_multi_sleeve_start_allocates_at_upcoming_open(temp_db, monkeypatch):
+    """A Multi-Sleeve run started after the prior close (e.g. overnight after a holiday) trades at the next open."""
+    prior_close = session_bounds(date(2026, 12, 24))[1]   # Christmas Eve early close 13:00 ET (18:00 UTC)
+    mon_open, _ = session_bounds(date(2026, 12, 28))      # Monday Dec 28 09:30 ET (14:30 UTC)
+
+    class Clock(datetime):
+        clock = datetime(2026, 12, 28, 5, 14, 48, tzinfo=UTC)   # 00:14:48 ET (after Dec 24 close, before Dec 28 open)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.clock.astimezone(tz) if tz else cls.clock
+
+    monkeypatch.setattr(pa, "datetime", Clock)
+    monkeypatch.setattr(paper, "datetime", Clock)
+    monkeypatch.delenv("INVEST_DISABLE_OVERNIGHT", raising=False)
+    state = pa.start_automation(temp_db, pa.AutomationStart(
+        symbols=["AAPL", "SPY"], symbol="AAPL", horizon="multi_sleeve", news_mode="off"))
+    assert state["multi_sleeve_status"]["evaluated_today"] is False
+    _seed_schwab_daily(temp_db, ("AAPL", "SPY"), prior_close)
+
+    Clock.clock = mon_open + timedelta(minutes=3)
+    for symbol in ("AAPL", "SPY"):
+        trade(temp_db, symbol, 141, Clock.clock)
+    engine = EntryEngine(temp_db)
+    results = engine.portfolio_pass(Clock.clock)
+    assert any(status == "pending" and symbol == "AAPL" for _, symbol, _, status in results)
+    # Idempotent inside the same 09:33-09:35 ET window.
+    assert engine.portfolio_pass(Clock.clock + timedelta(seconds=30)) == []
+
+
+def test_multi_sleeve_started_at_or_after_open_waits_for_next_session(temp_db, monkeypatch):
+    """A Multi-Sleeve run started at or after today's regular open must not trade today's open."""
+    prior_close = session_bounds(date(2026, 12, 24))[1]
+    mon_open, _ = session_bounds(date(2026, 12, 28))
+
+    class Clock(datetime):
+        clock = mon_open + timedelta(minutes=1)   # 09:31 ET, after the 09:30 ET open
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.clock.astimezone(tz) if tz else cls.clock
+
+    monkeypatch.setattr(pa, "datetime", Clock)
+    monkeypatch.setattr(paper, "datetime", Clock)
+    monkeypatch.delenv("INVEST_DISABLE_OVERNIGHT", raising=False)
+    pa.start_automation(temp_db, pa.AutomationStart(
+        symbols=["AAPL", "SPY"], symbol="AAPL", horizon="multi_sleeve", news_mode="off"))
+    _seed_schwab_daily(temp_db, ("AAPL", "SPY"), prior_close)
+
+    Clock.clock = mon_open + timedelta(minutes=3)
+    for symbol in ("AAPL", "SPY"):
+        trade(temp_db, symbol, 141, Clock.clock)
+    engine = EntryEngine(temp_db)
+    assert engine.portfolio_pass(Clock.clock) == []
+
+
+def test_stale_spy_or_cold_history_defers_without_permanently_marking_open(temp_db, monkeypatch):
+    """Stale SPY or empty bars must not trade or permanently burn the opening window before bars finish syncing."""
+    prior_close = session_bounds(date(2026, 12, 24))[1]
+    older_close = session_bounds(date(2026, 12, 23))[1]
+    mon_open, _ = session_bounds(date(2026, 12, 28))
+
+    class Clock(datetime):
+        clock = datetime(2026, 12, 28, 5, 14, 48, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.clock.astimezone(tz) if tz else cls.clock
+
+    monkeypatch.setattr(pa, "datetime", Clock)
+    monkeypatch.setattr(paper, "datetime", Clock)
+    monkeypatch.delenv("INVEST_DISABLE_OVERNIGHT", raising=False)
+    pa.start_automation(temp_db, pa.AutomationStart(
+        symbols=["AAPL", "SPY"], symbol="AAPL", horizon="multi_sleeve", news_mode="off"))
+    # AAPL is fresh through Dec 24, but SPY is stale (ends Dec 23): must NOT enter and must NOT mark evaluated.
+    _seed_schwab_daily(temp_db, ("AAPL",), prior_close)
+    _seed_schwab_daily(temp_db, ("SPY",), older_close)
+
+    Clock.clock = mon_open + timedelta(minutes=3)
+    for symbol in ("AAPL", "SPY"):
+        trade(temp_db, symbol, 141, Clock.clock)
+    engine = EntryEngine(temp_db)
+    assert engine.portfolio_pass(Clock.clock) == []
+
+    # Once SPY's Dec 24 bar lands inside the same 09:33-09:35 ET window, the next pass allocates cleanly.
+    _seed_schwab_daily(temp_db, ("SPY",), prior_close)
+    Clock.clock = mon_open + timedelta(minutes=3, seconds=30)
+    for symbol in ("AAPL", "SPY"):
+        trade(temp_db, symbol, 141, Clock.clock)
+    results = engine.portfolio_pass(Clock.clock)
+    assert any(status == "pending" and symbol == "AAPL" for _, symbol, _, status in results)
+
+
+def test_multi_sleeve_entry_rechecks_run_floor_after_pause_resume(temp_db, monkeypatch):
+    """If a run is paused and resumed at/after today's open while allocating, entry submission refuses."""
+    prior_close = session_bounds(date(2026, 12, 24))[1]
+    mon_open, _ = session_bounds(date(2026, 12, 28))
+
+    class Clock(datetime):
+        clock = datetime(2026, 12, 28, 5, 14, 48, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.clock.astimezone(tz) if tz else cls.clock
+
+    monkeypatch.setattr(pa, "datetime", Clock)
+    monkeypatch.setattr(paper, "datetime", Clock)
+    monkeypatch.delenv("INVEST_DISABLE_OVERNIGHT", raising=False)
+    state = pa.start_automation(temp_db, pa.AutomationStart(
+        symbols=["AAPL", "SPY"], symbol="AAPL", horizon="multi_sleeve", news_mode="off"))
+    run_id = state["run"]["id"]
+    _seed_schwab_daily(temp_db, ("AAPL", "SPY"), prior_close)
+
+    # Simulate pause+resume at 09:33:10 ET (run_floor >= mon_open) just before entry claims.
+    Clock.clock = mon_open + timedelta(minutes=3, seconds=10)
+    with paper.transaction(temp_db) as connection:
+        connection.execute("UPDATE paper_automation_runs SET resumed_at=? WHERE id=?", (paper.stamp(Clock.clock), run_id))
+        run = dict(pa._run(connection, run_id))
+        cfg = pa._settings(connection, run_id)
+        version = standing.settings(connection, run_id)[0]
+    entry = {"symbol": "AAPL", "sleeve": "momentum", "quantity": 10, "entry_price": 141.0, "stop_price": 135.0,
+             "stop_distance": 6.0, "thesis": {"atr": 2.0}}
+    status = pa._submit_multi_entry(temp_db, run, cfg, "balanced", entry,
+                                    session_bounds(date(2026, 12, 24))[0].strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                    mon_open, version, Clock.clock)
+    assert status == "outside_run"
+
+
+def test_route_exit_transactional_guard_blocks_stale_discretionary_exit(temp_db, monkeypatch):
+    """When the transactional guard fails (e.g. run paused/resumed mid-pass), _route_exit leaves position open."""
+    prior_close = session_bounds(date(2026, 12, 24))[1]
+    mon_open, _ = session_bounds(date(2026, 12, 28))
+
+    class Clock(datetime):
+        clock = datetime(2026, 12, 28, 5, 14, 48, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.clock.astimezone(tz) if tz else cls.clock
+
+    monkeypatch.setattr(pa, "datetime", Clock)
+    monkeypatch.setattr(paper, "datetime", Clock)
+    monkeypatch.delenv("INVEST_DISABLE_OVERNIGHT", raising=False)
+    state = pa.start_automation(temp_db, pa.AutomationStart(
+        symbols=["AAPL", "SPY"], symbol="AAPL", horizon="multi_sleeve", news_mode="off"))
+    run_id = state["run"]["id"]
+    _seed_schwab_daily(temp_db, ("AAPL", "SPY"), prior_close)
+
+    Clock.clock = mon_open + timedelta(minutes=3)
+    for symbol in ("AAPL", "SPY"):
+        trade(temp_db, symbol, 141, Clock.clock)
+    engine = EntryEngine(temp_db)
+    assert any(status == "pending" for _, _, _, status in engine.portfolio_pass(Clock.clock))
+    Clock.clock += timedelta(seconds=10)
+    trade(temp_db, "AAPL", 141, Clock.clock)
+    paper.process_live_account(temp_db)
+    pa.monitor_exits(temp_db, now=Clock.clock)
+
+    with pa._reader(temp_db) as c:
+        row = dict(c.execute("SELECT * FROM automation_positions WHERE run=? AND symbol='AAPL'", (run_id,)).fetchone())
+    assert row["status"] == "open"
+    decision = risk.ExitDecision("exit", "momentum_rank_exit", None, row["high_water"])
+    result = pa._route_exit(temp_db, row, decision, {}, lambda *a, **k: None, Clock.clock, guard=lambda c: False)
+    assert result == "outside_run"
+    with pa._reader(temp_db) as c:
+        after = c.execute("SELECT status, exit_attempts FROM automation_positions WHERE id=?", (row["id"],)).fetchone()
+        sells = c.execute("SELECT COUNT(*) FROM paper_orders WHERE side='sell'").fetchone()[0]
+    assert (after["status"], after["exit_attempts"], sells) == ("open", 0, 0)

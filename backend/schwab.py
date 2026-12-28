@@ -318,13 +318,21 @@ class SchwabClient:
 
     async def aclose(self) -> None:
         with self._lock:
+            inflight, self._inflight = self._inflight, None
             client, self._http, self._http_loop = self._http, None, None
+        if inflight is not None and not inflight[1].done():
+            inflight[1].cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(inflight[1]), timeout=1.0)
+            except (asyncio.CancelledError, TimeoutError, Exception):
+                pass
         if client is not None and not client.is_closed:
             await client.aclose()
 
-    async def _token_request(self, form: dict) -> dict:
+    async def _token_request(self, form: dict, *, admitted: bool = False) -> dict:
         basic = base64.b64encode(f"{client_id()}:{_client_secret()}".encode()).decode()
-        await self.limiter.acquire()
+        if not admitted:
+            await self.limiter.acquire()
         try:
             response = await self._http_client().post(
                 TOKEN_PATH_URL, data=form,
@@ -398,13 +406,14 @@ class SchwabClient:
             "updated_at": now,
         }
 
-    async def _refresh(self) -> str:
+    async def _refresh(self, *, admitted: bool = False) -> str:
         version, token = self._version, self._load() or {}
         refresh_token = token.get("refresh_token")
         if not refresh_token:
             raise SchwabError("Schwab login required.", 401)
         try:
-            body = await self._token_request({"grant_type": "refresh_token", "refresh_token": refresh_token})
+            body = await self._token_request({"grant_type": "refresh_token", "refresh_token": refresh_token},
+                                             admitted=admitted)
         except SchwabError as exc:
             if exc.status == 401 and self._version == version:
                 with self._lock:
@@ -426,7 +435,7 @@ class SchwabClient:
         log.info("Schwab access token refreshed.")
         return record["access_token"]
 
-    async def access_token(self) -> str:
+    async def access_token(self, *, leave: int = 0) -> str:
         """Valid access token, refreshing single-flight when fewer than five minutes remain."""
         state = self.state()
         if state == "unconfigured":
@@ -441,9 +450,21 @@ class SchwabClient:
         loop = asyncio.get_running_loop()
         with self._lock:
             current = self._inflight
-            if current is None or current[0] is not loop or current[1].done():
-                current = (loop, loop.create_task(self._refresh()))
-                self._inflight = current
+            if current is not None and (current[0] is not loop or current[1].done()):
+                current = None
+        if current is None:
+            # Admit against the caller's reserve BEFORE spawning the single-flight refresh task so a
+            # rate-limited background caller never creates a shared failing refresh for priority callers,
+            # and an already-admitted refresh is shared without duplicate refresh-token rotation.
+            await self.limiter.acquire(leave=leave)
+            with self._lock:
+                token = self._token or {}
+                if not self._invalid and float(token.get("access_expires_at") or 0) - self.clock() > REFRESH_MARGIN:
+                    return token["access_token"]
+                current = self._inflight
+                if current is None or current[0] is not loop or current[1].done():
+                    current = (loop, loop.create_task(self._refresh(admitted=True)))
+                    self._inflight = current
         try:
             return await asyncio.shield(current[1])
         finally:
@@ -481,8 +502,9 @@ class SchwabClient:
     async def request(self, method: str, path: str, *, params=None, json_body=None, for_order=False) -> httpx.Response:
         if method != "GET" or json_body is not None or not READ_PATHS.fullmatch(path):
             raise SchwabError("This Schwab client is read-only.", 403)
-        token = await self.access_token()
-        await self.limiter.acquire(leave=0 if for_order or path.startswith("/trader/") else self.limiter.kept)
+        leave = 0 if for_order or path.startswith("/trader/") else self.limiter.kept
+        token = await self.access_token(leave=leave)
+        await self.limiter.acquire(leave=leave)
         try:
             response = await self._http_client().request(
                 method, path, params=params, json=json_body,

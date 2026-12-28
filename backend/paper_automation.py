@@ -483,6 +483,9 @@ def start_automation(db_path, settings, *, replace_paused=None, standing_limits=
                                     datetime.fromisoformat(started))
     for state in stored:
         strategy_selection.remember(run_id, state["symbol"], state)
+    if not replay:
+        from . import daily_history_sync
+        daily_history_sync.wake()
     return automation_state(db_path, run_id)
 
 
@@ -1964,6 +1967,19 @@ def _live_multi_positions(reader, run):
     return rows, positions
 
 
+def _multi_run_still_valid(connection, run_id, version, cutoff, now):
+    """Recheck run state, floor, settings version and decision age before claiming a Multi-Sleeve action."""
+    from . import standing
+    current = _run(connection, run_id)
+    return (
+        bool(current["enabled"])
+        and not paused(current)
+        and stamp(cutoff) > run_floor(current)
+        and standing.settings(connection, run_id)[0] == version
+        and now - cutoff < MAX_DECISION_AGE
+    )
+
+
 def run_multi_sleeve(db_path, run, now, opened, closed, cutoff):
     """Read completed daily history once, then issue bounded proposals through the existing paper guards."""
     from . import standing
@@ -1972,7 +1988,9 @@ def run_multi_sleeve(db_path, run, now, opened, closed, cutoff):
     book, run_id = run["book"], run["id"]
     with _reader(db_path) as reader:
         latest = _run(reader, run_id)
-        if not latest["enabled"] or paused(latest) or stamp(closed) <= run_floor(latest):
+        # Multi-Sleeve allocates at the session open (cutoff = bounds[0]) from prior completed daily closes.
+        # A run started or resumed before today's open must evaluate at today's open rather than skipping a day.
+        if not latest["enabled"] or paused(latest) or stamp(cutoff) <= run_floor(latest):
             return []
         cfg = _settings(reader, run_id)
         if cfg.get("horizon") != MULTI_SLEEVE or reader.execute(
@@ -1996,7 +2014,15 @@ def run_multi_sleeve(db_path, run, now, opened, closed, cutoff):
         symbols = set(run["symbols"]) | rows.keys()
         references = {"SPY", *universe.SECTOR_ETFS, *config.defensive_etfs}
         bars = _daily_portfolio_bars(reader, sorted(symbols | references), opened, closed)
-        eligible = {s for s in symbols if s in bars and bars[s][-1]["timestamp"] == stamp(closed)}
+        expected_close = stamp(closed)
+        fresh_bars = {s: series for s, series in bars.items() if series and series[-1]["timestamp"] == expected_close}
+        spy_fresh = "SPY" in fresh_bars
+        # Gate both entry candidates and reference inputs (SPY regime, defensive ETFs) on the expected prior close.
+        eligible = (symbols & fresh_bars.keys()) if spy_fresh else set()
+        if not spy_fresh or (not eligible and not rows):
+            # Cold or incomplete history: do not permanently mark this open evaluated so a later pass inside
+            # the opening window can still run once bars finish syncing.
+            return []
         events = {s: multi_sleeve.read_event_status(s, now, db_path=db_path,
                   window_trading_days=config.blackout_trading_days) for s in sorted(eligible | rows.keys())}
         adverse = {s: {} for s in sorted(eligible | rows.keys()) if _multi_adverse(db_path, reader, run_id, s, now,
@@ -2012,12 +2038,15 @@ def run_multi_sleeve(db_path, run, now, opened, closed, cutoff):
                            for s, p in stock_positions.items())
     equity = float(basis["equity"])
     allocation = multi_sleeve._allocate(
-        now, bars, equity=equity, cash=float(basis["cash"]), open_positions=stock_positions,
+        now, fresh_bars, equity=equity, cash=float(basis["cash"]), open_positions=stock_positions,
         working_buy_risk=max(0, risk_dollars - marked_stop_risk) if math.isfinite(risk_dollars) else equity,
         config=config, event_statuses=events, adverse_news=adverse, entry_symbols=eligible - (rows.keys() - stock_positions.keys()),
     )
     defensive = allocation["defensive_allocation"]
-    if defensive:
+    held_defensive_stale = any(s in rows and s not in fresh_bars for s in config.defensive_etfs)
+    if held_defensive_stale:
+        allocation["exits"] = [a for a in allocation["exits"] if a.get("reason") != "defensive_rebalance"]
+    if defensive and not held_defensive_stale and defensive["symbol"] in fresh_bars:
         symbol = defensive["symbol"]
         held = rows.get(symbol)
         difference = defensive["quantity"] - (held["quantity"] if held else 0)
@@ -2028,41 +2057,51 @@ def run_multi_sleeve(db_path, run, now, opened, closed, cutoff):
                 defensive, sleeve="defensive", event_status="etf_exempt",
                 thesis={"regime": allocation["macro_regime"]["label"], "sleeve": "defensive"}))
     result = []
+    aborted = False
+    exit_guard = lambda c: _multi_run_still_valid(c, run_id, version, cutoff, datetime.now(UTC))
     for action in allocation["exits"]:
         row = rows[action["symbol"]]
         if action["reason"] not in ("momentum_rank_exit", "mean_reversion_target", "defensive_rebalance"):
             continue
-        if action["reason"] == "mean_reversion_target" and action.get("price") != bars[action["symbol"]][-1]["close"]:
+        if action["reason"] == "mean_reversion_target" and action.get("price") != fresh_bars[action["symbol"]][-1]["close"]:
             continue   # The intrabar target is handled by the executable-price monitor.
         if _chase(row) and action["reason"] != "defensive_rebalance":
             continue
         decision = risk_rules.ExitDecision("exit", action["reason"], None, row["high_water"])
-        status = _route_exit(db_path, row, decision, {}, venues.submit, now, quantity=action["quantity"])
+        status = _route_exit(db_path, row, decision, {}, venues.submit, now, quantity=action["quantity"],
+                             guard=exit_guard)
+        if status == "outside_run":
+            aborted = True
+            break
         result.append((run_id, row["symbol"], candle, status or "exit_unavailable"))
-    for entry in allocation["entries"]:
-        status = _submit_multi_entry(db_path, run, cfg, level, entry, candle, cutoff, version, now)
-        result.append((run_id, entry["symbol"], candle, status))
+    if not aborted:
+        for entry in allocation["entries"]:
+            status = _submit_multi_entry(db_path, run, cfg, level, entry, candle, cutoff, version, now)
+            result.append((run_id, entry["symbol"], candle, status))
+            if status == "outside_run":
+                aborted = True
+                break
     updated_atr = {rows[symbol]["id"]: atr for symbol in stock_positions.keys() & eligible
-                   if stock_positions[symbol]["sleeve"] != "defensive" and (atr := multi_sleeve._atr(bars[symbol]))}
+                   if stock_positions[symbol]["sleeve"] != "defensive" and (atr := multi_sleeve._atr(fresh_bars[symbol]))}
     with transaction(db_path) as connection:
         for position_id, atr in updated_atr.items():
             connection.execute(
                 """UPDATE automation_positions SET exit_state=json_set(exit_state,'$.atr',?)
                    WHERE id=? AND status='open' AND exit_state IS NOT NULL AND
                          json_extract(exit_state,'$.atr') IS NOT ?""", (atr, position_id, atr))
-        connection.execute(
-            """INSERT OR IGNORE INTO paper_automation_jobs
-               (id,run_id,book,symbol,interval,strategy,candle,cutoff,status,reason,settings_version)
-               VALUES (?,?,?,?,'1d',?,?,?,'no_order',?,?)""",
-            (str(uuid4()), run_id, book, run["symbol"], marker, candle, stamp(cutoff),
-             f"Daily Multi-Sleeve allocation evaluated {len(eligible)} symbols ({allocation['macro_regime']['label']}).",
-             version),
-        )
+        if not aborted or result:
+            connection.execute(
+                """INSERT OR IGNORE INTO paper_automation_jobs
+                   (id,run_id,book,symbol,interval,strategy,candle,cutoff,status,reason,settings_version)
+                   VALUES (?,?,?,?,'1d',?,?,?,'no_order',?,?)""",
+                (str(uuid4()), run_id, book, run["symbol"], marker, candle, stamp(cutoff),
+                 f"Daily Multi-Sleeve allocation evaluated {len(eligible)} symbols ({allocation['macro_regime']['label']}).",
+                 version),
+            )
     return result
 
 
 def _submit_multi_entry(db_path, run, cfg, level, entry, candle, cutoff, version, now):
-    from . import standing
     symbol, book = entry["symbol"], run["book"]
     _warm_returns(db_path, book, symbol)
     job_id, sid = str(uuid4()), str(uuid4())
@@ -2094,10 +2133,7 @@ def _submit_multi_entry(db_path, run, cfg, level, entry, candle, cutoff, version
     snapshot = dict(id=sid, facts=facts, candles=[], indicators={}, missing=[], replay=None)
     routed = False
     with transaction(db_path) as connection:
-        current = _run(connection, run["id"])
-        if not current["enabled"] or paused(current) or standing.settings(connection, run["id"])[0] != version:
-            return "outside_run"
-        if datetime.now(UTC) - cutoff >= MAX_DECISION_AGE:
+        if not _multi_run_still_valid(connection, run["id"], version, cutoff, datetime.now(UTC)):
             return "outside_run"
         if not connection.execute(
             """INSERT OR IGNORE INTO paper_automation_jobs
@@ -4335,7 +4371,8 @@ def _recover_unlinked_exits(c):
         _exit_failed(c, row["id"], row["exit_attempts"], "Restarted before a durable exit submission.")
 
 
-def _route_exit(db_path, row, decision, quotes, submit, now, quantity=None, levels=0, *, job_id=None, dispatch=None):
+def _route_exit(db_path, row, decision, quotes, submit, now, quantity=None, levels=0, *, job_id=None, dispatch=None,
+                guard=None):
     """Claim the position (open -> exiting) and route exactly one SELL for the held quantity, or for
     ``quantity`` units when this is a scale-out (recorded as the position's pending reduce). With ``dispatch`` the
     Webull calls run on another thread, so a slow venue never stops the evaluation of other positions."""
@@ -4344,6 +4381,8 @@ def _route_exit(db_path, row, decision, quotes, submit, now, quantity=None, leve
     note = f"{decision.reason} at {decision.price}" if decision.price is not None else str(decision.reason)
     ref = uuid4().hex
     with transaction(db_path) as c:
+        if guard is not None and not guard(c):
+            return "outside_run"
         if decision.reason in ("momentum_rank_exit", "regime_exit", "signal_reversal") and venues.exists(c, "position_theses"):
             thesis = c.execute("SELECT min_hold_until FROM position_theses WHERE position_id=?", (row["id"],)).fetchone()
             if thesis and not exits.signal_exit_allowed(now, thesis[0]):
@@ -4928,6 +4967,9 @@ def _wave2_state(connection, run, latest_news=None):
                  news_used=news_used,
                  exits=exits, flatten_at=flatten[0] if flatten else None, gates=gates, sizing=sizing,
                  risk_level=level, risk_effective=effective_risk(policy["risk_overrides"], level))
+    if cfg and cfg.get("horizon") == MULTI_SLEEVE and run["replay_start"] is None:
+        from . import daily_history_sync
+        state["multi_sleeve_status"] = daily_history_sync.multi_sleeve_readiness(connection, run)
     # run["strategy"] stays the stored strategy id (the desk labels it); the chosen name is run["strategy_name"].
     run_policy = {("strategy_name" if k == "strategy" else k): v for k, v in policy.items()}
     return {"run": run_policy, "state": state}

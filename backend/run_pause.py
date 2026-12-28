@@ -826,6 +826,8 @@ def _apply(db_path, run_id, result, *, now, actor, kind, require_paused):
     # The supervisor re-reads each ticker; a re-selected one has no AI check yet, so its AI re-check is due at once.
     strategy_selection.SUPERVISOR.drop(run_id)
     _RECOVERY_BLOCKED.discard((db_path.resolve(), run_id))
+    from . import daily_history_sync
+    daily_history_sync.wake()
     return stored
 
 

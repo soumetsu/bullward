@@ -432,6 +432,19 @@ def _forget(key: tuple, entry: tuple, task: asyncio.Task) -> None:
         task.exception()  # mark retrieved: callers that are gone must not leave "never retrieved" warnings
 
 
+async def drain(timeout: float = 5.0) -> bool:
+    """Cancel and wait for coalesced in-flight fetches on the current loop before executor/client shutdown."""
+    loop = asyncio.get_running_loop()
+    with _inflight_lock:
+        tasks = [task for entry_loop, task in _inflight.values() if entry_loop is loop and not task.done()]
+    if not tasks:
+        return True
+    for task in tasks:
+        task.cancel()
+    _, pending = await asyncio.wait(tasks, timeout=max(0.01, timeout))
+    return not pending
+
+
 async def _ensure_source(db_path, symbol, interval, source, start, end, now, refresh, clients) -> dict:
     """Fetch the missing parts of [start, end) from Schwab into the cache. Returns a status record."""
     record = {"status": "cached", "message": "", "fetched_ranges": [], "bars_fetched": 0, "requests": 0}

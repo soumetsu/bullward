@@ -86,6 +86,8 @@ async def finish(client, url, caller=None):
             if not connected:
                 get_service().forget("schwab")  # and asks nothing with the new one until its owner connects
         await asyncio.to_thread(live_accounts.own_login, started.path, started.profile, "schwab")
+    from . import daily_history_sync
+    daily_history_sync.wake(clear_auth_backoff=True)
     return client.status()
 
 

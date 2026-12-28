@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 from .candles import load_observed_minutes
 from .backtest import BacktestRequest, resolve_strategy, run_backtest_async, strategy_catalog
 from .benchmarks import benchmarks
-from . import ai_router, ai_routes, auth, stocks, venues, option_routes, analyzer_routes, quick_scanner, quote_view
+from . import ai_router, ai_routes, auth, daily_history_sync, history, stocks, venues, option_routes, analyzer_routes, quick_scanner, quote_view
 from .chart_agent import ChartAgentRequest, run_chart_agent
 from .chat import ChatError, Question, ask as ask_chat
 from .decisions import (
@@ -215,6 +215,7 @@ async def lifespan(app):
             asyncio.create_task(quick_scanner.run(database)),
             asyncio.create_task(standing.supervise(database)),
             asyncio.create_task(news_watch.run(database)),
+            asyncio.create_task(daily_history_sync.run(database)),
             asyncio.create_task(live_automation.Engine(database).run()),
         ])
         if stream_venue == "schwab" or os.environ.get("INVEST_SCHWAB_STREAM") == "1":
@@ -262,6 +263,8 @@ async def _shutdown(tasks, schwab_stop):
                 log.error("A background task had failed before shutdown (%s).", type(task.exception()).__name__)
         if pending:
             log.warning("%d background task(s) were still stopping when the shutdown budget ran out.", len(pending))
+        if not await history.drain(timeout=min(2.0, remaining())):
+            log.warning("In-flight history fetches were still stopping when the shutdown budget ran out.")
         # Cancelling a task cannot stop a thread it was awaiting; wait for those threads (some use the Webull lanes)
         # within what is left, keeping a reserve for the exit work and the lanes below.
         reserve = min(4.0, remaining() / 3)
