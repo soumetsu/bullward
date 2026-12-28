@@ -500,7 +500,8 @@ class Sizing:
     detail: dict            # every input and cap, safe to show and store
 
 
-def stock_sizing(*, bars, candle, close, equity, cash, held_notional=0, settings, profile=None, level=None, friction=0):
+def stock_sizing(*, bars, candle, close, equity, cash, held_notional=0, settings, profile=None, level=None, friction=0,
+                 max_risk_pct=0.05):
     """Size of a long stock entry at ``close`` (the candle's close, or the limit price of the order).
 
     Stop: ATR multiple (percent fallback). Quantity: risk.size_entry from equity, risk percent, stop distance and
@@ -509,7 +510,7 @@ def stock_sizing(*, bars, candle, close, equity, cash, held_notional=0, settings
     ``max_position_pct`` are fractions of equity. With an exit profile the stop and trail come from its ATR multiples:
     the same distance sizes the entry and places the stop, so dollars at risk match the stop that is managed."""
     o = {**SIZING_DEFAULTS, **settings}
-    for name, high in (("risk_pct", 0.05), ("max_position_pct", 1)):
+    for name, high in (("risk_pct", max_risk_pct), ("max_position_pct", 1)):
         if not 0 < o[name] <= high:
             raise ValueError(f"{name} is a fraction of equity above 0 and at most {high}, not {o[name]}.")
     close = float(close)

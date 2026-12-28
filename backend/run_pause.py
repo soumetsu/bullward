@@ -873,6 +873,9 @@ def start_fresh(db_path, run_id, *, webull_paper):
             news_mode=saved.get("news_mode"), supervisor=saved.get("supervisor", False),
             chart_image=saved.get("chart_image", False), risk_overrides=saved.get("risk_overrides", {}),
             horizon=saved.get("horizon"), exit_profile=saved.get("exit_profile"),
+            option_expiry_cutoff=saved.get("option_expiry_cutoff"),
+            small_portfolio_options_override=bool(saved.get("small_portfolio_options_override", False)),
+            universe=saved.get("universe"),
             gate_acknowledged=saved.get("gate_acknowledged"),
         )
     return pa.start_automation(db_path, settings, replace_paused=run_id)

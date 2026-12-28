@@ -3,8 +3,10 @@ import assert from 'node:assert/strict'
 import {
   AUTOMATION_INTERVALS,
   COMBINED_BASE_MODE,
+  HIGH_RISK_INTRADAY_STRATEGY,
   buildRiskOverrides,
   buildStartPayload,
+  clampRiskOverride,
   formatBps, formatFraction, formatPercentValue, formatRiskValue, formatSeconds, fromDisplayRisk, openStopRisk, riskDisplayLabel, toDisplayRisk,
   aiCallsText,
   candidateBadge,
@@ -446,6 +448,86 @@ test('Recommendations toggles pass a set name, not an auto-unwrapped ref, from t
   assert.match(template, /@click="toggle\('candidates', s\.symbol\)"/)
   assert.match(template, /@click="toggle\('cards', item\.id\)"/)
   assert.doesNotMatch(template, /toggle\((openCandidates|expandedCards)\b/)
+})
+
+test('high-risk intraday options normalization and buildStartPayload', () => {
+  const fallback = normalizeAutomationOptions(null).highRiskIntraday
+  assert.equal(fallback.strategy, HIGH_RISK_INTRADAY_STRATEGY)
+  assert.equal(fallback.defaultTier, 'very_high')
+  assert.equal(fallback.defaultInterval, '15m')
+  assert.equal(fallback.tiers.length, 3)
+  assert.equal(fallback.strategies.length, 5)
+
+  const scalpPayload = buildStartPayload(
+    { symbol: 'NVDA', symbols: ['NVDA', 'TSLA'], book: 'b1', options: true, mixed: false },
+    {
+      highRiskIntraday: { tier: 'max_risk', strategies: ['open_dip_reclaim', 'gap_and_go'], interval: '5m' },
+      riskOverrides: { allow_0dte: 1 },
+      requireEmpty: true,
+    },
+  )
+  assert.equal(scalpPayload.automation_mode, 'legacy')
+  assert.equal(scalpPayload.legacy_mode, true)
+  assert.equal(scalpPayload.strategy, HIGH_RISK_INTRADAY_STRATEGY)
+  assert.equal(scalpPayload.mode, 'sma')
+  assert.equal(scalpPayload.ai_review, false)
+  assert.equal(scalpPayload.supervisor, false)
+  assert.equal(scalpPayload.horizon, 'scalp')
+  assert.equal(scalpPayload.horizon_mode, 'pinned')
+  assert.equal(scalpPayload.interval, '5m')
+  assert.equal(scalpPayload.allow_overnight, false)
+  assert.equal(scalpPayload.options, true)
+  assert.equal(scalpPayload.mixed, false)
+  assert.deepEqual(scalpPayload.params, { tier: 'max_risk', strategies: ['open_dip_reclaim', 'gap_and_go'] })
+  assert.deepEqual(scalpPayload.risk_overrides, { allow_0dte: 1 })
+  assert.equal(scalpPayload.require_empty, true)
+  for (const key of ['selection', 'confirmed', 'exit_profile', 'chart_image']) {
+    assert.equal(key in scalpPayload, false, key)
+  }
+
+  const intradayPayload = buildStartPayload(
+    { symbol: 'SPY', symbols: ['SPY'], book: 'b1', options: false, mixed: false },
+    { highRiskIntraday: { tier: 'high', strategies: ['squeeze_breakout'], interval: '15m', risk_pct: 0.04, daily_loss_limit: 0.10 } },
+  )
+  assert.equal(intradayPayload.horizon, 'intraday')
+  assert.equal(intradayPayload.interval, '15m')
+  assert.deepEqual(intradayPayload.params, {
+    tier: 'high', strategies: ['squeeze_breakout'], risk_pct: 0.04, daily_loss_limit: 0.10,
+  })
+
+  // Explicit empty strategy array stays empty (never silently expanded to all 5)
+  const emptyStrats = buildStartPayload(
+    { symbol: 'SPY', symbols: ['SPY'], book: 'b1' },
+    { highRiskIntraday: { tier: 'high', strategies: [], interval: '15m' } },
+  )
+  assert.deepEqual(emptyStrats.params.strategies, [])
+
+  // Server override bounds clamp 0% and 0.5% to 1% (matching backend RISK_BOUNDS)
+  const norm = normalizeAutomationOptions({
+    risk_override_bounds: { max_position_pct: { min: 0.01, max: 1.0, kind: 'float' } },
+  })
+  assert.equal(clampRiskOverride('max_position_pct', 0, norm.riskOverrideBounds), 0.01)
+  assert.equal(clampRiskOverride('max_position_pct', 0.005, norm.riskOverrideBounds), 0.01)
+  assert.equal(clampRiskOverride('max_position_pct', 0.25, norm.riskOverrideBounds), 0.25)
+  assert.equal(clampRiskOverride('max_position_pct', 1.5, norm.riskOverrideBounds), 1.0)
+})
+
+test('AutomationDesk defaults Legacy to classic engine and includes high-risk intraday controls', async () => {
+  const { readFileSync } = await import('node:fs')
+  const src = readFileSync(new URL('./components/AutomationDesk.vue', import.meta.url), 'utf8')
+  assert.match(src, /const legacyEngine = ref\('classic'\)/)
+  assert.match(src, /data-testid="legacy-engine-classic"/)
+  assert.match(src, /data-testid="legacy-engine-high-risk"/)
+  assert.match(src, /data-testid="high-risk-intraday-panel"/)
+  assert.match(src, /delete next\.allow_0dte/)
+  assert.match(src, /resetHighRiskDraft\(\)/)
+  assert.match(src, /effectiveHighRiskMetrics/)
+  assert.match(src, /resolvedHighRiskMaxPosOverride/)
+  assert.match(src, /clampRiskOverride\('max_position_pct'/)
+  assert.match(src, /riskValues\.value = \{ \.\.\.engineOptions\.value\.riskDefaults \}/)
+  // PortfolioSwitcher on AutomationDesk must stay enabled while an automation is active so owners can switch books
+  assert.doesNotMatch(src, /<fieldset[^>]*:disabled="[^"]*\bactive\b[^"]*"[^>]*>\s*<PortfolioSwitcher/, 'PortfolioSwitcher must not sit inside a fieldset disabled by active')
+  assert.match(src, /<PortfolioSwitcher class="setup-portfolio"[^>]*:disabled="busy \|\| savingRisk"/)
 })
 
 test('a proposal that passes the base bar only is never called a failure and shows why', () => {

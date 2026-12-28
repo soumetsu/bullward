@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing
 from .decisions import authorizing_signal, get_snapshot, request_decision
 from .scanner import reducing_actions, screen
-from . import chart_render, costs, exits, multi_sleeve, news_watch, venues, option_chain, option_strategy, run_handoff, scanner_exit, scanner_membership, signal_params, ticker_ranking, universe
+from . import chart_render, costs, exits, legacy_intraday, multi_sleeve, news_watch, venues, option_chain, option_strategy, run_handoff, scanner_exit, scanner_membership, signal_params, ticker_ranking, universe
 from .risk import risk_level
 from .universe import MAX_RUN_SYMBOLS
 from datetime import UTC, datetime, timedelta
@@ -32,6 +32,7 @@ AUTO_STRATEGY_ID = "auto-select-v1"
 AUTO = "auto"
 MULTI_SLEEVE = "multi_sleeve"
 MULTI_SLEEVE_STRATEGY = "multi-sleeve-v1"
+HIGH_RISK_INTRADAY_STRATEGY = legacy_intraday.HIGH_RISK_INTRADAY_STRATEGY
 
 
 class AutomationStart(BaseModel):
@@ -104,6 +105,9 @@ class AutomationStart(BaseModel):
         if self.selection == AUTO:
             return self
         name = self.strategy or ("ai" if self.mode == "openai" else self.mode)
+        if name == HIGH_RISK_INTRADAY_STRATEGY:
+            self.params = legacy_intraday.normalize_config(self.params)
+            return self
         raw = self.params
         if raw is None:
             return self
@@ -135,7 +139,7 @@ class AutomationStart(BaseModel):
     @field_validator("strategy")
     @classmethod
     def _known_strategy(cls, value):
-        if value == MULTI_SLEEVE_STRATEGY:
+        if value in (MULTI_SLEEVE_STRATEGY, HIGH_RISK_INTRADAY_STRATEGY):
             return value
         return None if value is None else resolve_strategy(value)
 
@@ -285,9 +289,37 @@ def start_automation(db_path, settings, *, replace_paused=None, standing_limits=
                                                "allow_overnight": True, "selection": None})
     elif settings.strategy == MULTI_SLEEVE_STRATEGY:
         raise ValueError("The Multi-Sleeve strategy requires the Multi-Sleeve horizon.")
+    high_risk = settings.strategy == HIGH_RISK_INTRADAY_STRATEGY
+    hr_params, hr_cfg = None, None
+    if high_risk:
+        if settings.replay is not None:
+            raise ValueError("High-risk intraday automation requires a live paper run.")
+        if (settings.scanner or settings.selection == AUTO or settings.horizon_mode == "auto"
+                or settings.multi_day_options_sleeve or settings.ai_target_advisor_enabled):
+            raise ValueError("High-risk intraday runs use their own Tier-1 multi-strategy engine.")
+        if settings.ai_review is True or settings.supervisor:
+            raise ValueError("High-risk intraday automation runs deterministically in Tier 1 without AI review or supervisor.")
+        if settings.allow_overnight is True:
+            raise ValueError("High-risk intraday automation stays flat by session close (no overnight holds).")
+        if settings.interval not in legacy_intraday.SUPPORTED_INTERVALS:
+            raise ValueError("High-risk intraday automation supports 1m, 5m, 15m, or 1h candles.")
+        expected_horizon = legacy_intraday.HORIZON_BY_INTERVAL[settings.interval]
+        if settings.horizon is not None and settings.horizon != expected_horizon:
+            raise ValueError(f"High-risk intraday on {settings.interval} candles uses the {expected_horizon} horizon.")
+        explicit_profile = settings.exit_profile and settings.exit_profile != exits.default_profile(expected_horizon).to_dict()
+        if explicit_profile:
+            raise ValueError("High-risk intraday uses per-strategy exit profiles.")
+        hr_params = legacy_intraday.normalize_config(settings.params)
+        hr_cfg = legacy_intraday.resolve_config(hr_params)
+        settings = settings.model_copy(update={
+            "mode": "sma", "horizon": expected_horizon, "horizon_mode": "pinned",
+            "allow_overnight": False, "params": hr_params, "exit_profile": None,
+        })
     auto = settings.selection == AUTO
     if multi:
         mode, chosen, strategy = "sma", MULTI_SLEEVE_STRATEGY, MULTI_SLEEVE_STRATEGY
+    elif high_risk:
+        mode, chosen, strategy = "sma", HIGH_RISK_INTRADAY_STRATEGY, HIGH_RISK_INTRADAY_STRATEGY
     elif auto:
         # "openai" is the internal key of the AI-reviewed decision path (never shown); "auto" is deterministic.
         mode, chosen = ("openai" if settings.ai_review else AUTO), AUTO
@@ -300,14 +332,16 @@ def start_automation(db_path, settings, *, replace_paused=None, standing_limits=
         raise ValueError("The AI scanner requires AI trade review.")
     if auto:
         strategy = AUTO_STRATEGY_ID
-    elif not multi and is_combined(chosen):
+    elif not multi and not high_risk and is_combined(chosen):
         strategy = chosen.lower().replace(" ", "") + "-v1"
-    elif not multi:
+    elif not multi and not high_risk:
         strategy = STRATEGY_ID if settings.mode in ("sma", "openai") else settings.mode + "-crossover-v1"
     replay = settings.replay
     if settings.legacy_mode and settings.automation_mode not in (None, "legacy"):
         raise ValueError("Legacy opt-in conflicts with the selected automation mode.")
     automation_mode = settings.automation_mode or ("legacy" if replay is not None or settings.legacy_mode else "active")
+    if high_risk and automation_mode != "legacy":
+        raise ValueError("High-risk intraday automation requires Legacy mode.")
     if replay is None:
         validate_automation_mode(automation_mode, settings.horizon, options=settings.options, mixed=settings.mixed,
                                  multi_day_options_sleeve=settings.multi_day_options_sleeve)
@@ -371,7 +405,7 @@ def start_automation(db_path, settings, *, replace_paused=None, standing_limits=
             allow_overnight=bool(effective_allow_overnight) if auto_horizon else True,
             automation_mode=automation_mode,
         )
-    elif settings.horizon and not multi:
+    elif settings.horizon and not multi and not high_risk:
         # Wave 7: a stored scorecard that fails the current strategy gate needs an explicit acknowledgement (409).
         # AS4-1: every symbol of a fixed multi-symbol run trades this strategy, so each one's evidence is checked.
         from .recommend import require_acknowledgement
@@ -390,7 +424,7 @@ def start_automation(db_path, settings, *, replace_paused=None, standing_limits=
             raise ValueError("Confirm the selected paper destination in Paper Trade automation.")
         if settings.mixed and not settings.options:
             raise ValueError("Mixed trading requires options enabled.")
-        if settings.options and (replay or mode != "openai"):
+        if settings.options and (replay or (mode != "openai" and not high_risk)):
             raise ValueError("Options automation requires a live run with AI trade review.")
         if settings.webull_paper and replay:
             raise ValueError("Webull paper automation requires a live run.")
@@ -463,6 +497,17 @@ def start_automation(db_path, settings, *, replace_paused=None, standing_limits=
             if multi:
                 extra_limits.update(multi_day_options_sleeve=settings.multi_day_options_sleeve,
                                     ai_target_advisor_enabled=settings.ai_target_advisor_enabled)
+            if high_risk and hr_cfg is not None:
+                eff_max_pos = hr_cfg.max_position_pct
+                if "max_position_pct" in overrides:
+                    eff_max_pos = min(eff_max_pos, float(overrides["max_position_pct"]))
+                extra_limits.update(
+                    daily_loss=hr_cfg.daily_loss_limit,
+                    max_positions=hr_cfg.max_positions,
+                    max_position_pct=eff_max_pos,
+                    max_open_stop_risk=hr_cfg.max_open_stop_risk,
+                    high_risk_intraday=hr_params,
+                )
             if auto_horizon:
                 extra_limits["horizon_mode"] = "auto"
                 extra_limits["allow_overnight"] = bool(effective_allow_overnight)
@@ -678,7 +723,8 @@ def claim_candle(db_path, run_id, request, source):
             _skip(connection, job_id, reason, "signal_exit")
             result = dict(_job(connection, run_id, job_id))
         elif row and "allowed_order" in snapshot["facts"] and not allowed:
-            reason = decision["reason"] if decision else "No eligible deterministic order."
+            hr_why = (snapshot["facts"].get("high_risk_entry") or {}).get("explanation")
+            reason = decision["reason"] if decision else (hr_why or "No eligible deterministic order.")
             if blocked := snapshot["facts"].get("entry_blocked"):
                 reason = f"{reason} {blocked}"
             _skip(connection, job_id, reason, "no_order")
@@ -695,9 +741,12 @@ def claim_candle(db_path, run_id, request, source):
             result = _apply_indicator(connection, run_id, job_id, snapshot, decision["label"], cfg=sym_cfg, level=level,
                                       crossover=crossover, combined=True, routed=routed)
         elif row and mode != "openai":
-            registry = bool(cfg) and (is_combined(cfg["strategy"]) or cfg.get("params") is not None)
-            result = _apply_indicator(connection, run_id, job_id, snapshot,
-                                      cfg["strategy"] if registry else mode.upper(), cfg=cfg, level=level,
+            is_hr = bool(cfg) and cfg["strategy"] == HIGH_RISK_INTRADAY_STRATEGY
+            registry = is_hr or (bool(cfg) and (is_combined(cfg["strategy"]) or cfg.get("params") is not None))
+            use_cfg = _entry_cfg(cfg, snapshot["facts"]) if is_hr else cfg
+            hr_label = ((snapshot["facts"].get("high_risk_entry") or {}).get("primary_strategy")
+                        or HIGH_RISK_INTRADAY_STRATEGY) if is_hr else (cfg["strategy"] if registry else mode.upper())
+            result = _apply_indicator(connection, run_id, job_id, snapshot, hr_label, cfg=use_cfg, level=level,
                                       crossover=crossover if registry else None, combined=registry, routed=routed)
         else:
             result = {"id": job_id, "status": "awaiting_capture", "snapshot": snapshot} if row else {"status": "stopped"}
@@ -743,6 +792,12 @@ def _apply_indicator(connection, run_id, job_id, snapshot, label, *, cfg=None, l
     job = _job(connection, run_id, job_id)
     facts = snapshot["facts"]
     signal = crossover if combined else facts.get("signal", facts["sma"])["crossover"]
+    allowed = facts.get("allowed_order")
+    is_hr = bool(cfg) and cfg.get("strategy") == HIGH_RISK_INTRADAY_STRATEGY
+    hr_option_buy = (
+        is_hr and run["replay_start"] is None and isinstance(allowed, dict)
+        and allowed.get("action") == "buy" and allowed.get("instrument") == "option"
+    )
     if not run["enabled"] or paused(run) or snapshot["missing"] or (
             facts["market_data"] == "constructed" and not run["test_mode"]):
         _skip(connection, job_id, "Stopped or insufficient eligible evidence.")
@@ -750,15 +805,61 @@ def _apply_indicator(connection, run_id, job_id, snapshot, label, *, cfg=None, l
         _skip(connection, job_id, "Expired signal.")
     elif signal not in ("up", "down"):
         _skip(connection, job_id, f"No {label} crossover.", "no_order")
+    elif hr_option_buy:
+        plan = facts.get("option_plan") or {}
+        qty = min(int(plan.get("quantity") or 0), int(allowed.get("max_quantity") or 0))
+        if plan.get("action") != "buy" or plan.get("code") != allowed.get("code") or not plan.get("exit_plan") or qty <= 0:
+            _skip(connection, job_id, plan.get("reason") or "No eligible deterministic option order.", "no_order")
+            return dict(_job(connection, run_id, job_id))
+        link = venues.linked(connection, job["book"])
+        basis = json.loads(link["snapshot"]) if link else portfolio_equity(connection, job["book"])
+        equity = risk_rules._num((basis or {}).get("value" if link else "equity"))
+        if not equity or equity <= 0:
+            _skip(connection, job_id, "Current portfolio equity is unavailable.", "no_order")
+            return dict(_job(connection, run_id, job_id))
+        o, hr = _high_risk_sizing_settings(cfg, facts, level)
+        opt_stop = (plan.get("exit_plan") or {}).get("stop_loss")
+        per_contract_risk = (
+            max(0.0, float(plan["limit"]) - float(opt_stop)) if opt_stop is not None else float(plan["limit"])
+        ) * 100.0
+        small_override = _small_portfolio_option_override_active(connection, job["book"], equity, qty, plan)
+        if not small_override and per_contract_risk > 0:
+            room = equity * hr.max_open_stop_risk - _book_stop_risk(connection, job["book"])
+            if not math.isfinite(room) or room <= 0:
+                _skip(connection, job_id, "The portfolio has no remaining stop-risk budget.", "no_order")
+                return dict(_job(connection, run_id, job_id))
+            max_budget = min(room, equity * o["risk_pct"])
+            qty = min(qty, int(math.floor((max_budget + 1e-9) / per_contract_risk)))
+            if qty <= 0:
+                _skip(connection, job_id, "Option stop risk exceeds the per-trade or portfolio stop-risk budget at current equity.", "no_order")
+                return dict(_job(connection, run_id, job_id))
+        opt_stop_risk = per_contract_risk * qty
+        refusal = (
+            _overnight_refusal(cfg)
+            or _entry_time_refusal(cfg, datetime.now(UTC))
+            or _entry_refusal(connection, job["book"], job["symbol"], job=job)
+            or _position_size_refusal(connection, job["book"], plan["limit"], qty, option=True,
+                                      extra_stop_risk=opt_stop_risk,
+                                      max_trade_risk_pct=None if small_override else o["risk_pct"])
+        )
+        if refusal:
+            _skip(connection, job_id, refusal, "no_order")
+            return dict(_job(connection, run_id, job_id))
+        connection.execute("UPDATE paper_automation_jobs SET status='routing', reason=? WHERE id=?",
+                           (f"{label} signalled {signal}; routing deterministic option order.", job_id))
+        if routed is not None:
+            routed.append((facts, "buy", qty, None, plan.get("gates")))
+        return dict(_job(connection, run_id, job_id))
     elif signal == "down" and not facts["account"]["shares"]:
         _skip(connection, job_id, "Downward crossover while flat.", "no_order")
     else:
         side = "buy" if signal == "up" else "sell"
         # Replay runs (browser-stepped, legacy) keep the configured sizes. Live runs size by risk.
         qty = facts["order_size"] if side == "buy" else min(facts["sell_size"], facts["account"]["shares"])
-        allowed = facts.get("allowed_order")
         entry = None
         live = bool(cfg) and run["replay_start"] is None
+        if allowed and allowed.get("instrument") == "stock" and "option_plan" in facts:
+            facts = {k: v for k, v in facts.items() if k != "option_plan"}
         if side == "buy" and cfg is None and run["replay_start"] is None:
             from . import standing
             refusal = standing.entry_refusal(connection, job["book"], datetime.now(UTC), job=job)
@@ -1336,6 +1437,10 @@ def automation_state(db_path, run_id):
                         job["explanation"] = authorizing.get("reason")
                     elif detail := facts.get("multi_sleeve_entry"):
                         job.update(signal_label=detail["sleeve"], event_status=detail["event_status"])
+                    elif hr_detail := facts.get("high_risk_entry"):
+                        job["crossover"] = (facts.get("strategy_signal") or {}).get("crossover")
+                        job["signal_label"] = hr_detail.get("primary_strategy") or f"high-risk ({hr_detail.get('tier')})"
+                        job["explanation"] = hr_detail.get("explanation")
                     else:
                         signal = facts.get("signal", facts["sma"])
                         job["crossover"] = signal["crossover"]
@@ -1494,6 +1599,7 @@ def strategy_options():
                              "max_open_stop_risk_by_level": dict(risk_rules.MULTI_SLEEVE_STOP_RISK),
                              "options": {"enabled": False, "experimental": True, "dte": [30, 60], "delta": [.55, .70]},
                              "ai_target_advisor_enabled": False},
+            "high_risk_intraday": legacy_intraday.catalog_payload(),
             "news_modes": list(news.NEWS_MODES), "news_mode_default": news.DEFAULT_NEWS_MODE,
             "ignore_news_default": news.DEFAULT_NEWS_MODE == "off",
             "chart_image_default": False,
@@ -1617,14 +1723,36 @@ def _tightened(base, overrides):
     return _dc_replace(base, **changes) if changes else base
 
 
+def _high_risk_sizing_settings(cfg, facts, level):
+    """Effective risk/position sizing settings for high-risk-intraday-v1 (strictly scoped to this strategy)."""
+    hr = legacy_intraday.resolve_config((cfg or {}).get("params"))
+    overrides = (cfg or {}).get("risk_overrides") or {}
+    o = effective_risk(overrides, level)
+    hr_entry = (facts or {}).get("high_risk_entry") or {}
+    risk_pct = float(cfg.get("_effective_risk_pct") or hr_entry.get("risk_pct") or hr.risk_pct)
+    max_pos = hr.max_position_pct
+    if "max_position_pct" in overrides:
+        max_pos = min(max_pos, float(overrides["max_position_pct"]))
+    max_pos = min(max_pos, float(cfg.get("max_position_pct", hr.max_position_pct)))
+    return dict(
+        o,
+        risk_pct=min(risk_pct, legacy_intraday.MAX_RISK_PCT),
+        max_position_pct=min(max_pos, legacy_intraday.MAX_POSITION_PCT),
+    ), hr
+
+
 def _option_plan(db_path, facts, cfg, level, crossover, now=None, *, snapshot=None):
     """option_strategy.candidate with the run's allow_0dte, risk_pct, max_contracts, position cap and exits."""
     now = now or datetime.now(UTC)
-    o = effective_risk(cfg["risk_overrides"], level)
-    rp_cap = risk_rules.risk_profile(level).max_position_pct_cap
-    effective_cap = min(o["max_position_pct"], rp_cap)
-    if snapshot:
-        effective_cap = min(effective_cap, cfg.get("max_position_pct", float(MAX_POSITION_PCT)))
+    if cfg.get("strategy") == HIGH_RISK_INTRADAY_STRATEGY:
+        o, _hr = _high_risk_sizing_settings(cfg, facts, level)
+        effective_cap = o["max_position_pct"]
+    else:
+        o = effective_risk(cfg["risk_overrides"], level)
+        rp_cap = risk_rules.risk_profile(level).max_position_pct_cap
+        effective_cap = min(o["max_position_pct"], rp_cap)
+        if snapshot:
+            effective_cap = min(effective_cap, cfg.get("max_position_pct", float(MAX_POSITION_PCT)))
     profile = _run_profile(cfg)
     session_window = _option_session_window(cfg, now)
     if session_window and now.astimezone(UTC) >= session_window[0]:
@@ -1693,8 +1821,67 @@ def _enrich(db_path, snapshot, cfg, *, mode, options, level, previous, basis=Non
     facts = snapshot["facts"]
     name = cfg["strategy"]
     crossover = None
-    registry = is_combined(name) or cfg.get("params") is not None
-    if registry:
+    high_risk = name == HIGH_RISK_INTRADAY_STRATEGY
+    registry = (not high_risk) and (is_combined(name) or cfg.get("params") is not None)
+    if high_risk:
+        candle = facts["candle_timestamp"]
+        bars = [c for c in snapshot["candles"] if c["timestamp"] <= candle]
+        hr_eval = legacy_intraday.evaluate_ensemble(
+            bars, candle, cfg.get("params"),
+            horizon=cfg.get("horizon") or "intraday",
+            interval=facts.get("interval"),
+        )
+        sig_val = int(hr_eval["signal"])
+        # Single-bar pulse triggers: every fresh +1/-1 pulse fires unless re-seeding after downtime/pause.
+        crossover = None if reseed else ("up" if sig_val > 0 else "down" if sig_val < 0 else None)
+        votes = [
+            {"name": strat, "signal": comp["signal"], "weight": None,
+             "confidence": comp["strength"], "ready": hr_eval["ready"], "reason": comp["reason"]}
+            for strat, comp in hr_eval["components"].items()
+        ]
+        record = {
+            "strategy": HIGH_RISK_INTRADAY_STRATEGY,
+            "signal": sig_val,
+            "score": hr_eval["score"],
+            "regime": hr_eval["regime"],
+            "ready": hr_eval["ready"],
+            "votes": votes,
+            "reasons": [hr_eval["explanation"]],
+            "candle": candle,
+            "crossover": crossover,
+            "high_risk": {
+                "tier": hr_eval["tier"],
+                "fired": hr_eval["fired"],
+                "primary_strategy": hr_eval["primary_strategy"],
+                "confluence": hr_eval["confluence"],
+                "risk_pct": hr_eval["risk_pct"],
+                "max_position_pct": hr_eval["max_position_pct"],
+            },
+        }
+        facts["strategy_signal"] = {
+            k: record[k] for k in ("strategy", "signal", "score", "regime", "ready", "crossover")
+        }
+        facts.setdefault("signals", {})[name] = dict(facts["strategy_signal"])
+        facts["high_risk_entry"] = {
+            "tier": hr_eval["tier"],
+            "fired": hr_eval["fired"],
+            "primary_strategy": hr_eval["primary_strategy"],
+            "confluence": hr_eval["confluence"],
+            "risk_pct": hr_eval["risk_pct"],
+            "max_position_pct": hr_eval["max_position_pct"],
+            "exit_profile": hr_eval["exit_profile"],
+            "regime": hr_eval["regime"],
+            "rvol": hr_eval.get("rvol"),
+            "explanation": hr_eval["explanation"],
+        }
+        legacy_missing = (facts.get("signal") or {}).get("explanation")
+        snapshot["missing"] = [
+            item for item in snapshot["missing"]
+            if item not in ("both completed-candle SMAs", legacy_missing)
+        ]
+        if hr_eval.get("exit_profile"):
+            cfg = dict(cfg, exit_profile=hr_eval["exit_profile"])
+    elif registry:
         candle = facts["candle_timestamp"]
         bars = [c for c in snapshot["candles"] if c["timestamp"] <= candle]
         spec = signal_params.to_spec(name, cfg["params"]) if cfg.get("params") is not None else strategy_spec(name)
@@ -1755,7 +1942,10 @@ def _finish_enrich(db_path, snapshot, cfg, record, crossover, *, options, level,
     facts.update(allow_0dte=cfg["allow_0dte"], risk_overrides=cfg["risk_overrides"], news_mode=cfg["news_mode"])
     _freeze_entry_policy(facts, cfg)
     if live:
-        o = effective_risk(cfg["risk_overrides"], level)
+        if cfg.get("strategy") == HIGH_RISK_INTRADAY_STRATEGY:
+            o, _hr = _high_risk_sizing_settings(cfg, facts, level)
+        else:
+            o = effective_risk(cfg["risk_overrides"], level)
         facts.update(risk_level=level or "balanced", risk_pct=o["risk_pct"])
         if basis:
             facts["sizing_basis"] = basis
@@ -1826,9 +2016,21 @@ def _auto_positions(connection, run_id, symbol):
     def profile_managed(row):
         if row["exit_state"]:
             return True
-        if row["instrument"] != "option" or _plan_of(row).premium_atr is None:
+        if row["instrument"] != "option":
             return False
-        profile = _run_profile(position_settings(connection, row) or _settings(connection, run_id))
+        pos_cfg = position_settings(connection, row) or _settings(connection, run_id)
+        if pos_cfg and pos_cfg.get("strategy") == HIGH_RISK_INTRADAY_STRATEGY:
+            entry_job = row["entry_job"] if "entry_job" in keys else None
+            snap = None
+            if entry_job:
+                srow = connection.execute("SELECT snapshot_id FROM paper_automation_jobs WHERE id=?",
+                                          (entry_job,)).fetchone()
+                snap = _snapshot(connection, srow[0]) if srow and srow[0] else None
+            entry_prof = _run_profile(_entry_cfg(pos_cfg, (snap or {}).get("facts")))
+            return bool(entry_prof and not entry_prof.signal_reversal)
+        if _plan_of(row).premium_atr is None:
+            return False
+        profile = _run_profile(pos_cfg)
         return bool(profile and profile.horizon == "scalp" and not profile.signal_reversal)
 
     return [{"strategy": row["entry_strategy"] if "entry_strategy" in keys else None,
@@ -2321,12 +2523,20 @@ def _last_exit(connection, book, symbol, now):
 
 def _cooldown_refusal(connection, book, symbol, job):
     """C13: no re-entry until one full bar of the entry timeframe has started and completed after the exit, and at
-    least risk.REENTRY_COOLDOWN has passed. The walk-forward backtest applies the same rule."""
+    least risk.REENTRY_COOLDOWN has passed (or the active high-risk intraday tier's shorter cooldown)."""
     exited = _last_exit(connection, book, symbol, datetime.now(UTC)) if job is not None else None
     if exited is None:
         return None
     started = datetime.fromisoformat(job["candle"].replace("Z", "+00:00"))
     ended = datetime.fromisoformat(job["cutoff"])
+    hr = _active_high_risk_config(connection, book)
+    if hr is not None:
+        cooldown = timedelta(minutes=hr.reentry_cooldown_minutes)
+        if started >= exited and ended - exited >= cooldown:
+            return None
+        return (f"{symbol} was exited at {risk_rules.to_eastern(exited):%H:%M} ET. A new entry waits for one full "
+                f"{job['interval']} bar after the exit and at least {hr.reentry_cooldown_minutes} minute"
+                f"{'' if hr.reentry_cooldown_minutes == 1 else 's'}.")
     if risk_rules.reentry_ready(exited, started, ended):
         return None
     return (f"{symbol} was exited at {risk_rules.to_eastern(exited):%H:%M} ET. A new entry waits for one full "
@@ -2369,8 +2579,31 @@ def _held_codes(connection, book):
 
 def _position_limit(connection, book):
     from . import standing
+    hr = _active_high_risk_config(connection, book)
+    if hr is not None:
+        return min(standing.portfolio_setting(connection, book, "max_positions", hr.max_positions), hr.max_positions)
     rp = risk_rules.risk_profile(risk_level(connection, book) if venues.exists(connection, "paper_risk") else "balanced")
     return min(standing.portfolio_setting(connection, book, "max_positions", MAX_OPEN_POSITIONS), rp.max_positions_cap)
+
+
+def _active_high_risk_state(connection, book):
+    if not venues.exists(connection, "automation_run_settings"):
+        return None, None
+    active = connection.execute(
+        """SELECT r.id FROM paper_automation_runs r JOIN automation_run_settings s ON s.run=r.id
+           WHERE r.book=? AND r.enabled=1 AND r.replay_start IS NULL AND s.mode='legacy' AND s.strategy=?""",
+        (book, HIGH_RISK_INTRADAY_STRATEGY),
+    ).fetchone()
+    if not active:
+        return None, None
+    cfg = _settings(connection, active[0])
+    if not cfg:
+        return None, None
+    return legacy_intraday.resolve_config(cfg.get("params")), cfg
+
+
+def _active_high_risk_config(connection, book):
+    return _active_high_risk_state(connection, book)[0]
 
 
 def _active_multi_config(connection, book):
@@ -2471,11 +2704,18 @@ def multi_fill_refusal(connection, book, job):
     if job is None or job["status"] != "pending":
         return None
     config = _active_multi_config(connection, book)
-    if config is None or job["symbol"] in risk_rules.STOP_RISK_EXEMPT:
+    if config is not None:
+        if job["symbol"] in risk_rules.STOP_RISK_EXEMPT:
+            return None
+        equity = risk_rules._num((portfolio_equity(connection, book) or {}).get("equity"))
+        if not equity or _book_stop_risk(connection, book) > equity * config.max_open_stop_risk:
+            return "The portfolio's open and working stop risk exceeds its cap."
         return None
-    equity = risk_rules._num((portfolio_equity(connection, book) or {}).get("equity"))
-    if not equity or _book_stop_risk(connection, book) > equity * config.max_open_stop_risk:
-        return "The portfolio's open and working stop risk exceeds its cap."
+    hr = _active_high_risk_config(connection, book)
+    if hr is not None:
+        equity = risk_rules._num((portfolio_equity(connection, book) or {}).get("equity"))
+        if not equity or _book_stop_risk(connection, book) > equity * hr.max_open_stop_risk:
+            return "The portfolio's open and working stop risk exceeds its high-risk cap."
     return None
 
 
@@ -2515,8 +2755,10 @@ def _entry_refusal(connection, book, symbol, *, job=None):
     held = [_underlying(code) for code in codes]
     symbols = sorted({*held, symbol})
     returns, unread = _cached_returns(connection, symbols, datetime.now(UTC))
+    hr = _active_high_risk_config(connection, book)
+    cluster_cap = hr.cluster_cap if hr is not None else ticker_ranking.MAX_PER_CLUSTER
     overlap = (ticker_ranking.overlap_with_held(symbol, held, return_series=returns)
-               or ticker_ranking.cluster_refusal(symbol, held, returns))
+               or ticker_ranking.cluster_refusal(symbol, held, returns, max_per_cluster=cluster_cap))
     if overlap:
         return overlap["reason"]
     if unread:
@@ -2530,6 +2772,14 @@ def _entry_refusal(connection, book, symbol, *, job=None):
 def _effective_max_position_pct(connection, book, level=None):
     """Shared effective position notional cap: tightest of standing portfolio cap and risk-profile cap."""
     from . import standing
+    hr, hr_cfg = _active_high_risk_state(connection, book)
+    if hr is not None:
+        standing_cap = Decimal(str(standing.portfolio_setting(connection, book, "max_position_pct", hr.max_position_pct)))
+        cap = min(standing_cap, Decimal(str(hr.max_position_pct)))
+        overrides = (hr_cfg or {}).get("risk_overrides") or {}
+        if "max_position_pct" in overrides:
+            cap = min(cap, Decimal(str(overrides["max_position_pct"])))
+        return cap
     standing_cap = Decimal(str(standing.portfolio_setting(connection, book, "max_position_pct", MAX_POSITION_PCT)))
     resolved_level = level if level is not None else (
         risk_level(connection, book) if venues.exists(connection, "paper_risk") else "balanced"
@@ -2540,6 +2790,9 @@ def _effective_max_position_pct(connection, book, level=None):
 
 def _cap_live_position(cfg, level):
     overrides = cfg["risk_overrides"]
+    if cfg.get("strategy") == HIGH_RISK_INTRADAY_STRATEGY:
+        o, _hr = _high_risk_sizing_settings(cfg, None, level)
+        return dict(cfg, max_position_pct=o["max_position_pct"], size_with_friction=True)
     rp = risk_rules.risk_profile(level)
     cap = min(effective_risk(overrides, level)["max_position_pct"],
               cfg.get("max_position_pct", float(MAX_POSITION_PCT)),
@@ -2548,7 +2801,117 @@ def _cap_live_position(cfg, level):
     return dict(cfg, risk_overrides=dict(overrides, max_position_pct=cap), size_with_friction=True)
 
 
-def _position_size_refusal(connection, book, price, qty, *, option=False):
+def high_risk_fill_refusal(connection, book, order, job, observation, clock, price):
+    """Revalidate Level 1 quote, refreshed capacity/overlap (excluding this pending order), and current-equity
+    per-trade & aggregate stop risk before filling a pending local high-risk intraday stock BUY."""
+    hr = _active_high_risk_config(connection, book)
+    if hr is None or order is None or order["side"] != "buy":
+        return None
+    # 1. Revalidate Level 1 quote on the executing observation (fail closed).
+    try:
+        row = connection.execute("SELECT source_message_json FROM observations WHERE id=?",
+                                 (observation["id"],)).fetchone() if observation else None
+        quote = json.loads(row[0]) if row else None
+        if not isinstance(quote, dict):
+            return "Stock fill blocked by the Level 1 quote gate: missing Level 1 quote."
+        horizon = exits.horizon_for_interval(job["interval"]) if job and job["interval"] else None
+        gate = risk_rules.entry_gates(quote, now=clock, limits=risk_rules.stock_limits_for(horizon))
+        if not gate.ok:
+            detail = "; ".join(str(r.message) for r in gate.reasons)
+            return f"Stock fill blocked by the Level 1 quote gate: {detail}"[:400]
+    except Exception as error:
+        return f"Stock fill blocked by the Level 1 quote gate ({type(error).__name__})."
+
+    # 2. Refreshed capacity, duplicate, overlap, and cluster check excluding this pending order itself.
+    symbol = str(order["symbol"]).upper()
+    other_codes = {row[0] for row in connection.execute(
+        """SELECT code FROM automation_positions WHERE book=? AND COALESCE(entry_order, '') != ?
+           AND status IN ('pending','open','exiting','error','unresolved_exit')""",
+        (book, order["id"]),
+    )}
+    other_codes.update(row[0] for row in connection.execute(
+        """SELECT code FROM tickets WHERE book=? AND job IS NOT NULL AND side='BUY'
+           AND status NOT IN ('filled','cancelled','canceled','rejected','expired','failed')""",
+        (book,),
+    ))
+    other_codes.update(p["symbol"] for p in paper_holdings(connection, book) if p["shares"] > 0)
+    other_codes.update(row[0] for row in connection.execute("SELECT code FROM contracts WHERE book=? AND qty>0", (book,)))
+    other_codes.update(row[0] for row in connection.execute(
+        "SELECT symbol FROM paper_orders WHERE account_id=? AND status='pending' AND side='buy' AND id!=?",
+        (book, order["id"]),
+    ))
+    other_codes = {str(code).upper() for code in other_codes}
+    if symbol in other_codes or any(_underlying(code) == symbol for code in other_codes):
+        return "This portfolio already holds or has reserved exposure on this ticker."
+    limit = _position_limit(connection, book)
+    if len(other_codes) >= limit:
+        return f"This portfolio has reached its {limit}-position cap (including reserved entries)."
+    if other_codes:
+        other_held = [_underlying(code) for code in other_codes]
+        symbols = sorted({*other_held, symbol})
+        returns, unread = _cached_returns(connection, symbols, clock)
+        overlap = (ticker_ranking.overlap_with_held(symbol, other_held, return_series=returns)
+                   or ticker_ranking.cluster_refusal(symbol, other_held, returns, max_per_cluster=hr.cluster_cap))
+        if overlap:
+            return overlap["reason"]
+        if unread:
+            return ("The portfolio's holdings changed before fill, so correlation could not be confirmed.")
+
+    # 3. Revalidate per-trade risk and aggregate stop-risk against CURRENT equity and executing fill price.
+    equity = risk_rules._num((portfolio_equity(connection, book) or {}).get("equity"))
+    fill_price = risk_rules._num(price)
+    if not equity or equity <= 0 or not fill_price or fill_price <= 0.01:
+        return "Current portfolio equity or fill price is unavailable."
+    pos = connection.execute(
+        "SELECT entry_price, exit_plan, exit_state FROM automation_positions WHERE book=? AND entry_order=?",
+        (book, order["id"]),
+    ).fetchone()
+    stop_dist = None
+    if pos:
+        state_data = (json.loads(pos["exit_state"]) if pos["exit_state"] else {}).get("state") or {}
+        if state_data.get("initial_risk_per_unit") is not None:
+            stop_dist = risk_rules._num(state_data["initial_risk_per_unit"])
+        else:
+            plan_data = json.loads(pos["exit_plan"]) if pos["exit_plan"] else {}
+            entry_p = risk_rules._num(pos["entry_price"])
+            stop_p = risk_rules._num(plan_data.get("stop_loss"))
+            if entry_p and stop_p is not None:
+                stop_dist = max(0.0, entry_p - stop_p)
+    if stop_dist is None or stop_dist <= 0:
+        stop_dist = fill_price
+    rebased_dist = min(fill_price - 0.01, stop_dist)
+    if rebased_dist <= 0:
+        return "No valid protective stop at the executing fill price."
+    snap = _snapshot(connection, job["snapshot_id"]) if job and job["snapshot_id"] else None
+    hr_entry = ((snap or {}).get("facts") or {}).get("high_risk_entry") or {}
+    allowed_risk_pct = min(
+        float(hr_entry.get("risk_pct") or hr.risk_pct),
+        hr.max_confluence_risk_pct,
+        legacy_intraday.MAX_RISK_PCT,
+    )
+    trade_stop_risk = float(order["quantity"]) * rebased_dist
+    if trade_stop_risk > equity * allowed_risk_pct + 1e-6:
+        return "This order's stop risk exceeds the per-trade risk limit at current equity."
+    if _book_stop_risk(connection, book) > equity * hr.max_open_stop_risk + 1e-6:
+        return "The portfolio's open and working stop risk exceeds its high-risk cap."
+    return None
+
+
+def _small_portfolio_option_override_active(connection, book, equity, qty, plan):
+    """True only when a 1-contract option entry STILL qualifies for the small-portfolio (<$6,000) override at
+    current portfolio equity and the run has explicitly opted into it."""
+    from . import standing
+    eq = risk_rules._dec(equity)
+    return bool(
+        int(qty) == 1
+        and eq is not None
+        and Decimal("0") < eq < risk_rules.SMALL_PORTFOLIO_OPTION_THRESHOLD
+        and bool(((plan or {}).get("sizing") or {}).get("small_portfolio_override"))
+        and standing.portfolio_setting(connection, book, "small_portfolio_options_override", False)
+    )
+
+
+def _position_size_refusal(connection, book, price, qty, *, option=False, extra_stop_risk=None, max_trade_risk_pct=None):
     from . import standing
     link = venues.linked(connection, book)
     basis = json.loads(link["snapshot"]).get("value") if link else (portfolio_equity(connection, book) or {}).get("equity")
@@ -2562,6 +2925,13 @@ def _position_size_refusal(connection, book, price, qty, *, option=False):
             float(equity) * config.max_open_stop_risk
         ):
             return "This option's full premium exceeds the remaining portfolio stop-risk budget."
+    if extra_stop_risk is not None:
+        hr = _active_high_risk_config(connection, book)
+        if hr:
+            if max_trade_risk_pct is not None and float(extra_stop_risk) > float(equity) * float(max_trade_risk_pct) + 1e-6:
+                return "This order's stop risk exceeds the per-trade risk limit at current equity."
+            if _book_stop_risk(connection, book) + float(extra_stop_risk) > float(equity) * hr.max_open_stop_risk + 1e-6:
+                return "This order's stop risk exceeds the remaining portfolio stop-risk budget."
     cap = _effective_max_position_pct(connection, book)
     if (
         option
@@ -2644,7 +3014,11 @@ def _stock_sizing(snapshot, cfg, level):
 
     The rules are signal_core.stock_sizing; equity, cash and held value come from the portfolio basis or the account."""
     facts = snapshot["facts"]
-    o = effective_risk(cfg["risk_overrides"], level)
+    is_hr = cfg.get("strategy") == HIGH_RISK_INTRADAY_STRATEGY
+    if is_hr:
+        o, hr = _high_risk_sizing_settings(cfg, facts, level)
+    else:
+        o, hr = effective_risk(cfg["risk_overrides"], level), None
     close = float(facts["close"])
     account = facts["account"]
     basis = facts.get("sizing_basis") or {}
@@ -2661,9 +3035,14 @@ def _stock_sizing(snapshot, cfg, level):
     friction = costs.fill_friction(facts.get("symbol") or "", close) if cfg.get("size_with_friction") else 0
     sized = signal_core.stock_sizing(bars=snapshot["candles"], candle=facts["candle_timestamp"], close=close,
                                      equity=equity, cash=cash, held_notional=held, settings=o,
-                                     profile=_run_profile(cfg), level=level, friction=friction)
+                                     profile=_run_profile(cfg), level="balanced" if is_hr else level,
+                                     friction=friction,
+                                     max_risk_pct=legacy_intraday.MAX_RISK_PCT if is_hr else 0.05)
     sizing = dict(sized.detail, reduce_fraction=o["reduce_fraction"],
                   equity_source=basis.get("source") or "Snapshot account")
+    if is_hr and hr is not None:
+        sizing["risk_level"] = level
+        sizing["high_risk_tier"] = hr.tier
     return sizing, sized.stop_distance, sized.trail, sized.atr
 
 
@@ -2774,6 +3153,45 @@ def _live_stock_entry(connection, symbol, snapshot, cfg, level):
         if quantity <= 0:
             return 0, "Portfolio risk or cash allows no shares at the opening price."
         return _multi_stock_entry(snapshot, quantity, gates)
+    if cfg.get("strategy") == HIGH_RISK_INTRADAY_STRATEGY:
+        facts = snapshot["facts"]
+        book = facts["account"]["book"]
+        link = venues.linked(connection, book)
+        if link:
+            remote = json.loads(link["snapshot"])
+            live_basis = _remote_basis(remote)
+            equity = risk_rules._num((live_basis or {}).get("equity"))
+        else:
+            live_basis = portfolio_equity(connection, book)
+            equity = risk_rules._num((live_basis or {}).get("equity"))
+        if not equity or equity <= 0 or not live_basis:
+            return 0, "Current portfolio equity is unavailable."
+        o, hr = _high_risk_sizing_settings(cfg, facts, level)
+        room = equity * hr.max_open_stop_risk - _book_stop_risk(connection, book)
+        if not math.isfinite(room) or room <= 0:
+            return 0, "The portfolio has no remaining stop-risk budget."
+        capped_risk_pct = min(o["risk_pct"], room / equity)
+        capped_cfg = dict(_cap_live_position(cfg, level), _effective_risk_pct=capped_risk_pct)
+        live_snapshot = dict(snapshot, facts=dict(facts, sizing_basis=live_basis))
+        qty, entry = _stock_entry(live_snapshot, capped_cfg, level, gates=gates)
+        if qty <= 0:
+            return 0, entry
+        stop_dist = risk_rules._num((entry.get("sizing") or {}).get("stop_distance")) or 0.0
+        max_trade_budget = min(room, equity * o["risk_pct"])
+        if stop_dist > 0 and qty * stop_dist > max_trade_budget + 1e-6:
+            qty = min(qty, int(math.floor((max_trade_budget + 1e-9) / stop_dist)))
+            if qty <= 0:
+                return 0, "This order's stop risk exceeds the per-trade or portfolio stop-risk budget at current equity."
+            entry = dict(entry, sizing=_resized(entry["sizing"], qty),
+                         exit_state=_requantify(entry.get("exit_state"), qty))
+        refusal = _position_size_refusal(
+            connection, book, facts["close"], qty,
+            extra_stop_risk=stop_dist * qty if stop_dist > 0 else float(facts["close"]) * qty,
+            max_trade_risk_pct=o["risk_pct"],
+        )
+        if refusal:
+            return 0, refusal
+        return qty, entry
     return _stock_entry(snapshot, _cap_live_position(cfg, level), level, gates=gates)
 
 
@@ -2816,7 +3234,7 @@ def _stock_entry(snapshot, cfg, level, order_size=None, gates=None):
     if cfg.get("horizon") == MULTI_SLEEVE and detail:
         return _multi_stock_entry(snapshot, detail["quantity"], gates)
     profile = _run_profile(cfg)
-    if profile:
+    if profile and cfg.get("strategy") != HIGH_RISK_INTRADAY_STRATEGY:
         profile = exits.risk_adjusted_profile(profile, level)
     sizing, distance, trail, atr = _stock_sizing(snapshot, cfg, level)
     qty = sizing["quantity"]
@@ -4970,6 +5388,10 @@ def _wave2_state(connection, run, latest_news=None):
     if cfg and cfg.get("horizon") == MULTI_SLEEVE and run["replay_start"] is None:
         from . import daily_history_sync
         state["multi_sleeve_status"] = daily_history_sync.multi_sleeve_readiness(connection, run)
+    if cfg and cfg.get("strategy") == HIGH_RISK_INTRADAY_STRATEGY:
+        hr_resolved = legacy_intraday.resolve_config(cfg.get("params")).to_dict()
+        state["high_risk_intraday"] = hr_resolved
+        policy["high_risk_intraday"] = hr_resolved
     # run["strategy"] stays the stored strategy id (the desk labels it); the chosen name is run["strategy_name"].
     run_policy = {("strategy_name" if k == "strategy" else k): v for k, v in policy.items()}
     return {"run": run_policy, "state": state}

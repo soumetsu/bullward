@@ -366,7 +366,11 @@ def create_snapshot(db_path, request, source, *, risk=None, strategy="sma", auto
             ended = [by_ts[key] for key in sorted(by_ts)]
     if live_claim:
         ended = ended[-max(400, request.long + 2):]
-    candles = [row["candle"] for row in ended]
+    candles = [
+        {**row["candle"], "observed_minutes": row["observed_minutes"], "expected_minutes": row["expected_minutes"]}
+        if "observed_minutes" in row and "expected_minutes" in row else row["candle"]
+        for row in ended
+    ]
     indicator_result = calculate_indicators(IndicatorRequest(
         short=request.short, long=request.long, interval=request.interval,
         candles=[{**row["candle"], "ended": True, "observed_minutes": row["observed_minutes"],

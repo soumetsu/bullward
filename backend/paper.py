@@ -544,7 +544,8 @@ def _fill(connection, account, order, observation, price, *, pinned=False):
                                 run_id=job["run_id"], symbol=job["symbol"], interval=job["interval"])
             reason = (standing.entry_refusal(connection, account["id"], clock, job=job)
                       or pa._entry_time_refusal(cfg, clock)
-                      or pa._position_size_refusal(connection, account["id"], price, order["quantity"]))
+                      or pa._position_size_refusal(connection, account["id"], price, order["quantity"])
+                      or pa.high_risk_fill_refusal(connection, account["id"], order, job, observation, clock, price))
         if reason:
             _reject_fill(connection, order["id"], job, reason)
             return

@@ -1422,7 +1422,33 @@ def _check_automation_order(c, job, book, code, option, side, qty, quote=None, *
     refusal = (pa._entry_refusal(c, book, row["symbol"], job=row) or pa._selection_entry_refusal(c, row, snapshot["facts"])
                or pa._overnight_refusal(cfg) or pa._entry_time_refusal(cfg, moment))
     if price is not None:
-        refusal = refusal or pa._position_size_refusal(c, book, price, qty, option=option)
+        extra_stop_risk = None
+        max_trade_risk_pct = None
+        is_hr = bool(cfg and cfg.get("strategy") == pa.HIGH_RISK_INTRADAY_STRATEGY)
+        if is_hr:
+            o, _hr = pa._high_risk_sizing_settings(cfg, snapshot["facts"], pa.risk_level(c, book))
+            max_trade_risk_pct = o["risk_pct"]
+        if option:
+            plan = snapshot["facts"].get("option_plan") or {}
+            raw_exit_plan = plan.get("exit_plan")
+            if raw_exit_plan:
+                rebased_plan = pa._rebase(raw_exit_plan, "option", float(price))
+                extra_stop_risk = max(0.0, float(price) - float(rebased_plan.stop_loss)) * qty * 100
+            else:
+                extra_stop_risk = float(price) * qty * 100
+            if is_hr:
+                link = linked(c, book)
+                cur_eq = (json.loads(link["snapshot"]).get("value") if link
+                          else (pa.portfolio_equity(c, book) or {}).get("equity"))
+                if pa._small_portfolio_option_override_active(c, book, cur_eq, qty, plan):
+                    max_trade_risk_pct = None
+        elif is_hr:
+            stop_dist = risk._num((snapshot["facts"].get("sizing") or {}).get("stop_distance"))
+            extra_stop_risk = (stop_dist if stop_dist is not None else float(price)) * qty
+        refusal = refusal or pa._position_size_refusal(
+            c, book, price, qty, option=option, extra_stop_risk=extra_stop_risk,
+            max_trade_risk_pct=max_trade_risk_pct,
+        )
     if refusal:
         raise ValueError(refusal)
     if option:

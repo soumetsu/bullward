@@ -321,7 +321,9 @@ class EntryEngine:
         from . import standing
         now = now or datetime.now(UTC)
         runs = [run for run in active_runs(self.db_path)
-                if run["horizon"] != pa.MULTI_SLEEVE and not recovery_blocks_entries(self.db_path, run["id"])]
+                if run["horizon"] != pa.MULTI_SLEEVE
+                and run["strategy"] != pa.HIGH_RISK_INTRADAY_STRATEGY
+                and not recovery_blocks_entries(self.db_path, run["id"])]
         with _reader(self.db_path) as c:
             if standing.armed(c):
                 if not standing._session_window(now, 60):

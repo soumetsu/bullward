@@ -21,9 +21,9 @@ import {
   universeStateFromSymbols,
 } from '../universe'
 import {
-  AUTOMATION_INTERVALS, buildRiskOverrides, buildStartPayload, collectRunInsights, confirmedMap,
-  normalizeAutomationInterval, normalizeAutomationOptions, normalizeNewsMode, normalizeSelection,
-  normalizeSelectionPayload, pendingConfirmations, riskDisplayLabel, riskLevelHelp,
+  AUTOMATION_INTERVALS, HIGH_RISK_INTRADAY_STRATEGY, buildRiskOverrides, buildStartPayload, clampRiskOverride,
+  collectRunInsights, confirmedMap, normalizeAutomationInterval, normalizeAutomationOptions, normalizeNewsMode,
+  normalizeSelection, normalizeSelectionPayload, pendingConfirmations, riskDisplayLabel, riskLevelHelp,
   STOP_RISK_CAPS, formatPercentValue, openStopRisk,
 } from '../automationOptions'
 import {
@@ -65,9 +65,18 @@ const guidedPlan = computed(() => props.portfolio?.guided_plan?.status === 'acti
 const guidedOptedIn = computed(() => Boolean(guidedPlan.value))
 const selectedMode = ref(planned && ['scalp', 'intraday'].includes(initialPlan.horizon) ? 'legacy' : 'active')
 const activeEngine = ref(planned || urlSymbol ? 'swing_auto' : 'multi_sleeve')
+const legacyEngine = ref('classic')
 const multiDayOptionsSleeve = ref(false)
 const mode = computed(() => selectedMode.value)
 const isMultiSleeve = computed(() => mode.value === 'active' && activeEngine.value === 'multi_sleeve')
+const isHighRiskLegacy = computed(() => mode.value === 'legacy' && legacyEngine.value === 'high_risk')
+const highRiskTier = ref('very_high')
+const highRiskInterval = ref('15m')
+const highRiskStrategies = ref(['open_dip_reclaim', 'gap_and_go', 'squeeze_breakout', 'vwap_trend_pullback', 'ibs_flush_snapback'])
+const highRiskAllow0dte = ref(false)
+const highRiskCustomParams = ref({})
+const highRiskExplicitMaxPos = ref(null)
+const HR_NUMERIC_PARAM_KEYS = ['risk_pct', 'max_position_pct', 'max_positions', 'max_open_stop_risk', 'daily_loss_limit']
 const optionExpiryCutoff = ref('day_before')
 const smallPortfolioOptionsOverride = ref(false)
 const smallPortfolioThreshold = computed(() => engineOptions.value.smallPortfolioOptionThreshold || 6000)
@@ -78,6 +87,63 @@ const isSmallPortfolio = computed(() => {
 let horizonTouched = planned
 let pendingPlanRiskPct = initialPlan.riskPct
 const engineOptions = ref(normalizeAutomationOptions(null)), optionsError = ref('')
+const hrCatalog = computed(() => engineOptions.value.highRiskIntraday)
+const activeHighRiskTier = computed(() =>
+  hrCatalog.value.tiers.find(t => t.id === highRiskTier.value) || hrCatalog.value.tiers[1] || hrCatalog.value.tiers[0],
+)
+const hrIntervalChoices = computed(() =>
+  AUTOMATION_INTERVALS.filter(item => hrCatalog.value.intervals.includes(item.value)),
+)
+function toggleHighRiskStrategy(id) {
+  if (active.value || paused.value || busy.value || savingRisk.value) return
+  if (highRiskStrategies.value.includes(id)) {
+    highRiskStrategies.value = highRiskStrategies.value.filter(s => s !== id)
+  } else {
+    highRiskStrategies.value = [...highRiskStrategies.value, id]
+  }
+}
+function selectAllHighRiskStrategies() {
+  if (active.value || paused.value || busy.value || savingRisk.value) return
+  highRiskStrategies.value = hrCatalog.value.strategies.map(s => s.id)
+}
+function pickHighRiskTier(tierId) {
+  if (active.value || paused.value || busy.value || savingRisk.value || guidedOptedIn.value) return
+  highRiskTier.value = tierId
+  highRiskCustomParams.value = {}
+  highRiskExplicitMaxPos.value = null
+}
+function resetHighRiskDraft() {
+  highRiskTier.value = hrCatalog.value.defaultTier || 'very_high'
+  highRiskInterval.value = hrCatalog.value.defaultInterval || '15m'
+  highRiskStrategies.value = hrCatalog.value.strategies.map(s => s.id)
+  highRiskAllow0dte.value = false
+  highRiskCustomParams.value = {}
+  highRiskExplicitMaxPos.value = null
+}
+function savedHighRiskSettings(universePayload, instrument, hrOverrides) {
+  return {
+    symbols: [...symbols.value],
+    universe: universePayload,
+    automation_mode: 'legacy',
+    legacy_mode: true,
+    strategy: HIGH_RISK_INTRADAY_STRATEGY,
+    params: { ...highRiskCustomParams.value, tier: highRiskTier.value, strategies: [...highRiskStrategies.value] },
+    horizon_mode: 'pinned',
+    horizon: ['1m', '5m'].includes(highRiskInterval.value) ? 'scalp' : 'intraday',
+    allow_overnight: false,
+    option_expiry_cutoff: optionExpiryCutoff.value,
+    small_portfolio_options_override: Boolean(instrument && isSmallPortfolio.value && smallPortfolioOptionsOverride.value),
+    interval: highRiskInterval.value,
+    options: !!instrument,
+    mixed: instrument === 'both',
+    allow_0dte: Boolean(instrument && highRiskAllow0dte.value),
+    news_mode: newsMode.value,
+    ignore_news: newsMode.value === 'off',
+    ai_review: false,
+    supervisor: false,
+    risk_overrides: { ...hrOverrides },
+  }
+}
 const universeCatalog = computed(() => engineOptions.value.universe || DEFAULT_UNIVERSE_CATALOG)
 const universeState = ref(
   urlSymbol
@@ -143,20 +209,22 @@ const selections = computed(() => active.value && runIsAuto.value ? liveSelectio
 const pending = computed(() => active.value ? [] : pendingConfirmations(preview.value.items))
 const pendingSymbols = computed(() => pending.value.map(p => p.symbol).join(', '))
 // Prompt 87 (G17): a preview counts as ready only for the exact book and settings it was computed for.
-const previewContext = computed(() => JSON.stringify([props.portfolio.id, selectedMode.value, activeEngine.value, horizonMode.value, horizon.value, interval.value,
-  allowOvernight.value, validSymbolsKey.value, focusKey.value]))
+const previewContext = computed(() => JSON.stringify([props.portfolio.id, selectedMode.value, activeEngine.value, legacyEngine.value,
+  highRiskTier.value, highRiskInterval.value, highRiskStrategies.value.join(','), highRiskAllow0dte.value,
+  horizonMode.value, horizon.value, interval.value, allowOvernight.value, validSymbolsKey.value, focusKey.value]))
 const previewFor = ref('')
 const previewReady = computed(() => !previewLoading.value && previewFor.value === previewContext.value
   && preview.value.items.length === validSymbols.value.length)
 const attaching = ref(true), attachedBook = ref('')
 const runAttached = computed(() => !attaching.value && attachedBook.value === props.portfolio.id)
-const startReady = computed(() => runAttached.value && !portfolioAutomation(props.portfolio) && (isMultiSleeve.value || previewReady.value))
+const startReady = computed(() => runAttached.value && !portfolioAutomation(props.portfolio)
+  && (isMultiSleeve.value || (isHighRiskLegacy.value && highRiskStrategies.value.length > 0) || previewReady.value))
 let previewTimer, previewSeq = 0
 async function loadPreview(useAi = false) {
   clearTimeout(previewTimer)
   const seq = ++previewSeq
   const context = previewContext.value
-  if (!validSymbols.value.length || active.value || isMultiSleeve.value) {
+  if (!validSymbols.value.length || active.value || isMultiSleeve.value || isHighRiskLegacy.value) {
     if (!active.value) { preview.value = normalizeSelectionPayload(null); previewFor.value = context }
     return
   }
@@ -304,9 +372,42 @@ watch([horizonMode, horizon, allowOvernight, validSymbolsKey], () => {
   loadRecommendations()
 }, { immediate: true })
 // The selection preview follows tickers, mode, engine, horizon mode, overnight toggle and focus weights (deterministic, no model call).
-watch([() => props.portfolio.id, selectedMode, activeEngine, horizonMode, horizon, interval, allowOvernight, validSymbolsKey, focusKey], schedulePreview, { immediate: true })
+watch([() => props.portfolio.id, selectedMode, activeEngine, legacyEngine, horizonMode, horizon, interval, allowOvernight, validSymbolsKey, focusKey], schedulePreview, { immediate: true })
 const riskCheck=computed(()=>buildRiskOverrides(riskValues.value,engineOptions.value.riskDefaults))
 const riskInvalid=computed(()=>Object.keys(riskCheck.value.errors).length>0)
+function resolvedHighRiskMaxPosOverride() {
+  const rawOverrides = riskCheck.value.overrides
+  if ('max_position_pct' in rawOverrides) return rawOverrides.max_position_pct
+  if (highRiskExplicitMaxPos.value !== null && 'max_position_pct' in riskValues.value) {
+    const cur = Number(riskValues.value.max_position_pct)
+    if (Number.isFinite(cur) && Math.abs(cur - highRiskExplicitMaxPos.value) <= 1e-12) {
+      return highRiskExplicitMaxPos.value
+    }
+  }
+  return null
+}
+const effectiveHighRiskMetrics = computed(() => {
+  const tier = activeHighRiskTier.value
+  if (!tier) return null
+  const custom = highRiskCustomParams.value || {}
+  const riskPct = typeof custom.risk_pct === 'number' ? custom.risk_pct : tier.risk_pct
+  const maxConf = Math.min(0.10, Math.max(tier.max_confluence_risk_pct, riskPct * (tier.confluence_boost || 1.25)))
+  let maxPos = typeof custom.max_position_pct === 'number' ? custom.max_position_pct : tier.max_position_pct
+  const rawAdvMaxPos = resolvedHighRiskMaxPosOverride()
+  if (rawAdvMaxPos !== null) {
+    const clampedAdv = clampRiskOverride('max_position_pct', rawAdvMaxPos, engineOptions.value.riskOverrideBounds)
+    if (clampedAdv !== null) maxPos = Math.min(maxPos, clampedAdv)
+  }
+  return {
+    ...tier,
+    risk_pct: riskPct,
+    max_confluence_risk_pct: maxConf,
+    max_position_pct: maxPos,
+    max_positions: typeof custom.max_positions === 'number' ? custom.max_positions : tier.max_positions,
+    max_open_stop_risk: typeof custom.max_open_stop_risk === 'number' ? custom.max_open_stop_risk : tier.max_open_stop_risk,
+    daily_loss_limit: typeof custom.daily_loss_limit === 'number' ? custom.daily_loss_limit : tier.daily_loss_limit,
+  }
+})
 async function loadEngineOptions(){
   try {
     const next=normalizeAutomationOptions(await requestJson('/api/automation/options'))
@@ -349,15 +450,36 @@ function restore() {
   if (saved.horizon === 'multi_sleeve') {
     selectedMode.value = 'active'
     activeEngine.value = 'multi_sleeve'
+    legacyEngine.value = 'classic'
     multiDayOptionsSleeve.value = saved.multi_day_options_sleeve === true
     horizonMode.value = 'pinned'
     horizon.value = 'swing'
     interval.value = '1d'
     allowOvernight.value = true
+  } else if (saved.strategy === HIGH_RISK_INTRADAY_STRATEGY) {
+    selectedMode.value = 'legacy'
+    legacyEngine.value = 'high_risk'
+    multiDayOptionsSleeve.value = false
+    allowOvernight.value = false
+    const p = saved.params && typeof saved.params === 'object' ? saved.params : {}
+    if (hrCatalog.value.tiers.some(t => t.id === p.tier)) highRiskTier.value = p.tier
+    if (Array.isArray(p.strategies) && p.strategies.length) highRiskStrategies.value = [...p.strategies]
+    const custom = {}
+    for (const key of HR_NUMERIC_PARAM_KEYS) {
+      if (typeof p[key] === 'number' && Number.isFinite(p[key])) custom[key] = p[key]
+    }
+    highRiskCustomParams.value = custom
+    const restoredExplicitMaxPos = Number(saved.risk_overrides?.max_position_pct)
+    highRiskExplicitMaxPos.value = Number.isFinite(restoredExplicitMaxPos) ? restoredExplicitMaxPos : null
+    highRiskInterval.value = normalizeAutomationInterval(saved.interval || hrCatalog.value.defaultInterval)
+    highRiskAllow0dte.value = Boolean(saved.risk_overrides?.allow_0dte || saved.allow_0dte)
   } else {
+    highRiskCustomParams.value = {}
+    highRiskExplicitMaxPos.value = null
     multiDayOptionsSleeve.value = false
     if (saved.automation_mode === 'legacy' || saved.legacy_mode) {
       selectedMode.value = 'legacy'
+      legacyEngine.value = 'classic'
     } else {
       selectedMode.value = 'active'
       activeEngine.value = 'swing_auto'
@@ -369,12 +491,12 @@ function restore() {
       horizon.value = normalizeHorizon(saved.horizon)
     }
   }
-  if (typeof saved.allow_overnight === 'boolean' && saved.horizon !== 'multi_sleeve') allowOvernight.value = saved.allow_overnight
+  if (typeof saved.allow_overnight === 'boolean' && saved.horizon !== 'multi_sleeve' && saved.strategy !== HIGH_RISK_INTRADAY_STRATEGY) allowOvernight.value = saved.allow_overnight
   if (saved.option_expiry_cutoff === 'day_before') {
     optionExpiryCutoff.value = 'day_before'
   }
   smallPortfolioOptionsOverride.value = saved.small_portfolio_options_override === true
-  if (saved.interval) {
+  if (saved.interval && saved.strategy !== HIGH_RISK_INTRADAY_STRATEGY) {
     interval.value = saved.interval === '1d' ? '1d' : normalizeAutomationInterval(saved.interval)
     if (!saved.horizon && saved.horizon_mode !== 'auto') {
       const matched = horizonForInterval(interval.value)
@@ -382,20 +504,32 @@ function restore() {
     }
   }
   // Earlier runs stored a fixed strategy; it is not restored because strategies are now selected per ticker.
-  aiReview.value = typeof saved.ai_review === 'boolean' ? saved.ai_review : saved.mode === 'openai'
-  options.value = aiReview.value ? (saved.mixed ? 'both' : saved.options) : false
+  aiReview.value = saved.strategy === HIGH_RISK_INTRADAY_STRATEGY
+    ? false
+    : (typeof saved.ai_review === 'boolean' ? saved.ai_review : saved.mode === 'openai')
+  options.value = (saved.strategy === HIGH_RISK_INTRADAY_STRATEGY || aiReview.value)
+    ? (saved.mixed ? 'both' : !!saved.options)
+    : false
   if (saved.news_mode || typeof saved.ignore_news === 'boolean') { newsMode.value = normalizeNewsMode(saved.news_mode, saved.ignore_news); newsModeTouched = true }
   if (typeof saved.supervisor === 'boolean') supervisor.value = saved.supervisor && aiReview.value
-  if (saved.risk_overrides && typeof saved.risk_overrides === 'object') riskValues.value = { ...engineOptions.value.riskDefaults, ...saved.risk_overrides }
-  const old = saved.selection === 'auto' ? '' : (saved.strategy && saved.strategy !== 'ai' ? saved.strategy : saved.mode === 'openai' ? 'earlier AI-reviewed SMA' : saved.mode)
+  if (saved.risk_overrides && typeof saved.risk_overrides === 'object') {
+    const restoredRisk = { ...engineOptions.value.riskDefaults, ...saved.risk_overrides }
+    if (saved.strategy === HIGH_RISK_INTRADAY_STRATEGY && 'allow_0dte' in engineOptions.value.riskDefaults) {
+      restoredRisk.allow_0dte = engineOptions.value.riskDefaults.allow_0dte
+    }
+    riskValues.value = restoredRisk
+  }
+  const old = saved.selection === 'auto' || saved.strategy === HIGH_RISK_INTRADAY_STRATEGY || saved.horizon === 'multi_sleeve'
+    ? ''
+    : (saved.strategy && saved.strategy !== 'ai' ? saved.strategy : saved.mode === 'openai' ? 'earlier AI-reviewed SMA' : saved.mode)
   restoreNote.value = old ? `Earlier settings (${old}) were restored into Auto strategy selection for these tickers, horizon and risk rules.` : ''
   confirmProposals.value = false
 }
-watch(() => props.portfolio.id, () => { options.value = false; smallPortfolioOptionsOverride.value = false }, { immediate: true })
+watch(() => props.portfolio.id, () => { options.value = false; smallPortfolioOptionsOverride.value = false; highRiskAllow0dte.value = false }, { immediate: true })
 const savingRisk=ref(false)
 const riskHelp=computed(()=>riskLevelHelp(props.portfolio.risk_level,{options:aiReview.value&&options.value===true,riskPctByLevel:engineOptions.value.riskPctByLevel}))
-// Options, the scanner and the supervisor all need AI trade review.
-watch(aiReview,value=>{ if(!value){ options.value=false; supervisor.value=false } })
+// Options, the scanner and the supervisor all need AI trade review in Classic Legacy mode.
+watch(aiReview,value=>{ if(!value){ if(!isHighRiskLegacy.value) options.value=false; supervisor.value=false } })
 async function setRisk(event) {
   const level=event.target.value
   event.target.value=props.portfolio.risk_level
@@ -537,7 +671,19 @@ async function start() {
     const runInterval = isMultiSleeve.value || pinnedActive
       ? '1d'
       : (isAutoHorizon ? '15m' : (interval.value === '1d' ? '1d' : normalizeAutomationInterval(interval.value)))
-    const instrument = mode.value === 'legacy' && aiReview.value ? options.value : false
+    const instrument = isHighRiskLegacy.value
+      ? options.value
+      : (mode.value === 'legacy' && aiReview.value ? options.value : false)
+    const hrOverrides = isHighRiskLegacy.value
+      ? (() => {
+        const next = { ...riskOverrides }
+        const effMaxPos = resolvedHighRiskMaxPosOverride()
+        if (effMaxPos !== null) next.max_position_pct = effMaxPos
+        if (instrument && highRiskAllow0dte.value) next.allow_0dte = 1
+        else delete next.allow_0dte
+        return next
+      })()
+      : riskOverrides
     const confirmed = confirmProposals.value ? confirmedMap(pending.value) : {}
     const universePayload = buildUniversePayload(universeState.value, universeCatalog.value, heldSymbols.value)
     const payload = isMultiSleeve.value
@@ -555,31 +701,54 @@ async function start() {
         multiDayOptionsSleeve: !props.portfolio.webull && multiDayOptionsSleeve.value,
         requireEmpty: true,
       })
-      : buildStartPayload({
-        symbol: symbols.value[0],
-        symbols: symbols.value,
-        webull_paper: !!props.portfolio.webull,
-        options: !!instrument,
-        mixed: instrument === 'both',
-        interval: runInterval,
-        book: props.portfolio.id,
-      }, {
-        selection: 'auto',
-        aiReview: aiReview.value,
-        confirmed,
-        newsMode: newsMode.value,
-        supervisor: supervisor.value,
-        interval: runInterval,
-        riskOverrides,
-        horizon: runHorizon,
-        horizonMode: horizonMode.value,
-        allowOvernight: mode.value === 'active' ? true : allowOvernight.value,
-        optionExpiryCutoff: optionExpiryCutoff.value,
-        smallPortfolioOptionsOverride: Boolean(instrument && isSmallPortfolio.value && smallPortfolioOptionsOverride.value),
-        universe: universePayload,
-        legacyMode: mode.value === 'legacy' ? true : false,
-        requireEmpty: true,
-      })
+      : isHighRiskLegacy.value
+        ? buildStartPayload({
+          symbol: symbols.value[0],
+          symbols: symbols.value,
+          webull_paper: !!props.portfolio.webull,
+          options: !!instrument,
+          mixed: instrument === 'both',
+          interval: highRiskInterval.value,
+          book: props.portfolio.id,
+        }, {
+          highRiskIntraday: {
+            ...highRiskCustomParams.value,
+            tier: highRiskTier.value,
+            strategies: [...highRiskStrategies.value],
+            interval: highRiskInterval.value,
+          },
+          newsMode: newsMode.value,
+          riskOverrides: hrOverrides,
+          optionExpiryCutoff: optionExpiryCutoff.value,
+          smallPortfolioOptionsOverride: Boolean(instrument && isSmallPortfolio.value && smallPortfolioOptionsOverride.value),
+          universe: universePayload,
+          requireEmpty: true,
+        })
+        : buildStartPayload({
+          symbol: symbols.value[0],
+          symbols: symbols.value,
+          webull_paper: !!props.portfolio.webull,
+          options: !!instrument,
+          mixed: instrument === 'both',
+          interval: runInterval,
+          book: props.portfolio.id,
+        }, {
+          selection: 'auto',
+          aiReview: aiReview.value,
+          confirmed,
+          newsMode: newsMode.value,
+          supervisor: supervisor.value,
+          interval: runInterval,
+          riskOverrides,
+          horizon: runHorizon,
+          horizonMode: horizonMode.value,
+          allowOvernight: mode.value === 'active' ? true : allowOvernight.value,
+          optionExpiryCutoff: optionExpiryCutoff.value,
+          smallPortfolioOptionsOverride: Boolean(instrument && isSmallPortfolio.value && smallPortfolioOptionsOverride.value),
+          universe: universePayload,
+          legacyMode: mode.value === 'legacy' ? true : false,
+          requireEmpty: true,
+        })
     const mismatch = await backendRevisionProblem()
     if (mismatch) { error.value = mismatch; return }
     if (startTargetChanged({ book: startBook, context: startContext },
@@ -603,26 +772,28 @@ async function start() {
         multi_day_options_sleeve: !props.portfolio.webull && multiDayOptionsSleeve.value,
         risk_overrides: { ...riskOverrides },
       }
-      : {
-        symbols: [...symbols.value],
-        universe: universePayload,
-        automation_mode: mode.value,
-        legacy_mode: mode.value === 'legacy',
-        selection: 'auto',
-        ai_review: aiReview.value,
-        horizon_mode: horizonMode.value,
-        horizon: isAutoHorizon ? null : runHorizon,
-        allow_overnight: mode.value === 'active' ? true : allowOvernight.value,
-        option_expiry_cutoff: optionExpiryCutoff.value,
-        small_portfolio_options_override: Boolean(instrument && isSmallPortfolio.value && smallPortfolioOptionsOverride.value),
-        interval: runInterval,
-        options: !!instrument,
-        mixed: instrument === 'both',
-        news_mode: newsMode.value,
-        ignore_news: newsMode.value === 'off',
-        supervisor: supervisor.value && aiReview.value,
-        risk_overrides: { ...riskOverrides },
-      }
+      : isHighRiskLegacy.value
+        ? savedHighRiskSettings(universePayload, instrument, hrOverrides)
+        : {
+          symbols: [...symbols.value],
+          universe: universePayload,
+          automation_mode: mode.value,
+          legacy_mode: mode.value === 'legacy',
+          selection: 'auto',
+          ai_review: aiReview.value,
+          horizon_mode: horizonMode.value,
+          horizon: isAutoHorizon ? null : runHorizon,
+          allow_overnight: mode.value === 'active' ? true : allowOvernight.value,
+          option_expiry_cutoff: optionExpiryCutoff.value,
+          small_portfolio_options_override: Boolean(instrument && isSmallPortfolio.value && smallPortfolioOptionsOverride.value),
+          interval: runInterval,
+          options: !!instrument,
+          mixed: instrument === 'both',
+          news_mode: newsMode.value,
+          ignore_news: newsMode.value === 'off',
+          supervisor: supervisor.value && aiReview.value,
+          risk_overrides: { ...riskOverrides },
+        }
     restoreNote.value = ''
     if (disposed) return
     observe(result)
@@ -669,14 +840,77 @@ function setActiveEngine(engine) {
     smallPortfolioOptionsOverride.value = false
   }
 }
-watch([() => props.portfolio.id, runMode], ([bookId, running], [prevBook, prevRunning]) => {
-  if (bookId !== prevBook) {
-    selectedMode.value = running || (planned && ['scalp', 'intraday'].includes(initialPlan.horizon) ? 'legacy' : 'active')
-    multiDayOptionsSleeve.value = false
-  } else if (running && running !== prevRunning) {
-    selectedMode.value = running
+function setLegacyEngine(engine) {
+  if (active.value || paused.value || busy.value || savingRisk.value) return
+  legacyEngine.value = engine
+  if (engine === 'classic' && !aiReview.value) {
+    options.value = false
+    smallPortfolioOptionsOverride.value = false
   }
-})
+}
+const runIsHighRisk = computed(() => (active.value || paused.value) && state.value?.run?.book === props.portfolio.id && state.value?.run?.strategy === HIGH_RISK_INTRADAY_STRATEGY)
+watch([() => props.portfolio.id, runMode, () => state.value?.run?.id, () => state.value?.run?.strategy, () => state.value?.run?.book],
+  ([bookId, running, runId, runStrategy, runBook], [prevBook, prevRunning]) => {
+    const sameBook = runBook === bookId
+    if (bookId !== prevBook) {
+      selectedMode.value = running || (planned && ['scalp', 'intraday'].includes(initialPlan.horizon) ? 'legacy' : 'active')
+      legacyEngine.value = 'classic'
+      multiDayOptionsSleeve.value = false
+      resetHighRiskDraft()
+      riskValues.value = { ...engineOptions.value.riskDefaults }
+      restoreNote.value = ''
+      error.value = ''
+    } else if (running && running !== prevRunning) {
+      selectedMode.value = running
+    }
+    if (sameBook && runId && (active.value || paused.value)) {
+      const savedOverrides = state.value?.run?.risk_overrides
+      if (savedOverrides && typeof savedOverrides === 'object') {
+        const hydratedRisk = { ...engineOptions.value.riskDefaults, ...savedOverrides }
+        if (runStrategy === HIGH_RISK_INTRADAY_STRATEGY && 'allow_0dte' in engineOptions.value.riskDefaults) {
+          hydratedRisk.allow_0dte = engineOptions.value.riskDefaults.allow_0dte
+        }
+        riskValues.value = hydratedRisk
+      } else {
+        riskValues.value = { ...engineOptions.value.riskDefaults }
+      }
+      if (state.value?.run?.horizon === 'multi_sleeve') {
+        selectedMode.value = 'active'
+        activeEngine.value = 'multi_sleeve'
+        legacyEngine.value = 'classic'
+        highRiskExplicitMaxPos.value = null
+      } else if (runStrategy === HIGH_RISK_INTRADAY_STRATEGY) {
+        selectedMode.value = 'legacy'
+        legacyEngine.value = 'high_risk'
+        const hr = state.value?.high_risk_intraday || state.value?.run?.high_risk_intraday
+        if (hr && typeof hr === 'object') {
+          if (hrCatalog.value.tiers.some(t => t.id === hr.tier)) highRiskTier.value = hr.tier
+          if (Array.isArray(hr.strategies) && hr.strategies.length) highRiskStrategies.value = [...hr.strategies]
+        }
+        if (state.value?.run?.interval) highRiskInterval.value = normalizeAutomationInterval(state.value.run.interval)
+        highRiskAllow0dte.value = Boolean(state.value?.run?.allow_0dte)
+        const savedParams = state.value?.run?.params
+        const custom = {}
+        if (savedParams && typeof savedParams === 'object') {
+          for (const key of HR_NUMERIC_PARAM_KEYS) {
+            if (typeof savedParams[key] === 'number' && Number.isFinite(savedParams[key])) custom[key] = savedParams[key]
+          }
+        }
+        highRiskCustomParams.value = custom
+        const attachedExplicitMaxPos = Number(savedOverrides?.max_position_pct)
+        highRiskExplicitMaxPos.value = Number.isFinite(attachedExplicitMaxPos) ? attachedExplicitMaxPos : null
+      } else if (running === 'legacy') {
+        selectedMode.value = 'legacy'
+        legacyEngine.value = 'classic'
+        highRiskExplicitMaxPos.value = null
+      } else if (running === 'active') {
+        selectedMode.value = 'active'
+        activeEngine.value = 'swing_auto'
+        legacyEngine.value = 'classic'
+        highRiskExplicitMaxPos.value = null
+      }
+    }
+  })
 
 const summary = computed(() => {
   const book = props.portfolio
@@ -685,12 +919,21 @@ const summary = computed(() => {
   const observed = state.value?.run?.book === book.id || state.value?.run?.book === undefined
   const risk = openStopRisk(observed ? state.value?.positions : [], book.value, details.map(item => item.symbol))
   const gains = details.filter(item => item.gain != null)
+  const hrCap = runIsHighRisk.value
+    ? Number(state.value?.high_risk_intraday?.max_open_stop_risk ?? effectiveHighRiskMetrics.value?.max_open_stop_risk)
+    : (isHighRiskLegacy.value ? Number(effectiveHighRiskMetrics.value?.max_open_stop_risk) : null)
+  const activeCap = tradeMode.value === 'active'
+    ? STOP_RISK_CAPS[level]
+    : (Number.isFinite(hrCap) && hrCap > 0 ? hrCap : null)
+  const levelLabel = runIsHighRisk.value
+    ? (hrCatalog.value.tiers.find(t => t.id === state.value?.high_risk_intraday?.tier)?.label || 'High-Risk')
+    : (isHighRiskLegacy.value ? (activeHighRiskTier.value?.label || 'High-Risk') : (level[0].toUpperCase() + level.slice(1)))
   return {
-    level: level[0].toUpperCase() + level.slice(1),
+    level: levelLabel,
     holdings: details.length,
     heat: risk.fraction == null ? '—' : formatPercentValue(risk.fraction),
-    cap: tradeMode.value === 'active' ? formatPercentValue(STOP_RISK_CAPS[level]) : '',
-    over: tradeMode.value === 'active' && risk.fraction > STOP_RISK_CAPS[level],
+    cap: activeCap != null ? formatPercentValue(activeCap) : '',
+    over: activeCap != null && risk.fraction > activeCap,
     unknown: risk.unknown,
     open: details.length ? (gains.length ? gains.reduce((sum, item) => sum + Number(item.gain), 0) : null) : 0,
     total: Number.isFinite(Number(book.gain_loss)) && book.gain_loss != null ? Number(book.gain_loss) : null,
@@ -703,13 +946,16 @@ const nextAction = computed(() => {
   if (riskInvalid.value) return 'Correct the risk settings'
   if (!symbols.value.length) return 'Add a ticker'
   if (isMultiSleeve.value) return 'Start Active (24h+) Multi-Sleeve'
+  if (isHighRiskLegacy.value) return highRiskStrategies.value.length ? 'Start Legacy High-Risk Intraday' : 'Select at least one intraday strategy'
   if (!previewReady.value) return 'Preparing strategy preview'
   if (pending.value.length) return `Review ${pending.value.length} unconfirmed ticker${pending.value.length === 1 ? '' : 's'}, then start`
   return 'Start automation'
 })
 const reviewSummary = computed(() => isMultiSleeve.value
   ? 'Deterministic daily allocator (no LLM in entry path)'
-  : `AI trade review ${aiReview.value ? 'on' : 'off'}`)
+  : isHighRiskLegacy.value
+    ? 'Deterministic Tier-1 multi-strategy intraday (no LLM in entry path)'
+    : `AI trade review ${aiReview.value ? 'on' : 'off'}`)
 
 function switchPortfolio(id) {
   if (id === props.portfolio.id || busy.value || savingRisk.value || !props.portfolios.some(
@@ -821,9 +1067,13 @@ onBeforeUnmount(()=>{attachController?.abort();closedRead?.abort();recReadTracke
     <PortfolioSwitcher v-if="section !== 'positions'" class="popout-switch" compact hide-label label="Pop-out portfolio" :portfolios="portfolios"
                        :model-value="portfolio.id" :disabled="busy || savingRisk" @change="switchPortfolio" />
     <span role="status" class="auto-label" :class="{running: deskStatus.startsWith('Running')}">(AUTO TRADING) · {{ deskStatus }}</span></div>
-  <div v-if="shows('setup')" class="mode-switcher" role="group" aria-label="Automation mode" data-testid="automation-mode-switcher">
-    <button v-for="[id, label] in MODES" :key="id" type="button" :data-mode="id" :aria-pressed="mode === id"
-            :disabled="modeLocked(id)" @click="setMode(id)">{{ label }}<span v-if="runMode === id" class="mode-running-tag"> · {{ paused ? 'Paused' : 'Running' }}</span></button>
+  <div v-if="shows('setup')" class="automation-top-bar">
+    <PortfolioSwitcher class="setup-portfolio" :portfolios="portfolios" :model-value="portfolio.id" :disabled="busy || savingRisk"
+                       @change="switchPortfolio" />
+    <div class="mode-switcher" role="group" aria-label="Automation mode" data-testid="automation-mode-switcher">
+      <button v-for="[id, label] in MODES" :key="id" type="button" :data-mode="id" :aria-pressed="mode === id"
+              :disabled="modeLocked(id)" @click="setMode(id)">{{ label }}<span v-if="runMode === id" class="mode-running-tag"> · {{ paused ? 'Paused' : 'Running' }}</span></button>
+    </div>
   </div>
   <p v-if="shows('setup') && guidedOptedIn" role="status" class="mode-notice guided-lock-notice" data-testid="automation-guided-lock">
     <strong>Guided Investing ({{ guidedPlan.tier }}) is active on {{ portfolio.name }}.</strong>
@@ -836,7 +1086,7 @@ onBeforeUnmount(()=>{attachController?.abort();closedRead?.abort();recReadTracke
   </p>
   <dl v-if="shows('setup')" class="mode-summary" aria-label="Automation summary" data-testid="automation-summary">
     <div><dt>Status</dt><dd>{{ deskStatus }}</dd></div>
-    <div><dt>Mode · risk</dt><dd>{{ tradeMode === 'legacy' ? 'Legacy' : isMultiSleeve ? 'Active · Multi-Sleeve' : 'Active (24h+)' }} · {{ summary.level }}</dd></div>
+    <div><dt>Mode · risk</dt><dd>{{ runIsHighRisk || (tradeMode === 'legacy' && isHighRiskLegacy) ? 'Legacy · High-Risk Intraday' : tradeMode === 'legacy' ? 'Legacy' : isMultiSleeve ? 'Active · Multi-Sleeve' : 'Active (24h+)' }} · {{ summary.level }}</dd></div>
     <div><dt>Holdings</dt><dd>{{ summary.holdings }}</dd></div>
     <div class="heat" :class="{ over: summary.over }" data-testid="portfolio-heat">
       <dt>Portfolio heat <ExplainButton term="portfolio heat" section="Automation setup" /></dt>
@@ -947,11 +1197,80 @@ onBeforeUnmount(()=>{attachController?.abort();closedRead?.abort();recReadTracke
       <template v-else>
         <div class="heading-row">
           <h3 id="auto-horizon-heading">
-            <template v-if="horizonMode === 'auto'">Auto Horizon · Scalp, Intraday &amp; Swing (Legacy)</template>
+            <template v-if="isHighRiskLegacy">Legacy · High-Risk Intraday &amp; Scalp (Custom)</template>
+            <template v-else-if="horizonMode === 'auto'">Auto Horizon · Scalp, Intraday &amp; Swing (Legacy)</template>
             <template v-else>Pinned Horizon · {{ getHorizon(horizon).label }} (Legacy)</template>
           </h3>
           <ExplainButton term="horizon" section="Automation setup" />
         </div>
+        <div class="engine-picker" role="group" aria-label="Legacy strategy engine" data-testid="legacy-engine-picker">
+          <button type="button" class="quiet" data-testid="legacy-engine-classic" :aria-pressed="legacyEngine === 'classic'"
+                  :disabled="active || paused || busy || savingRisk || guidedOptedIn" @click="setLegacyEngine('classic')">Classic Legacy (Auto / Pinned)</button>
+          <button type="button" class="quiet" data-testid="legacy-engine-high-risk" :aria-pressed="legacyEngine === 'high_risk'"
+                  :disabled="active || paused || busy || savingRisk || guidedOptedIn" @click="setLegacyEngine('high_risk')">High-Risk Intraday (Custom)</button>
+        </div>
+        <template v-if="isHighRiskLegacy">
+          <div class="hr-panel" data-testid="high-risk-intraday-panel">
+            <div class="hr-row-head">
+              <span class="hr-label">Aggression tier</span>
+              <div class="engine-picker hr-tiers" role="group" aria-label="High-risk aggression tier">
+                <button v-for="t in hrCatalog.tiers" :key="t.id" type="button" class="quiet"
+                        :data-testid="'hr-tier-' + t.id" :aria-pressed="highRiskTier === t.id"
+                        :disabled="active || paused || busy || savingRisk || guidedOptedIn"
+                        @click="pickHighRiskTier(t.id)">{{ t.label }}</button>
+              </div>
+            </div>
+            <table v-if="effectiveHighRiskMetrics" class="hr-metrics" aria-label="High-risk tier parameters" data-testid="hr-tier-metrics">
+              <tbody>
+                <tr><th>Risk / trade</th><td>{{ formatPercentValue(effectiveHighRiskMetrics.risk_pct) }}</td><th>Confluence cap</th><td>{{ formatPercentValue(effectiveHighRiskMetrics.max_confluence_risk_pct) }}</td></tr>
+                <tr><th>Max position</th><td>{{ formatPercentValue(effectiveHighRiskMetrics.max_position_pct) }}</td><th>Max open</th><td>{{ effectiveHighRiskMetrics.max_positions }}</td></tr>
+                <tr><th>Stop-risk cap</th><td>{{ formatPercentValue(effectiveHighRiskMetrics.max_open_stop_risk) }}</td><th>Daily loss cap</th><td>{{ formatPercentValue(effectiveHighRiskMetrics.daily_loss_limit) }}</td></tr>
+                <tr><th>Cooldown</th><td>{{ effectiveHighRiskMetrics.reentry_cooldown_minutes }}m + 1 bar</td><th>Cluster cap</th><td>{{ effectiveHighRiskMetrics.cluster_cap }}</td></tr>
+              </tbody>
+            </table>
+            <div class="hr-controls">
+              <label>Candle interval
+                <select v-model="highRiskInterval" :disabled="active || paused || busy || savingRisk || guidedOptedIn" data-testid="hr-interval">
+                  <option v-for="item in hrIntervalChoices" :key="item.value" :value="item.value">
+                    {{ item.label }} ({{ ['1m', '5m'].includes(item.value) ? 'Scalp' : 'Intraday' }})
+                  </option>
+                </select>
+              </label>
+              <label>Instrument
+                <select v-model="options" :disabled="active || paused || busy || savingRisk || guidedOptedIn" data-testid="hr-instrument">
+                  <option :value="false">Shares</option>
+                  <option :value="true">Options · Legacy</option>
+                  <option value="both">Shares + options · Legacy</option>
+                </select>
+              </label>
+              <label v-if="options" class="hr-0dte">
+                <input type="checkbox" v-model="highRiskAllow0dte" :disabled="active || paused || busy || savingRisk || guidedOptedIn" data-testid="hr-allow-0dte">
+                <span>Allow 0DTE <small>(flattens 15:30 ET)</small></span>
+              </label>
+            </div>
+            <div class="hr-strategies">
+              <div class="hr-row-head">
+                <span class="hr-label">Custom Tier-1 playbooks ({{ highRiskStrategies.length }}/{{ hrCatalog.strategies.length }})</span>
+                <button v-if="highRiskStrategies.length < hrCatalog.strategies.length" type="button" class="quiet hr-select-all"
+                        :disabled="active || paused || busy || savingRisk" @click="selectAllHighRiskStrategies">Select all</button>
+              </div>
+              <div class="hr-strat-list">
+                <label v-for="strat in hrCatalog.strategies" :key="strat.id" class="hr-strat-item">
+                  <input type="checkbox" :checked="highRiskStrategies.includes(strat.id)"
+                         :data-testid="'hr-strategy-' + strat.id"
+                         :disabled="active || paused || busy || savingRisk || guidedOptedIn"
+                         @change="toggleHighRiskStrategy(strat.id)">
+                  <span><strong>{{ strat.label }}</strong><small>{{ strat.description }}</small></span>
+                </label>
+              </div>
+              <p v-if="!highRiskStrategies.length" role="alert" class="hr-warn">Select at least one strategy to start.</p>
+            </div>
+            <p class="hr-notice">
+              <strong>Paper-only high risk</strong> · Pure Python Tier-1 entries (no LLM in hot path). Enforces Level 1 quote/spread gates, dollar-risk ATR stops, aggregate open stop-risk cap, session daily-loss circuit breaker, and mandatory same-day flatten (15:55 ET stocks · 15:30 ET 0DTE options).
+            </p>
+          </div>
+        </template>
+        <template v-else>
         <div class="overnight-row">
         <label class="overnight-toggle">
           <input
@@ -992,15 +1311,12 @@ onBeforeUnmount(()=>{attachController?.abort();closedRead?.abort();recReadTracke
           </div>
         </ShowMore>
         </div>
+        </template>
       </template>
     </section>
-    <fieldset :disabled="active || busy || savingRisk" class="tool-form">
-      <PortfolioSwitcher class="setup-portfolio" :portfolios="portfolios" :model-value="portfolio.id" :disabled="busy || savingRisk"
-                         @change="switchPortfolio" />
-    </fieldset>
     <p v-if="restoreNote" class="options-note" data-testid="restore-note">{{ restoreNote }}</p>
     <Recommendations
-      v-if="!isMultiSleeve"
+      v-if="!isMultiSleeve && !isHighRiskLegacy"
       :horizon="effectiveHorizonLabel"
       :symbol="primarySymbol"
       :recommendations="recommendations"
@@ -1040,6 +1356,9 @@ onBeforeUnmount(()=>{attachController?.abort();closedRead?.abort();recReadTracke
         <p v-if="isMultiSleeve" data-testid="multi-sleeve-ai-note">
           Multi-Sleeve uses deterministic daily signals, ATR stops, and risk caps with no LLM in the entry path. AI trade review and supervisor toggles apply to Auto-Horizon Swing and Legacy runs.
         </p>
+        <p v-else-if="isHighRiskLegacy" data-testid="high-risk-ai-note">
+          High-Risk Intraday runs deterministically in Tier 1 (pure Python) with zero LLM latency in the entry path, supporting both shares and options with hard ATR stops and same-day flatten.
+        </p>
         <fieldset v-else :disabled="active || busy" class="tool-form engine-toggles">
           <label class="toggle"><input type="checkbox" v-model="aiReview" data-testid="automation-ai-review">
             <span>AI trade review<small>{{ aiReview ? 'On. Signals are checked by AI before an order.' : 'Off. Signals trade directly. Options need review.' }}</small></span></label>
@@ -1075,7 +1394,7 @@ onBeforeUnmount(()=>{attachController?.abort();closedRead?.abort();recReadTracke
         <p v-if="portfolio.webull">Webull PaperTrade: the same signal, quote, sizing and exit checks, sent as DAY limit orders. Last sync {{ new Date(portfolio.synced).toLocaleString() }}.</p>
       </section>
     </AutomationAdvanced>
-    <div class="risk-settings">
+    <div v-if="!isHighRiskLegacy" class="risk-settings">
       <label>Risk per entry<select data-testid="automation-risk-level" :value="portfolio.risk_level" :disabled="savingRisk || busy" @change="setRisk">
         <option value="conservative">Conservative</option><option value="balanced">Balanced</option>
         <option value="aggressive">Aggressive</option>
@@ -1087,7 +1406,7 @@ onBeforeUnmount(()=>{attachController?.abort();closedRead?.abort();recReadTracke
         <small v-if="preferredRiskPercent != null" data-testid="preferred-risk-hint">Account preference: {{ preferredRiskPercent }}% per trade. Not applied; set it under Technical details.</small>
       </div>
     </div>
-    <div v-if="aiReview && options && isSmallPortfolio" class="small-portfolio-warning" data-testid="small-portfolio-options-warning" role="region" aria-label="Small portfolio options warning">
+    <div v-if="(aiReview || isHighRiskLegacy) && options && isSmallPortfolio" class="small-portfolio-warning" data-testid="small-portfolio-options-warning" role="region" aria-label="Small portfolio options warning">
       <div class="small-warning-head">
         <strong><span aria-hidden="true">⚠</span> Small portfolio ({{ usd(portfolio.value) }} &lt; {{ usd(smallPortfolioThreshold) }}) · Options risk warning</strong>
       </div>
@@ -1104,11 +1423,11 @@ onBeforeUnmount(()=>{attachController?.abort();closedRead?.abort();recReadTracke
         <span>Allow <strong>1-contract</strong> entries when cash covers it, up to 50% of equity. Stops, spread checks, loss limit and expiry flatten stay on.</span>
       </label>
     </div>
-    <p v-if="aiReview && options" class="action-note">Sandbox quotes may be delayed. Options flatten at 15:30 ET the day before expiry; 0DTE at 15:30–15:45 ET.</p>
+    <p v-if="(aiReview || isHighRiskLegacy) && options" class="action-note">Sandbox quotes may be delayed. Options flatten at 15:30 ET the day before expiry; 0DTE at 15:30–15:45 ET.</p>
     <p v-if="portfolio.webull" class="action-note"><b>Webull PaperTrade</b> · Stop leaves submitted orders at Webull. Manage them there.</p>
     </div>
     <div class="setup-col setup-run">
-    <div v-if="!isMultiSleeve && pending.length" class="gate-warning-banner" data-testid="failing-strategy-banner">
+    <div v-if="!isMultiSleeve && !isHighRiskLegacy && pending.length" class="gate-warning-banner" data-testid="failing-strategy-banner">
       <div id="start-gate-warning" role="alert">
         <div class="gate-warning-head">
           <strong><span aria-hidden="true">⚠</span> {{ pending.length }} ticker{{ pending.length === 1 ? ' has' : 's have' }} no strategy that passes the full validation bar</strong>
@@ -1126,10 +1445,10 @@ onBeforeUnmount(()=>{attachController?.abort();closedRead?.abort();recReadTracke
         <span>I understand {{ pendingSymbols }} did not pass (or were never tested against) the full validation bar and want to trade the proposed strategies on paper anyway.</span>
       </label>
     </div>
-    <p v-if="!portfolio.webull && !(aiReview && options)" class="action-note">Stop any active run before starting a new one. Stopping cancels pending automated orders.</p>
+    <p v-if="!portfolio.webull && !((aiReview || isHighRiskLegacy) && options)" class="action-note">Stop any active run before starting a new one. Stopping cancels pending automated orders.</p>
     <div class="automation-actions">
     <button v-if="previous&&!active" :disabled="busy" @click="restore">Restore last settings</button>
-    <button class="primary-action" :disabled="active || busy || savingRisk || guidedOptedIn || !symbols.length || symbols.length>universeCatalog.max_symbols || invalid.length || riskInvalid || !startReady" :aria-describedby="!isMultiSleeve && pending.length ? 'start-gate-warning' : undefined" data-testid="automation-start" @click="start()">{{portfolio.webull?'Start Webull paper automation':isMultiSleeve?'Start Active (24h+) Multi-Sleeve':'Start automation'}}</button>
+    <button class="primary-action" :disabled="active || busy || savingRisk || guidedOptedIn || !symbols.length || symbols.length>universeCatalog.max_symbols || invalid.length || riskInvalid || !startReady" :aria-describedby="!isMultiSleeve && !isHighRiskLegacy && pending.length ? 'start-gate-warning' : undefined" data-testid="automation-start" @click="start()">{{portfolio.webull?'Start Webull paper automation':isMultiSleeve?'Start Active (24h+) Multi-Sleeve':isHighRiskLegacy?'Start High-Risk Intraday':'Start automation'}}</button>
     <button v-if="!paused" :disabled="!active || busy" @click="runAction('pause')">Pause automation</button>
     <button v-if="!paused" :disabled="!active || busy" @click="stop">Stop automation</button>
     <button v-if="!portfolio.webull" :disabled="busy" @click="liquidate">Liquidate AI positions…</button>
@@ -1412,6 +1731,9 @@ section { margin-bottom:18px; }
 .row-actions { display:inline-flex; gap:4px; margin-top:6px; }
 .row-actions button { padding:2px 8px; font-size:12px; }
 .positions .all-positions li { padding:12px 0; }
+.automation-top-bar { display:flex; flex-wrap:wrap; align-items:flex-end; justify-content:space-between; gap:10px 14px; margin-bottom:10px; }
+.automation-top-bar .setup-portfolio { flex:1 1 280px; max-width:520px; }
+.automation-top-bar .mode-switcher { margin-bottom:0; }
 .mode-switcher { display:flex; flex-wrap:wrap; gap:0; margin-bottom:10px; }
 #app .mode-switcher button { flex:0 1 auto; min-width:0; padding:5px 16px; border:1px solid var(--term-border-strong); border-radius:0; background:var(--term-surface); color:var(--term-text-muted); font-size:13px; font-weight:600; }
 #app .mode-switcher button + button { border-left-width:0; }
@@ -1439,6 +1761,27 @@ section { margin-bottom:18px; }
 .automation-setup[data-mode="legacy"] .legacy-frame { border-color:var(--term-warn-border); background:var(--term-warn-soft); }
 .legacy-frame p { margin:0; font-size:12px; color:var(--term-text-muted); }
 .legacy-frame p strong { margin-right:6px; color:var(--term-text); text-transform:uppercase; font:700 10px/1.6 var(--term-mono); letter-spacing:.06em; }
+.hr-panel { margin-top:8px; padding:10px 12px; border:1px solid var(--term-warn-border); border-radius:var(--term-radius); background:var(--term-surface); display:flex; flex-direction:column; gap:10px; }
+.hr-row-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+.hr-label { font:700 10px/1.4 var(--term-mono); letter-spacing:.06em; text-transform:uppercase; color:var(--term-text-muted); }
+.hr-tiers { margin:0; }
+.hr-metrics { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; font-size:12px; border-top:1px solid var(--term-border); border-bottom:1px solid var(--term-border); }
+.hr-metrics th { padding:4px 6px; text-align:left; font-weight:500; color:var(--term-text-muted); border-bottom:1px solid var(--term-border); }
+.hr-metrics td { padding:4px 8px; text-align:right; font-weight:600; font-family:var(--term-mono); color:var(--term-text); border-bottom:1px solid var(--term-border); }
+.hr-metrics tr:last-child :is(th, td) { border-bottom:0; }
+.hr-controls { display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end; }
+.hr-controls label { display:flex; flex-direction:column; gap:3px; font-size:12px; color:var(--term-text-muted); }
+.hr-controls label.hr-0dte { flex-direction:row; align-items:center; gap:6px; padding-bottom:4px; color:var(--term-text); }
+.hr-controls label.hr-0dte small { color:var(--term-text-muted); }
+.hr-strat-list { display:flex; flex-direction:column; gap:4px; margin-top:4px; }
+.hr-strat-item { display:flex; align-items:flex-start; gap:7px; padding:4px 6px; border:1px solid var(--term-border); border-radius:var(--term-radius); font-size:12px; cursor:pointer; }
+.hr-strat-item input { margin-top:2px; }
+.hr-strat-item strong { display:block; font-size:12px; color:var(--term-text); }
+.hr-strat-item small { display:block; font-size:11.5px; color:var(--term-text-muted); line-height:1.35; }
+.hr-select-all { font-size:11px; padding:2px 6px; }
+.hr-warn { margin:4px 0 0; font-size:12px; color:var(--term-sell); font-weight:600; }
+.hr-notice { margin:0; padding-top:6px; border-top:1px solid var(--term-border); font-size:11.5px; line-height:1.45; color:var(--term-text-muted); }
+.hr-notice strong { color:var(--term-warn); text-transform:uppercase; font:700 10px/1.4 var(--term-mono); letter-spacing:.05em; }
 .drawer-section { margin:10px 0 0; font-size:13px; }
 .drawer-section h4 { margin:0 0 4px; font-size:13px; }
 .drawer-section p { margin:4px 0; color:var(--term-text-muted); }

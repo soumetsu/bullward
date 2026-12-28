@@ -210,8 +210,8 @@ def _moves_together(a, b, return_series) -> bool:
         category in CORRELATED_CATEGORIES and category == universe.category_for(b))
 
 
-def cluster_refusal(symbol: str, held_symbols, return_series=None) -> dict | None:
-    """{"held", "reason"} when opening ``symbol`` would put more than MAX_PER_CLUSTER positions in one correlated
+def cluster_refusal(symbol: str, held_symbols, return_series=None, *, max_per_cluster: int = MAX_PER_CLUSTER) -> dict | None:
+    """{"held", "reason"} when opening ``symbol`` would put more than ``max_per_cluster`` positions in one correlated
     cluster, else None. The cluster is every held symbol reachable from ``symbol`` through linked pairs, so a
     candidate that ties two separate positions together is counted with both. ``held_symbols`` names the underlying of
     each held instrument: shares and a call on one underlying are listed (and count) twice."""
@@ -226,12 +226,12 @@ def cluster_refusal(symbol: str, held_symbols, return_series=None) -> dict | Non
         cluster.extend(linked)
         frontier.extend(linked)
     count = sum(held[name] for name in cluster)
-    if count < MAX_PER_CLUSTER:
+    if count < max_per_cluster:
         return None
     cluster.sort()
     names = ", ".join(name if held[name] == 1 else f"{name} ({held[name]})" for name in cluster)
     return {"held": cluster, "reason": f"Already holding {count} positions correlated with {target} ({names}); "
-                                       f"the limit is {MAX_PER_CLUSTER} per correlated group."}
+                                       f"the limit is {max_per_cluster} per correlated group."}
 
 
 def assess_option_liquidity(snapshot, *, limits: risk.LiquidityLimits = risk.OPTION_LIMITS, now=None) -> dict:

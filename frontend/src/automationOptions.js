@@ -25,6 +25,102 @@ const MODE_ALIASES = { ai: 'openai', openai: 'openai', sma: 'sma', ema: 'ema', r
 export const COMBINED_PREFIX = 'combined:'
 /** Combined server strategies are deterministic; they run under the no-model SMA mode slot. */
 export const COMBINED_BASE_MODE = 'sma'
+export const HIGH_RISK_INTRADAY_STRATEGY = 'high-risk-intraday-v1'
+
+export const FALLBACK_HIGH_RISK_INTRADAY = Object.freeze({
+  strategy: HIGH_RISK_INTRADAY_STRATEGY,
+  defaultTier: 'very_high',
+  defaultInterval: '15m',
+  intervals: ['1m', '5m', '15m', '1h'],
+  tiers: [
+    {
+      id: 'high', label: 'High Risk',
+      summary: '3% risk/trade (3.75% on confluence), 35% max position, 8 open max, 18% stop-risk cap, 8% daily loss limit.',
+      risk_pct: 0.03, confluence_boost: 1.25, max_confluence_risk_pct: 0.04,
+      max_position_pct: 0.35, max_positions: 8, max_open_stop_risk: 0.18,
+      daily_loss_limit: 0.08, reentry_cooldown_minutes: 2, cluster_cap: 4,
+    },
+    {
+      id: 'very_high', label: 'Very High Risk',
+      summary: '5% risk/trade (6.5% on confluence), 50% max position, 12 open max, 30% stop-risk cap, 15% daily loss limit.',
+      risk_pct: 0.05, confluence_boost: 1.30, max_confluence_risk_pct: 0.065,
+      max_position_pct: 0.50, max_positions: 12, max_open_stop_risk: 0.30,
+      daily_loss_limit: 0.15, reentry_cooldown_minutes: 1, cluster_cap: 6,
+    },
+    {
+      id: 'max_risk', label: 'Max Risk',
+      summary: '8% risk/trade (10% on confluence), 75% max position, 15 open max, 45% stop-risk cap, 25% daily loss limit.',
+      risk_pct: 0.08, confluence_boost: 1.25, max_confluence_risk_pct: 0.10,
+      max_position_pct: 0.75, max_positions: 15, max_open_stop_risk: 0.45,
+      daily_loss_limit: 0.25, reentry_cooldown_minutes: 1, cluster_cap: 8,
+    },
+  ],
+  strategies: [
+    { id: 'open_dip_reclaim', label: 'Opening Dip & VWAP Reclaim', style: 'liquidity_reversal',
+      description: 'Buys morning washouts below session VWAP that reclaim VWAP on a bullish close (09:35-12:00 ET).' },
+    { id: 'gap_and_go', label: 'Gap & Go Pullback', style: 'catalyst_momentum',
+      description: 'Rides overnight gap-up leaders (+0.4% to +5%) after a controlled pullback into VWAP/EMA9 support (09:45-12:00 ET).' },
+    { id: 'squeeze_breakout', label: 'Volatility Squeeze Breakout', style: 'volatility_expansion',
+      description: 'Triggers on single-bar volume breakouts out of Bollinger-inside-Keltner compression coils (10:00-14:45 ET).' },
+    { id: 'vwap_trend_pullback', label: 'VWAP Trend-Day Pullback', style: 'intraday_trend',
+      description: 'Enters trend-aligned pullbacks to EMA20/VWAP on green trend days with stacked EMAs (10:00-14:45 ET).' },
+    { id: 'ibs_flush_snapback', label: 'IBS Exhaustion Snapback', style: 'mean_reversion',
+      description: 'Scalps 3+ bar down-streaks with deep RSI(2) and low Internal Bar Strength above the intraday trend filter (09:50-14:45 ET).' },
+  ],
+})
+
+function normalizeHighRiskIntraday(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      ...FALLBACK_HIGH_RISK_INTRADAY,
+      intervals: [...FALLBACK_HIGH_RISK_INTRADAY.intervals],
+      tiers: FALLBACK_HIGH_RISK_INTRADAY.tiers.map(t => ({ ...t })),
+      strategies: FALLBACK_HIGH_RISK_INTRADAY.strategies.map(s => ({ ...s })),
+    }
+  }
+  const intervals = Array.isArray(raw.intervals)
+    ? [...new Set(raw.intervals.map(v => typeof v === 'string' ? v.trim().toLowerCase() : '').filter(v => INTERVAL_SET.has(v)))]
+    : []
+  const tiers = (Array.isArray(raw.tiers) ? raw.tiers : [])
+    .filter(t => t && typeof t === 'object' && text(t.id, 32))
+    .map(t => ({
+      id: text(t.id, 32).toLowerCase(),
+      label: text(t.label, 60) || text(t.id, 32),
+      summary: text(t.summary, 280),
+      risk_pct: Number(t.risk_pct) || 0.05,
+      confluence_boost: Number(t.confluence_boost) || 1.25,
+      max_confluence_risk_pct: Number(t.max_confluence_risk_pct) || 0.065,
+      max_position_pct: Number(t.max_position_pct) || 0.5,
+      max_positions: Number(t.max_positions) || 12,
+      max_open_stop_risk: Number(t.max_open_stop_risk) || 0.3,
+      daily_loss_limit: Number(t.daily_loss_limit) || 0.15,
+      reentry_cooldown_minutes: Number(t.reentry_cooldown_minutes) || 1,
+      cluster_cap: Number(t.cluster_cap) || 6,
+    }))
+  const strategies = (Array.isArray(raw.strategies) ? raw.strategies : [])
+    .filter(s => s && typeof s === 'object' && text(s.id, 40))
+    .map(s => ({
+      id: text(s.id, 40).toLowerCase(),
+      label: text(s.label, 80) || text(s.id, 40),
+      style: text(s.style, 40),
+      description: text(s.description, 300),
+    }))
+  const resolvedTiers = tiers.length ? tiers : FALLBACK_HIGH_RISK_INTRADAY.tiers.map(t => ({ ...t }))
+  const resolvedStrategies = strategies.length ? strategies : FALLBACK_HIGH_RISK_INTRADAY.strategies.map(s => ({ ...s }))
+  const resolvedIntervals = intervals.length ? intervals : [...FALLBACK_HIGH_RISK_INTRADAY.intervals]
+  const rawTier = text(raw.default_tier, 32).toLowerCase()
+  const defaultTier = resolvedTiers.some(t => t.id === rawTier) ? rawTier : resolvedTiers[0].id
+  const rawInterval = text(raw.default_interval, 8).toLowerCase()
+  const defaultInterval = resolvedIntervals.includes(rawInterval) ? rawInterval : '15m'
+  return {
+    strategy: text(raw.strategy, 40) || HIGH_RISK_INTRADAY_STRATEGY,
+    defaultTier,
+    defaultInterval,
+    intervals: resolvedIntervals,
+    tiers: resolvedTiers,
+    strategies: resolvedStrategies,
+  }
+}
 
 export const AUTOMATION_INTERVALS = Object.freeze([
   { value: '1m', label: '1 minute' },
@@ -74,6 +170,15 @@ export function normalizeAutomationOptions(data) {
     if (!/^[A-Za-z0-9_]{1,64}$/.test(key)) continue
     if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) riskDefaults[key] = value
   }
+  const riskOverrideBounds = { max_position_pct: { min: 0.01, max: 1.0, kind: 'float' } }
+  const rawBounds = source.risk_override_bounds && typeof source.risk_override_bounds === 'object' ? source.risk_override_bounds : {}
+  for (const [key, bound] of Object.entries(rawBounds)) {
+    if (!/^[A-Za-z0-9_]{1,64}$/.test(key) || !bound || typeof bound !== 'object') continue
+    const min = Number(bound.min), max = Number(bound.max)
+    if (Number.isFinite(min) && Number.isFinite(max) && min <= max) {
+      riskOverrideBounds[key] = { min, max, kind: text(bound.kind, 16) || 'float' }
+    }
+  }
   const rawIntervals = Array.isArray(source.intervals)
     ? source.intervals.map(v => typeof v === 'string' ? v.trim().toLowerCase() : '').filter(v => INTERVAL_SET.has(v))
     : []
@@ -83,6 +188,7 @@ export function normalizeAutomationOptions(data) {
     combined,
     modeHelp,
     riskDefaults,
+    riskOverrideBounds,
     intervals,
     intervalDefault: normalizeAutomationInterval(source.interval_default),
     chartImageDefault: source.chart_image_default === true,
@@ -96,6 +202,7 @@ export function normalizeAutomationOptions(data) {
     smallPortfolioOptionThreshold: Number.isFinite(Number(source.small_portfolio_option_threshold)) && Number(source.small_portfolio_option_threshold) > 0
       ? Number(source.small_portfolio_option_threshold) : 6000,
     universe: normalizeUniverseCatalog(source.universe),
+    highRiskIntraday: normalizeHighRiskIntraday(source.high_risk_intraday),
     scorecardCoverage: source.scorecard_coverage && typeof source.scorecard_coverage === 'object' ? source.scorecard_coverage : {},
   }
 }
@@ -320,6 +427,15 @@ export function validateRiskValue(defaultValue, value) {
  * Only keys known in risk_defaults and changed from their default are sent.
  * Returns {overrides, errors}. Server-side validation and clamping still apply.
  */
+export function clampRiskOverride(key, value, boundsMap = {}) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return null
+  const bound = boundsMap && typeof boundsMap === 'object' ? boundsMap[key] : null
+  if (!bound || !Number.isFinite(bound.min) || !Number.isFinite(bound.max)) return n
+  const clamped = Math.min(bound.max, Math.max(bound.min, n))
+  return bound.kind === 'int' ? Math.round(clamped) : clamped
+}
+
 export function buildRiskOverrides(values, defaults) {
   const overrides = {}
   const errors = {}
@@ -347,12 +463,15 @@ export function buildStartPayload(base, {
   strategy = null, newsMode, ignoreNews, supervisor = false, chartImage, interval, riskOverrides = {},
   horizon, horizonMode, allowOvernight, optionExpiryCutoff, smallPortfolioOptionsOverride, universe,
   gateAcknowledged, exitProfile, params, selection, aiReview, confirmed, legacyMode,
-  multiDayOptionsSleeve, aiTargetAdvisorEnabled, requireEmpty,
+  multiDayOptionsSleeve, aiTargetAdvisorEnabled, highRiskIntraday, requireEmpty,
 } = {}) {
   const cleanHorizon = typeof horizon === 'string' ? horizon.trim().toLowerCase() : ''
   const multiSleeve = cleanHorizon === 'multi_sleeve'
+  const isHighRisk = !multiSleeve && Boolean(
+    (highRiskIntraday && typeof highRiskIntraday === 'object') || strategy === HIGH_RISK_INTRADAY_STRATEGY,
+  )
   const payload = { ...base, news_mode: normalizeNewsMode(newsMode, ignoreNews), supervisor: supervisor === true }
-  const auto = !multiSleeve && selection === 'auto'
+  const auto = !multiSleeve && !isHighRisk && selection === 'auto'
   const autoHorizon = auto && horizonMode === 'auto'
   if (multiSleeve) {
     payload.automation_mode = 'active'
@@ -372,6 +491,36 @@ export function buildStartPayload(base, {
     delete payload.legacy_mode
     if (multiDayOptionsSleeve === true) payload.multi_day_options_sleeve = true
     if (aiTargetAdvisorEnabled === true) payload.ai_target_advisor_enabled = true
+  } else if (isHighRisk) {
+    const hr = highRiskIntraday && typeof highRiskIntraday === 'object' ? highRiskIntraday : {}
+    const hrInterval = normalizeAutomationInterval(interval ?? hr.interval ?? '15m')
+    const rawStrats = hr.strategies !== undefined ? hr.strategies : params?.strategies
+    const hrParams = {
+      tier: text(hr.tier ?? params?.tier, 32).toLowerCase() || FALLBACK_HIGH_RISK_INTRADAY.defaultTier,
+      strategies: Array.isArray(rawStrats)
+        ? [...new Set(rawStrats.map(s => text(s, 40).toLowerCase()).filter(Boolean))]
+        : FALLBACK_HIGH_RISK_INTRADAY.strategies.map(s => s.id),
+    }
+    for (const key of ['risk_pct', 'max_position_pct', 'max_positions', 'max_open_stop_risk', 'daily_loss_limit']) {
+      const val = hr[key] !== undefined ? hr[key] : params?.[key]
+      if (typeof val === 'number' && Number.isFinite(val)) hrParams[key] = val
+    }
+    payload.automation_mode = 'legacy'
+    payload.legacy_mode = true
+    payload.strategy = HIGH_RISK_INTRADAY_STRATEGY
+    payload.mode = 'sma'
+    payload.ai_review = false
+    payload.supervisor = false
+    payload.horizon_mode = 'pinned'
+    payload.interval = hrInterval
+    payload.horizon = ['1m', '5m'].includes(hrInterval) ? 'scalp' : 'intraday'
+    payload.allow_overnight = false
+    payload.params = hrParams
+    delete payload.selection
+    delete payload.confirmed
+    delete payload.exit_profile
+    delete payload.chart_image
+    delete payload.gate_acknowledged
   } else if (auto) {
     payload.selection = 'auto'
     payload.ai_review = aiReview !== false
@@ -382,7 +531,7 @@ export function buildStartPayload(base, {
     const map = confirmedMap(confirmed)
     if (Object.keys(map).length) payload.confirmed = map
   }
-  if (!multiSleeve) {
+  if (!multiSleeve && !isHighRisk) {
     if (autoHorizon) {
       payload.horizon_mode = 'auto'
       delete payload.horizon
@@ -400,25 +549,25 @@ export function buildStartPayload(base, {
   if (universe && typeof universe === 'object' && !Array.isArray(universe)) {
     payload.universe = { ...universe }
   }
-  if (!multiSleeve && interval !== undefined) {
+  if (!multiSleeve && !isHighRisk && interval !== undefined) {
     const rawInterval = typeof interval === 'string' ? interval.trim().toLowerCase() : ''
     payload.interval = rawInterval === '1d' ? '1d' : normalizeAutomationInterval(interval)
   }
-  if (chartImage !== undefined && !auto && !multiSleeve) payload.chart_image = payload.mode === 'openai' && chartImage === true
-  if (strategy && !auto && !multiSleeve) payload.strategy = strategy
+  if (chartImage !== undefined && !auto && !multiSleeve && !isHighRisk) payload.chart_image = payload.mode === 'openai' && chartImage === true
+  if (strategy && !auto && !multiSleeve && !isHighRisk) payload.strategy = strategy
   if (riskOverrides && Object.keys(riskOverrides).length) payload.risk_overrides = { ...riskOverrides }
-  if (!multiSleeve && !autoHorizon && ['scalp', 'intraday', 'swing'].includes(cleanHorizon)) {
+  if (!multiSleeve && !isHighRisk && !autoHorizon && ['scalp', 'intraday', 'swing'].includes(cleanHorizon)) {
     payload.horizon = cleanHorizon
   }
-  if (typeof gateAcknowledged === 'boolean' && !auto && !multiSleeve) payload.gate_acknowledged = gateAcknowledged
-  if (params && typeof params === 'object' && !Array.isArray(params) && !auto && !multiSleeve) payload.params = { ...params }
-  if (!multiSleeve && !autoHorizon && exitProfile && typeof exitProfile === 'object' && !Array.isArray(exitProfile) && Object.keys(exitProfile).length) {
+  if (typeof gateAcknowledged === 'boolean' && !auto && !multiSleeve && !isHighRisk) payload.gate_acknowledged = gateAcknowledged
+  if (params && typeof params === 'object' && !Array.isArray(params) && !auto && !multiSleeve && !isHighRisk) payload.params = { ...params }
+  if (!multiSleeve && !isHighRisk && !autoHorizon && exitProfile && typeof exitProfile === 'object' && !Array.isArray(exitProfile) && Object.keys(exitProfile).length) {
     const profileHorizon = typeof exitProfile.horizon === 'string' ? exitProfile.horizon.trim().toLowerCase() : ''
     if (!profileHorizon || !payload.horizon || profileHorizon === payload.horizon) {
       payload.exit_profile = { ...exitProfile }
     }
   }
-  if (!multiSleeve) {
+  if (!multiSleeve && !isHighRisk) {
     const needsLegacy = payload.options === true || payload.mixed === true
       || payload.allow_overnight === false
       || (!autoHorizon && (payload.horizon === 'scalp' || payload.horizon === 'intraday'))
