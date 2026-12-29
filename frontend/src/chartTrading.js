@@ -15,7 +15,8 @@ export const priceText = price => (Math.round(Number(price) * 100) / 100).toFixe
 
 /** The request body for a chart-staged limit or stop order, or an error to show instead. */
 export function placeBody({ book, symbol, side, orderType, price, quantity, hours, requestId }) {
-  if (!book || book === 'live') return { error: 'Chart orders are for paper portfolios only.' }
+  // 'live' is the Default paper portfolio's id (live market data), not real money; the real LIVE environment never passes a book.
+  if (!book) return { error: 'Chart orders are for paper portfolios only.' }
   if (!SYMBOL.test(symbol ?? '')) return { error: 'This chart has no single stock ticker to trade.' }
   if (!['buy', 'sell'].includes(side) || !['limit', 'stop'].includes(orderType)) return { error: 'Choose a buy or sell limit or stop order.' }
   const shares = validShares(quantity)

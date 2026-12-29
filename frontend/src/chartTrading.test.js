@@ -13,8 +13,8 @@ test('a chart order becomes a paper order body with a rounded price and allowed 
   assert.equal(placeBody({ ...spec, hours: 'whenever' }).body.hours, 'regular')
 })
 
-test('chart orders refuse LIVE, bad tickers, sizes, prices and order types', () => {
-  assert.match(placeBody({ ...spec, book: 'live' }).error, /paper portfolios only/)
+test('chart orders need a paper book and refuse bad tickers, sizes, prices and order types', () => {
+  assert.equal(placeBody({ ...spec, book: 'live' }).body.book, 'live', "'live' is the Default paper portfolio's id")
   assert.match(placeBody({ ...spec, book: null }).error, /paper portfolios only/)
   assert.match(placeBody({ ...spec, symbol: 'spy; drop' }).error, /single stock ticker/)
   assert.match(placeBody({ ...spec, quantity: '0' }).error, /whole number/)

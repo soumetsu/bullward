@@ -39,7 +39,7 @@ const QTY_KEY = 'bullward-chart-quantity'
 
 const symbolKey = computed(() => String(props.symbol || '').toUpperCase())
 const last = computed(() => props.rows.at(-1)?.close ?? null)
-const canTrade = computed(() => Boolean(props.tradable && props.book && props.book !== 'live'))
+const canTrade = computed(() => Boolean(props.tradable && props.book))
 const overlays = computed(() => {
   const built = buildTradeOverlays({
     symbol: symbolKey.value, paper: paper.value, details: props.details, automation: automation.value,
