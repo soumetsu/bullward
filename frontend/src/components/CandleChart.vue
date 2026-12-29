@@ -1,7 +1,9 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { CandlestickSeries, HistogramSeries, LineSeries, TickMarkType, createChart, createSeriesMarkers } from 'lightweight-charts'
+import { CandlestickSeries, HistogramSeries, LineSeries, LineStyle, TickMarkType, createChart, createSeriesMarkers } from 'lightweight-charts'
 import { DOWN_COLOR, UP_COLOR, candleIndex, indicatorColor, recentLogicalRange, toChartData, utcTime } from '../chartData'
+import { filterLayers, readLayers } from '../chartOverlays'
+import { floorIndex } from '../chart/scale.js'
 
 const props = defineProps({
   rows: { type: Array, required: true },
@@ -14,11 +16,14 @@ const props = defineProps({
   lookback: { type: Number, default: null },
   conflate: Boolean,
   hasOlder: Boolean,
+  overlays: { type: Object, default: null },
 })
 const emit = defineEmits(['select', 'hover', 'older'])
 const host = ref(null)
 let chart, priceSeries, volumeSeries
 let markers
+let priceLines = []
+const LINE_STYLES = { solid: LineStyle.Solid, dashed: LineStyle.Dashed, dotted: LineStyle.Dotted }
 const lines = new Map()
 const linePoints = new Map()
 const oscillatorTypes = computed(() => new Set(props.indicators.series
@@ -118,7 +123,13 @@ function showMarkers() {
   if (!chart) return
   const first = renderedRows[0]?.timestamp
   const crossovers = props.showSmaMarkers && first ? props.indicators.crossovers.slice(candleIndex(props.indicators.crossovers, first)) : []
-  markers.setMarkers([...crossovers.filter(({ timestamp }) => byTime.has(Date.parse(timestamp) / 1000)).map(({ timestamp, direction }) => ({
+  // Fills from the trading overlays sit on the candle that contains them (read-only here; Bullward's chart can trade).
+  const fills = filterLayers(props.overlays, readLayers(globalThis.localStorage)).markers.flatMap((marker) => {
+    const index = floorIndex(times, marker.time)
+    return index < 0 ? [] : [{ time: times[index], position: marker.position === 'below' ? 'belowBar' : 'aboveBar',
+      shape: marker.shape === 'arrowUp' || marker.shape === 'arrowDown' ? marker.shape : 'circle', color: marker.color, text: marker.text }]
+  })
+  markers.setMarkers([...fills, ...crossovers.filter(({ timestamp }) => byTime.has(Date.parse(timestamp) / 1000)).map(({ timestamp, direction }) => ({
     time: Date.parse(timestamp) / 1000,
     position: direction === 'up' ? 'belowBar' : 'aboveBar',
     shape: direction === 'up' ? 'arrowUp' : 'arrowDown',
@@ -127,6 +138,13 @@ function showMarkers() {
   })), ...props.labels.filter((label) => byTime.has(Date.parse(label.timestamp) / 1000)).map((label) => ({
     time: Date.parse(label.timestamp) / 1000, position: 'aboveBar', shape: 'circle', color: '#182b42', text: label.text,
   }))].sort((a, b) => a.time - b.time))
+}
+function showOverlays() {
+  if (!priceSeries) return
+  for (const line of priceLines) priceSeries.removePriceLine(line)
+  priceLines = filterLayers(props.overlays, readLayers(globalThis.localStorage)).lines.filter(line => Number.isFinite(line.price)).map(line =>
+    priceSeries.createPriceLine({ price: line.price, color: line.color, lineWidth: 1, lineStyle: LINE_STYLES[line.style] ?? LineStyle.Solid,
+      axisLabelVisible: true, title: String(line.title ?? '').slice(0, 28) }))
 }
 let renderedRows = []
 function load(newRows, oldRows) {
@@ -241,8 +259,10 @@ onMounted(() => {
     })
   })
   load(props.rows)
+  showOverlays()
   showSelection(props.selected)
 })
+watch(() => props.overlays, () => { showOverlays(); showMarkers() })
 watch(() => props.rows, load)
 watch(() => props.lookback, resetView)
 watch(() => props.selected, showSelection)

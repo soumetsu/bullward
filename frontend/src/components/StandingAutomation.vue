@@ -3,6 +3,8 @@ import ExplainButton from './ExplainButton.vue'
 import ShowMore from './ShowMore.vue'
 import { computed, ref, watch } from 'vue'
 import { createChart, LineSeries } from 'lightweight-charts'
+import BullChart from './BullChart.vue'
+import { chartEngine } from '../chartPreference'
 import { postJson, putJson, requestJson } from '../api'
 import { getHorizon } from '../horizons'
 
@@ -81,6 +83,24 @@ watch(() => props.run?.state, async (state, previous) => {
     if (ticket === sequence) error.value = cause.message
   }
 })
+
+// The same cumulative curves for Bullward's engine (the TradingView chart below stays for that engine choice).
+const curveLines = computed(() => {
+  const days = (history.value?.days ?? []).filter(day => day.final).slice().reverse()
+  if (days.length < 2) return []
+  return [['return_pct', '#5587ca', 'Portfolio'], ['spy_return_pct', '#9298a4', 'SPY']].map(([field, color, name]) => {
+    let equity = 1
+    const points = []
+    for (const day of days) {
+      const change = day.metrics[field]
+      if (change == null) continue
+      equity *= 1 + change / 100
+      points.push({ time: Date.parse(day.session + 'T00:00:00Z') / 1000, value: (equity - 1) * 100 })
+    }
+    return { id: field, name, color, width: 2, points }
+  }).filter(line => line.points.length)
+})
+const curvePercent = value => value.toFixed(2) + '%'
 
 watch([chartHost, history], ([host, payload], _, cleanup) => {
   const days = (payload?.days ?? []).filter(day => day.final).slice().reverse()
@@ -186,7 +206,9 @@ function templateAction(kind) {
         · Sortino {{ history.track_record.sortino?.toFixed(2) ?? '—' }}</p>
       <figure v-if="open && history.track_record.days >= 2" class="standing-curve">
         <figcaption><span>Portfolio</span> · <span>SPY</span> cumulative return</figcaption>
-        <div ref="chartHost" aria-label="Cumulative standing automation and SPY returns"></div>
+        <BullChart v-if="chartEngine === 'bullward'" :lines="curveLines" :price-format="curvePercent" :tools="false" :wheel="false" height="170px"
+                   label="Cumulative standing automation and SPY returns" />
+        <div v-else ref="chartHost" aria-label="Cumulative standing automation and SPY returns"></div>
       </figure>
       <div v-if="history.days.length" class="standing-days">
         <details v-for="day in history.days" :key="day.session">

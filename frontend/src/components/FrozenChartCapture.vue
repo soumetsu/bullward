@@ -1,7 +1,7 @@
 <script setup>
 import { nextTick, ref, shallowRef } from 'vue'
 import { tagCapture } from '../chartCapture'
-import CandleChart from './CandleChart.vue'
+import PriceChart from './PriceChart.vue'
 
 const frozen = shallowRef(null)
 const chart = ref(null)
@@ -27,6 +27,6 @@ defineExpose({ take })
 
 <template>
   <div v-if="frozen" class="capture-render" aria-hidden="true" inert>
-    <CandleChart ref="chart" :rows="frozen.candles" :indicators="frozen.indicators" />
+    <PriceChart ref="chart" :rows="frozen.candles" :indicators="frozen.indicators" />
   </div>
 </template>

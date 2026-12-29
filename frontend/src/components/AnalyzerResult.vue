@@ -1,6 +1,8 @@
 <script setup>
 import { computed } from 'vue'
 import Scorecard from './Scorecard.vue'
+import SymbolChart from './SymbolChart.vue'
+import { planLevels } from '../chartOverlays'
 import { IS_LIVE } from '../environment'
 import { chartHref, routeHref } from '../routes'
 import { formatTimestamp } from '../horizons'
@@ -82,6 +84,11 @@ const chartLinkHref = computed(() => {
   const sym = props.result?.target?.kind === 'option' ? props.result.target.underlying : props.result?.target?.symbol
   return sym ? chartHref({ symbol: sym }) : routeHref('live')
 })
+
+// A stock idea's chart with its plan levels drawn on it. Options keep the level grid only (their prices are premiums).
+const chartSymbol = computed(() => props.result?.target?.kind === 'option' ? '' : (props.result?.target?.symbol || ''))
+const chartLevels = computed(() => planLevels(plan.value, { short: props.result?.target?.side === 'short' }))
+const chartInterval = computed(() => ({ scalp: '1m', intraday: '5m', swing: '1d', long_term: '1d' })[props.horizon] ?? '5m')
 
 const sessionLabel = computed(() => {
   const map = { open: 'Regular hours', pre: 'Pre-market', post: 'After-hours', closed: 'Market closed' }
@@ -428,6 +435,8 @@ function openPaperPlan() {
           <strong>Exits:</strong> {{ plan.exit_profile_text || risk.exit_profile_text }}
         </p>
         <p v-if="plan.note || risk?.note" class="analyzer-subnote">{{ plan.note || risk.note }}</p>
+        <SymbolChart v-if="chartSymbol && !running" :key="chartSymbol + chartInterval" class="analyzer-chart" :symbol="chartSymbol"
+                     :interval="chartInterval" :levels="chartLevels" :title="chartSymbol + ' · plan levels'" height="260px" />
       </section>
 
       <section v-if="!isStockOnly && risk" class="analyzer-section" aria-label="Suggested paper risk and sizing" data-testid="analyzer-portfolio-section">
@@ -653,6 +662,7 @@ function openPaperPlan() {
 </template>
 
 <style scoped>
+.analyzer-chart { margin-top: 10px; }
 /* Dense terminal card: hairline rules, tabular figures, color only for state. Both themes share the variables. */
 .analyzer-result-card {
   --az-line: #dfe6df; --az-soft: #f7f9f7; --az-text: #1f342b; --az-muted: #5c7065;

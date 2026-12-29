@@ -1,6 +1,6 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
-import CandleChart from './CandleChart.vue'
+import PriceChart from './PriceChart.vue'
 
 const props = defineProps({ token: { type: String, default: '' } })
 const emit = defineEmits(['connected', 'exit'])
@@ -184,7 +184,7 @@ onBeforeUnmount(() => {
             <span>C {{ price.format(currentBar.close) }}</span>
             <span>Vol {{ number.format(currentBar.volume) }}</span>
           </div>
-          <CandleChart :key="state.symbol" :rows="bars" :indicators="indicators" :selected="pinned || ''"
+          <PriceChart :key="state.symbol" :rows="bars" :indicators="indicators" :selected="pinned || ''"
             :lookback="50" @hover="hovered = $event" @select="pinned = $event" />
           <footer class="chart-footer">
             <span>{{ state.first_date }} to {{ state.last_date }} · {{ state.provenance.adjustment }}</span>

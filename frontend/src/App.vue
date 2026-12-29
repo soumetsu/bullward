@@ -9,7 +9,8 @@ import StockSearch from './components/StockSearch.vue'
 import ChartPositions from './components/ChartPositions.vue'
 import { sessionIcons } from './quoteView'
 import StockSummary from './components/StockSummary.vue'
-import CandleChart from './components/CandleChart.vue'
+import TradingChart from './components/TradingChart.vue'
+import ChartEngineSwitch from './components/ChartEngineSwitch.vue'
 import ComparePanel from './components/ComparePanel.vue'
 import ChartTimeControls from './components/ChartTimeControls.vue'
 import ChartDecision from './components/ChartDecision.vue'
@@ -406,6 +407,11 @@ const chartAutomation = computed(() => {
 const orderBusy = ref(false)
 const switchBlocked = computed(() => orderBusy.value || liveStatus.held > 0)        // a LIVE request waits for its answer
 const portfolioLocked = computed(() => orderBusy.value || (automationActive.value && !desk.value) || automationBusy.value || decisionBusy.value)
+// The chart reads the selected paper portfolio for its position, orders, fills and automation levels. Chart trading is
+// for local paper portfolios on the live chart only: never LIVE, replay, the Webull PaperTrade chart or Webull-linked books.
+const chartPortfolio = computed(() => !IS_LIVE && !replay.value && !sandbox.value && portfolio.value ? portfolio.value : null)
+const chartBook = computed(() => chartPortfolio.value && !chartPortfolio.value.webull ? chartPortfolio.value.id : null)
+const chartTradable = computed(() => Boolean(chartBook.value && !portfolioLocked.value))
 watch(portfolioLocked, locked => {
   if (!locked && storedSelectionPending) { storedSelectionPending = false; applyStoredSelection() }
 })
@@ -1151,6 +1157,7 @@ onBeforeUnmount(() => {
               <small v-if="!sandbox && !IS_LIVE && askBlocked" data-testid="ask-blocked">{{ askBlocked }}</small>
               <WatchButton v-if="!replay && !sandbox && !popout && profile" :key="profile.id" :profile="profile" :symbol="symbol" />
               <button v-if="!replay && !sandbox" type="button" data-testid="compare-toggle" title="Compare with the S&amp;P 500 and other indexes" :aria-pressed="comparing" @click="comparing = !comparing">Compare</button>
+              <ChartEngineSwitch />
               <span class="interval">{{ intervals[interval] }} · UTC</span><button class="quiet" aria-label="Pop out chart" title="Pop out chart" @click="openPanel('chart')">↗</button><button class="quiet" @click="chart?.resetView()">Reset view</button></div>
           </div>
           <ComparePanel v-if="comparing && !replay && !sandbox" :symbol="symbol" :profile="profile" @close="comparing = false" />
@@ -1179,10 +1186,13 @@ onBeforeUnmount(() => {
               </select>
             </label>
           </ChartTimeControls>
-          <CandleChart ref="chart" :rows="chartRows" :selected="selectionPinned ? selectedTime : ''" :indicators="chartIndicators"
-                       :conflate="true" :has-older="chartStartIndex > 0" @older="loadOlder"
-                       :show-sma-markers="showSmaMarkers" :lookback="ranges[range].seconds"
-                       @select="selectCandle" @hover="!selectionPinned && (selectedTime = $event)" />
+          <TradingChart ref="chart" :rows="chartRows" :selected="selectionPinned ? selectedTime : ''" :indicators="chartIndicators"
+                        :conflate="true" :has-older="chartStartIndex > 0" @older="loadOlder"
+                        :show-sma-markers="showSmaMarkers" :lookback="ranges[range].seconds"
+                        :symbol="replay ? '' : symbol" :book="chartBook" :automation-book="chartPortfolio?.id ?? null" :tradable="chartTradable"
+                        :details="chartPortfolio?.position_details ?? []" :market="marketPhase" :drawing-key="replay ? '' : symbol"
+                        @ordered="refreshWorkspace()"
+                        @select="selectCandle" @hover="!selectionPinned && (selectedTime = $event)" />
           <ChartTimeControls position="below" :presets="ranges" :range="range" :intervals="intervals"
                              :interval="interval" :interval-locked="intervalLocked"
                              @range="changeRange" @interval="changeInterval" />
@@ -1374,6 +1384,7 @@ onBeforeUnmount(() => {
 .popout-inspector .summary-grid, .popout-inspector .chart-panel { display: none !important; }
 .popout-quote .analysis-grid { display: none !important; }
 .popout-chart .chart-canvas { height: calc(100vh - 250px); min-height: 360px; }
+.popout-chart .bull-chart .bull-canvas { height: calc(100vh - 285px); min-height: 360px; }
 </style>
 
 <style>

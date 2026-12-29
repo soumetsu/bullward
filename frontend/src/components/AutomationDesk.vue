@@ -42,11 +42,15 @@ import { openPopoutWindow, routeHref } from '../routes'
 import PortfolioSwitcher from './PortfolioSwitcher.vue'
 import AccountAutomations from './AccountAutomations.vue'
 import AutomationBadge from './AutomationBadge.vue'
+import SymbolChart from './SymbolChart.vue'
 import { ALL_PORTFOLIOS, aggregatePositions, automationCounts, portfolioAutomation, readPositionsScope, sortPositionRows, writePositionsScope } from '../accounts.js'
 import { normalizeFeasibility, pauseSummary, pausedStrategies, runEventLines, runPhase, statusLabel } from '../automationPause'
 const props=defineProps({profile:Object,portfolio:Object,portfolios:Array,section:{type:String,default:''},
   // Onboarding defaults: preselect a horizon before the user chooses; show the preferred risk as a hint only.
   preferredHorizon:{type:String,default:null},preferredRiskPercent:{type:Number,default:null}})
+// The position whose chart (entry, active stop, target, fills) shows under the positions list.
+const chartSymbol = ref('')
+watch(() => props.portfolio?.id, () => { chartSymbol.value = '' })
 // A pop-out window shows one section; the full desk shows all of them with pop-out buttons.
 const shows = name => !props.section || props.section === name
 const POPOUT_SIZES = { setup: { width: 1180, height: 860 }, decisions: { width: 1000, height: 640 }, positions: { width: 1180, height: 820 }, blotter: { width: 1100, height: 820 } }
@@ -1575,6 +1579,9 @@ onBeforeUnmount(()=>{attachController?.abort();closedRead?.abort();recReadTracke
             <div>
               <strong v-if="item.instrument==='OPTION'" :title="item.symbol">{{contractLabel(item.symbol)}}</strong><a v-else :href="'/?source=live&symbol='+encodeURIComponent(item.symbol)" target="_blank" rel="noopener">{{ item.symbol }} ↗</a>
               <small>{{ item.shares.toLocaleString('en-US') }} {{ item.instrument==='OPTION'?'contracts':item.shares === 1 ? 'share' : 'shares' }}</small>
+              <button v-if="item.instrument!=='OPTION'" type="button" class="quiet position-chart-toggle" :aria-pressed="chartSymbol === item.symbol"
+                      :title="'Chart ' + item.symbol + ' with its entry, stop, target and fills'" data-testid="position-chart-toggle"
+                      @click="chartSymbol = chartSymbol === item.symbol ? '' : item.symbol">Chart</button>
             </div>
             <div class="valuation">
               <strong>{{ (Number(item.basis) + Number(item.gain)).toLocaleString('en-US', {style:'currency',currency:'USD'}) }}</strong>
@@ -1586,6 +1593,8 @@ onBeforeUnmount(()=>{attachController?.abort();closedRead?.abort();recReadTracke
           </li>
         </ul>
         <small v-if="!positionsAll && portfolio.estimated">Some values use imported prices or cost until a market price is available.</small>
+        <SymbolChart v-if="!positionsAll && chartSymbol" :key="portfolio.id + chartSymbol" class="position-chart" :symbol="chartSymbol"
+                     :book="portfolio.webull ? null : portfolio.id" :automation-book="portfolio.id" :details="portfolio.position_details" />
       </aside>
       <section class="panel tool-panel positions closed-positions" aria-labelledby="closed-positions-heading">
         <div class="closed-heading">
@@ -1633,6 +1642,9 @@ onBeforeUnmount(()=>{attachController?.abort();closedRead?.abort();recReadTracke
   </div>
 </template>
 <style scoped>
+.position-chart-toggle { margin-left: 6px; padding: 1px 6px; font-size: 11px; }
+.position-chart-toggle[aria-pressed='true'] { border-color: var(--term-accent, #1d4ed8); color: var(--term-accent, #1d4ed8); }
+.position-chart { margin-top: 10px; }
 .resume-card { border-inline-start: 3px solid var(--term-accent); overflow-wrap:anywhere; }
 .resume-card h2 { margin-block:0 8px; }
 .resume-card p, .resume-card ul { margin-block:8px; }

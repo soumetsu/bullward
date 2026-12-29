@@ -9,6 +9,8 @@ import {
 import { contractLabel } from '../contractLabel.js'
 import { money } from '../portfolioFormatting.js'
 import CompareChart from './CompareChart.vue'
+import BullCompareChart from './BullCompareChart.vue'
+import { chartEngine } from '../chartPreference'
 import ShowMore from './ShowMore.vue'
 import SymbolSuggestInput from './SymbolSuggestInput.vue'
 
@@ -149,7 +151,8 @@ onBeforeUnmount(() => { request?.abort(); clearTimeout(timer); themes.disconnect
     <p v-if="gain && result.lines.length" class="gain-line" data-testid="compare-gain">Gain since purchase <strong :class="tone(gain.percent)">{{ gainText(gain) }}</strong>{{ ' ' }}<small>from the average prices{{ gain.counted < gain.holdings ? ` of ${gain.counted} of ${gain.holdings} holdings` : '' }}</small></p>
     <p v-if="result?.message" role="status" data-testid="compare-message">{{ result.message }}</p>
     <div v-if="lines.length" :class="{ stale: loading && result }">
-      <CompareChart :lines="lines" :interval="result.interval" :dark="dark" :label="chartLabel" :cost="result.cost_level" @hover="hover = $event" />
+      <BullCompareChart v-if="chartEngine === 'bullward'" :lines="lines" :interval="result.interval" :dark="dark" :label="chartLabel" :cost="result.cost_level" @hover="hover = $event" />
+      <CompareChart v-else :lines="lines" :interval="result.interval" :dark="dark" :label="chartLabel" :cost="result.cost_level" @hover="hover = $event" />
       <p v-if="dashed" class="assumed" data-testid="compare-assumed"><i aria-hidden="true"></i>{{ dashed }}</p>
     </div>
     <div v-if="rows.length" class="table-scroll">
