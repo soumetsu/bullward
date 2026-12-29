@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  DEFAULT_LAYERS, automationPositions, buildTradeOverlays, canMoveOrder, contextOrders, heldPosition, readLayers, saveLayers, symbolOrders,
+  DEFAULT_LAYERS, automationPositions, buildTradeOverlays, chartOwnership, canMoveOrder, contextOrders, heldPosition, readLayers, saveLayers, symbolOrders,
 } from './chartOverlays.js'
+import { historyRows } from './chartHistory.js'
 
 const paper = {
   account: { symbol: 'SPY', shares: 10, cost_basis: '5000' },
@@ -14,6 +15,7 @@ const paper = {
     { id: 5, symbol: 'QQQ', side: 'buy', status: 'filled', price: '400', executed_at: '2026-12-29T14:31:10Z', quantity: 1 },
     { id: 4, symbol: 'SPY', side: 'sell', status: 'cancelled', order_type: 'limit', trigger_price: '520', quantity: 1, manual: true },
   ],
+  ownership: { symbol: 'SPY', shares: 10, managed: 10, working_sells: 0, own: 0 },
 }
 const automation = {
   positions: [
@@ -47,7 +49,8 @@ test('overlays show position P&L, working orders, fills and automation levels', 
   const byId = Object.fromEntries(overlays.lines.map(line => [line.id, line]))
   assert.equal(byId.position.price, 500)
   assert.match(byId.position.title, /LONG 10 @ 500\.00 {2}\+50\.00 \(\+1\.00%\)/)
-  assert.deepEqual(byId.position.actions.map(a => a.id), ['close'])
+  assert.deepEqual(byId.position.actions, [], 'automation manages all 10 shares, so the chart offers no Close')
+  assert.match(byId.position.tooltip, /Automation manages 10 of them/)
   assert.equal(byId['order-9'].draggable, true)
   assert.deepEqual(byId['order-9'].actions.map(a => a.id), ['cancel'])
   assert.equal(byId['order-8'].draggable, false)
@@ -114,4 +117,42 @@ test('an analyzer plan becomes entry, stop, target and break-even lines with zon
   assert.deepEqual(levels.zones.map(zone => [zone.from, zone.to]), [[100, 95], [100, 110]])
   assert.deepEqual(planLevels(null), { lines: [], zones: [], vlines: [], markers: [] })
   assert.deepEqual(planLevels({ entry: 100 }).zones, [])
+})
+
+test('Close sells only the shares the server counts as the user\'s own', () => {
+  const mixed = { ...paper, account: { symbol: 'SPY', shares: 25, cost_basis: '12500' },
+    ownership: { symbol: 'SPY', shares: 25, managed: 10, working_sells: 4, own: 11 } }
+  assert.deepEqual(chartOwnership('SPY', mixed), { managed: 10, working: 4, own: 11 })
+  assert.equal(chartOwnership('QQQ', mixed), null, 'a split for another ticker is not this one')
+  const line = buildTradeOverlays({ symbol: 'SPY', paper: mixed, automation: null, last: 505, tradable: true }).lines.find(item => item.id === 'position')
+  assert.deepEqual(line.actions.map(action => action.id), ['close'])
+  assert.deepEqual([line.data.shares, line.data.held, line.data.managed, line.data.working], [11, 25, 10, 4])
+  assert.match(line.tooltip, /Automation manages 10 of them\.\nWorking sell orders cover 4 of them\. Close sells only the rest\./)
+  // A stopped run's position is still managed: the server's count, not the browser's active-run read, decides.
+  const stopped = { ...mixed, ownership: { symbol: 'SPY', shares: 25, managed: 25, working_sells: 0, own: 0 } }
+  assert.deepEqual(buildTradeOverlays({ symbol: 'SPY', paper: stopped, automation: null, last: 505, tradable: true })
+    .lines.find(item => item.id === 'position').actions, [])
+})
+
+test('a flat paper account wins over older portfolio details', () => {
+  const flat = { account: { symbol: 'SPY', shares: 0, cost_basis: '0' } }
+  assert.equal(heldPosition('SPY', flat, [{ symbol: 'SPY', shares: 10, basis: '5000' }]), null)
+  assert.deepEqual(heldPosition('SPY', null, [{ symbol: 'SPY', shares: 10, basis: '5000' }]), { shares: 10, average: 500, source: 'portfolio' })
+})
+
+test('no Close until the server has said whose shares these are', () => {
+  const own = { ...paper, account: { symbol: 'SPY', shares: 25, cost_basis: '12500' } }
+  const line = ownership => buildTradeOverlays({ symbol: 'SPY', paper: { ...own, ownership }, automation: null, last: 505, tradable: true })
+    .lines.find(item => item.id === 'position')
+  assert.deepEqual(line(undefined).actions, [])
+  assert.deepEqual(line({ symbol: 'SPY', shares: 25, managed: 0, working_sells: 0, own: 25 }).actions.map(action => action.id), ['close'])
+  assert.deepEqual(line({ symbol: 'SPY', shares: 25, managed: 0, working_sells: 0, own: 25 }).actions.length, 1)
+  assert.deepEqual(line({ symbol: 'SPY', shares: 25, managed: 0, working_sells: 0, own: 25 }).data.shares, 25)
+})
+
+test('saved history candles are flattened for the chart', () => {
+  const data = { candles: [{ candle: { timestamp: '2026-12-29T15:35:00Z', open: 1, high: 2, low: 0.5, close: 1.5, volume: 9 }, ended: false, expected_minutes: 5 }] }
+  assert.deepEqual(historyRows(data), [{ timestamp: '2026-12-29T15:35:00Z', open: 1, high: 2, low: 0.5, close: 1.5, volume: 9, ended: false, expected_minutes: 5 }])
+  assert.deepEqual(historyRows({}), [])
+  assert.equal(historyRows({ candles: Array.from({ length: 5 }, () => ({ candle: {} })) }, 3).length, 3)
 })

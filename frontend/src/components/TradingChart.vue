@@ -8,8 +8,8 @@ export default { inheritAttrs: false }
 // without a confirmation, and every request goes through the existing paper routes and their server-side checks.
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { requestJson } from '../api'
-import { buildTradeOverlays, heldPosition } from '../chartOverlays'
-import { cancelChartOrder, closeChartPosition, moveChartOrder, orderNotice, placeChartOrder, priceText, validShares } from '../chartTrading'
+import { buildTradeOverlays, chartOwnership, heldPosition } from '../chartOverlays'
+import { cancelChartOrder, closeChartPosition, moveChartOrder, orderNotice, placeChartOrder, priceText, sameOrder, validShares } from '../chartTrading'
 import { hoursFor } from '../orderHours'
 import { formatMoney, hoursChoices } from '../orderTicket'
 import PriceChart from './PriceChart.vue'
@@ -18,6 +18,7 @@ const props = defineProps({
   rows: { type: Array, default: () => [] },
   symbol: { type: String, default: '' },
   book: { type: String, default: null },
+  bookName: { type: String, default: '' },
   automationBook: { type: String, default: null },
   tradable: Boolean,
   details: { type: Array, default: () => [] },
@@ -52,6 +53,8 @@ const overlays = computed(() => {
   }
 })
 const held = computed(() => heldPosition(symbolKey.value, paper.value, props.details))
+const automationRunning = computed(() => Boolean(automation.value?.run?.enabled ?? automation.value?.enabled))
+const owned = computed(() => chartOwnership(symbolKey.value, paper.value))
 const hours = computed(() => pending.value?.kind === 'place' ? hoursChoices(pending.value.orderType) : [])
 const tone = computed(() => pending.value?.side === 'sell' || pending.value?.kind === 'cancel' || pending.value?.kind === 'close' ? 'sell'
   : pending.value?.side === 'buy' ? 'buy' : '')
@@ -68,7 +71,9 @@ const description = computed(() => {
   if (!p) return ''
   if (p.kind === 'move') return `${p.order.side === 'buy' ? 'Buy' : 'Sell'} ${p.order.order_type} ${p.order.quantity}: ${priceText(p.from)} → ${priceText(p.price)}`
   if (p.kind === 'cancel') return `${p.order.side === 'buy' ? 'Buy' : 'Sell'} ${p.order.order_type} ${p.order.quantity} @ ${priceText(p.order.trigger_price)}`
-  if (p.kind === 'close') return `Sell all ${p.shares.toLocaleString('en-US')} shares at market. Outside regular hours it waits for the next open.`
+  if (p.kind === 'close') return `Sell ${p.shares.toLocaleString('en-US')} shares at market.` +
+    (p.managed ? ` Automation's ${p.managed.toLocaleString('en-US')} shares stay with the run.` : '') +
+    (p.working ? ` ${p.working.toLocaleString('en-US')} more are already in working sell orders.` : '')
   return ''
 })
 const estimate = computed(() => {
@@ -89,36 +94,52 @@ const confirmLabel = computed(() => {
 })
 
 // --- reading the portfolio ---------------------------------------------------------------------
+// One read at a time: a poll never aborts a slower one, and a change of portfolio or ticker (or unmount) bumps the
+// generation so a late answer from the old scope is dropped.
 let controller = null
 let timer = null
 let automationAt = 0
+let generation = 0
+let inFlight = false
+let alive = true
 async function refresh({ force = false } = {}) {
   const book = props.book, automationBook = props.automationBook ?? props.book
-  if ((!book && !automationBook) || !symbolKey.value || (document.hidden && !force)) return
-  controller?.abort()
+  if (!alive || (!book && !automationBook) || !symbolKey.value || (document.hidden && !force)) return
+  if (inFlight && !force) return
+  if (force) controller?.abort()
+  const scope = generation
   const request = new AbortController()
   controller = request
+  inFlight = true
+  const current = () => alive && scope === generation && !request.signal.aborted
   const reads = []
   if (book) {
     reads.push(requestJson('/api/paper?' + new URLSearchParams({ book, symbol: symbolKey.value }), { signal: request.signal })
-      .then(state => { if (!request.signal.aborted) paper.value = state }).catch(() => {}))
+      .then(state => { if (current()) paper.value = state }).catch(() => {}))
   }
   if (automationBook && (force || Date.now() - automationAt > 10000)) {
     automationAt = Date.now()
     reads.push(requestJson('/api/paper/automation/active/' + encodeURIComponent(automationBook), { signal: request.signal })
-      .then(state => { if (!request.signal.aborted) automation.value = state }).catch(() => {}))
+      .then(state => { if (current()) automation.value = state }).catch(() => {}))
   }
-  await Promise.all(reads)
+  try { await Promise.all(reads) } finally { if (controller === request) inFlight = false }
 }
 function restart() {
+  generation += 1
   clearInterval(timer)
+  controller?.abort()
+  inFlight = false
   paper.value = null
   automation.value = null
   automationAt = 0
   dismiss()
+  notice.value = ''
+  clearTimeout(noticeTimer)
+  // A menu or drag that began on the old portfolio or ticker must not turn into a ticket on the new one.
+  chart.value?.cancelInteraction?.()
   if (props.book || props.automationBook) {
     refresh({ force: true })
-    timer = setInterval(refresh, 4000)
+    timer = setInterval(refresh, 5000)
   }
 }
 function shown() { if (!document.hidden) refresh() }
@@ -128,6 +149,8 @@ onMounted(() => {
   restart()
 })
 onBeforeUnmount(() => {
+  alive = false
+  generation += 1
   clearInterval(timer)
   clearTimeout(noticeTimer)
   controller?.abort()
@@ -138,25 +161,37 @@ onBeforeUnmount(() => {
 async function open(next) {
   if (!canTrade.value || busy.value) return
   error.value = ''
-  pending.value = { requestId: crypto.randomUUID(), ...next }
+  // The ticket is bound to the portfolio and ticker it was opened on; submit refuses it after either changes.
+  pending.value = { requestId: crypto.randomUUID(), book: props.book, bookName: props.bookName, symbol: symbolKey.value, ...next }
   await nextTick()
   ;(next.kind === 'place' ? firstField.value : confirmButton.value)?.focus()
 }
 function stage({ side, orderType, price }) {
-  const saved = validShares(localStorage.getItem(QTY_KEY)) ?? 1
-  const quantity = side === 'sell' && held.value ? Math.min(held.value.shares, saved > 1 ? saved : held.value.shares) : saved
+  let remembered = null
+  try { remembered = validShares(localStorage.getItem(QTY_KEY)) } catch { /* private mode */ }
+  // A remembered size wins (capped at what is held for a sell); without one a sell defaults to the whole holding.
+  const quantity = side === 'sell' && held.value ? Math.min(held.value.shares, remembered ?? held.value.shares) : remembered ?? 1
   const choices = hoursChoices(orderType).map(choice => choice.id)
   const preferred = hoursFor(props.market)
   open({ kind: 'place', side, orderType, price: priceText(price), quantity: String(quantity), hours: choices.includes(preferred) ? preferred : 'regular' })
 }
+// A line event is acted on only if that line is still on the chart now: a gesture that began before the portfolio,
+// ticker or position changed must not stage a ticket from old data.
+const currentLine = line => overlays.value.lines.find(item => item.id === line?.id) ?? null
 function stageMove({ line, price }) {
-  const order = line.data?.order
-  if (!order || !line.draggable || priceText(price) === priceText(line.price)) { chart.value?.clearGhost(); return }
-  open({ kind: 'move', order, from: line.price, price })
+  const now = currentLine(line)
+  const order = now?.data?.order
+  if (!order || !now.draggable || order.id !== line.data?.order?.id || priceText(price) === priceText(now.price)) {
+    chart.value?.clearGhost()
+    return
+  }
+  open({ kind: 'move', order, from: now.price, price })
 }
 function lineAction({ line, action }) {
-  if (action === 'cancel' && line.data?.order) open({ kind: 'cancel', order: line.data.order })
-  else if (action === 'close' && line.data?.shares) open({ kind: 'close', shares: line.data.shares })
+  const now = currentLine(line)
+  if (!now?.actions?.some(item => item.id === action)) return
+  if (action === 'cancel' && now.data?.order) open({ kind: 'cancel', order: now.data.order })
+  else if (action === 'close' && now.data?.shares > 0) open({ kind: 'close', shares: now.data.shares, managed: now.data.managed ?? 0, working: now.data.working ?? 0 })
 }
 function dismiss() {
   if (pending.value?.kind === 'move') chart.value?.clearGhost()
@@ -165,42 +200,71 @@ function dismiss() {
 }
 let noticeTimer = null
 function tell(text) {
+  if (!alive) return
   notice.value = text
   clearTimeout(noticeTimer)
   noticeTimer = setTimeout(() => { notice.value = '' }, 8000)
 }
+/** Why the confirmed ticket no longer matches what the chart shows now, or ''. */
+function staleReason(p) {
+  if (p.book !== props.book || p.symbol !== symbolKey.value) return 'The portfolio or ticker changed. Open the ticket again.'
+  if (p.kind === 'move' || p.kind === 'cancel') {
+    const latest = (paper.value?.orders ?? []).find(order => order.id === p.order.id)
+    if (!sameOrder(p.order, latest)) return `Order #${p.order.id} changed since this ticket opened. Review it again.`
+  }
+  if (p.kind === 'close') {
+    const own = owned.value?.own ?? 0
+    if (own < p.shares) return `You now hold ${own.toLocaleString('en-US')} of your own shares to close. Review it again.`
+  }
+  return ''
+}
 async function submit() {
   const p = pending.value
   if (!p || busy.value || !canTrade.value) return
+  const stale = staleReason(p)
+  if (stale) {
+    error.value = stale
+    if (p.book !== props.book || p.symbol !== symbolKey.value) pending.value = null
+    return
+  }
+  const scope = generation
   busy.value = true
   error.value = ''
   try {
     let result
     if (p.kind === 'place') {
-      result = await placeChartOrder({ book: props.book, symbol: symbolKey.value, side: p.side, orderType: p.orderType, price: p.price,
+      result = await placeChartOrder({ book: p.book, symbol: p.symbol, side: p.side, orderType: p.orderType, price: p.price,
         quantity: p.quantity, hours: p.hours, requestId: p.requestId })
       try { localStorage.setItem(QTY_KEY, String(validShares(p.quantity))) } catch { /* private mode */ }
-      if (result?.status === 'rejected') throw new Error(orderNotice(result))
-      tell(orderNotice(result, 'Paper order sent.'))
+      if (result?.status === 'rejected') {
+        p.requestId = crypto.randomUUID()        // recorded as rejected: a corrected retry is a new order
+        throw new Error(orderNotice(result))
+      }
+      if (scope === generation) tell(orderNotice(result, 'Paper order sent.'))
     } else if (p.kind === 'move') {
-      result = await moveChartOrder(props.book, p.order, p.price)
-      tell(`Paper order #${p.order.id} moved to ${priceText(p.price)}.`)
+      result = await moveChartOrder(p.book, p.order, p.price)
+      if (scope === generation) tell(`Paper order #${p.order.id} moved to ${priceText(p.price)}.`)
     } else if (p.kind === 'cancel') {
-      await cancelChartOrder(props.book, p.order)
-      tell(`Paper order #${p.order.id} cancelled.`)
+      await cancelChartOrder(p.book, p.order)
+      if (scope === generation) tell(`Paper order #${p.order.id} cancelled.`)
     } else {
-      result = await closeChartPosition(props.book, symbolKey.value, p.requestId)
-      if (result?.status === 'rejected') throw new Error(orderNotice(result))
-      tell(orderNotice(result, `Close order for ${symbolKey.value} sent.`))
+      result = await closeChartPosition({ book: p.book, symbol: p.symbol, shares: p.shares, requestId: p.requestId })
+      if (result?.status === 'rejected') {
+        p.requestId = crypto.randomUUID()
+        throw new Error(orderNotice(result))
+      }
+      if (scope === generation) tell(orderNotice(result, `Sell order for ${p.symbol} sent.`))
     }
-    pending.value = null
-    chart.value?.clearGhost()
-    emit('ordered')
+    if (pending.value === p) pending.value = null
+    if (alive && scope === generation) {
+      chart.value?.clearGhost()
+      emit('ordered')
+    }
   } catch (cause) {
-    error.value = cause.message
+    if (alive && pending.value === p) error.value = cause.message
   } finally {
     busy.value = false
-    await refresh({ force: true })
+    if (alive && scope === generation) await refresh({ force: true })
   }
 }
 
@@ -218,7 +282,9 @@ defineExpose({
                 :watermark="symbolKey" @order-intent="stage" @order-move="stageMove" @line-action="lineAction" />
     <form v-if="pending" class="chart-ticket" role="dialog" aria-modal="false" :aria-label="heading" data-testid="chart-ticket"
           @submit.prevent="submit" @keydown.escape.stop="dismiss">
-      <header><strong :class="tone">{{ heading }}</strong><span class="paper-tag" title="Local paper portfolio: no real money">PAPER</span></header>
+      <header><strong :class="tone">{{ heading }}</strong>
+        <span class="paper-tag" title="Local paper portfolio: no real money" data-testid="chart-ticket-book">PAPER{{ pending.bookName ? ' · ' + pending.bookName : '' }}</span></header>
+      <p v-if="automationRunning" class="ticket-note">Automation is running on this portfolio. This order is yours; the run does not manage it.</p>
       <template v-if="pending.kind === 'place'">
         <div class="ticket-fields">
           <label>Shares<input ref="firstField" v-model="pending.quantity" inputmode="numeric" autocomplete="off" data-testid="chart-ticket-qty"></label>

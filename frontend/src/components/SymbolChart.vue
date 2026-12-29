@@ -5,10 +5,12 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { requestJson } from '../api'
 import { chartHref } from '../routes'
 import TradingChart from './TradingChart.vue'
+import { historyRows } from '../chartHistory'
 
 const props = defineProps({
   symbol: { type: String, required: true },
   book: { type: String, default: null },
+  bookName: { type: String, default: '' },
   automationBook: { type: String, default: null },
   details: { type: Array, default: () => [] },
   levels: { type: Object, default: null },
@@ -39,7 +41,7 @@ async function load() {
     const query = new URLSearchParams({ symbol: ticker.value, interval: current.value, session: props.session })
     const data = await requestJson('/api/history?' + query, { signal: request.signal })
     if (request.signal.aborted) return
-    rows.value = Array.isArray(data?.candles) ? data.candles.slice(-3000) : []
+    rows.value = historyRows(data)
     error.value = ''
   } catch (cause) {
     if (!request.signal.aborted) error.value = cause.message
@@ -73,7 +75,7 @@ onBeforeUnmount(() => {
     <p v-if="error && !rows.length" class="symbol-note" role="alert">{{ error }}</p>
     <p v-else-if="loading" class="symbol-note" role="status">Loading candles…</p>
     <p v-else-if="!rows.length" class="symbol-note">No saved {{ current }} candles for {{ ticker }} yet.</p>
-    <TradingChart v-else engine="bullward" :rows="rows" :symbol="ticker" :book="book" :automation-book="automationBook ?? book"
+    <TradingChart v-else engine="bullward" :rows="rows" :symbol="ticker" :book="book" :book-name="bookName" :automation-book="automationBook ?? book"
                   :details="details" :levels="levels" :market="market" :tools="false" :height="height" :conflate="true"
                   :lookback="LOOKBACK[current]" :drawing-key="ticker" />
   </section>

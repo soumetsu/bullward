@@ -49,6 +49,7 @@ const hint = computed(() => tool.value === 'hline' ? 'Click a price · Esc cance
 
 let engine = null
 let candles = []
+const candleCount = ref(0)   // shown as data-candles, so checks can see what was drawn
 let times = []
 let followingPreset = true
 let hoverFrame, olderFrame, hovered, lastHover
@@ -76,12 +77,14 @@ function resetView() {
 function visibleRange() { return engine?.visibleTimeRange() ?? null }
 function screenshot() { return engine.screenshot() }
 function clearGhost() { engine?.clearGhost() }
+function cancelInteraction() { closeMenu(); engine?.cancelGesture() }
 
 function load() {
   if (!engine || lineMode.value) return
   const oldFirst = times[0], oldCount = times.length, oldLast = times.at(-1)
   const oldView = !followingPreset && engine.getView()
   candles = props.rows.length ? toChartData(props.rows).candles : []
+  candleCount.value = candles.length
   times = candles.map(row => row.time)
   engine.setCandles(candles)
   if (!oldCount || (followingPreset && (times.length !== oldCount || times[0] !== oldFirst || times.at(-1) !== oldLast))) {
@@ -90,6 +93,8 @@ function load() {
     const shift = times.indexOf(oldFirst)
     if (shift > 0) engine.setView({ from: oldView.from + shift, to: oldView.to + shift })
   }
+  // Indexes move when older candles are prepended; find the selected candle again by its time.
+  if (oldCount && oldFirst !== times[0]) showSelection(props.selected)
 }
 
 function loadLines(next, previous) {
@@ -275,7 +280,7 @@ onBeforeUnmount(() => {
   engine?.destroy()
   engine = null
 })
-defineExpose({ resetView, visibleRange, screenshot, clearGhost })
+defineExpose({ resetView, visibleRange, screenshot, clearGhost, closeMenu, cancelInteraction })
 </script>
 
 <template>
@@ -307,7 +312,7 @@ defineExpose({ resetView, visibleRange, screenshot, clearGhost })
       <span v-if="hint" class="bull-hint" role="status">{{ hint }}</span>
       <slot name="toolbar"></slot>
     </div>
-    <div ref="host" class="bull-canvas" :class="{ 'chart-canvas': !lineMode }" :style="canvasStyle" role="img" :aria-label="label" data-testid="bull-chart"></div>
+    <div ref="host" class="bull-canvas" :data-candles="candleCount" :class="{ 'chart-canvas': !lineMode }" :style="canvasStyle" role="img" :aria-label="label" data-testid="bull-chart"></div>
     <ul v-if="menu" class="bull-menu" role="menu" aria-label="Chart actions" :style="{ left: menu.left + 'px', top: menu.top + 'px' }"
         @keydown.escape="closeMenu">
       <li v-for="item in menu.items" :key="item.id" role="none">

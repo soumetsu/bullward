@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { CandlestickSeries, HistogramSeries, LineSeries, LineStyle, TickMarkType, createChart, createSeriesMarkers } from 'lightweight-charts'
 import { DOWN_COLOR, UP_COLOR, candleIndex, indicatorColor, recentLogicalRange, toChartData, utcTime } from '../chartData'
 import { filterLayers, readLayers } from '../chartOverlays'
-import { floorIndex } from '../chart/scale.js'
+import { floorIndex, typicalStep } from '../chart/scale.js'
 
 const props = defineProps({
   rows: { type: Array, required: true },
@@ -126,7 +126,9 @@ function showMarkers() {
   // Fills from the trading overlays sit on the candle that contains them (read-only here; Bullward's chart can trade).
   const fills = filterLayers(props.overlays, readLayers(globalThis.localStorage)).markers.flatMap((marker) => {
     const index = floorIndex(times, marker.time)
-    return index < 0 ? [] : [{ time: times[index], position: marker.position === 'below' ? 'belowBar' : 'aboveBar',
+    // Only on the candle that contains it (an after-hours fill on a regular-hours chart has none).
+    if (index < 0 || marker.time >= times[index] + typicalStep(times)) return []
+    return [{ time: times[index], position: marker.position === 'below' ? 'belowBar' : 'aboveBar',
       shape: marker.shape === 'arrowUp' || marker.shape === 'arrowDown' ? marker.shape : 'circle', color: marker.color, text: marker.text }]
   })
   markers.setMarkers([...fills, ...crossovers.filter(({ timestamp }) => byTime.has(Date.parse(timestamp) / 1000)).map(({ timestamp, direction }) => ({

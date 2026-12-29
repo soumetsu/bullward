@@ -22,6 +22,8 @@ defineExpose({
   visibleRange: () => inner.value?.visibleRange() ?? null,
   screenshot: () => inner.value?.screenshot(),
   clearGhost: () => inner.value?.clearGhost?.(),
+  closeMenu: () => inner.value?.closeMenu?.(),
+  cancelInteraction: () => inner.value?.cancelInteraction?.(),
   engine: active,
 })
 </script>

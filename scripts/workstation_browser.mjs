@@ -2400,6 +2400,7 @@ async function checkAnalyzerFlow() {
     return true
   })
   await field('[data-testid="analyzer-target-row-0"] input[type="text"]', 'AAPL')
+  await fixture('analyzer-bars', 'POST')
   const acctBeforeStockOnly = (await fixture('analyzer-config')).account_calls
   await evaluate(() => document.querySelector('[data-testid="analyzer-submit"]').click())
   const stockOnlyCard = await wait('Stock only DO card without portfolio sizing', () => {
@@ -2419,6 +2420,24 @@ async function checkAnalyzerFlow() {
   assert.equal(stockOnlyCard.modeBadge, 'Stock only')
   assert.equal(stockOnlyCard.hasPortfolioSection, false)
   assert.equal(stockOnlyCard.hasPlanBtn, false)
+  // Prompt 95 review: the embedded plan chart must draw the saved candles /api/history returns (it once received
+  // them still wrapped as {candle, ...status} and drew nothing).
+  const embedded = await wait('Analyzer plan chart draws its saved candles', async () => {
+    const section = document.querySelector('[data-testid="analyzer-result-card"] [data-testid="symbol-chart"]')
+    if (!section || section.querySelector('.symbol-note[role="status"]')) return false
+    const drawn = Number(section.querySelector('[data-testid="bull-chart"]')?.dataset.candles ?? 0)
+    const alert = section.querySelector('[role="alert"]')?.innerText ?? ''
+    const empty = /No saved/.test(section.innerText)
+    if (!drawn && !empty && !alert) return false
+    const pressed = section.querySelector('.symbol-intervals button[aria-pressed="true"]')?.innerText.trim()
+    const interval = pressed === 'D' ? '1d' : pressed
+    const history = await fetch('/api/history?' + new URLSearchParams({ symbol: 'AAPL', interval, session: 'RTH' })).then(response => response.json())
+    return { drawn, alert, empty, interval, saved: history.candles?.length ?? 0 }
+  })
+  assert.equal(embedded.alert, '', JSON.stringify(embedded))
+  assert.ok(embedded.saved > 0, 'the fixture saved AAPL candles: ' + JSON.stringify(embedded))
+  assert.equal(embedded.drawn, Math.min(embedded.saved, 3000), JSON.stringify(embedded))
+  console.log(`Browser PASS: the Analyzer plan chart drew ${embedded.drawn} of ${embedded.saved} saved ${embedded.interval} candles.`)
   assert.equal((await fixture('analyzer-config')).account_calls, acctBeforeStockOnly)
   assert.equal(await evaluate(() => localStorage.getItem('invest-workspace-book')), globalBookBefore)
 

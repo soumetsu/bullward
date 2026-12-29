@@ -1594,7 +1594,7 @@ onBeforeUnmount(()=>{attachController?.abort();closedRead?.abort();recReadTracke
         </ul>
         <small v-if="!positionsAll && portfolio.estimated">Some values use imported prices or cost until a market price is available.</small>
         <SymbolChart v-if="!positionsAll && chartSymbol" :key="portfolio.id + chartSymbol" class="position-chart" :symbol="chartSymbol"
-                     :book="portfolio.webull ? null : portfolio.id" :automation-book="portfolio.id" :details="portfolio.position_details" />
+                     :book="portfolio.webull ? null : portfolio.id" :book-name="portfolio.name" :automation-book="portfolio.id" :details="portfolio.position_details" />
       </aside>
       <section class="panel tool-panel positions closed-positions" aria-labelledby="closed-positions-heading">
         <div class="closed-heading">

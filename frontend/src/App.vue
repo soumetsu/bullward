@@ -1189,7 +1189,7 @@ onBeforeUnmount(() => {
           <TradingChart ref="chart" :rows="chartRows" :selected="selectionPinned ? selectedTime : ''" :indicators="chartIndicators"
                         :conflate="true" :has-older="chartStartIndex > 0" @older="loadOlder"
                         :show-sma-markers="showSmaMarkers" :lookback="ranges[range].seconds"
-                        :symbol="replay ? '' : symbol" :book="chartBook" :automation-book="chartPortfolio?.id ?? null" :tradable="chartTradable"
+                        :symbol="replay ? '' : symbol" :book="chartBook" :book-name="chartPortfolio?.name ?? ''" :automation-book="chartPortfolio?.id ?? null" :tradable="chartTradable"
                         :details="chartPortfolio?.position_details ?? []" :market="marketPhase" :drawing-key="replay ? '' : symbol"
                         @ordered="refreshWorkspace()"
                         @select="selectCandle" @hover="!selectionPinned && (selectedTime = $event)" />

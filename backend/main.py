@@ -69,6 +69,7 @@ class PaperOrderRequest(BaseModel):
     book: UUID | Literal["live"] = LIVE_BOOK
     symbol: Annotated[str, Field(min_length=1, max_length=64, pattern=r"^\S+$")] = SYMBOL
     cursor: Annotated[int | None, Field(ge=1, le=2**63 - 1)] = None
+    keep_automation: bool = Field(default=False, strict=True)   # a sale that must leave automation's shares alone
 
 
 ORDER_QUOTE_POLL_SECONDS = 3.0
@@ -924,20 +925,25 @@ def submit_paper_order(order: PaperOrderRequest, request: Request):
     try:
         return execute_action(app.state.feed.db_path, str(order.book), order.symbol.upper(),
                               order.action, str(order.request_id), order.quantity, order.cursor, order.quote_id,
-                              order.order_type, order.trigger_price, order.hours)
+                              order.order_type, order.trigger_price, order.hours, order.keep_automation)
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 
+from .paper_order_routes import ExpectedOrder  # noqa: E402
+
+
 class CancelOrder(BaseModel):
     book: UUID | Literal["live"]
+    expected: ExpectedOrder | None = None      # the order as the user confirmed it; a changed order is refused
 
 
 @app.post("/api/paper/orders/{order_id}/cancel")
 def cancel_paper_order(order_id: int, selection: CancelOrder, request: Request):
     _authorize_book_write(request, selection.book)
     try:
-        return cancel_manual(app.state.feed.db_path, str(selection.book), order_id)
+        return cancel_manual(app.state.feed.db_path, str(selection.book), order_id,
+                             selection.expected.model_dump() if selection.expected else None)
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 

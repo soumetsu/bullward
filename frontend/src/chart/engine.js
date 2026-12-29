@@ -209,6 +209,16 @@ export class BullChart {
 
   clearGhost() { this.ghost = null; this.invalidate(false) }
 
+  /** Drop any gesture in progress (a held line, drawing or pan) so its release does nothing: the chart's portfolio or
+   * ticker changed under the pointer. */
+  cancelGesture() {
+    this.drag = null
+    this.down = null
+    this.ghost = null
+    this.stopInertia?.()
+    this.invalidate(false)
+  }
+
   // --- view --------------------------------------------------------------------------------------
   limits() {
     const width = this.plotWidth()
@@ -225,7 +235,11 @@ export class BullChart {
     this.invalidate()
   }
 
-  fitContent() { this.setView({ from: -0.5, to: Math.max(this.count - 0.5, 1) + 2 }) }
+  fitContent() {
+    // Right-anchored: when there are more bars than the plot can show, keep the newest ones in view.
+    const to = Math.max(this.count - 0.5, 1) + 2
+    this.setView({ from: Math.max(-0.5, to - this.limits().maxBars), to })
+  }
 
   setAutoScale(pane = 'main', auto = true) {
     this.scales[pane] = { ...(this.scales[pane] ?? {}), auto }
@@ -716,6 +730,9 @@ export class BullChart {
     for (const marker of markers) {
       if (!Number.isFinite(marker.time) || marker.time < this.times[0]) continue
       const i = floorIndex(this.times, marker.time)
+      // Only on the candle that contains it: a fill outside the shown sessions (an after-hours fill on a
+      // regular-hours chart) has no candle and is left out instead of landing on an earlier one.
+      if (marker.time >= this.times[i] + this.step) continue
       if (i < first - 1 || i > last + 1) continue
       const x = this.x(i)
       const position = this.o ? marker.position ?? 'above' : 'at'

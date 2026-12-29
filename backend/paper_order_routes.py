@@ -28,6 +28,16 @@ def _upper(value):
     return value.upper() if isinstance(value, str) else value
 
 
+class ExpectedOrder(BaseModel):
+    """A working order as the user last saw it. Sent with a change, it makes a stale view a 409 instead of a change."""
+    model_config = ConfigDict(extra="forbid")
+    # The full stored range, not the replacement-size cap: a change to an older, larger order must still match it.
+    quantity: int = Field(ge=1, le=2**53 - 1)
+    order_type: Literal["market", "limit", "stop"]
+    trigger_price: Decimal | None = Field(default=None, gt=0)
+    hours: Hours | None = None
+
+
 class ModifyPaperOrder(BaseModel):
     model_config = ConfigDict(extra="forbid")
     book: Book
@@ -35,6 +45,7 @@ class ModifyPaperOrder(BaseModel):
     order_type: Literal["market", "limit", "stop"] | None = None
     trigger_price: Decimal | None = Field(default=None, gt=0, le=999_999_999)
     hours: Hours | None = None
+    expected: ExpectedOrder | None = None
 
 
 class CancelWebullOrder(BaseModel):

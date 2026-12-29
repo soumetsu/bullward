@@ -186,20 +186,37 @@ def _own_order(connection, book, order_id):
     return order
 
 
-def cancel_manual(db_path, book, order_id):
+ORDER_CHANGED = "This order changed since you reviewed it. Review it again."
+
+
+def _check_expected(order, expected):
+    """Refuse a change made from a stale view: ``expected`` is the order as the user confirmed it (Prompt 95 review)."""
+    if not expected:
+        return
+    def same_price(a, b):
+        return (a is None and b is None) or (a is not None and b is not None and _price(a) == _price(b))
+    if (int(expected.get("quantity") or 0) != (order["quantity"] or 0)
+            or expected.get("order_type") != order["order_type"]
+            or not same_price(expected.get("trigger_price"), order["trigger_price"])
+            or (expected.get("hours") or None) != (order["hours"] or None)):
+        raise ValueError(ORDER_CHANGED)
+
+
+def cancel_manual(db_path, book, order_id, expected=None):
     with transaction(db_path) as connection:
         order = _own_order(connection, book, order_id)
         if order["cancelled_at"]:
             return _public_order(order)
         if order["status"] != "pending":
             raise ValueError("This order is no longer pending.")
+        _check_expected(order, expected)
         # Keep the original SQLite status constraint on existing ledgers.
         connection.execute("UPDATE paper_orders SET status='rejected', reason='Cancelled by user', "
                            "cancelled_at=? WHERE id=?", (stamp(datetime.now(UTC)), order_id))
         return _public_order(connection.execute("SELECT * FROM paper_orders WHERE id=?", (order_id,)).fetchone())
 
 
-def modify_manual(db_path, book, order_id, *, quantity=None, order_type=None, trigger_price=None, hours=None):
+def modify_manual(db_path, book, order_id, *, quantity=None, order_type=None, trigger_price=None, hours=None, expected=None):
     """Change a pending manual order in place. None keeps a value. A changed live order counts as sent now, so only a later
     trade fills it: at its new price an earlier trade could otherwise do so. ``requested_quantity`` stays as it was sent,
     so a repeated submission is never a second order."""
@@ -212,6 +229,7 @@ def modify_manual(db_path, book, order_id, *, quantity=None, order_type=None, tr
         order = _own_order(connection, book, order_id)
         if order["status"] != "pending" or order["cancelled_at"]:
             raise ValueError("This order is no longer pending.")
+        _check_expected(order, expected)
         live = is_live_book(connection, book)
 
         size = order["quantity"] if quantity is None else _whole_shares(quantity)
@@ -278,7 +296,7 @@ def _trigger_price(value):
 
 
 def execute_action(db_path, book, symbol, action, request_id, quantity=None, cursor=None, quote_id=None,
-                   order_type="market", trigger_price=None, hours=None):
+                   order_type="market", trigger_price=None, hours=None, keep_automation=False):
     """Manual orders can explicitly pin a price. Other orders wait for a later receipt."""
     if order_type == "market":
         if trigger_price is not None:
@@ -296,7 +314,8 @@ def execute_action(db_path, book, symbol, action, request_id, quantity=None, cur
         raise ValueError("Unknown paper action.")
     with transaction(db_path) as connection:
         order = submit_order(connection, book, symbol, action, request_id, quantity, cursor,
-                             order_type=order_type, trigger_price=trigger_price, hours=hours)
+                             order_type=order_type, trigger_price=trigger_price, hours=hours,
+                             keep_automation=keep_automation)
         if quote_id is not None:
             return fill_manual(connection, book, symbol, order, cursor, quote_id)
         return order
@@ -315,8 +334,54 @@ def ensure_account(connection, book, symbol, cursor):
     return account
 
 
+# Shares automation positions of one ticker still hold in a book. The status list is the partial index's own
+# (automation_positions_book_symbol_exposure), so the read never walks the book's position history, even inside a
+# fill's write transaction. A pending position counts once its entry has filled; an exit that has filled but is not
+# settled yet no longer counts (settlement then lowers the quantity or closes the position and clears exit_order).
+MANAGED_SHARES = """SELECT COALESCE(SUM(MAX(p.quantity - COALESCE((SELECT x.quantity FROM paper_orders x
+                        WHERE x.id=p.exit_order AND x.status='filled'), 0), 0)), 0)
+                    FROM automation_positions p WHERE p.book=? AND p.symbol=? AND p.instrument='stock'
+                    AND p.status IN ('pending','open','exiting','error','unresolved_exit')
+                    AND (p.status<>'pending' OR EXISTS (SELECT 1 FROM paper_orders o
+                        WHERE o.id=p.entry_order AND o.status='filled'))"""
+
+
+def managed_shares(connection, book, symbol):
+    """Shares of ``symbol`` in ``book`` that automation positions hold (any run, stopped ones included, since the exit
+    engine still manages them). See MANAGED_SHARES."""
+    if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='automation_positions'").fetchone():
+        return 0
+    held, = connection.execute(MANAGED_SHARES, (book, symbol)).fetchone()
+    return int(held or 0)
+
+
+def working_manual_sells(connection, book, symbol):
+    """Shares that pending manual sell orders of ``symbol`` in ``book`` will sell (not automation or exit-engine orders).
+    One query on the small pending-order index (scanner_pending_orders) and the active-position index."""
+    automation = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='automation_positions'").fetchone()
+    owned = ("""AND NOT EXISTS (SELECT 1 FROM paper_automation_jobs j WHERE j.order_id=o.id)
+                AND NOT EXISTS (SELECT 1 FROM automation_positions p WHERE p.book=o.account_id AND p.symbol=o.symbol
+                    AND p.status IN ('pending','open','exiting','error','unresolved_exit')
+                    AND (p.exit_order=o.id OR p.entry_order=o.id))""" if automation else "")
+    total, = connection.execute(f"""SELECT COALESCE(SUM(o.quantity), 0) FROM paper_orders o
+                                    WHERE o.account_id=? AND o.symbol=? AND o.status='pending' AND o.side='sell' {owned}""",
+                                (book, symbol)).fetchone()
+    return int(total or 0)
+
+
+def ownership(connection, book, symbol, shares):
+    """Whose shares these are, for the chart's Close: the user's own are the shares held minus those automation manages
+    minus those working manual sells already cover. Close never sells more, so whichever order fills first, the Close
+    and every earlier sell together stay within the user's own shares (Prompt 95 review)."""
+    managed = managed_shares(connection, book, symbol)
+    working = working_manual_sells(connection, book, symbol)
+    return {"symbol": symbol, "shares": shares, "managed": managed, "working_sells": working,
+            "own": max(shares - managed - working, 0)}
+
+
 def submit_order(connection, book, symbol, action, request_id, quantity, cursor, *,
-                 order_type="market", trigger_price=None, hours=None):
+                 order_type="market", trigger_price=None, hours=None, keep_automation=False):
     """Record an order in the caller's SQLite transaction. order_hours.may_fill says when it fills."""
     from .venues import linked
     if linked(connection,book):
@@ -324,14 +389,16 @@ def submit_order(connection, book, symbol, action, request_id, quantity, cursor,
     live = is_live_book(connection, book)
     if live and cursor is not None:
         raise ValueError("A paper portfolio cannot use a replay cursor.")
+    if keep_automation and action == "buy":
+        raise ValueError("Only a sale can keep the shares automation manages.")
     requested = repr(quantity)
     prior = connection.execute(
         "SELECT * FROM paper_orders WHERE account_id = ? AND request_id = ?", (book, request_id)
     ).fetchone()
     if prior:
-        if (symbol, action, requested, order_type, trigger_price, hours) != (
+        if (symbol, action, requested, order_type, trigger_price, hours, bool(keep_automation)) != (
                 prior["symbol"], prior["action"], prior["requested_quantity"], prior["order_type"], prior["trigger_price"],
-                prior["hours"]):
+                prior["hours"], bool(prior["keep_automation"])):
             raise ValueError("That request ID belongs to a different order.")
         return _public_order(prior)
 
@@ -356,14 +423,21 @@ def submit_order(connection, book, symbol, action, request_id, quantity, cursor,
         quantity = None
     elif side == "sell" and quantity > account["shares"]:
         reason = "The account has fewer shares than requested."
+    elif side == "sell" and keep_automation and quantity > (owned := ownership(connection, book, symbol, account["shares"]))["own"]:
+        # The chart's Close sells only the user's own shares (Prompt 95 review): never shares automation manages, and
+        # never shares a working manual sell already covers.
+        reason = (f"Automation manages {owned['managed']} of these shares"
+                  + (f" and working sell orders cover {owned['working_sells']}" if owned["working_sells"] else "")
+                  + f"; this sale may sell at most {owned['own']}.")
 
     order = connection.execute(
         """INSERT INTO paper_orders
            (account_id, request_id, symbol, action, side, requested_quantity, quantity,
-            submitted_at, after_id, status, reason, order_type, trigger_price, hours)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *""",
+            submitted_at, after_id, status, reason, order_type, trigger_price, hours, keep_automation)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *""",
         (book, request_id, symbol, action, side, requested, quantity,
-         submitted, fence, "rejected" if reason else "pending", reason, order_type, trigger_price, hours),
+         submitted, fence, "rejected" if reason else "pending", reason, order_type, trigger_price, hours,
+         1 if keep_automation and side == "sell" else 0),
     ).fetchone()
     return dict(order)
 
@@ -511,6 +585,15 @@ def _fill(connection, account, order, observation, price, *, pinned=False):
     # Replay keeps its documented fill rules, and a manual order pinned to the displayed trade fills at that trade.
     if account["cursor_id"] is None and not pinned:
         price = _with_friction(order, price)        # before the refusals: the cap applies to the price really paid
+    if order["side"] == "sell" and "keep_automation" in order.keys() and order["keep_automation"]:
+        # A chart Close (Prompt 95 review): checked again here, in the fill's transaction, because an earlier sell may
+        # have filled first. It never sells shares an automation position manages.
+        managed = managed_shares(connection, account["id"], order["symbol"])
+        if order["quantity"] > account["shares"] - managed:
+            _reject_fill(connection, order["id"], None,
+                         f"Automation manages {managed} of the {account['shares']} shares now held, so this Close of "
+                         f"{order['quantity']} was not filled and the run keeps its shares.")
+            return
     job = _linked_job(connection, order["id"])
     if job:
         if job["status"] != "pending":
@@ -777,6 +860,7 @@ def paper_state(db_path, book, symbol):
                    WHERE a.cursor_id IS NOT NULL GROUP BY a.id ORDER BY MIN(o.id) DESC"""
             )]
         quote = _last_trade(connection, symbol) if is_live_book(connection, book) else None
+        owned = ownership(connection, book, symbol, int(account.get("shares") or 0)) if _has_accounts(connection) else None
         automated = {}
         if has_automation(connection):
             grouped = connection.execute("SELECT 1 FROM sqlite_master WHERE name='run_symbols'").fetchone()
@@ -789,7 +873,7 @@ def paper_state(db_path, book, symbol):
             order["origin"] = {"manual": "Manual", "openai": "OpenAI", None: "OpenAI"}.get(mode) or mode.upper()
             if order["status"] == "pending":
                 order["manual"] = order["id"] not in automated and not _exit_engine_order(connection, book, order["id"])
-    return {"account": account, "orders": orders, "pnl": pnl, "replays": books,
+    return {"account": account, "orders": orders, "pnl": pnl, "replays": books, "ownership": owned,
             # in_session: a market order may fill at this trade now
             "last_trade": dict(quote, in_session=_in_session(quote)) if quote and _price(quote["price"]) else None}
 

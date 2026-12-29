@@ -8,7 +8,7 @@ import time
 
 PRIMARY = "primary"
 BARS = "bars"
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 BUSY_TIMEOUT_MS = 30_000
 
 
@@ -1245,6 +1245,17 @@ def _migrate_bars_v19(connection):
     """News, portfolio plans and automation controls live in the primary database only."""
 
 
+# Version 20 (Prompt 95 review): a paper sell sent by the chart's Close keeps its "never sell shares automation manages"
+# protection on the order, so the fill checks it again in the same transaction (an earlier sell may have filled first).
+def _migrate_primary_v20(connection):
+    _add_column(connection, "paper_orders", "keep_automation",
+                "INTEGER NOT NULL DEFAULT 0 CHECK (keep_automation IN (0, 1))")
+
+
+def _migrate_bars_v20(connection):
+    """Paper orders live in the primary database only."""
+
+
 PRIMARY_MIGRATIONS = {
     1: _migrate_primary_v1,
     2: _migrate_primary_v2,
@@ -1265,6 +1276,7 @@ PRIMARY_MIGRATIONS = {
     17: _migrate_primary_v17,
     18: _migrate_primary_v18,
     19: _migrate_primary_v19,
+    20: _migrate_primary_v20,
 }
 BARS_MIGRATIONS = {
     1: _migrate_bars_v1,
@@ -1286,6 +1298,7 @@ BARS_MIGRATIONS = {
     17: _migrate_bars_v17,
     18: _migrate_bars_v18,
     19: _migrate_bars_v19,
+    20: _migrate_bars_v20,
 }
 
 

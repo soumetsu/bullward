@@ -47,9 +47,11 @@ export function saveLayers(storage, layers) {
 export function heldPosition(symbol, paper, details) {
   const account = paper?.account
   if (account && account.symbol === symbol) {
+    // The paper account for this ticker is authoritative: a flat account means no position, whatever older
+    // workspace details still say.
     const shares = num(account.shares) ?? 0
     const basis = num(account.cost_basis)
-    if (shares > 0 && basis !== null) return { shares, average: basis / shares, source: 'paper' }
+    return shares > 0 && basis !== null ? { shares, average: basis / shares, source: 'paper' } : null
   }
   const row = (details ?? []).find(item => item.symbol === symbol && item.instrument !== 'OPTION')
   const shares = num(row?.shares)
@@ -69,6 +71,15 @@ export function symbolOrders(symbol, paper) {
 
 export const canMoveOrder = (order, tradable) => Boolean(tradable && order.manual && ['limit', 'stop'].includes(order.order_type) && num(order.trigger_price))
 
+/** The server's split of a paper holding (Prompt 95 review): the shares automation positions manage (any run, stopped
+ * ones too), the shares working manual sells already cover, and the user's own shares a Close may sell. The server
+ * applies the same split when the Close is submitted. Null until /api/paper has answered for this symbol. */
+export function chartOwnership(symbol, paper) {
+  const owned = paper?.ownership
+  if (!owned || owned.symbol !== symbol) return null
+  return { managed: num(owned.managed) ?? 0, working: num(owned.working_sells) ?? 0, own: num(owned.own) ?? 0 }
+}
+
 /** Automation positions of one stock symbol that are still live (pending entry, open or exiting). */
 export function automationPositions(symbol, automation) {
   return (automation?.positions ?? []).filter(item => item.symbol === symbol && item.instrument === 'stock' &&
@@ -79,15 +90,24 @@ export function buildTradeOverlays({ symbol, paper, details, automation, last, t
   const lines = [], zones = [], vlines = [], markers = []
   const held = heldPosition(symbol, paper, details)
   if (layers.position && held) {
+    const owned = chartOwnership(symbol, paper)
+    const managed = Math.min(held.shares, owned?.managed ?? 0)
+    const working = Math.min(held.shares - managed, owned?.working ?? 0)
+    const own = owned ? Math.min(held.shares, owned.own) : 0
     const pnl = Number.isFinite(last) ? (last - held.average) * held.shares : null
     const percent = pnl !== null && held.average ? ((last - held.average) / held.average) * 100 : null
     const tail = pnl === null ? '' : `  ${money(pnl, true)} (${percent >= 0 ? '+' : ''}${percent.toFixed(2)}%)`
     lines.push({
       id: 'position', kind: 'position', layer: 'position', price: held.average, color: POSITION_COLOR, width: 1.5, style: 'solid',
       title: `LONG ${held.shares.toLocaleString('en-US')} @ ${money(held.average)}${tail}`,
-      tooltip: `Average cost of ${held.shares.toLocaleString('en-US')} shares` + (pnl === null ? '' : `\nOpen P&L at the last price: ${money(pnl, true)}`),
-      actions: tradable && held.source === 'paper' ? [{ id: 'close', label: 'Close', title: 'Close this paper position at market (asks first)' }] : [],
-      data: { shares: held.shares, average: held.average },
+      tooltip: `Average cost of ${held.shares.toLocaleString('en-US')} shares` + (pnl === null ? '' : `\nOpen P&L at the last price: ${money(pnl, true)}`)
+        + (managed ? `\nAutomation manages ${managed.toLocaleString('en-US')} of them.` : '')
+        + (working ? `\nWorking sell orders cover ${working.toLocaleString('en-US')} of them.` : '')
+        + (managed || working ? ' Close sells only the rest.' : ''),
+      // Close sells only the user's own shares (the server's split, checked again on submit), so it never takes a
+      // position out from under a run. No Close until /api/paper has said whose shares these are.
+      actions: tradable && owned && held.source === 'paper' && own > 0 ? [{ id: 'close', label: 'Close', title: `Sell your ${own.toLocaleString('en-US')} shares at market (asks first)` }] : [],
+      data: { shares: own, held: held.shares, managed, working, average: held.average },
     })
   }
   const { working, filled } = symbolOrders(symbol, paper)

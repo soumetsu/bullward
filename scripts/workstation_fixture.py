@@ -145,6 +145,15 @@ def serve(port, database):
                 for minute in range(5)]
         return store_bars(database, LIVE_SYMBOL, rows, "Controlled fixture")
 
+    @app.post("/api/workstation-smoke/analyzer-bars")
+    def analyzer_bars():
+        """Thirty saved regular-hours minutes of AAPL, so the Analyzer's plan chart has candles to draw (Prompt 95 review)."""
+        from backend.market_bars import store_bars
+        start = datetime(2026, 11, 18, 14, 30, tzinfo=UTC)
+        rows = [dict(time=(start + timedelta(minutes=minute)).isoformat(), trading_session="RTH",
+                     open=150, high=153, low=149, close=150 + minute % 3, volume=500) for minute in range(30)]
+        return store_bars(database, "AAPL", rows, "Controlled fixture")
+
     @app.get("/api/workstation-smoke/state")
     def smoke_state():
         with closing(read_database(database)) as connection:
