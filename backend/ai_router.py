@@ -145,10 +145,17 @@ TASKS: dict[str, TaskSpec] = {
     "trade_review": TaskSpec("trade_review", "Trade reviewer (order path)", OPENAI, NONE, 25.0, 2000, "fast",
                              _decision_model),
     "analyzer": TaskSpec("analyzer", "Trade Analyzer review", OPENAI, NONE, 45.0, 4000, "fast", _picker_model),
+    # Prompt 96 (owner decision 2026-12-20): OpenAI writes the daily review and lessons of a paper run, DeepSeek a
+    # separate short UI summary. Out of band after the close; neither can change a setting or reach an order.
+    "performance_review": TaskSpec("performance_review", "Daily automation review", OPENAI, NONE, 60.0, 1500, "fast",
+                                   _decision_model),
+    "performance_summary": TaskSpec("performance_summary", "Daily automation summary", DEEPSEEK, NONE, 20.0, 160,
+                                    "fast", "gpt-4.1-mini"),
 }
 # Tasks whose provider and fallback are fixed by owner rule (AGENTS.md): the settings panel cannot move them.
 LOCKED_TASKS = {"rapid_scan": (DEEPSEEK, NONE), "profit_target": (OPENAI, NONE),
-                "trade_review": (OPENAI, NONE), "analyzer": (OPENAI, NONE)}
+                "trade_review": (OPENAI, NONE), "analyzer": (OPENAI, NONE),
+                "performance_review": (OPENAI, NONE), "performance_summary": (DEEPSEEK, NONE)}
 
 
 @dataclass(frozen=True)
@@ -266,6 +273,12 @@ _DEEPSEEK_FIELDS = {
                       "initial_target", "stop_loss", "atr", "r_multiple_open", "regime", "bars_held",
                       "spread_pct", "minutes_to_cutoff", "adjustments_used", "max_adjustments"},
     "chat_agent": {"question", "symbol"},
+    "performance_summary": {"strategy", "day", "results"},
+}
+# Prompt 96: the daily headline's nested facts, by name (rates, counts and percentages only).
+_PERFORMANCE_FIELDS = {
+    "day": {"session", "return_pct", "spy_return_pct", "closed_trades", "wins", "losses", "loss_limit_hit"},
+    "results": {"win_rate", "profit_factor", "expectancy_r"},
 }
 _ROW_FIELDS = {"symbol", "change_pct", "gap_pct", "relative_volume", "atr_pct", "rsi", "trend", "signals",
                "breakout", "relative_strength_pct", "spread_pct", "score", "news"}
@@ -310,6 +323,9 @@ def deepseek_payload(task, payload):
             clean[key] = [{field: item for field, item in row.items()
                            if field in _ROW_FIELDS and (item is None or isinstance(item, (str, int, float, bool)))}
                           for row in value[:15] if isinstance(row, dict)]
+        elif task == "performance_summary" and key in _PERFORMANCE_FIELDS and isinstance(value, dict):
+            clean[key] = {name: item for name, item in value.items() if name in _PERFORMANCE_FIELDS[key]
+                          and (item is None or isinstance(item, (str, int, float, bool)))}
         elif task in ("strategy_check", "strategy_pick"):
             if key == "horizon_summary" and isinstance(value, dict):
                 clean[key] = {name: _selection_fields(value[name], _SELECTION_FIELDS[key])
@@ -463,7 +479,8 @@ def _read_usage(day: str) -> list[dict]:
                     for (when, provider, task), values in _memory_usage.items() if when == day]
 
 
-def _reserve(cost: float) -> tuple[str, str] | None:
+def _reserve(cost: float, share: float | None = None) -> tuple[str, str] | None:
+    """Reserve ``cost`` under the daily cap, or under ``share`` of it for a task that must leave the rest free."""
     day, identifier = today(), uuid4().hex
     if _memory_mode:
         with _lock:
@@ -471,7 +488,7 @@ def _reserve(cost: float) -> tuple[str, str] | None:
             cap = default_cap() if cap is None else cap
             spent = sum(row["est_cost_usd"] for key, row in _memory_usage.items() if key[0] == day)
             pending = sum(amount for when, amount in _memory_reservations.values() if when == day)
-            if cap == 0 or spent + pending + cost > cap:
+            if cap == 0 or spent + pending + cost > cap * (1 if share is None else share):
                 return None
             _memory_reservations[identifier] = (day, cost)
         return identifier, day
@@ -483,11 +500,29 @@ def _reserve(cost: float) -> tuple[str, str] | None:
                                    (day,)).fetchone()[0]
         pending = connection.execute("SELECT COALESCE(SUM(est_cost_usd), 0) FROM ai_spend_reservations WHERE day=?",
                                      (day,)).fetchone()[0]
-        if cap == 0 or spent + pending + cost > cap:
+        if cap == 0 or spent + pending + cost > cap * (1 if share is None else share):
             return None
         connection.execute("DELETE FROM ai_spend_reservations WHERE day < ?", (day,))
         connection.execute("INSERT INTO ai_spend_reservations VALUES (?, ?, ?)", (identifier, day, cost))
     return identifier, day
+
+
+def committed_today() -> tuple[float, float]:
+    """(daily cap, today's settled spend plus open reservations), the same figures ``_reserve`` checks."""
+    day = today()
+    if _memory_mode:
+        with _lock:
+            cap = (_memory_settings.get(GLOBAL_ROW) or {}).get("daily_cap_usd")
+            spent = sum(row["est_cost_usd"] for key, row in _memory_usage.items() if key[0] == day)
+            pending = sum(amount for when, amount in _memory_reservations.values() if when == day)
+        return (default_cap() if cap is None else cap), spent + pending
+    with closing(_connect()) as connection:          # one statement, one snapshot: a settling reservation is never missed
+        cap, spent, pending = connection.execute("""
+            SELECT (SELECT daily_cap_usd FROM ai_provider_settings WHERE task=?),
+                   (SELECT COALESCE(SUM(est_cost_usd), 0) FROM ai_usage_daily WHERE day=?),
+                   (SELECT COALESCE(SUM(est_cost_usd), 0) FROM ai_spend_reservations WHERE day=?)""",
+            (GLOBAL_ROW, day, day)).fetchone()
+    return (default_cap() if cap is None else cap), spent + pending
 
 
 def settle_orphan_reservations() -> int:
@@ -516,8 +551,8 @@ def settle_orphan_reservations() -> int:
     return sum(row[1] for row in rows)
 
 
-async def _reserve_async(cost):
-    pending = asyncio.create_task(asyncio.to_thread(_reserve, cost))
+async def _reserve_async(cost, share=None):
+    pending = asyncio.create_task(asyncio.to_thread(_reserve, cost, share))
     try:
         return await asyncio.shield(pending)
     except asyncio.CancelledError:
@@ -639,6 +674,10 @@ def update_settings(*, task: str | None = None, provider: str | None = None, fal
             raise ValueError("Profit-target adjustments stay on OpenAI with a deterministic fallback.")
         if task in ("trade_review", "analyzer") and (provider not in (None, OPENAI) or fallback not in (None, NONE)):
             raise ValueError("The trade reviewer and the Analyzer stay on OpenAI with a deterministic fallback.")
+        if task in ("performance_review", "performance_summary") and (
+                provider not in (None, LOCKED_TASKS[task][0]) or fallback not in (None, NONE)):
+            raise ValueError("The daily automation review stays on OpenAI and its headline on DeepSeek, with no "
+                             "fallback.")
         values = {}
         if provider is not None:
             if provider not in PROVIDERS:
@@ -996,7 +1035,7 @@ ENVIRONMENTS = ("paper", "live")
 
 
 async def route(task: str, attempt, *, timeout: float | None = None, input_bound=4096, meter=None,
-                environment: str = "paper") -> AIResult:
+                environment: str = "paper", spend_share: float | None = None) -> AIResult:
     """Route one supervised request with a single deadline per provider attempt. A `live` request never reaches
     DeepSeek, as primary or fallback, whatever the provider settings say (Prompt 87: live data stays off DeepSeek)."""
     if environment not in ENVIRONMENTS:
@@ -1030,7 +1069,7 @@ async def route(task: str, attempt, *, timeout: float | None = None, input_bound
                     reasons.append(f"{name}:{unavailable}")
                     continue
                 if meter is None:
-                    reservation = await _reserve_async(estimate_cost(model, bound))
+                    reservation = await _reserve_async(estimate_cost(model, bound), spend_share)
                     if reservation is None:
                         capped = True
                         continue
@@ -1098,8 +1137,12 @@ async def route(task: str, attempt, *, timeout: float | None = None, input_bound
 
 
 async def ask_json(task: str, *, instructions: str, payload: dict, schema: type[BaseModel],
-                   timeout: float | None = None, environment: str = "paper") -> AIResult:
-    """One structured Tier-2 request on the task's route; see the module docstring."""
+                   timeout: float | None = None, environment: str = "paper",
+                   spend_share: float | None = None) -> AIResult:
+    """One structured Tier-2 request on the task's route; see the module docstring. ``spend_share`` (0–1) lets a
+    background task reserve only while today's committed spend stays within that share of the daily cap."""
+    if spend_share is not None and not 0 < spend_share <= 1:
+        raise ValueError("spend_share must be in (0, 1].")
     spec = _spec(task)
     if not (isinstance(schema, type) and issubclass(schema, BaseModel)):
         raise TypeError("schema must be a pydantic BaseModel subclass.")
@@ -1124,7 +1167,8 @@ async def ask_json(task: str, *, instructions: str, payload: dict, schema: type[
         call = _ask_deepseek if provider == DEEPSEEK else _ask_openai
         return await call(spec, model, text, outbound, schema, limit)
 
-    return await route(task, attempt, timeout=timeout, input_bound=input_bound, environment=environment)
+    return await route(task, attempt, timeout=timeout, input_bound=input_bound, environment=environment,
+                       spend_share=spend_share)
 
 
 # --------------------------------------------------------------------------- sync bridge

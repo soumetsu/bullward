@@ -1067,6 +1067,60 @@ async function checkStandingAutomation() {
     }
   }, setup.runs)
   console.log('Browser PASS: two portfolios retain independent standing runs; SQLite day history and an in-place settings version render.')
+  await checkPerformanceJournal(setup.runs[0], setup.runs[1])
+}
+
+// Prompt 96: the Performance page shows a run's report card, daily record with its AI review, breakdowns, trades with a
+// chart replay, skipped entries and a two-run comparison, all as the read API computes them from SQLite.
+async function checkPerformanceJournal(run, other) {
+  const seeded = await fixture('performance?run=' + run, 'POST')
+  await send('Page.navigate', { url: new URL('/?source=performance&run=' + run, base).href })
+  await text('h1', 'Performance', true)
+  const api = await evaluate(id => fetch('/api/performance/runs/' + id).then(response => response.json()), run)
+  assert.deepEqual([api.card.trades, api.card.net_pnl, api.card.profit_factor, api.card.wins], [seeded.trades, seeded.net_pnl, 4.5, 2])
+  const card = await wait('report card for the selected run', () => {
+    const tiles = [...document.querySelectorAll('[data-testid="performance-card"] .perf-tiles > div')]
+    if (!tiles.length) return false
+    return Object.fromEntries(tiles.map(tile => [tile.querySelector('dt').textContent.trim(), tile.querySelector('dd').innerText.trim()]))
+  })
+  assert.equal(card['Net realized'], '+$35.00', JSON.stringify(card))
+  assert.match(card['Finished trades'], /^3\s+2W · 1L/, JSON.stringify(card))
+  assert.equal(card['Profit factor'], '4.50')
+  assert.match(card['Expectancy'], /^\+0\.58R/)
+  await wait('the seeded run is the selected row', id => document.querySelector('[data-testid="performance-runs"] tr.selected')
+    ?.textContent.includes('Standing A'), run)
+  await button('Orb carried the day')
+  await text('[data-testid="performance-review"]', 'Both orb trades closed above entry.')
+  await text('[data-testid="performance-review"]', 'Test a later stop.')
+  const playbooks = await wait('breakdown by playbook', () => [...document.querySelectorAll('[data-testid="performance-breakdown"] tbody tr')]
+    .map(row => [row.querySelector('th').innerText.trim(), row.querySelector('td').innerText.trim()]))
+  assert.deepEqual(playbooks, [['orb', '2'], ['vwap-reclaim', '1']])
+  await wait('replay the first trade', () => {
+    const replay = document.querySelector('[data-testid="performance-trades"] tbody tr .perf-row-button')
+    if (!replay) return false
+    replay.click()
+    return true
+  })
+  const drawn = await wait('trade replay draws saved candles', () =>
+    Number(document.querySelector('[data-testid="trade-replay"] [data-testid="bull-chart"]')?.dataset.candles ?? 0) || false)
+  assert.ok(drawn >= 10, 'replay candles ' + drawn)
+  await text('[data-testid="performance-session"]', 'Spread … above cap')
+  await labeledField('With', other)
+  await text('[data-testid="performance-compare"]', 'Net P&L')
+  const pictures = process.env.INVEST_PERFORMANCE_SCREENSHOTS
+  if (pictures) {
+    await mkdir(pictures, { recursive: true })
+    for (const [width, height] of [[1440, 2400], [390, 2400]]) {
+      await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false })
+      await evaluate(() => scrollTo(0, 0))
+      await new Promise(resolve => setTimeout(resolve, 400))
+      const { data } = await send('Page.captureScreenshot', { format: 'png' })
+      await writeFile(join(pictures, `performance-${width}.png`), Buffer.from(data, 'base64'))
+    }
+    await send('Emulation.clearDeviceMetricsOverride')
+  }
+  console.log(`Browser PASS: the Performance page shows the run's report card (+$35.00, 3 trades, PF 4.50) as the read API computes it, ` +
+    `the session's AI review, the playbook breakdown, a ${drawn}-candle trade replay, grouped skipped entries and a run comparison.`)
 }
 
 async function checkWelcomeBack() {

@@ -8,7 +8,7 @@ import time
 
 PRIMARY = "primary"
 BARS = "bars"
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 BUSY_TIMEOUT_MS = 30_000
 
 
@@ -1256,6 +1256,17 @@ def _migrate_bars_v20(connection):
     """Paper orders live in the primary database only."""
 
 
+# Version 21 (Prompt 96): the performance journal reads day rows by session (digest, review) and a profile's portfolios
+# by profile; both were full table scans.
+def _migrate_primary_v21(connection):
+    connection.execute("CREATE INDEX IF NOT EXISTS standing_days_by_session ON standing_run_days(session, run)")
+    connection.execute("CREATE INDEX IF NOT EXISTS paper_portfolios_profile ON paper_portfolios(profile_id)")
+
+
+def _migrate_bars_v21(connection):
+    """Day rows and portfolios live in the primary database only."""
+
+
 PRIMARY_MIGRATIONS = {
     1: _migrate_primary_v1,
     2: _migrate_primary_v2,
@@ -1277,6 +1288,7 @@ PRIMARY_MIGRATIONS = {
     18: _migrate_primary_v18,
     19: _migrate_primary_v19,
     20: _migrate_primary_v20,
+    21: _migrate_primary_v21,
 }
 BARS_MIGRATIONS = {
     1: _migrate_bars_v1,
@@ -1299,6 +1311,7 @@ BARS_MIGRATIONS = {
     18: _migrate_bars_v18,
     19: _migrate_bars_v19,
     20: _migrate_bars_v20,
+    21: _migrate_bars_v21,
 }
 
 

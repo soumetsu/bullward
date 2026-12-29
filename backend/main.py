@@ -44,7 +44,7 @@ from .paper_automation import (
     run_exit_engine,
     start_automation, stop_automation, stop_previous_runs, strategy_options,
 )
-from . import data_source, feed_compare, horizons, market_days, news, news_watch, presence, recommend, schwab, webull
+from . import data_source, feed_compare, horizons, market_days, news, news_watch, performance, performance_review, presence, recommend, schwab, webull
 from .replay import recorded_symbols, replay_step
 from .timeframes import aggregate_candles
 from .voice import VoiceConnectionError, VoiceRequest, decision_voice_summary, exchange_voice_offer
@@ -216,6 +216,8 @@ async def lifespan(app):
             asyncio.create_task(quick_scanner.run(database)),
             asyncio.create_task(standing.supervise(database)),
             asyncio.create_task(news_watch.run(database)),
+            asyncio.create_task(performance.run(database)),   # Prompt 96: trade journal and digest, own worker
+            asyncio.create_task(performance_review.run(database)),   # Prompt 96: Tier-2 daily review, out of band
             asyncio.create_task(daily_history_sync.run(database)),
             asyncio.create_task(live_automation.Engine(database).run()),
         ])
@@ -339,6 +341,8 @@ app.include_router(live_order_routes.router)
 app.include_router(live_automation_routes.router)
 app.include_router(broker_routes.router)
 from . import arena_routes, guided_investing, guided_routes  # noqa: E402  Prompt 93C/93D: shadow arena, guided investing
+from . import performance_routes  # noqa: E402  Prompt 96: paper automation performance journal
+app.include_router(performance_routes.router)
 app.include_router(arena_routes.router)
 app.include_router(guided_routes.router)
 app.dependency_overrides[broker_routes.get_live_scope] = live_routes.live_scope

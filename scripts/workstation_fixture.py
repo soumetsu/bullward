@@ -194,6 +194,45 @@ def serve(port, database):
                                     day + "T14:15:00+00:00", json.dumps(metrics)))
         return {"books": books, "runs": runs}
 
+    @app.post("/api/workstation-smoke/performance")
+    def smoke_performance(run: UUID):
+        """Prompt 96: three closed DIA trades of a standing run with their journals, saved minutes around them, the
+        session's AI review and skipped entry checks. Net +$35 on 3 trades, profit factor 4.5."""
+        from backend.market_bars import store_bars
+        from backend.paper import stamp, transaction
+        start = datetime(2026, 12, 18, 14, 30, tzinfo=UTC)
+        store_bars(database, "DIA", [dict(time=(start + timedelta(minutes=minute)).isoformat(), trading_session="RTH",
+                                          open=100, high=104, low=98, close=100 + minute % 3, volume=500)
+                                     for minute in range(60)], "Controlled fixture")
+        trades = [("orb", 1, 11, "100", "103", {"entry_mid": 99.95, "low": 98.5, "high": 104}, "take_profit"),
+                  ("vwap-reclaim", 15, 25, "101", "100", {"entry_mid": 101, "low": 99.5, "high": 101.5}, "stop_loss"),
+                  ("orb", 30, 40, "100.5", "102", {"entry_mid": 100.5, "low": 100, "high": 102.5}, "max_hold")]
+        with transaction(database) as connection:
+            book = connection.execute("SELECT book FROM paper_automation_runs WHERE id=?", (str(run),)).fetchone()[0]
+            for index, (playbook, opened, closed, entry, exit_price, journal, reason) in enumerate(trades):
+                sizing = {"quantity": 10, "max_loss": "20", "journal": {"v": 1, "playbook": playbook, "bars": 10, **journal}}
+                connection.execute(
+                    """INSERT INTO automation_positions (id, run, book, symbol, code, instrument, venue, quantity, entry_price,
+                       exit_plan, sizing, gates, created_at, opened_at, status, exit_reason, exit_price, closed_at, entry_strategy)
+                       VALUES (?, ?, ?, 'DIA', 'DIA', 'stock', 'local', 10, ?, ?, ?, '{}', ?, ?, 'closed', ?, ?, ?, ?)""",
+                    (f"smoke-performance-{index}", str(run), book, entry,
+                     json.dumps({"stop_loss": str(float(entry) - 2), "take_profit": str(float(entry) + 4)}), json.dumps(sizing),
+                     stamp(start + timedelta(minutes=opened)), stamp(start + timedelta(minutes=opened)), reason, exit_price,
+                     stamp(start + timedelta(minutes=closed)), playbook))
+            review = {"status": "ok", "provider": "openai", "model": "fixture", "at": stamp(start + timedelta(hours=7)),
+                      "summary": "Both orb trades closed above entry.", "went_well": ["Exits kept most of the move."],
+                      "went_wrong": ["The vwap-reclaim entry stopped out."], "lessons": ["Orb entries after 09:30 worked."],
+                      "experiments": [{"playbook": "orb", "idea": "Test a later stop."}],
+                      "headline": {"text": "Orb carried the day", "provider": "deepseek"}}
+            connection.execute("""UPDATE standing_run_days SET metrics=json_set(metrics,'$.review',json(?))
+                                  WHERE run=? AND session='2026-12-18'""", (json.dumps(review), str(run)))
+            for minute, reason in ((5, "Spread 0.42% above cap"), (6, "Spread 0.51% above cap"), (7, "Outside the entry window")):
+                moment = stamp(start + timedelta(minutes=minute))
+                connection.execute("""INSERT INTO paper_automation_jobs (id, run_id, book, symbol, interval, strategy, candle,
+                                      cutoff, status, reason, settings_version) VALUES (?, ?, ?, 'DIA', '1m', 'smoke', ?, ?,
+                                      'no_order', ?, 1)""", (f"smoke-refusal-{minute}", str(run), book, moment, moment, reason))
+        return {"run": str(run), "net_pnl": 35.0, "trades": 3}
+
     @app.post("/api/workstation-smoke/automation-clock/{phase}")
     def automation_clock(phase: Literal["open", "weekend", "reset"]):
         smoke_extra["automation_clock"] = {
@@ -492,7 +531,8 @@ def check(database, calls, state=None):
             (600, 4, 0, 0), (710, 3, 10, 30), (1025, 0, 25, 0),
         ], pnl
         jobs = connection.execute("""
-            SELECT substr(candle, 12, 5), status, order_id FROM paper_automation_jobs ORDER BY candle
+            SELECT substr(candle, 12, 5), status, order_id FROM paper_automation_jobs
+            WHERE id NOT LIKE 'smoke-refusal-%' ORDER BY candle
         """).fetchall()
         assert jobs == [
             ("14:34", "filled", 1), ("14:35", "no_order", None), ("14:36", "filled", 2),

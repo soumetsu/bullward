@@ -38,7 +38,7 @@ test('parseRoute resolves root and every supported workstation view', () => {
     symbolNotice: '',
   })
 
-  for (const view of ['dashboard', 'live', 'automation', 'guided', 'watchlists', 'replay', 'backtest', 'analyzer', 'voice', 'technical', 'paper', 'profile']) {
+  for (const view of ['dashboard', 'live', 'automation', 'guided', 'performance', 'watchlists', 'replay', 'backtest', 'analyzer', 'voice', 'technical', 'paper', 'profile']) {
     const parsed = parseRoute(`http://127.0.0.1:5175/?source=${view}`)
     assert.equal(parsed.view, view)
     assert.equal(parsed.invalid, false)
@@ -146,6 +146,9 @@ test('routeHref and chartHref build canonical query URLs', () => {
 
   assert.equal(routeHref('guided'), '/?source=guided')
   assert.equal(viewEnvironment('guided'), 'paper')
+  assert.equal(viewEnvironment('performance'), 'paper')
+  assert.equal(routeHref('performance', { run: '0E1F2A3B-4C5D-4E6F-8A9B-0C1D2E3F4A5B' }), '/?source=performance&run=0E1F2A3B-4C5D-4E6F-8A9B-0C1D2E3F4A5B')
+  assert.equal(routeHref('performance', { run: '../etc' }), '/?source=performance', 'only a run id becomes a link parameter')
   assert.deepEqual(
     PRIMARY_NAV_ITEMS.map((item) => [item.label, item.href]),
     [
@@ -153,6 +156,7 @@ test('routeHref and chartHref build canonical query URLs', () => {
       ['Chart', '/?source=live'],
       ['Paper Trade automation', '/?source=automation'],
       ['Guided Investing', '/?source=guided'],
+      ['Performance', '/?source=performance'],
       ['Watchlists', '/?source=watchlists'],
       ['Analyzer', '/?source=analyzer'],
       ['Technical', '/?source=technical'],

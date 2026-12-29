@@ -41,6 +41,7 @@ export const WORKSTATION_VIEWS = Object.freeze([
   'live',
   'automation',
   'guided',
+  'performance',
   'watchlists',
   'replay',
   'backtest',
@@ -57,7 +58,7 @@ export const WORKSTATION_VIEWS = Object.freeze([
 export const ACCOUNT_VIEWS = Object.freeze(['signin', 'signup', 'onboarding'])
 
 // Pages that exist in one environment only. The others (chart, watchlists, Analyzer, user accounts) work in both.
-const PAPER_VIEWS = new Set(['dashboard', 'automation', 'guided', 'replay', 'backtest', 'technical', 'paper', 'voice'])
+const PAPER_VIEWS = new Set(['dashboard', 'automation', 'guided', 'performance', 'replay', 'backtest', 'technical', 'paper', 'voice'])
 const LIVE_VIEWS = new Set(['accounts', 'live-automation'])
 export const viewEnvironment = view => PAPER_VIEWS.has(view) ? PAPER : LIVE_VIEWS.has(view) ? LIVE : null
 
@@ -67,12 +68,14 @@ const VALID_HORIZONS = new Set(['scalp', 'intraday', 'swing'])
 const VALID_AUTOMATION_INTERVALS = new Set(['1m', '5m', '15m', '1h', '1d'])
 const FALLBACK_ORIGIN = 'http://localhost'
 const LIST_ID = /^[\w-]{1,64}$/
+const RUN_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 export const PRIMARY_NAV_ITEMS = Object.freeze([
   { view: 'dashboard', label: 'Dashboard', href: routeHref('dashboard', { env: PAPER }) },
   { view: 'live', label: 'Chart', href: routeHref('live', { env: PAPER }) },
   { view: 'automation', label: 'Paper Trade automation', href: routeHref('automation', { env: PAPER }) },
   { view: 'guided', label: 'Guided Investing', href: routeHref('guided', { env: PAPER }) },
+  { view: 'performance', label: 'Performance', href: routeHref('performance', { env: PAPER }) },
   { view: 'watchlists', label: 'Watchlists', href: routeHref('watchlists', { env: PAPER }) },
   { view: 'analyzer', label: 'Analyzer', href: routeHref('analyzer', { env: PAPER }) },
   { view: 'technical', label: 'Technical', href: routeHref('technical', { env: PAPER }) },
@@ -243,6 +246,8 @@ export function routeHref(view = 'dashboard', options = {}) {
     if (popoutsOf('live', env)?.has(options.panel)) {
       params.set('panel', options.panel)
     }
+  } else if (normalizedView === 'performance') {
+    if (typeof options.run === 'string' && RUN_ID.test(options.run)) params.set('run', options.run)
   } else if (normalizedView === 'automation') {
     if (POPOUTS_BY_VIEW.automation.has(options.panel)) {
       params.set('panel', options.panel)

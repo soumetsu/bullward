@@ -651,6 +651,11 @@ def history(c, run, now=None):
                  _metrics(c, run, row) if row["session"] == _day(now) else {},
                  final=row["metrics"] is not None) for row in rows]
     final = [record["metrics"] for record in days if record["final"] and record["metrics"]]
+    return {"days": days, "track_record": track_record(final)}
+
+
+def track_record(final):
+    """Run totals from finalized day metrics, newest first (also read by the performance journal)."""
     returns = [day["return_pct"] for day in final]
     mean = sum(returns) / len(returns) if returns else 0
     volatility = pstdev(returns) if returns else 0
@@ -663,11 +668,11 @@ def history(c, run, now=None):
         equity *= 1 + change / 100
         peak = max(peak, equity)
         drawdown = max(drawdown, (peak - equity) / peak)
-    return {"days": days, "track_record": {"days": len(final),
+    return {"days": len(final),
             "net_pnl": sum(day["net_pnl"] for day in final),
             "max_drawdown": drawdown,
             "profit_factor": sum(day["gross_profit"] for day in final) / loss if loss else None,
             "expectancy_r": sum(day["r_sum"] for day in final) / r_trades if r_trades else None,
             "cost_drag_pct": None,
             "sharpe": mean / volatility * math.sqrt(252) if volatility else None,
-            "sortino": mean / downside * math.sqrt(252) if downside else None}}
+            "sortino": mean / downside * math.sqrt(252) if downside else None}

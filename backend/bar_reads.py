@@ -52,11 +52,12 @@ def last_trade(reader, symbol):
     return observation(reader, row[0], symbol) if row else None
 
 
-def completed_minutes(reader, symbol, lower, now):
-    """Bounded index read of completed regular-session 1m bars in [lower, now). Never scans full history."""
+def completed_minutes(reader, symbol, lower, now, known_at=None):
+    """Bounded index read of completed regular-session 1m bars in [lower, now). Never scans full history. Data received
+    after ``known_at`` (default ``now``) is left out; a later ``known_at`` reads a past window with what arrived since."""
     now_utc = now.astimezone(UTC)
     lower_utc = lower.astimezone(UTC).replace(second=0, microsecond=0)
-    cutoff_iso = _stamp(now_utc)
+    cutoff_iso = _stamp((known_at or now).astimezone(UTC))
     # Only minutes whose 1m bar has fully closed by ``now`` (minute + 1m <= now).
     latest_closed = now_utc.replace(second=0, microsecond=0)
     if latest_closed <= lower_utc:

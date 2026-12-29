@@ -3,6 +3,7 @@ import { nextTick, computed, onBeforeUnmount, onMounted, provide, ref, watch } f
 import Watchlists from './components/Watchlists.vue'
 import AutomationDesk from './components/AutomationDesk.vue'
 import GuidedInvesting from './components/GuidedInvesting.vue'
+import PerformancePage from './components/PerformancePage.vue'
 import WatchlistScanner from './components/WatchlistScanner.vue'
 import FillAlerts from './components/FillAlerts.vue'
 import StockSearch from './components/StockSearch.vue'
@@ -207,6 +208,7 @@ const smaWindows = ref({ short: 2, long: 3 })
 const restored = savedReplay()
 const desk = computed(() => view.value === 'automation')
 const guidedPage = computed(() => view.value === 'guided')
+const performancePage = computed(() => view.value === 'performance')
 const listsPage = computed(() => view.value === 'watchlists')
 const replay = computed(() => view.value === 'replay')
 const backtest = computed(() => view.value === 'backtest')
@@ -1054,6 +1056,11 @@ onBeforeUnmount(() => {
     </div>
     <GuidedInvesting v-if="portfolio" :key="profile.id" :portfolio="portfolio" :is-live="IS_LIVE"
                      :preferred-tier="activePreferences?.completed ? recommendedGuidedTier(activePreferences) : null" @changed="refreshWorkspace()" />
+    <p v-else-if="!workspaceError" role="status">Loading workspace…</p>
+  </main>
+  <main v-else-if="performancePage">
+    <p v-if="workspaceError" role="alert">{{ workspaceError }}</p>
+    <PerformancePage v-if="profile" :key="profile.id" :profile="profile" @select="selectPortfolio" />
     <p v-else-if="!workspaceError" role="status">Loading workspace…</p>
   </main>
   <main v-else-if="dashboard || technical">

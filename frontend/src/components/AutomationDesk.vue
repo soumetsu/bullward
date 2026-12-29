@@ -1479,6 +1479,10 @@ onBeforeUnmount(()=>{attachController?.abort();closedRead?.abort();recReadTracke
                       :selected="portfolio.id" :disabled="busy || savingRisk" @select="switchPortfolio" />
   <StandingAutomation v-if="shows('setup')" :run="state?.run" :profile="profile?.id" :book="portfolio.id"
                       :webull="!!portfolio.webull" :guided-locked="guidedOptedIn" :loss-reason="lossEvent?.reason" @changed="emit('changed')" />
+  <p v-if="shows('setup') && state?.run?.id" class="performance-link">
+    <a :href="routeHref('performance', { run: state.run.id })" data-testid="automation-performance-link">Performance journal for this run →</a>
+    Trades, excursions, daily reviews and skipped entries.
+  </p>
   <p v-if="section === 'decisions' && !state" class="panel tool-panel" role="status">No automation run is being observed for {{ portfolio.name }}. Decisions appear here once a run starts.</p>
   <section v-if="state && shows('decisions')" class="panel tool-panel has-popout automation-decisions">
     <button v-if="!section" type="button" class="quiet popout-button section-popout" aria-label="Pop out latest decisions" title="Pop out latest decisions" @click="popOut('decisions')">↗</button>
@@ -1777,6 +1781,7 @@ section { margin-bottom:18px; }
 .hr-row-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
 .hr-label { font:700 10px/1.4 var(--term-mono); letter-spacing:.06em; text-transform:uppercase; color:var(--term-text-muted); }
 .hr-tiers { margin:0; }
+.performance-link { margin:-8px 0 16px; font-size:12px; color:var(--term-text-muted); }
 .hr-metrics { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; font-size:12px; border-top:1px solid var(--term-border); border-bottom:1px solid var(--term-border); }
 .hr-metrics th { padding:4px 6px; text-align:left; font-weight:500; color:var(--term-text-muted); border-bottom:1px solid var(--term-border); }
 .hr-metrics td { padding:4px 8px; text-align:right; font-weight:600; font-family:var(--term-mono); color:var(--term-text); border-bottom:1px solid var(--term-border); }
