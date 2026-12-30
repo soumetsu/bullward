@@ -58,3 +58,14 @@ test('defaultDateSpan clamps lookback inside cached Schwab date range', () => {
   assert.ok(SIM_AI_MODES.length >= 3)
   assert.ok('balanced_runner' in TRIM_PRESET_LABELS)
 })
+
+import { points, sampleNotes } from './simLab.js'
+test('sample notes warn about overlap within one arm and truncated samples', () => {
+  const a = {variant:'a',start_date:'2026-01-01',end_date:'2026-02-28'}
+  const b = {...a,variant:'b'}
+  assert.deepEqual(sampleNotes({runs:[a,b]}), [])
+  const warnings = sampleNotes({runs:[a,{...a,start_date:'2026-02-01'}],config:{end_date:'2026-03-31'}})
+  assert.equal(warnings.length,3)
+  assert.equal(points(null),'—')
+  assert.equal(points(1),'+1.00 pp')
+})

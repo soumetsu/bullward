@@ -7,12 +7,13 @@ Status: plan only. Nothing here is built yet unless it is marked done. Assessed 
 - **One Debian VM on Proxmox.** A VM is simpler than an LXC container for Docker, since it avoids nesting and AppArmor quirks.
   - 2–4 vCPU. Walk-forward sweeps and backtests are CPU-bound.
   - 6–8 GB RAM.
-  - 64 GB disk. The SQLite data is about 1.7 GB today and grows with stored bars.
+  - Size storage for the observed SQLite databases, WAL growth, migration backups and option history. The option recorder defaults to a 3 GiB estimated budget and stops below 5 GiB free. Keep backups of both the primary database and paper bars before upgrades.
 - **Tailscale on the VM.** Every personal device reaches it as `https://<machine>.<tailnet>.ts.net`.
   - `tailscale serve` terminates HTTPS with a real certificate and forwards to the app on `127.0.0.1`.
   - No router port forwarding. No Tailscale Funnel (that would make it public).
 - **One app process.** The backend serves the built frontend, the API and the WebSockets from one origin. The trading engine runs inside that process.
   - Run exactly one copy. Two copies would run two engines against the same portfolios. Live automation holds a lease in the database, so a second backend on the same database does nothing for live runs until 30 seconds after the first one stops; paper automation has no such guard.
+  - Keep one recorder, corporate action sync and Shadow Arena runner on the active instance. Set `BULLWARD_OPTION_HISTORY=0` and `BULLWARD_CORPORATE_ACTIONS=0` during isolated rehearsals and use temporary databases.
 - **Packaging.** Choose one of two:
   - Docker Compose: one service, with the data and secrets as mounted volumes. Easiest to rebuild and roll back.
   - A systemd unit running the same commands as `scripts/services.py`.
@@ -20,7 +21,7 @@ Status: plan only. Nothing here is built yet unless it is marked done. Assessed 
   - Schwab: market data stream and price history.
   - Webull OpenAPI: paper trading.
   - OpenAI, DeepSeek and Gemini.
-  - Massive: news.
+  - Massive for news and up to two idle-time corporate action requests per night. State Street for issuer distributions and split verification.
 
 ## App changes needed before the move
 

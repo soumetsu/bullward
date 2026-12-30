@@ -1,8 +1,13 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { postJson, requestJson } from '../api'
+import OptionHistory from './OptionHistory.vue'
+import CorporateActions from './CorporateActions.vue'
+import SpyEvidence from './SpyEvidence.vue'
+import SpyComparison from './SpyComparison.vue'
 import BullChart from './BullChart.vue'
 import {
+  ACTIVE_VARIANTS, points, sampleNotes,
   SIM_AI_MODES,
   SIM_ENGINES,
   SIM_GRANULARITIES,
@@ -38,10 +43,14 @@ let detailTicket = 0
 let runTicket = 0
 
 const form = reactive({
-  name: 'Single-day intraday batch',
-  engine: 'legacy_intraday',
-  granularity: 'single_day',
-  interval: '15m',
+  name: 'Active vs SPY',
+  engine: 'multi_sleeve',
+  granularity: 'continuous',
+  interval: '1d',
+  variant: 'control',
+  fresh_entries: true,
+  double_costs: false,
+  delay: false,
   symbols: ['SPY', 'QQQ', 'NVDA', 'AMD', 'AAPL', 'MSFT', 'XLE', 'XLK', 'XLF', 'PLTR', 'JPM'],
   start_date: '',
   end_date: '',
@@ -83,12 +92,12 @@ function applyPreset(name) {
   const list = coverage.value?.presets?.[name] ?? []
   const cached = new Set(availableSymbols.value)
   const filtered = cached.size ? list.filter(s => cached.has(s)) : list
-  if (filtered.length) form.symbols = filtered.slice(0, 24)
+  if (filtered.length) form.symbols = filtered.slice(0, 40)
 }
 
 function toggleSymbol(sym) {
   if (form.symbols.includes(sym)) form.symbols = form.symbols.filter(s => s !== sym)
-  else form.symbols = [...form.symbols, sym]
+  else if (form.symbols.length < 40) form.symbols = [...form.symbols, sym]
 }
 
 function toggleSort(key) {
@@ -103,6 +112,7 @@ async function loadCoverage() {
     const span = defaultDateSpan(coverage.value, form.interval)
     if (span.start && !form.start_date) form.start_date = span.start
     if (span.end && !form.end_date) form.end_date = span.end
+    if (form.engine === 'multi_sleeve') applyPreset('multi_sleeve')
     const cached = new Set(availableSymbols.value)
     if (cached.size) {
       const kept = form.symbols.filter(s => cached.has(s))
@@ -117,7 +127,7 @@ async function loadExperiments() {
   if (!props.profile?.id) return
   const ticket = ++expTicket
   try {
-    const data = await requestJson('/api/sim-lab/experiments?profile_id=' + encodeURIComponent(props.profile.id))
+    const data = await requestJson('/api/sim-lab/experiments?limit=100&profile_id=' + encodeURIComponent(props.profile.id))
     if (!alive || ticket !== expTicket) return
     experiments.value = data.experiments ?? []
     if (!selectedExpId.value && experiments.value.length) {
@@ -138,6 +148,11 @@ async function loadExperiment(id) {
   try {
     const data = await requestJson('/api/sim-lab/experiments/' + encodeURIComponent(id))
     if (!alive || ticket !== detailTicket || id !== selectedExpId.value) return
+    if (selectedExp.value?.id !== id) {
+      runTicket++
+      runDetail.value = null
+      selectedRunId.value = ''
+    }
     selectedExp.value = data
     if (selectedExp.value?.runs?.length && !selectedExp.value.runs.some(r => r.id === selectedRunId.value)) {
       await loadRun(selectedExp.value.runs[0].id)
@@ -178,6 +193,11 @@ async function launch() {
   try {
     const cfg = {
       strategy: form.strategy,
+      ...(form.engine === 'multi_sleeve'
+        ? { variant: form.variant, risk_level: 'aggressive', max_positions: 5, max_position_pct: form.variant === 'D' ? 0.6 : 0.2, risk_pct: 0.015 }
+        : { fresh_entries: form.fresh_entries }),
+      cost_multiplier: form.double_costs ? 2 : 1,
+      delay_bars: form.delay ? 1 : 0,
       trim_preset: form.trim_preset || null,
       allow_vertical_spreads: form.allow_vertical_spreads,
     }
@@ -203,6 +223,10 @@ async function launch() {
       config: cfg,
       compare_config,
     })
+    runTicket++
+    detailTicket++
+    runDetail.value = null
+    selectedRunId.value = ''
     selectedExpId.value = created.id
     selectedExp.value = created
     await loadExperiments()
@@ -236,11 +260,11 @@ onBeforeUnmount(() => { alive = false; clearTimeout(pollTimer) })
   <section class="lab-page" data-testid="automation-lab">
     <div class="page-heading">
       <div>
-        <p class="eyebrow">STRICTLY CAUSAL HISTORICAL SIMULATION · PAPER ONLY</p>
+        <p class="eyebrow">HISTORICAL SIMULATION · PAPER ONLY</p>
         <h1>Automation Testing Lab</h1>
         <p class="lab-sub">
-          Step strategies through cached Schwab daily or intraday candles with zero future knowledge.
-          Run 1-day batches or multi-day windows across multiple stocks, compare AI vs Non-AI (with Blind-Date masking) and staged trimming vs fixed take-profit.
+          Compare one compounded account with buy-and-hold SPY over the same trading sessions.
+          Use shorter independent windows to examine specific setups or market conditions.
         </p>
       </div>
       <div v-if="coverage?.system" class="lab-hw-pill">
@@ -251,6 +275,9 @@ onBeforeUnmount(() => { alive = false; clearTimeout(pollTimer) })
 
     <p v-if="error" class="lab-error" role="alert">{{ error }}</p>
 
+    <SpyComparison :profile="profile" expanded @inspect="loadExperiment" />
+    <OptionHistory :profile="profile" />
+    <CorporateActions :profile="profile" :symbols="form.symbols" :start="form.start_date" :end="form.end_date" :interval="form.interval" />
     <section class="panel lab-builder">
       <form class="lab-form" @submit.prevent="launch">
         <div class="lab-grid">
@@ -286,17 +313,23 @@ onBeforeUnmount(() => { alive = false; clearTimeout(pollTimer) })
             <span>End date</span>
             <input v-model="form.end_date" type="date" required>
           </label>
-          <label v-if="form.granularity !== 'single_day'">
+          <label v-if="form.engine === 'multi_sleeve'">
+            <span>Active strategy</span>
+            <select v-model="form.variant">
+              <option v-for="(label,key) in ACTIVE_VARIANTS" :key="key" :value="key">{{ label }}</option>
+            </select>
+          </label>
+          <label v-if="['walk_forward','multi_day'].includes(form.granularity)">
             <span>Trading days per run</span>
             <input v-model.number="form.window_days" type="number" min="2" max="260">
           </label>
-          <label>
+          <label v-if="form.granularity !== 'continuous'">
             <span>Max runs</span>
             <input v-model.number="form.max_runs" type="number" min="1" max="120">
           </label>
           <label>
             <span>Starting equity ($)</span>
-            <input v-model.number="form.starting_equity" type="number" min="500" step="1000">
+            <input v-model.number="form.starting_equity" type="number" min="500" step="100">
           </label>
           <label v-if="form.engine === 'single_strategy' || form.engine === 'options_sim'">
             <span>Strategy</span>
@@ -327,9 +360,12 @@ onBeforeUnmount(() => { alive = false; clearTimeout(pollTimer) })
         </div>
 
         <div class="lab-toggles">
+          <label v-if="form.engine !== 'multi_sleeve'" class="lab-check"><input v-model="form.fresh_entries" type="checkbox">Require a fresh trigger</label>
+          <label class="lab-check"><input v-model="form.double_costs" type="checkbox">Double spread and slippage</label>
+          <label class="lab-check"><input v-model="form.delay" type="checkbox">Delay entries one more bar</label>
           <label v-if="form.ai_mode !== 'none'" class="lab-check">
             <input v-model="form.blind_dates" type="checkbox">
-            <span>Blind-Date &amp; Ticker Masking (prevents AI recalling historical outcomes)</span>
+            <span>Blind-Date &amp; Ticker Masking (hides dates and symbols from reviewers)</span>
           </label>
           <label v-if="form.ai_mode !== 'paired_ab'" class="lab-check">
             <input v-model="compareTrim" type="checkbox">
@@ -346,7 +382,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(pollTimer) })
 
         <div class="lab-symbols">
           <div class="lab-sym-head">
-            <strong>Stocks ({{ form.symbols.length }} selected)</strong>
+            <strong>Stocks ({{ form.symbols.length }} of 40 selected)</strong>
             <div class="lab-presets">
               <button type="button" @click="applyPreset('spy_qqq')">SPY + QQQ</button>
               <button type="button" @click="applyPreset('curated')">Curated</button>
@@ -355,7 +391,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(pollTimer) })
             </div>
           </div>
           <div class="lab-sym-chips">
-            <button v-for="sym in availableSymbols.slice(0, 48)" :key="sym" type="button"
+            <button v-for="sym in availableSymbols" :key="sym" type="button"
                     class="sym-chip" :class="{ active: form.symbols.includes(sym) }"
                     @click="toggleSymbol(sym)">{{ sym }}</button>
           </div>
@@ -406,19 +442,30 @@ onBeforeUnmount(() => { alive = false; clearTimeout(pollTimer) })
 
           <p v-if="selectedExp.error" class="lab-error" role="alert">{{ selectedExp.error }}</p>
 
+          <p v-for="note in sampleNotes(selectedExp)" :key="note" class="lab-sub">{{ note }}</p>
+          <p v-if="selectedExp.ai_mode === 'paired_ab' && selectedExp.status === 'completed'" class="lab-sub">
+            <strong v-if="selectedExp.summary?.paired_ai?.complete">Average net AI advantage {{ formatSignedMoney(selectedExp.summary.paired_ai.avg_lift_pnl) }} across {{ selectedExp.summary.paired_ai.matched_runs }} matched pairs.</strong>
+            <span v-else>Complete matched AI reviews are unavailable. Lift is withheld.</span>
+            New AI spend {{ formatMoney(selectedExp.ai_spent_usd) }}. Replay returns also charge the original cost of cached answers.
+          </p>
           <div v-if="variantCards.length" class="variant-grid">
             <article v-for="[vName, stats] in variantCards" :key="vName" class="variant-card">
               <h3>{{ vName }}</h3>
               <dl>
                 <div><dt>Runs</dt><dd>{{ stats.runs }} ({{ stats.positive_run_pct }}% green)</dd></div>
-                <div><dt>Total Net P&amp;L</dt><dd :class="toneOf(stats.total_net_pnl)">{{ formatSignedMoney(stats.total_net_pnl) }}</dd></div>
+                <div v-if="stats.runs === 1"><dt>Net P&amp;L</dt><dd :class="toneOf(stats.total_net_pnl)">{{ formatSignedMoney(stats.total_net_pnl) }}</dd></div>
                 <div><dt>Avg Return</dt><dd :class="toneOf(stats.avg_return_pct)">{{ formatPct(stats.avg_return_pct) }}</dd></div>
-                <div><dt>Avg Alpha vs SPY</dt><dd :class="toneOf(stats.avg_alpha_pct)">{{ formatPct(stats.avg_alpha_pct) }}</dd></div>
-                <div><dt>Avg Profit Factor</dt><dd>{{ stats.avg_profit_factor ?? '—' }}</dd></div>
+                <div><dt>Mean lead over SPY</dt><dd :class="toneOf(stats.avg_alpha_pct)">{{ points(stats.avg_alpha_pct) }}</dd></div>
+                <div><dt>Profit factor</dt><dd>{{ stats.pooled_profit_factor ?? stats.avg_profit_factor ?? '—' }}</dd></div>
                 <div><dt>Worst Drawdown</dt><dd class="loss">-{{ Number(stats.worst_drawdown_pct || 0).toFixed(2) }}%</dd></div>
                 <div><dt>Trades / Trims</dt><dd>{{ stats.total_trades }} ({{ stats.trimmed_trades }} trims)</dd></div>
                 <div v-if="stats.ai_vetoes"><dt>AI Vetoes</dt><dd>{{ stats.ai_vetoes }}</dd></div>
               </dl>
+              <p v-if="stats.coverage" class="lab-sub">
+                {{ stats.coverage.gap_sessions }} sessions outside sampled windows · {{ stats.coverage.overlap_sessions }} repeated · {{ stats.coverage.missing_sessions }} missing
+                <span v-if="stats.coverage.truncated"> · Partial period</span>
+                <span v-if="stats.coverage.unverified"> · Coverage unverified</span>
+              </p>
             </article>
           </div>
 
@@ -445,13 +492,13 @@ onBeforeUnmount(() => { alive = false; clearTimeout(pollTimer) })
                   <td><span class="pill">{{ r.variant }}</span></td>
                   <td :class="toneOf(r.net_pnl)">{{ formatSignedMoney(r.net_pnl) }}</td>
                   <td :class="toneOf(r.return_pct)">{{ formatPct(r.return_pct) }}</td>
-                  <td :class="toneOf(r.alpha_pct)">{{ formatPct(r.alpha_pct) }}</td>
+                  <td :class="toneOf(r.alpha_pct)">{{ points(r.alpha_pct) }}</td>
                   <td>{{ r.win_rate != null ? r.win_rate.toFixed(1) + '%' : '—' }}</td>
                   <td>{{ r.profit_factor != null ? r.profit_factor.toFixed(2) : '—' }}</td>
                   <td :class="toneOf(r.expectancy_r)">{{ formatR(r.expectancy_r) }}</td>
                   <td class="loss">-{{ Number(r.max_drawdown_pct || 0).toFixed(2) }}%</td>
                   <td>{{ r.total_trades }} / {{ r.trimmed_trades }}</td>
-                  <td>{{ r.ai_vetoes ? `${r.ai_vetoes} (${r.ai_veto_accuracy ?? '—'}% acc)` : '—' }}</td>
+                  <td>{{ r.ai_vetoes ? `${r.ai_vetoes}` : '—' }}</td>
                 </tr>
               </tbody>
             </table>
@@ -467,11 +514,30 @@ onBeforeUnmount(() => { alive = false; clearTimeout(pollTimer) })
                 · Full-exit P&amp;L: <strong :class="toneOf(runDetail.metrics.full_exit_realized_pnl)">{{ formatSignedMoney(runDetail.metrics.full_exit_realized_pnl) }}</strong>
                 · Costs: {{ formatMoney(runDetail.metrics.total_costs) }}
                 · Avg MFE / MAE: {{ formatR(runDetail.metrics.avg_mfe_r) }} / {{ formatR(runDetail.metrics.avg_mae_r) }}
-                <span v-if="runDetail.metrics.ai_lift_pnl != null">· AI Veto Lift: <strong :class="toneOf(runDetail.metrics.ai_lift_pnl)">{{ formatSignedMoney(runDetail.metrics.ai_lift_pnl) }}</strong></span>
+                <span v-if="runDetail.metrics.ai_lift_pnl != null">· Matched portfolio lift after AI costs <strong :class="toneOf(runDetail.metrics.ai_lift_pnl)">{{ formatSignedMoney(runDetail.metrics.ai_lift_pnl) }}</strong></span>
               </p>
             </div>
           </div>
 
+          <SpyEvidence v-if="runDetail.metrics.benchmark" :report="runDetail.metrics.benchmark" />
+          <p v-else class="lab-sub">Earlier simulation · SPY price comparison only. Re-run for distribution and qualification checks.</p>
+          <p v-if="runDetail.metrics.modeled_options" class="lab-sub">Modeled premiums · excluded from qualification. Use recorded quotes for executable comparisons.</p>
+          <p class="lab-sub">Sharpe {{ runDetail.sharpe?.toFixed(2) ?? '—' }} · Sortino {{ runDetail.sortino?.toFixed(2) ?? '—' }} · Cost drag {{ formatPct(runDetail.cost_drag_pct) }} · Gross P&amp;L {{ formatSignedMoney(runDetail.metrics.gross_pnl) }}</p>
+          <p v-if="runDetail.metrics.spread_cost != null" class="lab-sub">
+            Spread {{ formatMoney(runDetail.metrics.spread_cost) }} · Slippage {{ formatMoney(runDetail.metrics.slippage_cost) }}
+            · Fees {{ formatMoney(runDetail.metrics.fees) }} · AI USD {{ runDetail.metrics.ai_cost_usd.toFixed(4) }}
+            · Dividends {{ formatMoney(runDetail.metrics.dividend_income) }} · Average exposure {{ formatPct(runDetail.metrics.exposure_pct) }}
+          </p>
+          <details v-for="field in ['playbook','regime','cluster','holding_period'].filter(key => runDetail.metrics['by_' + key]?.length)" :key="field">
+            <summary v-if="runDetail.metrics['by_' + field]?.length">Results by {{ field.replace('_',' ') }}</summary>
+            <div class="table-wrap"><table class="lab-table">
+              <thead><tr><th>Group</th><th>Entries</th><th>Win rate</th><th>Gross</th><th>Trading costs</th><th>Net before AI</th></tr></thead>
+              <tbody><tr v-for="row in runDetail.metrics['by_' + field]" :key="row[field]">
+                <td>{{ row[field] }}</td><td>{{ row.trades }}</td><td>{{ formatPct(row.win_rate) }}</td>
+                <td>{{ formatSignedMoney(row.gross_pnl) }}</td><td>{{ formatMoney(row.trading_costs) }}</td><td>{{ formatSignedMoney(row.net_pnl) }}</td>
+              </tr></tbody>
+            </table></div>
+          </details>
           <BullChart v-if="chartLines.length && chartLines[0].points.length >= 2" :lines="chartLines" :tools="false" height="240px"
                      :price-format="v => '$' + Number(v).toFixed(0)" />
 
@@ -528,7 +594,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(pollTimer) })
 </template>
 
 <style scoped>
-.lab-page { display: grid; gap: 16px; }
+.lab-page { display: grid; grid-template-columns:minmax(0,1fr); gap: 16px; }
 .lab-sub { margin: 4px 0 0; color: var(--term-text-muted, #52606d); font-size: 13px; max-width: 78ch; }
 .lab-hw-pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border: 1px solid var(--term-border, #d5dce2); border-radius: 6px; font-size: 12px; font-family: var(--term-mono, monospace); height: fit-content; }
 .lab-error { padding: 10px 12px; border: 1px solid #dc2626; border-radius: 6px; background: #fef2f2; color: #991b1b; font-size: 13px; }
@@ -546,7 +612,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(pollTimer) })
 .sym-chip.active { background: var(--term-accent, #1d4ed8); color: #fff; border-color: var(--term-accent, #1d4ed8); }
 .lab-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 .lab-note { color: var(--term-text-muted, #64748b); font-size: 12px; }
-.lab-layout { display: grid; grid-template-columns: minmax(220px, 280px) 1fr; gap: 14px; align-items: start; }
+.lab-layout { display: grid; grid-template-columns: minmax(220px, 280px) minmax(0,1fr); gap: 14px; align-items: start; }
 @media (max-width: 960px) { .lab-layout { grid-template-columns: 1fr; } }
 .exp-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
 .exp-list button { width: 100%; display: grid; gap: 2px; text-align: left; padding: 8px 10px; border: 1px solid var(--term-border, #d5dce2); border-radius: 6px; background: transparent; cursor: pointer; }

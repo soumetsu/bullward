@@ -6,6 +6,10 @@ and enforces profile/experiment ownership via ``backend/auth.py``.
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import sqlite3
+from contextlib import asynccontextmanager
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -14,7 +18,18 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from . import auth, sim_lab
 
-router = APIRouter(prefix="/api/sim-lab", tags=["sim-lab"])
+
+@asynccontextmanager
+async def _lab_lifespan(app):
+    # The containing app has already migrated the database and built the feed.
+    try:
+        await asyncio.to_thread(sim_lab.recover_orphans, app.state.feed.db_path)
+    except sqlite3.OperationalError:
+        logging.getLogger(__name__).exception("Could not reconcile interrupted Lab jobs at startup")
+    yield
+
+
+router = APIRouter(prefix="/api/sim-lab", tags=["sim-lab"], lifespan=_lab_lifespan)
 
 
 class ExperimentCreate(BaseModel):
@@ -22,7 +37,7 @@ class ExperimentCreate(BaseModel):
     profile_id: UUID
     name: Annotated[str, Field(min_length=1, max_length=120)]
     engine: Literal["legacy_intraday", "multi_sleeve", "single_strategy", "auto_select", "options_sim"] = "legacy_intraday"
-    granularity: Literal["single_day", "multi_day", "walk_forward"] = "single_day"
+    granularity: Literal["single_day", "multi_day", "walk_forward", "continuous"] = "single_day"
     interval: Literal["1m", "5m", "15m", "30m", "1h", "1d"] = "15m"
     symbols: Annotated[list[str], Field(min_length=1, max_length=sim_lab.MAX_SYMBOLS_PER_EXPERIMENT)]
     start_date: Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$")]
@@ -71,11 +86,22 @@ def read_coverage(request: Request, response: Response):
     return sim_lab.coverage(_db(request))
 
 
+# Finished frozen trials open from the SPY comparison. A batch adds 35 of them, which would push the
+# profile's own experiments past the limit.
+_OWN_EXPERIMENTS = """
+    SELECT * FROM sim_experiments e WHERE profile_id = ? AND NOT EXISTS (
+        SELECT 1 FROM sim_runs r JOIN spy_trials t ON t.run_id = r.id WHERE r.experiment_id = e.id)
+    ORDER BY created_at DESC LIMIT ?
+"""
+
+
 @router.get("/experiments")
 def list_experiments(profile_id: UUID, request: Request, response: Response, limit: Annotated[int, Query(ge=1, le=100)] = 40):
     _local_paper(request, response)
     _guard_profile(request, str(profile_id))
-    return {"experiments": sim_lab.list_experiments(_db(request), str(profile_id), limit=limit)}
+    with sim_lab._reader(_db(request)) as conn:
+        rows = conn.execute(_OWN_EXPERIMENTS, (str(profile_id), limit)).fetchall()
+        return {"experiments": [sim_lab._experiment_item(conn, row, detail=False) for row in rows]}
 
 
 @router.post("/experiments", status_code=201)

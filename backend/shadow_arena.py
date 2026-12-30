@@ -1,7 +1,6 @@
 """Shadow arena: one frozen Champion and up to four challengers traded in isolated virtual books on the same live feed.
 
-Nothing here can place a paper or live order, change a run, a prompt or a rule. The only tables written are
-``arena_experiments``, ``arena_runs`` and ``arena_equity_points`` (schema v19, created by backend/database.py).
+Nothing here can place a paper or live order, change an automation, a prompt or a rule. Writes stay in arena tables.
 ``build_arena_report`` compares the books for a human; it never promotes anything.
 
 One step (``step_experiment``):
@@ -49,6 +48,7 @@ from .brokers.redaction import redact_personal
 from .database import BUSY_TIMEOUT_MS
 from .paper import stamp, transaction
 from .timeframes import EASTERN, session_bounds
+from .workspace import DEFAULT_PROFILE_ID
 
 log = logging.getLogger(__name__)
 
@@ -73,8 +73,8 @@ ATR_PERIOD = 14
 LIMITS = risk.stock_limits_for("swing")
 LOOK_AHEAD_TOLERANCE = timedelta(milliseconds=LIMITS.max_future_skew_ms)      # clock skew between venue and backend
 HOOK_TIMEOUT_SECONDS = 20.0
-HOOK_KEYS = {"vetoes", "unreviewed", "targets", "api_spend"}
-MIN_MATCHED_DAYS = 20                  # about four weeks of sessions before a comparison is worth a review
+HOOK_KEYS = {"incomplete", "vetoes", "unreviewed", "targets", "api_spend"}
+MIN_MATCHED_DAYS = 20                  # legacy pairwise check, preliminary only in prospective comparisons
 MIN_REVIEW_COVERAGE = 0.9
 LATENCY_SAMPLE = 2000                  # newest points used for the p95
 RECENT_DIVERGENCES = 20
@@ -167,6 +167,8 @@ def normalize_config(config, *, role=CHALLENGER, kind=None) -> dict:
         raise ArenaError(f"risk_level must be one of {', '.join(RISK_LEVELS)}.")
     if not isinstance(merged["overrides"], dict):
         raise ArenaError("overrides must be an object.")
+    if {"variant", "history_only", "peak_equity", "entry_state", "entry_symbols"} & merged["overrides"].keys():
+        raise ArenaError("Research variants are available only through the frozen comparison.")
     if any(not isinstance(merged[flag], bool) for flag in AI_FLAGS):
         raise ArenaError(f"{', '.join(AI_FLAGS)} must be true or false.")
     if role == CHAMPION and any(merged[flag] for flag in AI_FLAGS):
@@ -188,7 +190,8 @@ def normalize_config(config, *, role=CHALLENGER, kind=None) -> dict:
 
 # --------------------------------------------------------------------------- experiments
 
-def create_experiment(db_path, *, name, champion_config, challengers, initial_cash=100_000.0, note=None, now=None) -> dict:
+def create_experiment(db_path, *, name, champion_config, challengers, initial_cash=100_000.0, note=None, now=None,
+                      profile_id=DEFAULT_PROFILE_ID) -> dict:
     """Start one experiment: the Champion and every challenger get their own book with ``initial_cash``.
 
     A challenger is ``{"kind": ..., "label": ..., "config": {...}}``; ``kind`` is a key of PRESETS and defaults to
@@ -210,18 +213,24 @@ def create_experiment(db_path, *, name, champion_config, challengers, initial_ca
         raise ArenaError("Every run needs its own label.")
     name = _label(name, "A name", 120)
     note = _label(note, "The note", 1000) if note else None
-    started, experiment = stamp(_moment(now or datetime.now(UTC))), uuid4().hex
+    started = stamp(_moment(now or datetime.now(UTC)))
     with transaction(db_path) as connection:
-        connection.execute("""INSERT INTO arena_experiments (id, name, status, champion_config_json, started_at, created_at,
-                              note) VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                           (experiment, name, RUNNING, _json(champion), started, started, note))
-        for role, label, config in runs:
-            run = uuid4().hex
-            connection.execute("""INSERT INTO arena_runs (id, experiment_id, role, label, config_json, initial_cash, status,
-                                  created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                               (run, experiment, role, label, _json(config), cash, RUNNING, started))
-            _insert_point(connection, _Book(run, role, label, config, cash), started, {})
+        experiment = _create(connection, str(profile_id), name, runs, cash, started, note)
     return get_experiment(db_path, experiment)
+
+
+def _create(connection, profile_id, name, runs, cash, started, note=None):
+    experiment = uuid4().hex
+    connection.execute("""INSERT INTO arena_experiments (id, name, status, champion_config_json, started_at, created_at,
+                          note, profile_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                       (experiment, name, RUNNING, _json(runs[0][2]), started, started, note, profile_id))
+    for role, label, config in runs:
+        run = uuid4().hex
+        connection.execute("""INSERT INTO arena_runs (id, experiment_id, role, label, config_json, initial_cash, status,
+                              created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                           (run, experiment, role, label, _json(config), cash, RUNNING, started))
+        _insert_point(connection, _Book(run, role, label, config, cash), started, {})
+    return experiment
 
 
 def stop_experiment(db_path, experiment_id, *, now=None) -> dict:
@@ -257,10 +266,12 @@ def _latest(connection, run_id):
                               (run_id,)).fetchone()
 
 
-def list_experiments(db_path, *, status=None, limit=50) -> list[dict]:
+def list_experiments(db_path, *, status=None, limit=50, profile_id=None) -> list[dict]:
     """The newest experiments first, each with its runs."""
     limit = max(1, min(int(limit), 200))
-    where, values = ("WHERE status=?", (status, limit)) if status else ("", (limit,))
+    filters = {key: value for key, value in (("status", status), ("profile_id", profile_id)) if value is not None}
+    where = "WHERE " + " AND ".join(f"{key}=?" for key in filters) if filters else ""
+    values = (*filters.values(), limit)
     with _reader(db_path) as connection:
         rows = connection.execute(f"SELECT * FROM arena_experiments {where} ORDER BY created_at DESC, rowid DESC LIMIT ?",
                                   values).fetchall()
@@ -339,17 +350,20 @@ class _Snapshot:
         self._atr = {}
 
     def inputs(self) -> dict:
-        return {"as_of": self.as_of, "bars_by_symbol": {symbol: [dict(bar) for bar in series]
+        return {"as_of": self.as_of, "bars_by_symbol": {symbol: [dict(bar) for bar in series[:self.completed(symbol)]]
                                                         for symbol, series in self.bars.items()},
                 "event_statuses": copy.deepcopy(self.events), "adverse_news": copy.deepcopy(self.news)}
 
     def completed(self, symbol) -> int:
         """How many of the symbol's bars are over at ``as_of``. The last one's length comes from the bars before it; a
-        daily bar ends with its session. Without an earlier bar it counts as still forming."""
+        daily bar ends with its session. A lone, unlabelled observation is a minute candle."""
         starts = self.starts.get(symbol, [])
-        if len(starts) < 2:
+        if not starts:
             return 0
-        width = min(later - earlier for earlier, later in zip(starts[-12:], starts[-11:]))
+        recent = starts[-12:]
+        width = min((b - a for a, b in zip(recent, recent[1:])), default=timedelta(minutes=1))
+        if self.bars[symbol][-1].get("interval") == "1d":
+            width = timedelta(days=1)
         end = starts[-1] + width
         if width >= timedelta(hours=20):
             bounds = session_bounds(starts[-1].astimezone(EASTERN).date())
@@ -373,7 +387,8 @@ class _Snapshot:
             return (bid + ask) / 2
         if last and last > 0:
             return last
-        return risk._num(self.bars[symbol][-1].get("close")) if self.bars.get(symbol) else None
+        count = self.completed(symbol)
+        return risk._num(self.bars[symbol][count - 1].get("close")) if count else None
 
     def sell_price(self, symbol):
         """What a market sale gets now, or None without a fresh bid in the regular session."""
@@ -471,6 +486,11 @@ def _default_evaluator():
 
 # --------------------------------------------------------------------------- one virtual book
 
+def last_purchase(position) -> datetime:
+    """An addition can tighten the stop. A bar that began before it must not trigger the new one."""
+    return _moment(position.get("added_at") or position["opened_at"])
+
+
 def _tallies() -> dict:
     return {name: {"count": 0, "dollars": 0.0}
             for name in ("skipped_winners", "avoided_losses", "added_winners", "added_losers", "flat")}
@@ -503,15 +523,19 @@ class _Book:
     divergences: list = field(default_factory=list)        # open counterfactuals
     tallies: dict = field(default_factory=_tallies)        # closed counterfactuals
     recent: list = field(default_factory=list)
+    entry_state: dict = field(default_factory=dict)
+    closing_peak: float | None = None
+    receivables: dict = field(default_factory=dict)
 
     def __post_init__(self):
         self.cash = float(self.initial_cash) if self.cash is None else self.cash
         self.peak = float(self.initial_cash) if self.peak is None else self.peak
+        self.closing_peak = float(self.initial_cash) if self.closing_peak is None else self.closing_peak
         self.fills, self.skips, self.opened, self.closed, self.unpriced = [], [], [], {}, []       # this step only
 
     STATE = ("cash", "positions", "waiting_exits", "waiting_entries", "sequence", "peak", "turnover", "trading_costs",
              "closed_trades", "api_spend", "spend_day", "decisions", "latency_ms", "reviews", "evaluator_failures",
-             "deferred", "divergences", "tallies", "recent")
+             "deferred", "divergences", "tallies", "recent", "entry_state", "closing_peak", "receivables")
 
     def state(self) -> dict:
         return {name: getattr(self, name) for name in self.STATE}
@@ -550,7 +574,7 @@ class _Book:
     def _buy(self, entry, snapshot):
         symbol, sleeve, wanted = entry["symbol"], entry["sleeve"], entry["quantity"]
         held = self.positions.get(symbol)
-        if held and (sleeve != DEFENSIVE or held["sleeve"] != DEFENSIVE):
+        if held and (sleeve != held["sleeve"] or sleeve not in (DEFENSIVE, "spy_core")):
             return self.skip(symbol, "already_held")
         price, refused = snapshot.buy_price(symbol)
         if refused:
@@ -568,6 +592,14 @@ class _Book:
         else:
             held["entry_price"] = (held["entry_price"] * held["quantity"] + price * quantity) / (held["quantity"] + quantity)
             held["quantity"] += quantity
+            if sleeve == "spy_core":
+                held["added_at"] = stamp(snapshot.as_of)
+                state = held["state"]
+                state.update(entry_price=held["entry_price"], quantity=state["quantity"] + quantity,
+                             remaining_quantity=float(held["quantity"]), high_water=max(price, state["high_water"]),
+                             stop=max(state["stop"], price - distance))
+                held["initial_risk"] = state["initial_risk_per_unit"] = max(
+                    .01, held["entry_price"] - state["stop"])
         self.cash -= quantity * price
         held["paid"] += quantity * price
         self._fill("buy", held, quantity, price, snapshot.price(symbol), "entry",
@@ -601,10 +633,10 @@ class _Book:
                 self._quote_exits(position, snapshot)
 
     def _bar_stops(self, position, snapshot) -> bool:
-        """Step the bars that began after the entry. A forming bar can only trigger the stop, never move it."""
+        """Step the bars that began after the last purchase. A forming bar can only trigger the stop, never move it."""
         symbol = position["symbol"]
         starts, completed, atr = snapshot.starts.get(symbol, []), snapshot.completed(symbol), snapshot.atr(symbol)
-        first = bisect_right(starts, _moment(position["opened_at"]) - timedelta(microseconds=1))
+        first = bisect_right(starts, last_purchase(position) - timedelta(microseconds=1))
         if position["bars_through"]:
             first = max(first, bisect_right(starts, _moment(position["bars_through"])))
         for index in range(first, len(starts)):
@@ -666,12 +698,13 @@ class _Book:
 
     @property
     def equity(self) -> float:
-        return self.cash + self.positions_value
+        return self.cash + self.positions_value + math.fsum(self.receivables.values())
 
     @property
     def stop_risk(self) -> float:
         """Loss from the entry prices to the stops, as a fraction of equity."""
-        at_risk = math.fsum(max(0.0, position["entry_price"] - position["state"]["stop"]) * position["quantity"]
+        basis = "mark" if "variant" in self.config else "entry_price"
+        at_risk = math.fsum(max(0.0, position[basis] - position["state"]["stop"]) * position["quantity"]
                             for position in self.positions.values() if position["state"])
         return at_risk / self.equity if self.equity > 0 else 0.0
 
@@ -685,7 +718,7 @@ class _Book:
             "scaled_out": held["scaled_out"], "break_even_active": bool(held["state"] and held["state"]["breakeven_done"]),
             "atr": held["atr"], "initial_risk": held["initial_risk"]} for symbol, held in self.positions.items()}
 
-    def decide(self, reply: _Reply, snapshot):
+    def decide(self, reply: _Reply, snapshot, *, queue_only=False):
         """Turn a checked reply into orders of this book."""
         for symbol, reason in reply.skipped:
             self.skip(symbol, reason)
@@ -709,6 +742,8 @@ class _Book:
                 self.waiting_entries.append({"symbol": reply.fund, "sleeve": DEFENSIVE, "quantity": missing})
             elif missing < 0:
                 self.waiting_exits.setdefault(reply.fund, {"quantity": -missing, "reason": "defensive_rebalance"})
+        if queue_only:
+            return
         if self.config["execution_delay_steps"] == 0:
             self.execute(snapshot)
         else:
@@ -793,12 +828,12 @@ def _count(tallies, item):
 
 def _insert_point(connection, book: _Book, at: str, metrics: dict):
     equity = book.equity
-    book.peak = max(book.peak, equity)
+    book.peak = book.closing_peak if "variant" in book.config else max(book.peak, equity)
     connection.execute(
         """INSERT INTO arena_equity_points (arena_run_id, as_of_utc, equity, cash, positions_value, drawdown_pct,
                                             open_stop_risk_pct, turnover, api_spend, metrics_json)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (book.run_id, at, equity, book.cash, book.positions_value, (book.peak - equity) / book.peak, book.stop_risk,
+        (book.run_id, at, equity, book.cash, book.positions_value, max(0., 1 - equity / book.peak), book.stop_risk,
          book.turnover, book.api_spend, _json({**metrics, "state": book.state()})))
 
 
@@ -847,6 +882,7 @@ class _HookCall:
                     or any(not isinstance(item, dict) for item in targets.values()):
                 raise ArenaError("vetoes and targets must be objects by symbol")
             return {**empty, "status": "ok", "api_spend": spend, "targets": targets,
+                    "incomplete": bool(self.reply.get("incomplete") or self.reply.get("unreviewed")),
                     "vetoes": {str(symbol): _text(reason) or "no reason given" for symbol, reason in vetoes.items()},
                     "unreviewed": [str(symbol) for symbol in self.reply.get("unreviewed") or ()]}
         except (ArenaError, TypeError) as error:
@@ -937,7 +973,8 @@ def _review_all(experiment_id, plans, hook, snapshot, timeout) -> dict:
         book.api_spend += review["api_spend"]
     for book, _ in plans:
         status = reviews.get(book.run_id, {}).get("status", "not_needed")
-        book.reviews["failed"] += status not in ("ok", "not_needed")
+        book.reviews["failed"] += (status not in ("ok", "not_needed") or
+                                   bool(reviews.get(book.run_id, {}).get("incomplete")))
         book.reviews["timed_out"] += status == "timeout"
     return reviews
 
@@ -993,6 +1030,8 @@ def tier2_hook(db_path, *, ask=None, retriever=None):
                 raise result
             answer["api_spend"] += getattr(result, "est_cost_usd", 0.0)
             output = getattr(result, "output", None)
+            if output is None:
+                answer["incomplete"] = True
             if index < len(news):
                 if output is None:
                     answer["unreviewed"].append(symbol)
@@ -1049,6 +1088,8 @@ def step_experiment(db_path, experiment_id, *, as_of_utc, bars_by_symbol, quotes
     experiment_id, as_of = str(experiment_id), _moment(as_of_utc)
     at = stamp(as_of)
     books, previous = _load(db_path, experiment_id)
+    if "variant" in books[0].config:
+        raise ArenaError("Frozen comparisons are stepped only by the Arena runner.")
     if at <= previous:
         raise ArenaError(f"This step is not after the last recorded one ({previous}).")
     snapshot = _Snapshot(as_of, bars_by_symbol, quotes_by_symbol, event_statuses, adverse_news)
@@ -1190,12 +1231,28 @@ def _divergence(state) -> dict:
             "recent": state["recent"]}
 
 
-def _recommend(challenger, paired, config) -> dict:
+def _recommend(challenger, paired, config, forward=None) -> dict:
     """A reading aid for a person. Every check is shown, and no result of it starts anything."""
     days, difference = paired["matched_days"], paired["mean_daily_diff_net_of_api_bps"]
     improvement, reviews = paired["drawdown_improvement_pct_points"], challenger["reviews"]
     checks = [{"id": "matched_days", "passed": days >= MIN_MATCHED_DAYS,
                "detail": f"{days} matched trading days; at least {MIN_MATCHED_DAYS} are needed."}]
+    if challenger["evaluator_failures"]:
+        checks.append({"id": "evaluator", "passed": False, "detail": "Evaluator failures invalidate this comparison."})
+    if forward is not None:
+        # The final research review joins this independent forward result to
+        # historical scorecards. Requiring its result here would be circular.
+        evidence = forward.get("forward_checks", {})
+        checks.extend([
+            {"id": "forward_coverage", "passed": evidence.get("coverage") is True,
+             "detail": "Complete closing marks, corporate actions and monitoring are required."},
+            {"id": "forward_sessions", "passed": evidence.get("matched_days") is True and days >= 126,
+             "detail": "126 full matched sessions are required. The first 20 are preliminary."},
+            {"id": "forward_return", "passed": evidence.get("ahead_of_spy") is True,
+             "detail": "The book must finish ahead of dividend-reinvested SPY."},
+            {"id": "forward_drawdown", "passed": evidence.get("drawdown") is True,
+             "detail": "Drawdown must stay within the SPY and absolute limits."},
+        ])
     if config["ai_enabled"]:
         answered = reviews["needed"] - reviews["failed"]
         checks.append({"id": "reviews_answered", "passed": reviews["needed"] > 0 and
@@ -1221,41 +1278,110 @@ def _recommend(challenger, paired, config) -> dict:
             "reasons": [check["detail"] for check in checks if not check["passed"]], "cautions": cautions}
 
 
+def _forward_series(connection, row, runs, states):
+    """Read one row per regular close, never the full intraday point archive."""
+    from . import arena_runner, benchmark
+    meta = arena_runner.metadata(row)
+    errors = list(meta["coverage_errors"])
+    if row["health"] == "blocked":
+        errors.append("The comparison worker is blocked.")
+    if any(s["evaluator_failures"] for s in states.values()):
+        errors.append("An evaluator failed during the comparison.")
+    cash = runs[0]["initial_cash"]
+    if (meta["code_signature"] != arena_runner.CODE_SIGNATURE or
+            row["version"] != arena_runner.VERSION or row["signature"] != arena_runner._signature(meta["symbols"], cash)
+            or [(r["role"], r["label"], r["config"]) for r in runs] != arena_runner._runs()
+            or any(r["initial_cash"] != cash for r in runs)):
+        errors.append("Frozen comparison signature or version mismatch.")
+    ledger = None
+    points = {r["id"]: [] for r in runs}
+    for close in connection.execute("""SELECT * FROM arena_session_closes WHERE experiment_id=?
+                                       ORDER BY session LIMIT 6001""", (row["experiment_id"],)):
+        marks = json.loads(close["books_json"])
+        issues = json.loads(close["errors_json"]) + json.loads(close["action_errors_json"])
+        if any(mark.get("code_signature") != meta["code_signature"] for mark in marks.values()):
+            issues.append("Closing evidence has a missing or different code signature.")
+        if any(mark.get("spy_dividend_corrected") for mark in marks.values()):
+            meta.setdefault("spy_dividend_corrections", []).append(close["session"])
+        if issues or set(marks) != set(points):
+            errors.extend(issues or ["Unmatched closing books."])
+            continue
+        if ledger is None:
+            ledger = benchmark.SpyLedger(cash, close["spy_open"])
+        spy, price = ledger.mark(close["session"], close["spy_close"],
+                                 dividend=close["dividend"], split=close["split"])
+        for key, mark in marks.items():
+            points[key].append({**mark, "date": close["session"], "spy_equity": spy, "spy_price_equity": price})
+    count = len(points[runs[0]["id"]])
+    if count != meta["valid_sessions"]:
+        errors.append("Closing evidence does not match the worker's session count.")
+    meta["coverage_errors"] = list(dict.fromkeys(errors))
+    return meta, points, {key: benchmark.report(values, cash, coverage_errors=meta["coverage_errors"], forward=True)
+                          for key, values in points.items()}
+
+
+def _closing_summary(run, points, state, latencies):
+    """Legacy summary fields on synchronized closes. The benchmark already includes API spend."""
+    peak = run["initial_cash"]
+    rows = [dict(equity=peak, api_spend=0., drawdown_pct=0., turnover=0., open_stop_risk_pct=0.)]
+    daily = {}
+    for mark in points:
+        peak = max(peak, mark["equity"])
+        gross = mark["equity"] + mark["api_spend"]
+        daily[mark["date"]] = (gross, mark["api_spend"])
+        rows.append(dict(mark, equity=gross, drawdown_pct=1 - mark["equity"] / peak))
+    return _summary(run, rows, daily, state, latencies), daily
+
+
 def build_arena_report(db_path, experiment_id) -> dict:
     """The offline comparison of one experiment. It reads the stored points only and changes nothing."""
-    results = []
+    results, forward, metadata = [], {}, None
     with _reader(db_path) as connection:
         connection.execute("BEGIN")                                    # one consistent view of all runs
         row = connection.execute("SELECT * FROM arena_experiments WHERE id=?", (str(experiment_id),)).fetchone()
         if row is None:
             raise NotFound("Arena experiment not found.")
-        for run in _runs(connection, row["id"]):
-            # The narrow columns only; the stored state is read once, from the newest point.
-            rows = connection.execute("""SELECT as_of_utc, equity, drawdown_pct, open_stop_risk_pct, turnover, api_spend
-                                         FROM arena_equity_points WHERE arena_run_id=? ORDER BY as_of_utc""",
-                                      (run["id"],)).fetchall()
+        runs = _runs(connection, row["id"])
+        states = {r["id"]: json.loads(_latest(connection, r["id"])["metrics_json"])["state"] for r in runs}
+        comparison = connection.execute("""SELECT c.*, e.status FROM arena_comparisons c JOIN arena_experiments e
+                                           ON e.id=c.experiment_id WHERE c.experiment_id=?""", (row["id"],)).fetchone()
+        if comparison:
+            metadata, points, forward = _forward_series(connection, comparison, runs, states)
+        for run in runs:
             latencies = [value for value, in connection.execute(
                 """SELECT json_extract(metrics_json, '$.decision_ms') FROM arena_equity_points WHERE arena_run_id=?
                    ORDER BY as_of_utc DESC LIMIT ?""", (run["id"], LATENCY_SAMPLE)) if value is not None]
-            state = json.loads(_latest(connection, run["id"])["metrics_json"])["state"]
-            daily = _daily(rows, row["started_at"])
-            results.append((run, _summary(run, rows, daily, state, latencies), daily, state))
+            state = states[run["id"]]
+            if comparison:
+                summary, daily = _closing_summary(run, points[run["id"]], state, latencies)
+            else:
+                rows = connection.execute("""SELECT as_of_utc, equity, drawdown_pct, open_stop_risk_pct, turnover, api_spend
+                                             FROM arena_equity_points WHERE arena_run_id=? ORDER BY as_of_utc""",
+                                          (run["id"],)).fetchall()
+                daily = _daily(rows, row["started_at"])
+                summary = _summary(run, rows, daily, state, latencies)
+            results.append((run, summary, daily, state))
     experiment = _experiment(row)
     (champion, base, base_daily, _), challengers = results[0], []
     for run, summary, daily, state in results[1:]:
         paired = _paired(base_daily, daily, {"champion": base, "challenger": summary}, run["initial_cash"])
         challengers.append({"run_id": run["id"], "label": run["label"], "config": run["config"], "metrics": summary,
                             "paired": paired, "divergence": _divergence(state),
-                            "promotion": _recommend(summary, paired, run["config"])})
+                            "promotion": _recommend(summary, paired, run["config"], forward.get(run["id"])),
+                            **({"benchmark": forward[run["id"]]} if comparison else {})})
     verdicts = [item["promotion"]["recommendation"] for item in challengers]
     overall = next((name for name in ("ready_for_human_review", "hold_champion") if name in verdicts), "insufficient_data")
     ready = [item["label"] for item in challengers if item["promotion"]["recommendation"] == "ready_for_human_review"]
     cautions = [f"{len(challengers)} challengers were compared at once; the best of several can lead by chance."] \
         if len(challengers) > 1 else []
     return {"experiment": experiment, "units": "Fields ending in _pct are percent, _bps are basis points, money is in dollars.",
-            "champion": {"run_id": champion["id"], "label": champion["label"], "config": champion["config"], "metrics": base},
+            "champion": {"run_id": champion["id"], "label": champion["label"], "config": champion["config"], "metrics": base,
+                         **({"benchmark": forward[champion["id"]]} if comparison else {})},
+            **({"comparison": metadata} if comparison else {}),
             "challengers": challengers,
             "promotion": {"recommendation": overall, "autonomous_promotion_allowed": False, "ready_challengers": ready,
                           "reasons": [f"{item['label']}: {reason}" for item in challengers
                                       for reason in item["promotion"]["reasons"]], "cautions": cautions},
-            "limitations": list(LIMITATIONS)}
+            "limitations": list(LIMITATIONS) if not comparison else [LIMITATIONS[0], LIMITATIONS[2],
+                "Only synchronized, complete trading sessions enter the forward comparison. Intraday protection "
+                "uses sampled quotes. No automatic promotion is possible."]}

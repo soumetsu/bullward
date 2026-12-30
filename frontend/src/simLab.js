@@ -9,9 +9,10 @@ export const SIM_ENGINES = Object.freeze([
 ])
 
 export const SIM_GRANULARITIES = Object.freeze([
+  { id: 'continuous', label: 'Continuous · One compounded account' },
   { id: 'single_day', label: 'Single-day batch (1 market day / run)' },
   { id: 'multi_day', label: 'Multi-day windows (N days / run)' },
-  { id: 'walk_forward', label: 'Rolling walk-forward windows' },
+  { id: 'walk_forward', label: 'Walk-forward · Non-overlapping windows' },
 ])
 
 export const SIM_AI_MODES = Object.freeze([
@@ -92,8 +93,40 @@ export function defaultDateSpan(coverage, interval) {
   if (!info?.latest) return { start: '', end: '' }
   const end = info.latest
   const endMs = Date.parse(end + 'T12:00:00Z')
-  const lookbackDays = interval === '1d' ? 180 : 30
+  const lookbackDays = interval === '1d' ? 3653 : 30
   const startCandidate = new Date(endMs - lookbackDays * 86400_000).toISOString().slice(0, 10)
   const start = info.earliest && startCandidate < info.earliest ? info.earliest : startCandidate
   return { start, end }
+}
+
+export const ACTIVE_VARIANTS = Object.freeze({
+  control: 'Control · Current Active rules',
+  A: 'A · Fresh setups and trading cost filter',
+  B: 'B · Add up to 20% SPY',
+  C: 'C · Reduce risk as equity grows',
+  D: 'D · Up to 60% SPY, historical only',
+})
+
+export function points(value) {
+  return Number.isFinite(value) ? (value > 0 ? '+' : '') + value.toFixed(2) + ' pp' : '—'
+}
+
+export function sampleNotes(experiment) {
+  if (!experiment?.runs?.length) return []
+  const groups = new Map()
+  for (const row of experiment.runs) {
+    if (!groups.has(row.variant)) groups.set(row.variant, [])
+    groups.get(row.variant).push(row)
+  }
+  const notes = new Set()
+  for (const rows of groups.values()) {
+    rows.sort((a, b) => a.start_date.localeCompare(b.start_date))
+    if (rows.length > 1) notes.add('Each window starts with fresh capital. Returns are averages across windows.')
+    if (rows.some((r, i) => i && r.start_date <= rows[i - 1].end_date))
+      notes.add('Overlapping windows count some sessions more than once.')
+    const end = rows.at(-1).end_date
+    if (end < experiment.config?.end_date)
+      notes.add('Last observation ' + end + ' · Requested through ' + experiment.config.end_date)
+  }
+  return [...notes]
 }

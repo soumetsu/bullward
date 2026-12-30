@@ -974,6 +974,16 @@ def _session_runs(c, session, rows):
     return runs
 
 
+def _with_arena(connection, session, runs):
+    from .spy_research import digest_books
+    profiles = {r[0] for r in connection.execute("""SELECT DISTINCT p.profile_id
+                  FROM standing_run_days d JOIN paper_automation_runs a ON a.id=d.run
+                  JOIN paper_portfolios p ON p.id=a.book WHERE d.session=? AND a.replay_start IS NULL""",
+                  (session,))}
+    arena = digest_books(connection, session, profiles.pop()) if len(profiles) == 1 else []
+    return arena, _revision_of([runs, arena] if arena else runs)
+
+
 def session_digest(db_path, session):
     """Everything the digest says about one session, as data, with the revision of that content."""
     from . import paper_automation as pa
@@ -981,12 +991,15 @@ def session_digest(db_path, session):
         c.execute("BEGIN")
         rows = c.execute("SELECT run, metrics FROM standing_run_days WHERE session=?", (session,)).fetchall()
         runs = _session_runs(c, session, rows)
+        arena, revision = _with_arena(c, session, runs)
     try:
         from .markets import performance_rollup
         ma_md = performance_rollup.digest_markdown_section(db_path)
     except Exception:
         ma_md = ""
-    out = {"session": session, "generated_at": stamp(datetime.now(UTC)), "revision": _revision_of(runs), "runs": runs}
+    out = {"session": session, "generated_at": stamp(datetime.now(UTC)), "revision": revision, "runs": runs}
+    if arena:
+        out["spy_comparison"] = arena
     if ma_md:
         out["multi_asset_markdown"] = ma_md
     return out
@@ -1042,6 +1055,13 @@ def digest_markdown(data):
             lines += [_quoted(f"Lesson: {text}") for text in review.get("lessons", [])]
             lines += [_quoted(f"Experiment ({row['playbook']}): {row['idea']}") for row in review.get("experiments", [])]
         lines.append("")
+    if data.get("spy_comparison"):
+        lines += ["## Shadow Arena · Cumulative returns since launch", ""]
+        for entry in data["spy_comparison"]:
+            lines.append(f"- {entry['variant']} · {entry['sessions']} matched sessions · "
+                         f"Strategy {_pct(entry['strategy'])} · SPY {_pct(entry['spy'])} · "
+                         f"{entry['issues']} coverage issues")
+        lines += ["", "Order-free simulation. Review requires at least 126 matched sessions and all checks.", ""]
     if data.get("multi_asset_markdown"):
         lines.append(data["multi_asset_markdown"].strip())
     lines += ["", f"<!-- bullward-digest session={data['session']} revision={data['revision']} -->"]
@@ -1103,7 +1123,7 @@ def digest_due(db_path, folder=None, now=None, lookback_days=10):
         for row in rows:
             sessions.setdefault(row["session"], []).append(row)
         final = sorted(session for session, items in sessions.items() if all(item["metrics"] is not None for item in items))
-        current = {session: _revision_of(_session_runs(c, session, sessions[session])) for session in final}
+        current = {session: _with_arena(c, session, _session_runs(c, session, sessions[session]))[1] for session in final}
     newest = final[-1] if final else None
     due = [session for session in final if _stored_revision(folder, session) != current[session]
            or session == newest and _marker(folder / "latest.md") != (session, current[session])]

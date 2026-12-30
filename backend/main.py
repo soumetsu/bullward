@@ -18,6 +18,7 @@ from uuid import UUID, uuid4
 from fastapi import Body, FastAPI, Path as Path_, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
+from . import arena_runner, spy_research, corporate_actions, corporate_action_routes, option_history, option_history_routes
 from .candles import load_observed_minutes
 from .backtest import BacktestRequest, resolve_strategy, run_backtest_async, strategy_catalog
 from .benchmarks import benchmarks
@@ -219,6 +220,10 @@ async def lifespan(app):
             asyncio.create_task(performance.run(database)),   # Prompt 96: trade journal and digest, own worker
             asyncio.create_task(performance_review.run(database)),   # Prompt 96: Tier-2 daily review, out of band
             asyncio.create_task(daily_history_sync.run(database)),
+            asyncio.create_task(corporate_actions.run(database)),
+            asyncio.create_task(option_history.run(database)),
+            asyncio.create_task(spy_research.run(database)),
+            asyncio.create_task(arena_runner.run(database)),
             asyncio.create_task(live_automation.Engine(database).run()),
             asyncio.create_task(markets_engine.run_engine_loop(database)),  # Prompt 100: multi-asset PAPER engine
         ])
@@ -348,13 +353,16 @@ app.include_router(performance_routes.router)
 app.include_router(arena_routes.router)
 app.include_router(guided_routes.router)
 app.include_router(sim_lab_routes.router)
+app.include_router(corporate_action_routes.router)
+app.include_router(option_history_routes.router)
+app.include_router(spy_research.router)
 app.include_router(markets_routes.router)
 app.dependency_overrides[broker_routes.get_live_scope] = live_routes.live_scope
 app.add_middleware(live_routes.EnvironmentGuard)
 
 # Prompt 87 (G20): bump when the browser/backend contract changes, together with frontend/src/apiRevision.js, so a
 # page served by a newer or older Vite build than the running backend says so instead of failing confusingly.
-API_REVISION = 102
+API_REVISION = 103
 
 
 @app.get("/api/health")

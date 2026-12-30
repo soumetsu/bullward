@@ -1,4 +1,5 @@
 <script setup>
+import SpyComparison from './SpyComparison.vue'
 // Prompt 96: the paper automation journal. Every run of the profile with its report card, the daily record with the
 // after-close AI review, breakdowns, every trade with its excursions and a chart replay, open positions, why entries
 // were skipped, problems, backtest drift and a two-run comparison. Read-only: nothing here changes a run or places an
@@ -257,6 +258,7 @@ onBeforeUnmount(() => clearInterval(timer))
       <button type="button" :disabled="loadingRuns || loadingDetail" @click="refresh">Refresh</button>
     </div>
 
+    <SpyComparison :profile="profile" />
     <div class="perf-asset-filter" role="group" aria-label="Asset class filter" data-testid="performance-asset-filter">
       <button v-for="[key, label] in ASSET_FILTERS" :key="key" type="button"
               :aria-pressed="assetFilter === key" @click="assetFilter = key">{{ label }}</button>

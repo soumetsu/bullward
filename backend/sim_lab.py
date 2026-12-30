@@ -11,7 +11,7 @@ historical bars (1m, 5m, 15m, 30m, 1d) with strict zero-lookahead isolation:
 * Supports Single-Day Batch runs (1 market day per run across N sessions), Multi-Day windows, and
   Walk-Forward blocks, with Non-AI multi-process parallelism (``spawn`` ProcessPoolExecutor up to 12
   workers for 16-core/32 GB hosts), AI-assisted mode (DeepSeek + OpenAI with Blind-Date masking),
-  and Paired A/B comparisons with counterfactual veto tracking.
+  continuous portfolios, and matched AI comparisons after costs.
 """
 
 from __future__ import annotations
@@ -20,8 +20,8 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import closing
-from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime, time as dtime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from functools import lru_cache
 import json
 import logging
 import math
@@ -33,12 +33,15 @@ import threading
 from typing import Any
 from uuid import uuid4
 
-from . import costs, exits, legacy_intraday, multi_sleeve, risk, signal_core, signal_params, universe
-from .backtest import atr_series, daily_ratio_metrics, max_drawdown
-from .horizons import to_engine_bars
+from . import costs, exits, legacy_intraday, multi_sleeve, risk, signal_core, universe, event_calendar, news_store
+from .backtest import atr_series
+from .horizons import INTERVAL_MINUTES, to_engine_bars
 from .paper import stamp, transaction
-from .sim_lab_ai import CausalAIAdvisor, SimStrategyTriage
-from .timeframes import EASTERN, INTERVAL_MINUTES, session_bounds
+from .sim_lab_ai import CausalAIAdvisor
+from .sim_lab_book import LabBook, stock_friction, trial_risk
+from .sim_lab_metrics import run_metrics, sessions, summarize as _summarize_experiment
+from .sim_lab_signals import SignalSelector, cluster
+from .timeframes import EASTERN, session_bounds
 
 log = logging.getLogger("bullward.sim_lab")
 
@@ -46,21 +49,26 @@ MAX_WORKERS = min(12, max(1, (os.cpu_count() or 4) - 2))
 DEFAULT_WORKERS = min(8, MAX_WORKERS)
 SUPPORTED_INTERVALS = ("1m", "5m", "15m", "30m", "1h", "1d")
 SUPPORTED_ENGINES = ("legacy_intraday", "multi_sleeve", "single_strategy", "auto_select", "options_sim")
-SUPPORTED_GRANULARITIES = ("single_day", "multi_day", "walk_forward")
+SUPPORTED_GRANULARITIES = ("single_day", "multi_day", "walk_forward", "continuous")
 SUPPORTED_AI_MODES = ("none", "ai", "paired_ab")
 MAX_RUNS_PER_EXPERIMENT = 120
 MAX_SYMBOLS_PER_EXPERIMENT = 40
 MAX_ACTIVE_EXPERIMENTS = 2
 WARMUP_BARS = {"1m": 320, "5m": 260, "15m": 220, "30m": 180, "1h": 160, "1d": 280}
-_SEC_FEE = 27.80  # per $1M sell notional
-_TAF_PER_SHARE = 0.000166
-_TAF_MAX = 8.30
+POLICY_VERSION = 102
+MULTI_SLEEVE_VERSION = 103  # repeats the forward comparison's checks at the open, other engines are unchanged
+TRIALS = ("control", "A", "B", "C", "D")
 
 # Active background cancel events by experiment_id (process-local).
 _active_lock = threading.Lock()
 _cancel_events: dict[str, threading.Event] = {}
 _active_threads: dict[str, threading.Thread] = {}
 _coverage_cache: dict[tuple[str, float], tuple[float, dict[str, Any]]] = {}
+
+
+def policy_version(engine):
+    """Saved results are comparable only under the same version."""
+    return MULTI_SLEEVE_VERSION if engine == "multi_sleeve" else POLICY_VERSION
 
 
 class SimLabError(ValueError):
@@ -139,6 +147,8 @@ def coverage(db_path: Path) -> dict[str, Any]:
     payload = {
         "intervals": intervals,
         "presets": presets,
+        "granularities": list(SUPPORTED_GRANULARITIES),
+        "variants": list(TRIALS),
         "engines": list(SUPPORTED_ENGINES),
         "strategies": signal_core.runnable_strategies(),
         "intraday_playbooks": list(legacy_intraday.PLAYBOOK_STRATEGIES.values()),
@@ -232,6 +242,35 @@ def _aggregate_factor_bars(bars: list[dict[str, Any]], factor: int, target_inter
     return out
 
 
+@lru_cache(maxsize=512)
+def _warmup_start(start, interval):
+    """First open needed for the rolling lookback, including short sessions."""
+    remaining = 500 if interval == "1m" else WARMUP_BARS[interval]
+    cursor = start
+    for _ in range(440):
+        cursor -= timedelta(days=1)
+        if bounds := session_bounds(cursor):
+            remaining -= _bars_in_session(bounds, interval)
+            if remaining <= 0:
+                break
+    return cursor
+
+
+def _bars_in_session(bounds, interval):
+    return math.ceil((bounds[1] - bounds[0]).total_seconds() / (60 * INTERVAL_MINUTES[interval]))
+
+
+def _next_bar(closed, interval):
+    """Intended open, independent of which bars are actually in the cache."""
+    if interval != "1d":
+        return closed
+    day = closed.astimezone(EASTERN).date()
+    for i in range(1, 15):
+        if bounds := session_bounds(day + timedelta(days=i)):
+            return bounds[0]
+    return None
+
+
 def load_bars_bundle(
     db_path: Path,
     symbols: list[str],
@@ -242,8 +281,7 @@ def load_bars_bundle(
     """Read-only load of Schwab historical bars (plus warm-up history prior to ``start_date``) for ``symbols`` + SPY."""
     wanted = list(dict.fromkeys([*(str(s).strip().upper() for s in symbols if str(s).strip()), "SPY"]))
     stored_iv, factor = _normalize_interval_query(interval)
-    warmup_days = 440 if interval == "1d" else 35
-    open_dt = datetime(start_date.year, start_date.month, start_date.day, tzinfo=UTC) - timedelta(days=warmup_days)
+    open_dt = datetime.combine(_warmup_start(start_date, interval), datetime.min.time(), UTC)
     close_dt = datetime(end_date.year, end_date.month, end_date.day, tzinfo=UTC) + timedelta(days=2)
     open_ms, close_ms = int(open_dt.timestamp() * 1000), int(close_dt.timestamp() * 1000)
 
@@ -257,7 +295,9 @@ def load_bars_bundle(
                    ORDER BY ts_ms""",
                 (sym, stored_iv, open_ms, close_ms),
             )]
+            source_interval = stored_iv
             if not rows and stored_iv == "30m":
+                source_interval = "15m"
                 rows = [dict(r) for r in conn.execute(
                     """SELECT ts_ms, open, high, low, close, volume FROM history_bars
                        WHERE symbol = ? AND interval = '15m' AND source = 'schwab' AND session = 'regular'
@@ -265,12 +305,16 @@ def load_bars_bundle(
                        ORDER BY ts_ms""",
                     (sym, open_ms, close_ms),
                 )]
-                eff_factor = 4
+                eff_factor = 4 if interval == "1h" else 2
             else:
                 eff_factor = factor
             if not rows:
                 continue
-            eng = to_engine_bars(rows, stored_iv if eff_factor == 1 else ("15m" if eff_factor == 4 else stored_iv))
+            eng = to_engine_bars(rows, source_interval)
+            now = datetime.now(UTC)
+            eng = [item for item in eng if _bar_close_dt(
+                datetime.fromisoformat(item["timestamp"]), source_interval,
+                session_bounds(_bar_et_date(item))) <= now]
             for item in eng:
                 item["ts_ms"] = _bar_ms(item)
                 item["ended"] = True
@@ -284,10 +328,11 @@ class CausalBarStore:
     """Immutable historical bar store enforcing strict <= cutoff_ms causal reads."""
 
     def __init__(self, bars_by_symbol: dict[str, list[dict[str, Any]]]):
+        self.normalized_daily = {}
         self._bars: dict[str, list[dict[str, Any]]] = {}
         self._ts: dict[str, list[int]] = {}
         for sym, series in bars_by_symbol.items():
-            ordered = sorted(series, key=_bar_ms)
+            ordered = sorted((b for b in series if b.get("ended") is not False), key=_bar_ms)
             self._bars[sym] = ordered
             self._ts[sym] = [_bar_ms(b) for b in ordered]
 
@@ -315,14 +360,13 @@ class CausalBarStore:
                     days.add(d)
         return sorted(days)
 
-    def spy_return_pct(self, start_date: date, end_date: date) -> float | None:
-        spy = self._bars.get("SPY") or []
-        in_range = [b for b in spy if start_date <= _bar_et_date(b) <= end_date]
-        if not in_range:
-            return None
-        first_open = float(in_range[0]["open"])
-        last_close = float(in_range[-1]["close"])
-        return ((last_close / first_open) - 1.0) * 100.0 if first_open > 0 else None
+    def window(self, start_date, end_date, interval):
+        """Bound each job before pickling. Reset windows need only their own warm-up."""
+        first = _warmup_start(start_date, interval)
+        lo = int(datetime.combine(first, datetime.min.time(), EASTERN).timestamp() * 1000)
+        hi = int(datetime.combine(end_date, datetime.max.time(), EASTERN).timestamp() * 1000)
+        return {sym: self._bars[sym][bisect_right(ts, lo - 1):bisect_right(ts, hi)]
+                for sym, ts in self._ts.items()}
 
 
 def plan_windows(
@@ -336,6 +380,8 @@ def plan_windows(
     if not days:
         return []
     max_runs = max(1, min(MAX_RUNS_PER_EXPERIMENT, int(max_runs)))
+    if granularity == "continuous":
+        return [(days[0], days[-1])]
     if granularity == "single_day":
         if len(days) <= max_runs:
             return [(d, d) for d in days]
@@ -343,26 +389,10 @@ def plan_windows(
         step = (len(days) - 1) / max(1, max_runs - 1)
         picked = [days[round(i * step)] for i in range(max_runs)]
         return [(d, d) for d in dict.fromkeys(picked)]
-    if granularity == "multi_day":
-        span = max(2, int(window_days))
-        if span >= len(days):
-            return [(days[0], days[-1])]
-        windows = []
-        for idx in range(0, len(days) - span + 1, span):
-            windows.append((days[idx], days[idx + span - 1]))
-            if len(windows) >= max_runs:
-                break
-        return windows or [(days[0], days[-1])]
-    # walk_forward: overlapping windows stepping by half a window
-    span = max(3, int(window_days))
-    step = max(1, span // 2)
-    windows = []
-    for idx in range(0, max(1, len(days) - span + 1), step):
-        end_idx = min(len(days) - 1, idx + span - 1)
-        windows.append((days[idx], days[end_idx]))
-        if len(windows) >= max_runs:
-            break
-    return windows
+    # Each session appears once, including the shorter final block.
+    span = max(1, int(window_days))
+    return [(days[i], days[min(len(days), i + span) - 1])
+            for i in range(0, min(len(days), max_runs * span), span)]
 
 
 # --------------------------------------------------------------------------- Causal synthetic options pricing
@@ -407,262 +437,332 @@ def _realized_vol_causal(closes: list[float], window: int = 20, annual_bars: flo
 
 # --------------------------------------------------------------------------- Core single-window causal simulator
 
-def _apply_trim_preset(profile: exits.ExitProfile, preset: str | None) -> exits.ExitProfile:
-    presets = getattr(exits, "TRIM_PRESETS", None)
-    if not preset or not presets or preset not in presets:
-        return profile
-    patch = presets[preset]
-    if not patch:
-        return profile
-    allowed = {k: v for k, v in patch.items() if k in exits.ExitProfile.__dataclass_fields__}
-    return replace(profile, **allowed)
+_CONFIG_KEYS = {
+    "variant", "delay_bars", "fresh_entries", "cooldown_bars", "risk_level", "risk_pct",
+    "max_position_pct", "max_positions", "max_open_stop_risk", "daily_loss_limit",
+    "strategy", "strategy_params", "auto_strategies", "intraday_config", "multi_sleeve_overrides",
+    "allow_vertical_spreads", "option_dte", "option_stop_pct", "cost_mode", "cost_multiplier", "trim_preset",
+}
 
 
-def _friction_per_share(profiles: dict[str, costs.CostProfile], symbol: str, price: float, cost_mult: float) -> float:
-    if cost_mult <= 0 or price <= 0:
-        return 0.0
-    p = profiles.get(symbol)
-    if p is None:
-        return price * 0.0005 * cost_mult
-    half = max(p.min_half_spread, price * p.half_spread_bps / 10_000.0)
-    slip = price * p.slippage_bps / 10_000.0
-    return (half + slip) * cost_mult
+def _validate_config(cfg, engine, interval):
+    # Only strategy knobs are public. Market observations, costs paid to a
+    # provider and evidence status can never be supplied in a request.
+    if set(cfg) - _CONFIG_KEYS:
+        raise SimLabError("Unknown Lab config field.")
+    variant = cfg.get("variant", "control")
+    if variant not in TRIALS or (engine != "multi_sleeve" and variant != "control"):
+        raise SimLabError("Use control or a registered Multi-Sleeve trial (A, B, C, D).")
+    if engine == "multi_sleeve" and interval != "1d":
+        raise SimLabError("Multi-Sleeve requires daily candles.")
+    if engine == "multi_sleeve" and "cooldown_bars" in cfg:
+        raise SimLabError("Multi-Sleeve uses the trial's own session cooldown.")
+    for key in ("fresh_entries", "allow_vertical_spreads"):
+        if key in cfg and not isinstance(cfg[key], bool):
+            raise SimLabError(f"{key} must be a boolean.")
+    for key, low, high in (("delay_bars", 0, 1), ("cooldown_bars", 1, 500),
+                           ("max_positions", 1, 40), ("option_dte", 2, 365)):
+        if key in cfg and (type(cfg[key]) is not int or not low <= cfg[key] <= high):
+            raise SimLabError(f"{key} must be an integer from {low} to {high}.")
+    for key in ("risk_pct", "max_position_pct", "daily_loss_limit", "max_open_stop_risk", "option_stop_pct"):
+        if key in cfg and (type(cfg[key]) not in (int, float) or not 0 < cfg[key] <= 1):
+            raise SimLabError(f"{key} must be a fraction in (0, 1].")
+    cost = cfg.get("cost_multiplier", 1)
+    if type(cost) not in (int, float) or not 0 <= cost <= 100:
+        raise SimLabError("Invalid cost multiplier.")
+    if cfg.get("cost_mode", "default") not in costs.MODES:
+        raise SimLabError("Invalid cost mode.")
+    if cfg.get("risk_level", "balanced") not in risk.RISK_PROFILES:
+        raise SimLabError("Invalid risk level.")
+    for key in ("strategy_params", "multi_sleeve_overrides", "intraday_config"):
+        if key in cfg and not isinstance(cfg[key], dict):
+            raise SimLabError(f"{key} must be an object.")
+    if "auto_strategies" in cfg and (not isinstance(cfg["auto_strategies"], list)
+                                      or not 1 <= len(cfg["auto_strategies"]) <= 40):
+        raise SimLabError("Specify 1 to 40 Auto strategies.")
+    if engine == "legacy_intraday":
+        legacy_intraday.resolve_config(cfg.get("intraday_config"))
+    if engine in ("single_strategy", "auto_select", "options_sim"):
+        SignalSelector(engine, cfg, "swing", interval)
 
 
-def _sell_fees(qty: float, price: float) -> float:
-    return (qty * price * (_SEC_FEE / 1_000_000.0)) + min(qty * _TAF_PER_SHARE, _TAF_MAX)
-
-
-def _compute_run_metrics(
-    *,
-    starting_equity: float,
-    ending_equity: float,
-    trades: list[dict[str, Any]],
-    full_equities: list[float],
-    session_equities: list[float],
-    spy_return_pct: float | None,
-    total_costs: float,
-    ai_vetoes: int,
-    ai_veto_outcomes: list[float],
-    modeled_options: bool = False,
-) -> dict[str, Any]:
-    net_pnl = ending_equity - starting_equity
-    return_pct = (net_pnl / starting_equity * 100.0) if starting_equity > 0 else 0.0
-    alpha_pct = (return_pct - spy_return_pct) if spy_return_pct is not None else None
-
-    # Aggregate fills by entry_id so staged trims never inflate trade count or win rate.
-    entries: dict[str, dict[str, Any]] = {}
-    for idx, t in enumerate(trades):
-        eid = str(t.get("entry_id") or f"row-{idx}")
-        ent = entries.setdefault(eid, {
-            "symbol": t["symbol"], "playbook": t.get("playbook") or "default",
-            "net_pnl": 0.0, "qty_total": 0.0, "r_weighted": 0.0, "mfe_r": 0.0, "mae_r": 0.0, "trims": 0,
-        })
-        qty = float(t.get("quantity") or 0.0)
-        ent["net_pnl"] += float(t["realized_pnl"])
-        ent["qty_total"] += qty
-        ent["r_weighted"] += float(t.get("r_multiple") or 0.0) * max(qty, 1.0)
-        ent["mfe_r"] = max(ent["mfe_r"], float(t.get("mfe_r") or 0.0))
-        ent["mae_r"] = max(ent["mae_r"], float(t.get("mae_r") or 0.0))
-        if t.get("is_trim"):
-            ent["trims"] += 1
-
-    entry_list = list(entries.values())
-    pnls = [e["net_pnl"] for e in entry_list]
-    wins = [p for p in pnls if p > 0]
-    losses = [p for p in pnls if p < 0]
-    win_rate = (len(wins) / len(pnls) * 100.0) if pnls else None
-    gross_win = sum(wins)
-    gross_loss = abs(sum(losses))
-    profit_factor = (gross_win / gross_loss) if gross_loss > 0 else (None if not gross_win else 99.0)
-    rs = [e["r_weighted"] / max(e["qty_total"], 1.0) for e in entry_list]
-    expectancy_r = (sum(rs) / len(rs)) if rs else None
-    avg_mfe_r = (sum(e["mfe_r"] for e in entry_list) / len(entry_list)) if entry_list else None
-    avg_mae_r = (sum(e["mae_r"] for e in entry_list) / len(entry_list)) if entry_list else None
-
-    equities = full_equities or [starting_equity, ending_equity]
-    _, dd_pct = max_drawdown([starting_equity, *equities])
-    # Daily Sharpe/Sortino strictly from distinct session-end equity marks (>= 5 sessions).
-    ratios = daily_ratio_metrics(session_equities, starting_equity) if len(session_equities) >= 5 else {"daily_sharpe": None, "daily_sortino": None}
-    gross = net_pnl + total_costs
-    cost_drag_pct = (total_costs / abs(gross) * 100.0) if abs(gross) > 1e-6 else None
-
-    trimmed = [t for t in trades if t.get("is_trim")]
-    full_exits = [t for t in trades if not t.get("is_trim")]
-    trim_pnl = sum(float(t["realized_pnl"]) for t in trimmed)
-    full_pnl = sum(float(t["realized_pnl"]) for t in full_exits)
-
-    by_symbol: dict[str, dict[str, Any]] = {}
-    by_playbook: dict[str, dict[str, Any]] = {}
-    by_exit: Counter = Counter()
-    for t in trades:
-        by_exit[t["exit_reason"]] += 1
-    for ent in entry_list:
-        ent_r = ent["r_weighted"] / max(ent["qty_total"], 1.0)
-        sym = ent["symbol"]
-        s = by_symbol.setdefault(sym, {"symbol": sym, "trades": 0, "wins": 0, "trims": 0, "net_pnl": 0.0, "r_sum": 0.0})
-        s["trades"] += 1
-        s["wins"] += int(ent["net_pnl"] > 0)
-        s["trims"] += ent["trims"]
-        s["net_pnl"] += ent["net_pnl"]
-        s["r_sum"] += ent_r
-
-        pb = ent["playbook"]
-        p = by_playbook.setdefault(pb, {"playbook": pb, "trades": 0, "wins": 0, "trims": 0, "net_pnl": 0.0, "r_sum": 0.0})
-        p["trades"] += 1
-        p["wins"] += int(ent["net_pnl"] > 0)
-        p["trims"] += ent["trims"]
-        p["net_pnl"] += ent["net_pnl"]
-        p["r_sum"] += ent_r
-
-    for bucket in (*by_symbol.values(), *by_playbook.values()):
-        bucket["win_rate"] = round(bucket["wins"] / bucket["trades"] * 100.0, 2) if bucket["trades"] else 0.0
-        bucket["expectancy_r"] = round(bucket["r_sum"] / bucket["trades"], 3) if bucket["trades"] else 0.0
-        bucket["net_pnl"] = round(bucket["net_pnl"], 2)
-        bucket.pop("r_sum", None)
-
-    ai_veto_acc = None
-    ai_lift = None
-    if ai_veto_outcomes:
-        avoided_losses = sum(1 for pnl in ai_veto_outcomes if pnl < 0)
-        ai_veto_acc = round(avoided_losses / len(ai_veto_outcomes) * 100.0, 2)
-        ai_lift = round(-sum(ai_veto_outcomes), 2)
-
-    return {
-        "starting_equity": round(starting_equity, 2),
-        "ending_equity": round(ending_equity, 2),
-        "net_pnl": round(net_pnl, 2),
-        "return_pct": round(return_pct, 4),
-        "spy_return_pct": round(spy_return_pct, 4) if spy_return_pct is not None else None,
-        "alpha_pct": round(alpha_pct, 4) if alpha_pct is not None else None,
-        "win_rate": round(win_rate, 2) if win_rate is not None else None,
-        "profit_factor": round(profit_factor, 3) if profit_factor is not None else None,
-        "expectancy_r": round(expectancy_r, 3) if expectancy_r is not None else None,
-        "max_drawdown_pct": round(dd_pct, 3),
-        "sharpe": round(ratios["daily_sharpe"], 3) if ratios.get("daily_sharpe") is not None else None,
-        "sortino": round(ratios["daily_sortino"], 3) if ratios.get("daily_sortino") is not None else None,
-        "cost_drag_pct": round(cost_drag_pct, 2) if cost_drag_pct is not None else None,
-        "total_costs": round(total_costs, 2),
-        "avg_mfe_r": round(avg_mfe_r, 3) if avg_mfe_r is not None else None,
-        "avg_mae_r": round(avg_mae_r, 3) if avg_mae_r is not None else None,
-        "total_trades": len(entry_list),
-        "trimmed_trades": len(trimmed),
-        "trim_realized_pnl": round(trim_pnl, 2),
-        "full_exit_realized_pnl": round(full_pnl, 2),
-        "ai_vetoes": ai_vetoes,
-        "ai_veto_accuracy": ai_veto_acc,
-        "ai_lift_pnl": ai_lift,
-        "per_symbol": sorted(by_symbol.values(), key=lambda x: -x["net_pnl"]),
-        "by_playbook": sorted(by_playbook.values(), key=lambda x: -x["net_pnl"]),
-        "by_exit_reason": dict(by_exit),
-        "modeled_options": modeled_options,
-    }
-
-
-def _simulate_counterfactual(
-    store: CausalBarStore,
-    symbol: str,
-    entry_ms: int,
-    end_ms: int,
-    profile: exits.ExitProfile,
-    qty: float,
-    atr: float,
-    cost_profiles: dict[str, costs.CostProfile],
-    cost_mult: float,
-    *,
-    interval: str = "15m",
-    modeled_options: bool = False,
-    direction: int = 1,
-    option_dte: int = 5,
-    option_stop_pct: float = 0.35,
-    trim_preset: str | None = None,
-    equity_ref: float = 25_000.0,
-    risk_pct: float = 0.02,
-) -> float:
-    """Counterfactual deterministic replay of an AI-vetoed trade (strictly for post-hoc AI lift scoring)."""
-    all_bars = store.slice_through(symbol, end_ms)
-    future = [b for b in all_bars if _bar_ms(b) >= entry_ms]
-    if not future or atr <= 0:
-        return 0.0
-    entry_open = float(future[0]["open"])
-    if entry_open <= 0:
-        return 0.0
-
-    if modeled_options:
-        hist = store.slice_through(symbol, entry_ms - 1, max_bars=60)
-        rv = _realized_vol_causal([float(b["close"]) for b in hist], annual_bars=252.0 if interval == "1d" else 252.0 * 26)
-        kind = "CALL" if direction >= 0 else "PUT"
-        strike = round(entry_open * (0.98 if kind == "CALL" else 1.02), 2)
-        et_start = _bar_et_date(future[0])
-        expiry_day = et_start + timedelta(days=max(1, option_dte))
-        opt_mid, _, _ = bs_option_price(entry_open, strike, max(1, option_dte) / 365.0, rv, kind=kind)
-        spread = max(0.02, opt_mid * 0.03) * cost_mult
-        entry_px = opt_mid + spread * 0.5
-        stop_dist = max(0.02, entry_px * option_stop_pct)
-        opt_qty = int(max(0.0, equity_ref * risk_pct) // ((stop_dist + spread * 0.5) * 100.0))
-        if opt_qty <= 0:
-            return 0.0
-        scale_out = _option_scale_out(option_stop_pct, trim_preset)
-        opt_profile = exits.ExitProfile(
-            horizon=profile.horizon, stop_atr=1.0,
-            target_atr=None if scale_out else (0.50 / max(0.05, option_stop_pct)),
-            trail_atr=0.55 if scale_out else None,
-            breakeven_after_r=0.85 if scale_out else None,
-            scale_out=scale_out, flatten="session_close" if interval != "1d" else "none",
-        )
-        state = exits.open_state(opt_profile, "long", entry_px, float(opt_qty), stop_dist)
-        pnl = 0.0
-        for b in future:
-            dt = datetime.fromisoformat(b["timestamp"].replace("Z", "+00:00"))
-            day = dt.astimezone(EASTERN).date()
-            bounds = session_bounds(day)
-            close_dt = _bar_close_dt(dt, interval, bounds)
-            rem_days = max(0, (expiry_day - day).days)
-            t_yr = max(0.001, rem_days / 365.0)
-            o_p = bs_option_price(float(b["open"]), strike, t_yr, rv, kind=kind)[0]
-            h_p = bs_option_price(float(b["high"]), strike, t_yr, rv, kind=kind)[0]
-            l_p = bs_option_price(float(b["low"]), strike, t_yr, rv, kind=kind)[0]
-            c_p = bs_option_price(float(b["close"]), strike, t_yr, rv, kind=kind)[0]
-            ev_b = {"open": o_p, "high": max(o_p, h_p, l_p, c_p), "low": min(o_p, h_p, l_p, c_p), "close": c_p}
-            close_at = (bounds[1] - timedelta(minutes=5)) if bounds and opt_profile.flatten == "session_close" else None
-            actions, state = exits.step(opt_profile, state, ev_b, {"now": close_dt, "atr": stop_dist, "session_close": close_at})
-            for act in actions:
-                if act.kind in ("reduce", "exit") and act.quantity:
-                    raw = float(act.price or ev_b["close"])
-                    fill = max(0.01, raw - max(0.01, raw * 0.015) * cost_mult)
-                    pnl += (fill - entry_px) * float(act.quantity) * 100.0
-            if state.remaining_quantity <= 0:
-                return pnl
-        rem_days = max(0, (expiry_day - _bar_et_date(future[-1])).days)
-        raw = bs_option_price(float(future[-1]["close"]), strike, max(0.001, rem_days / 365.0), rv, kind=kind)[0]
-        fill = max(0.01, raw - max(0.01, raw * 0.015) * cost_mult)
-        return pnl + (fill - entry_px) * state.remaining_quantity * 100.0
-
-    if qty <= 0:
-        return 0.0
-    fric = _friction_per_share(cost_profiles, symbol, entry_open, cost_mult)
-    entry_px = entry_open + fric
+def _load_actions(db_path, symbols, start, end, *, profile_id, interval):
     try:
-        state = exits.open_state(profile, "long", entry_px, qty, atr)
-    except ValueError:
-        return 0.0
-    pnl = 0.0
-    for b in future:
-        dt = datetime.fromisoformat(b["timestamp"].replace("Z", "+00:00"))
-        bounds = session_bounds(dt.astimezone(EASTERN).date())
-        close_dt = _bar_close_dt(dt, interval, bounds)
-        close_at = (bounds[1] - timedelta(minutes=5)) if bounds and profile.flatten == "session_close" else None
-        actions, state = exits.step(profile, state, b, {"now": close_dt, "atr": atr, "session_close": close_at})
-        for act in actions:
-            if act.kind in ("reduce", "exit") and act.quantity:
-                fill_px = max(0.01, float(act.price or b["close"]) - _friction_per_share(cost_profiles, symbol, float(act.price or b["close"]), cost_mult))
-                pnl += (fill_px - entry_px) * float(act.quantity) - _sell_fees(float(act.quantity), fill_px)
-        if state.remaining_quantity <= 0:
-            return pnl
-    last_close = float(future[-1]["close"])
-    fill_px = max(0.01, last_close - _friction_per_share(cost_profiles, symbol, last_close, cost_mult))
-    pnl += (fill_px - entry_px) * state.remaining_quantity - _sell_fees(state.remaining_quantity, fill_px)
-    return pnl
+        from .corporate_actions import load_actions
+    except ModuleNotFoundError as exc:
+        if exc.name != f"{__package__}.corporate_actions":
+            raise
+        return {"events": {}, "errors": ["Corporate action history is unavailable."]}
+    return load_actions(db_path, symbols, start.isoformat(), end.isoformat(),
+                        profile_id=profile_id, interval=interval)
+
+
+def _load_news(db_path, symbols, start, end):
+    """Use the later of observation and publication. Ignore backfilled judgments."""
+    begin = (start - timedelta(days=4)).isoformat()
+    until = (end + timedelta(days=1)).isoformat()
+    verdicts = defaultdict(list)
+    with _reader(db_path) as conn:
+        for sym in symbols:
+            rows = conn.execute(
+                """SELECT as_of_utc, created_at, verdict, materiality, article_ids_json
+                     FROM news_verdicts WHERE symbol=? AND as_of_utc>=? AND as_of_utc<? ORDER BY as_of_utc,id""",
+                (sym, begin, until))
+            for row in rows:
+                parsed = news_store.verdict(row)
+                context = parsed["context"]
+                if context.get("side") not in (None, "long"):
+                    continue
+                known = max(news_store.moment(row[k]) for k in ("as_of_utc", "created_at"))
+                if context.get("acts_from"):
+                    known = max(known, news_store.moment(context["acts_from"]))
+                bad = row["verdict"] == "adverse" and row["materiality"] == news_store.MATERIAL
+                verdicts[sym].append((known, bad))
+            verdicts[sym].sort(key=lambda x: x[0])
+    return dict(verdicts)
+
+
+def references(spec):
+    """All symbols whose stored data one replay reads, not only the eligible ones."""
+    symbols = spec["symbols"]
+    found = set(symbols) | {"SPY"}
+    if spec["engine"] == "multi_sleeve":
+        found.update(universe.SECTOR_BY_SYMBOL[s] for s in symbols if s in universe.SECTOR_BY_SYMBOL)
+        for config in (spec.get("config"), spec.get("compare_config")):
+            found.update(multi_sleeve.resolve_config(
+                overrides=(config or {}).get("multi_sleeve_overrides")).defensive_etfs)
+    return sorted(found)
+
+
+def _adverse(verdicts, now):
+    active = {}
+    covered = set()
+    for sym, items in verdicts.items():
+        idx = bisect_right(items, now, key=lambda item: item[0])
+        if idx:
+            at, bad = items[idx - 1]
+            if now - at <= timedelta(hours=72):
+                covered.add(sym)
+                if bad:
+                    active[sym] = {"as_of_utc": news_store.cutoff(at), "verdict": "adverse"}
+    return active, covered
+
+
+def _option_mark(lot, spot, at):
+    if lot["instrument"] == "stock":
+        return spot
+    if at > lot["expiry_at"]:
+        raise SimLabError("Missing pre-expiry option exit price. A later bar cannot price an expired option.")
+    t = max(0., (lot["expiry_at"] - at).total_seconds() / (365 * 86400))
+    def price(strike):
+        return bs_option_price(spot, strike, t, lot["rv"], kind=lot["kind"])[0]
+    mid = price(lot["strike"])
+    return max(.01, mid - price(lot["cap_strike"])) if lot["cap_strike"] else mid
+
+
+def _option_order(order, opening, opened, hist, cfg, interval, horizon, cost_mult):
+    annual = 252. * 390 / INTERVAL_MINUTES[interval]
+    rv = _realized_vol_causal([b["close"] for b in hist], annual_bars=annual)
+    dte = cfg.get("option_dte", 30 if interval == "1d" else 5)
+    day = opened.astimezone(EASTERN).date()
+    expiry = day + timedelta(days=dte)
+    if not session_bounds(expiry):
+        expiry = risk.previous_trading_day(expiry)
+    if expiry <= day or not session_bounds(expiry):
+        return None  # the requested tenor would be an expired or 0DTE contract
+    kind = "CALL" if order["direction"] >= 0 else "PUT"
+    vertical = cfg.get("allow_vertical_spreads") and rv >= .32
+    option = dict(instrument="option_spread" if vertical else "option", rv=rv, kind=kind,
+                  expiry_at=session_bounds(expiry)[1], time_cutoff=risk.option_time_cutoff(expiry),
+                  strike=round(opening * (.98 if kind == "CALL" else 1.02), 2),
+                  cap_strike=round(opening * (1.06 if kind == "CALL" else .94), 2) if vertical else None)
+    mid = _option_mark(option, opening, opened)
+    spread = max(.01, mid * .015) * cost_mult
+    stop_pct = cfg.get("option_stop_pct", .35)
+    scale_out = _option_scale_out(stop_pct, cfg.get("trim_preset"), trim_early=order.get("ai_verdict") == "trim_early")
+    order["stop_distance"] = max(.02, (mid + spread) * stop_pct)
+    order["profile"] = exits.ExitProfile(
+        horizon=horizon, stop_atr=1., target_atr=None if scale_out else .50 / max(.05, stop_pct),
+        trail_atr=.55 if scale_out else None, breakeven_after_r=.85 if scale_out else None,
+        scale_out=scale_out, flatten="session_close" if interval != "1d" else "none")
+    return option, mid, spread
+
+
+def _exit_context(selector, lot, hist, at, adverse, errors, calendar):
+    """All current-candle inputs here are available at the close only."""
+    ctx = selector.exit_inputs(lot, hist) if selector else {}
+    if selector and lot["profile"].event_exit != "none":
+        # The verdicts are adverse for a long stock. They say nothing against a put.
+        verdict = adverse.get(lot["symbol"]) if lot["direction"] > 0 else None
+        material = bool(verdict and news_store.moment(verdict["as_of_utc"]) >
+                        news_store.moment(lot["entry_time"]))
+        ctx["event"] = exits.event_state(at, lot["symbol"], calendar, material)
+    return ctx
+
+
+def _history(store, symbol, now_ms, count, splits):
+    """Apply a raw split to *prior* indicator history only from its effective date."""
+    hist = store.slice_through(symbol, now_ms, max_bars=count)
+    for effective, factor in splits.get(symbol, ()):
+        if not hist or _bar_ms(hist[0]) >= effective:
+            continue
+        hist = [dict(b, **{k: b[k] / factor for k in ("open", "high", "low", "close")},
+                     volume=b["volume"] * factor if b.get("volume") else None)
+                if _bar_ms(b) < effective else b for b in hist]
+    return hist
+
+
+def _timeline(bars, symbols, interval, start, end, references=()):
+    """Use the union of observed opens, including SPY-only dates. Never pad prices."""
+    timeline = defaultdict(dict)
+    observed = defaultdict(Counter)
+    clean = {}
+    warmup_start = _warmup_start(start, interval)
+    required = set(symbols).union(references)
+    for sym, series in bars.items():
+        accepted = {}
+        for b in series:
+            day = _bar_et_date(b)
+            if day < warmup_start or day > end or b.get("ended") is False:
+                continue
+            bounds = session_bounds(day)
+            if not bounds:
+                continue
+            at = datetime.fromtimestamp(_bar_ms(b) / 1000, UTC)
+            if interval == "1d" and at != bounds[0]:
+                at = bounds[0]
+                b = dict(b, timestamp=news_store.cutoff(at), ts_ms=int(at.timestamp() * 1000))
+            if not bounds[0] <= at < bounds[1] or (at - bounds[0]) % timedelta(minutes=INTERVAL_MINUTES[interval]):
+                continue
+            if any(not math.isfinite(b[k]) or b[k] <= 0 for k in ("open", "high", "low", "close")):
+                continue
+            ts = _bar_ms(b)
+            if ts not in accepted:
+                observed[sym][day] += 1
+            accepted[ts] = b
+            if day >= start and sym in symbols:
+                timeline[ts][sym] = b
+        clean[sym] = list(accepted.values())
+    gaps, warmup_gaps = defaultdict(list), defaultdict(list)
+    for day in sessions(warmup_start, end):
+        count = _bars_in_session(session_bounds(day), interval)
+        for sym in required:
+            if observed[sym][day] != count:
+                (gaps if day >= start else warmup_gaps)[sym].append(day)
+    return CausalBarStore(clean), timeline, gaps, warmup_gaps
+
+
+def _multi_candidates(store, ts, closed, book, cfg, ms, variant, peak, entry_state, symbols, splits,
+                      pending_entries, pending_exits, news, errors):
+    """Pass reference history separately from the list of eligible stocks."""
+    bars = {s: h for s in store.symbols if (h := _history(store, s, ts, 280, splits))}
+    # Split-adjusted copies are transient. Never share their cache with raw observations.
+    for symbol, window in bars.items():
+        if not splits.get(symbol):
+            bars[symbol] = multi_sleeve.ReplayWindow(window, store.normalized_daily)
+    eligible = {s for s in symbols if s in bars and _bar_ms(bars[s][-1]) == ts}
+    equity = book.equity(lambda p: book.marks[p["symbol"]])
+    statuses = {s: event_calendar.blackout_status(s, closed, earnings_dates={},
+                window_trading_days=ms.blackout_trading_days) for s in symbols}
+    if any(row["status"] == "calendar_unavailable" for row in statuses.values()):
+        errors.add("Point-in-time earnings or event history is incomplete.")
+    adverse, covered = _adverse(news, closed)
+    if not eligible.issubset(covered):
+        errors.add("Point-in-time news verdict coverage is incomplete.")
+    # Preserve the existing control call signature. Filter references out of
+    # the accepted entries even if a control implementation ranks them.
+    extra = {} if variant == "control" else dict(
+        variant=variant, peak_equity=peak, history_only=True, entry_state=entry_state, entry_symbols=eligible)
+    plan = multi_sleeve.evaluate_portfolio(
+        closed, bars, equity=equity, cash=book.cash, config=ms, open_positions=book.allocator_positions(),
+        working_buy_risk=sum((order.get("quantity") or 0) * order.get("stop_distance", 0)
+                             for order in pending_entries.values() if order["playbook"] != "defensive"),
+        event_statuses=statuses, adverse_news=adverse, **extra)
+    for skip in plan.get("skipped", ()):
+        book.skips[skip.get("reason") or "allocator"] += 1
+    for decision in plan.get("exits", ()):
+        sym = decision["symbol"]
+        if sym in book.lots:
+            pending_entries.pop(sym, None)
+            if sym not in pending_exits or decision.get("quantity") is None:
+                pending_exits[sym] = dict(reason=decision.get("reason") or "allocator_exit",
+                                          quantity=decision.get("quantity"))
+    proposals = list(plan.get("entries", ()))
+    fund = plan.get("defensive_allocation")
+    if fund and fund.get("symbol") in ms.defensive_etfs:
+        sym = fund["symbol"]
+        delta = fund["quantity"] - book.units(sym)
+        if delta < 0 and sym not in pending_exits:
+            pending_exits[sym] = dict(reason="defensive_rebalance", quantity=-delta)
+            pending_entries.pop(sym, None)
+        elif delta > 0:
+            proposals.append(dict(fund, quantity=delta, sleeve="defensive"))
+    candidates = []
+    for item in proposals:
+        sym = item["symbol"]
+        sleeve = item.get("sleeve", "momentum")
+        core = sleeve == "spy_core"
+        defense = sleeve == "defensive"
+        if (core and (sym != "SPY" or variant not in ("B", "C", "D"))
+                or defense and sym not in ms.defensive_etfs
+                or not core and not defense and sym not in eligible):
+            continue
+        if sym in pending_exits or sym in pending_entries or sym not in bars or _bar_ms(bars[sym][-1]) != ts:
+            continue
+        if sym in book.lots and (not (core or defense) or book.lots[sym][0]["playbook"] != sleeve):
+            continue
+        hist = bars[sym]
+        prof = (exits.ExitProfile.from_dict(item["exit_profile"]) if item.get("exit_profile")
+                else multi_sleeve.sleeve_profile(sleeve, ms))
+        distance = item.get("stop_distance")
+        if defense:
+            # Only the exempt cash ETFs use the allocator's rebalance exits.
+            distance = hist[-1]["close"] * .01
+        if not distance:
+            atr = atr_series(hist, 14)[-1]
+            if not atr:
+                continue
+            distance = atr * prof.stop_atr
+        cap = min(ms.max_position_pct, cfg.get("max_position_pct", 1.))
+        if core and variant == "D":
+            cap = min(.60, cfg.get("max_position_pct", .60))
+        if core and variant != "D":
+            cap = min(.20, cap)
+        qty = item.get("quantity")
+        weight = item.get("target_weight")
+        # A core purchase is an increment. Some allocators also provide a
+        # full post-trade target. Never buy more than the proposed increment.
+        incremental = core and bool(book.units(sym))
+        if incremental and qty is not None and weight is not None:
+            full = (qty + book.units(sym)) * hist[-1]["close"] / equity if equity > 0 else 0
+            if weight >= full - 1e-8:
+                incremental = False
+        atr = distance / prof.stop_atr
+        limit = item.get("limit_price")
+        if variant != "control" and sleeve in multi_sleeve.STOCK_SLEEVES:
+            # Never follow an active setup more than one ATR beyond its signal close.
+            limit = min(limit or math.inf, hist[-1]["close"] + atr)
+        candidates.append(dict(
+            symbol=sym, playbook=sleeve, direction=1, strength=float(item.get("score") or 0.),
+            regime=(plan.get("macro_regime") or {}).get("label", "unknown"),
+            risk_pct=trial_risk(ms, peak, cfg.get("risk_pct", 1.), variant), max_position_pct=cap,
+            quantity=qty, target_weight=weight, incremental=incremental,
+            limit_price=limit, stop_distance=distance, macro=plan.get("macro_regime"),
+            profile=prof, atr=atr, hist=hist))
+    return candidates
+
+
+def _room_at_open(book, order, reference, one_way, store, before, splits, ms, variant, peak, mark):
+    """Repeat the allocator's capacity check on the actual fill, as the forward comparison does."""
+    positions = book.allocator_positions()
+    for symbol, held in positions.items():
+        held["mark"] = mark(book.lots[symbol][0])
+    sym = order["symbol"]
+    history = {s: _history(store, s, before, 280, splits) for s in {sym, *positions}}
+    return multi_sleeve.entry_capacity(
+        sym, order["playbook"], reference + one_way, order["stop_distance"], variant=variant, config=ms,
+        equity=book.equity(mark) - one_way * (order["quantity"] or 0), cash=book.cash, peak_equity=peak,
+        history=history, positions=positions, macro=order["macro"], one_way=one_way, history_only=True)
 
 
 def simulate_window(
@@ -677,556 +777,345 @@ def simulate_window(
     config: dict[str, Any] | None = None,
     ai_advisor: CausalAIAdvisor | None = None,
     cancel_ev: threading.Event | None = None,
+    _actions: dict | None = None,
+    _news: dict | None = None,
 ) -> dict[str, Any]:
-    """Execute one strictly causal simulation window (1 market day or N market days) across ``symbols``."""
+    """One uninterrupted cash book. Only private worker inputs carry observed market facts."""
+    from .benchmark import SpyLedger
     cfg = dict(config or {})
-    store = CausalBarStore(bars_by_symbol)
-    active_symbols = [s for s in symbols if s in bars_by_symbol and bars_by_symbol[s]]
-    if not active_symbols:
-        raise SimLabError("No cached bars available for the selected symbols in this window.")
-
-    cost_mode = str(cfg.get("cost_mode") or "default")
-    cost_mult = float(cfg.get("cost_multiplier", 1.0))
-    cost_profiles = costs.resolve_profiles(bars_by_symbol, cost_mode if cost_mode in costs.MODES else "default")
-    trim_preset = cfg.get("trim_preset")
-    risk_pct = float(cfg.get("risk_pct", 0.02))
-    max_position_pct = float(cfg.get("max_position_pct", 0.25))
-    max_positions = int(cfg.get("max_positions", 6))
-    daily_loss_limit = float(cfg.get("daily_loss_limit", 0.08))
-    strategy_name = str(cfg.get("strategy") or "ema")
-    strategy_params = cfg.get("strategy_params") or {}
+    _validate_config(cfg, engine, interval)
+    variant = cfg.get("variant", "control")
+    modeled = engine == "options_sim"
     horizon = "swing" if interval == "1d" else ("scalp" if interval in ("1m", "5m") else "intraday")
-    modeled_options = engine == "options_sim"
-    option_vertical = bool(cfg.get("allow_vertical_spreads", False))
-
-    # Build strictly sorted global timeline of unique bar timestamps inside [start_date, end_date].
-    timeline_bars: dict[int, dict[str, dict[str, Any]]] = defaultdict(dict)
-    for sym in active_symbols:
-        for bar in bars_by_symbol[sym]:
-            d = _bar_et_date(bar)
-            if start_date <= d <= end_date:
-                timeline_bars[_bar_ms(bar)][sym] = bar
-    timestamps = sorted(timeline_bars)
-    if not timestamps:
-        raise SimLabError(f"No bars inside {start_date}..{end_date} for {interval}.")
-
-    end_ms = timestamps[-1]
-    cash = float(starting_equity)
-    positions: dict[str, dict[str, Any]] = {}
-    pending_entries: dict[str, dict[str, Any]] = {}
-    pending_exits: dict[str, str] = {}
-    known_marks: dict[str, float] = {}  # prior completed bar closes only (strictly causal at open)
-    trades: list[dict[str, Any]] = []
-    curve: list[dict[str, Any]] = []
-    full_equities: list[float] = []
-    session_end_equity: dict[date, float] = {}
-    total_costs = 0.0
-    ai_vetoes = 0
-    ai_veto_outcomes: list[float] = []
-    session_start_equity: dict[date, float] = {}
-    session_triage: dict[date, SimStrategyTriage] = {}
-    ms_config = multi_sleeve.resolve_config(str(cfg.get("risk_level") or "balanced"), cfg.get("multi_sleeve_overrides")) if engine == "multi_sleeve" else None
-    intraday_cfg = legacy_intraday.resolve_config(cfg.get("intraday_config")) if engine == "legacy_intraday" else None
-    if intraday_cfg is not None:
-        max_positions = int(cfg.get("max_positions", intraday_cfg.max_positions))
-        daily_loss_limit = float(cfg.get("daily_loss_limit", intraday_cfg.daily_loss_limit))
-
-    # Pre-resolve SPY first open for benchmark overlay.
-    spy_in_window = {_bar_ms(b): float(b["close"]) for b in bars_by_symbol.get("SPY", ()) if start_date <= _bar_et_date(b) <= end_date}
-    spy_base = next(iter(spy_in_window.values()), None)
-    last_spy = spy_base
-
-    def _open_phase_mark(sym_key: str, pos_obj: dict[str, Any], bmap: dict[str, dict[str, Any]], day_et: date) -> float:
-        """Strictly causal open-time mark: uses ONLY bar_t.open or prior completed close, NEVER bar_t.close."""
-        b = bmap.get(sym_key)
-        spot_px = float(b["open"]) if b is not None else known_marks.get(sym_key)
-        if spot_px is None or spot_px <= 0:
-            return float(pos_obj["entry_price"])
-        if pos_obj["instrument"].startswith("option"):
-            rem_days = max(0, (pos_obj["expiry_day"] - day_et).days)
-            t_yr = max(0.001, rem_days / 365.0)
-            p1, _, _ = bs_option_price(spot_px, pos_obj["strike"], t_yr, pos_obj["rv"], kind=pos_obj["kind"])
-            if pos_obj["cap_strike"] is not None:
-                p2, _, _ = bs_option_price(spot_px, pos_obj["cap_strike"], t_yr, pos_obj["rv"], kind=pos_obj["kind"])
-                return max(0.01, p1 - p2)
-            return p1
-        return spot_px
-
-    for ts_ms in timestamps:
-        if cancel_ev is not None and cancel_ev.is_set():
+    ms = (multi_sleeve.resolve_config(cfg.get("risk_level", "balanced"), cfg.get("multi_sleeve_overrides"))
+          if engine == "multi_sleeve" else None)
+    legacy = legacy_intraday.resolve_config(cfg.get("intraday_config")) if engine == "legacy_intraday" else None
+    selector = None if ms else SignalSelector(engine, cfg, horizon, interval)
+    calendar = exits.load_event_calendar() if selector else []
+    policy = ms or legacy
+    max_positions = min(cfg.get("max_positions", 40), policy.max_positions) if policy else cfg.get("max_positions", 6)
+    max_stop = min(cfg.get("max_open_stop_risk", 1.), policy.max_open_stop_risk if policy else 1.)
+    # The forward comparison has no daily limit. It decides once per session, right after the open.
+    daily_limit = (min(cfg.get("daily_loss_limit", 1.), legacy.daily_loss_limit) if legacy
+                   else cfg.get("daily_loss_limit", 1. if ms else .08))
+    cost_mult = float(cfg.get("cost_multiplier", 1.))
+    gate = variant != "control" if ms else cfg.get("fresh_entries") is True
+    profiles = costs.resolve_profiles(bars_by_symbol, cfg.get("cost_mode", "default"))
+    book = LabBook(float(starting_equity), profiles, cost_mult)
+    watched = set(symbols) | {"SPY"}
+    references = set()
+    if ms:
+        watched.update(ms.defensive_etfs)
+        references.update(universe.SECTOR_BY_SYMBOL[s] for s in symbols if s in universe.SECTOR_BY_SYMBOL)
+    store, timeline, gaps, warmup_gaps = _timeline(
+        bars_by_symbol, watched, interval, start_date, end_date, references)
+    times = sorted(timeline)
+    if not times or not any(set(bar_map).intersection(symbols) for bar_map in timeline.values()):
+        raise SimLabError("No cached sessions for the selected instruments and dates.")
+    errors = set((_actions or {}).get("errors", ()))
+    if _actions is None:
+        errors.add("Corporate action coverage unavailable. No dividends or splits assumed.")
+    if modeled:
+        errors.add("Modeled option prices are research only. Executable quote evidence is required.")
+    if cost_mult < 1:
+        errors.add("Reduced trading costs are for sensitivity analysis only.")
+    for sym, missing in gaps.items():
+        errors.add(f"{sym} missing or incomplete for {len(missing)} session(s), first {missing[0]}.")
+    for sym, missing in warmup_gaps.items():
+        errors.add(f"{sym} warm-up missing or incomplete for {len(missing)} session(s), first {missing[0]}.")
+    events = (_actions or {}).get("events", {})
+    event_days = iter(sorted(d for d in events if start_date.isoformat() <= d <= end_date.isoformat()))
+    next_event = next(event_days, None)
+    splits = defaultdict(list)
+    # Earlier ex-dates affect the indicator price basis only. A new window
+    # cannot inherit cash entitlements or apply a split to its initial shares.
+    for effective, changes in sorted(events.items()):
+        if effective >= start_date.isoformat():
             break
-        bar_map = timeline_bars[ts_ms]
-        open_dt = datetime.fromtimestamp(ts_ms / 1000, UTC)
-        et_day = open_dt.astimezone(EASTERN).date()
-        bounds = session_bounds(et_day)
-        close_dt = _bar_close_dt(open_dt, interval, bounds)
-        if ts_ms in spy_in_window:
-            last_spy = spy_in_window[ts_ms]
+        for sym, action in changes.items():
+            if action.get("split", 1.) != 1:
+                midnight = datetime.fromisoformat(effective).replace(tzinfo=EASTERN)
+                splits[sym].append((int(midnight.timestamp() * 1000), action["split"]))
+    pending_entries, pending_exits, entry_state = {}, {}, {}
+    curve, daily, exposure = [], [], []
+    spy = None
+    spy_last = {_bar_et_date(timeline[ts]["SPY"]): ts for ts in times if "SPY" in timeline[ts]}
+    peak = last_equity = float(starting_equity)
+    day = None
+    triage = None
+    vetoes = 0
+    ai_start = ai_advisor.stats.modeled_cost_usd if ai_advisor else 0.
+    spent_start = ai_advisor.stats.spent_usd if ai_advisor else 0.
+    ai_skips = (ai_advisor.stats.budget_skips + ai_advisor.stats.errors) if ai_advisor else 0
 
-        # 0. Execute allocator-queued exits at THIS bar's open (strictly causal).
+    def charge_ai():
+        if ai_advisor:
+            spent = ai_advisor.stats.modeled_cost_usd - ai_start
+            book.cash -= spent - book.costs["ai"]
+            book.costs["ai"] = spent
+
+    def price(lot, opening=False):
+        sym = lot["symbol"]
+        spot = bar_map[sym]["open"] if opening and sym in bar_map else book.marks[sym]
+        return _option_mark(lot, spot, opened if opening else closed)
+
+    def at_open(lot):
+        return price(lot, True)
+
+    def record_exit(sym, at):
+        if sym not in book.lots:
+            pending_entries.pop(sym, None)
+            pending_exits.pop(sym, None)
+            if selector:
+                selector.exited(sym, at)
+
+    for ts in times:
+        if cancel_ev and cancel_ev.is_set():
+            break
+        bar_map = timeline[ts]
+        opened = datetime.fromtimestamp(ts / 1000, UTC)
+        today = opened.astimezone(EASTERN).date()
+        bounds = session_bounds(today)
+        closed = _bar_close_dt(opened, interval, bounds)
+        if day != today:
+            day = today
+            day_floor = last_equity * (1 - daily_limit)
+            blocked = False
+            triage = None
+            while next_event and next_event <= day.isoformat():
+                changes = events[next_event]
+                book.actions(changes, next_event, pending_entries, pending_exits, errors)
+                for sym, action in changes.items():
+                    if action.get("split", 1.) != 1:
+                        splits[sym].append((ts, action["split"]))
+                next_event = next(event_days, None)
+            book.actions({}, day.isoformat(), pending_entries, pending_exits, errors)
+
+        # The overnight gap belongs to this session. Risk exits always run.
+        blocked |= book.equity(at_open) <= day_floor
         for sym in list(pending_exits):
-            if sym not in positions or sym not in bar_map:
+            if sym not in bar_map or sym not in book.lots:
                 continue
-            reason = pending_exits.pop(sym)
-            pos = positions.pop(sym)
-            bar = bar_map[sym]
-            raw_px = float(bar["open"])
-            fric = _friction_per_share(cost_profiles, sym, raw_px, cost_mult)
-            qty_closed = float(pos["state"].remaining_quantity)
-            fill_px = max(0.01, raw_px - fric)
-            fee = _sell_fees(qty_closed, fill_px)
-            mult = pos["multiplier"]
-            realized = (fill_px - pos["entry_price"]) * qty_closed * mult - fee
-            cash += qty_closed * fill_px * mult - fee
-            total_costs += qty_closed * fric * mult + fee
-            r_unit = max(1e-9, pos["state"].initial_risk_per_unit)
-            trades.append({
-                "entry_id": pos["entry_id"], "symbol": sym, "instrument": pos["instrument"], "playbook": pos["playbook"],
-                "side": "long", "entry_time": pos["entry_time"], "exit_time": bar["timestamp"],
-                "entry_price": round(pos["entry_price"], 4), "exit_price": round(fill_px, 4),
-                "quantity": qty_closed, "is_trim": 0, "trim_level": 0,
-                "realized_pnl": round(realized, 2),
-                "r_multiple": round((fill_px - pos["entry_price"]) / r_unit, 3),
-                "mfe_r": round(max(0.0, (pos["state"].high_water - pos["entry_price"]) / r_unit), 3),
-                "mae_r": round(max(0.0, (pos["entry_price"] - pos["low_water"]) / r_unit), 3),
-                "exit_reason": reason, "ai_verdict": pos.get("ai_verdict"), "ai_reason": pos.get("ai_reason"),
-            })
-
-        # 1. Fill pending entries queued from the previous completed bar at THIS bar's open (zero look-ahead).
+            decision = pending_exits.pop(sym)
+            book.reduce(sym, at_open, news_store.cutoff(opened), decision["reason"], decision.get("quantity"))
+            record_exit(sym, opened)
+        if ms:
+            # Protect every position before buying. A core purchase must not follow a stop at the same open.
+            for sym in [s for s in book.lots if s in bar_map]:
+                if book.stop_at_open(sym, bar_map[sym]["open"], news_store.cutoff(opened)):
+                    if sym in pending_entries:
+                        book.skips["stopped_at_open"] += 1
+                    record_exit(sym, opened)
+        adverse_open = _adverse(_news or {}, opened)[0] if ms else {}
         for sym in list(pending_entries):
-            if sym not in bar_map:
+            order = pending_entries[sym]
+            if sym not in bar_map or order["due"] != opened:
+                del pending_entries[sym]
+                book.skips["expired"] += 1
                 continue
-            order = pending_entries.pop(sym)
-            if sym in positions or len(positions) >= max_positions:
+            if order["delay"]:
+                order["delay"] -= 1
+                order["due"] = _next_bar(closed, interval)
                 continue
-            bar = bar_map[sym]
-            open_px = float(bar["open"])
-            if open_px <= 0:
+            del pending_entries[sym]
+            blocked |= book.equity(at_open) <= day_floor
+            if blocked:
+                book.skips["daily_loss"] += 1
                 continue
-
-            if modeled_options:
-                hist = store.slice_through(sym, ts_ms - 1, max_bars=60)
-                rv = _realized_vol_causal([float(b["close"]) for b in hist], annual_bars=252.0 if interval == "1d" else 252.0 * 26)
-                dte_days = int(cfg.get("option_dte", 30 if interval == "1d" else 5))
-                t_yr = max(1, dte_days) / 365.0
-                kind = "CALL" if order["direction"] >= 0 else "PUT"
-                moneyness = 0.98 if kind == "CALL" else 1.02
-                strike = round(open_px * moneyness, 2)
-                opt_mid, delta, _ = bs_option_price(open_px, strike, t_yr, rv, kind=kind)
-                if option_vertical and rv >= 0.32:
-                    cap_strike = round(open_px * (1.06 if kind == "CALL" else 0.94), 2)
-                    short_mid, _, _ = bs_option_price(open_px, cap_strike, t_yr, rv, kind=kind)
-                    opt_mid = max(0.05, round(opt_mid - short_mid, 4))
-                else:
-                    cap_strike = None
-                spread = max(0.02, opt_mid * 0.03) * cost_mult
-                fill_px = opt_mid + spread * 0.5
-                stop_pct = float(cfg.get("option_stop_pct", 0.35))
-                stop_dist = max(0.02, fill_px * stop_pct)
-                cur_eq_open = cash + sum(p["state"].remaining_quantity * _open_phase_mark(s, p, bar_map, et_day) * p["multiplier"] for s, p in positions.items())
-                risk_dollars = max(0.0, cur_eq_open * order["risk_pct"])
-                qty = int(risk_dollars // ((stop_dist + spread * 0.5) * 100.0))
-                max_by_cash = int(cash // (fill_px * 100.0))
-                max_by_pos = int((cur_eq_open * max_position_pct) // (fill_px * 100.0))
-                qty = min(qty, max_by_cash, max_by_pos)
-                if qty <= 0:
+            if interval != "1d" and (order["day"] != day or opened >= bounds[1] - timedelta(minutes=5)):
+                book.skips["expired"] += 1
+                continue
+            if sym not in book.lots and len(book.lots) >= max_positions:
+                book.skips["slots"] += 1
+                continue
+            if legacy and sum(cluster(s) == cluster(sym) for s in book.lots) >= legacy.cluster_cap:
+                book.skips["cluster"] += 1
+                continue
+            if ms:
+                event = event_calendar.blackout_status(sym, opened, earnings_dates={},
+                                                       window_trading_days=ms.blackout_trading_days)
+                if event["blocked"] or sym in adverse_open:
+                    book.skips["event_or_news"] += 1
                     continue
-                cash -= qty * fill_px * 100.0
-                total_costs += qty * (spread * 0.5) * 100.0
-                scale_out = _option_scale_out(stop_pct, trim_preset, trim_early=(order.get("ai_verdict") == "trim_early"))
-                opt_profile = exits.ExitProfile(
-                    horizon=horizon, stop_atr=1.0,
-                    target_atr=None if scale_out else (0.50 / max(0.05, stop_pct)),
-                    trail_atr=0.55 if scale_out else None,
-                    breakeven_after_r=0.85 if scale_out else None,
-                    scale_out=scale_out,
-                    flatten="session_close" if interval != "1d" else "none",
-                )
-                state = exits.open_state(opt_profile, "long", fill_px, float(qty), stop_dist)
-                positions[sym] = {
-                    "entry_id": f"{sym}:{bar['timestamp']}",
-                    "symbol": sym, "instrument": "option_spread" if cap_strike else "option",
-                    "kind": kind, "strike": strike, "cap_strike": cap_strike, "expiry_day": et_day + timedelta(days=dte_days),
-                    "rv": rv, "playbook": order["playbook"], "entry_time": bar["timestamp"],
-                    "entry_price": fill_px, "multiplier": 100.0, "profile": opt_profile, "state": state,
-                    "atr": stop_dist, "low_water": fill_px, "ai_verdict": order.get("ai_verdict"), "ai_reason": order.get("ai_reason"),
-                }
+                order["risk_pct"] = trial_risk(ms, peak, order["risk_pct"], variant)
+            elif order["profile"].event_exit != "none" and exits.event_state(opened, sym, calendar) == "flatten":
+                book.skips["event_window"] += 1
                 continue
-
-            fric = _friction_per_share(cost_profiles, sym, open_px, cost_mult)
-            fill_px = open_px + fric
-            prof = order["profile"]
-            atr_val = float(order["atr"])
-            if atr_val <= 0:
-                continue
-            stop_dist = risk.atr_stop_distance(atr_val, prof.stop_atr)
-            if stop_dist <= 0 or stop_dist >= fill_px:
-                continue
-            # Strictly causal open-time equity mark: NEVER reads bar_t.close!
-            cur_eq = cash + sum(p["state"].remaining_quantity * _open_phase_mark(s, p, bar_map, et_day) * p["multiplier"] for s, p in positions.items())
-            if order.get("target_weight"):
-                qty = int((cur_eq * float(order["target_weight"])) // fill_px)
+            reference = bar_map[sym]["open"]
+            option = None
+            if modeled:
+                hist = _history(store, sym, ts - 1, 60, splits)
+                quote = _option_order(order, reference, opened, hist, cfg, interval, horizon, cost_mult)
+                if quote is None:
+                    book.skips["expired_option"] += 1
+                    continue
+                option, reference, spread = quote
+                slip = 0.
             else:
-                qty = int((cur_eq * order["risk_pct"]) // (stop_dist + fric))
-                qty = min(qty, int((cur_eq * order["max_position_pct"]) // fill_px))
-            qty = min(qty, int(cash // fill_px))
-            if qty <= 0:
-                continue
-            try:
-                state = exits.open_state(prof, "long", fill_px, float(qty), atr_val)
-            except ValueError:
-                continue
-            cash -= qty * fill_px
-            total_costs += qty * fric
-            positions[sym] = {
-                "entry_id": f"{sym}:{bar['timestamp']}",
-                "symbol": sym, "instrument": "stock", "playbook": order["playbook"],
-                "entry_time": bar["timestamp"], "entry_price": fill_px, "multiplier": 1.0,
-                "profile": prof, "state": state, "atr": atr_val, "low_water": fill_px,
-                "ai_verdict": order.get("ai_verdict"), "ai_reason": order.get("ai_reason"),
-            }
+                spread, slip = stock_friction(profiles[sym], reference, cost_mult)
+            if ms:
+                room, refusal = _room_at_open(book, order, reference, spread + slip, store, ts - 1, splits, ms,
+                                              variant, peak, at_open)
+                if not room:
+                    book.skips[refusal] += 1
+                    continue
+                if order["quantity"] is not None:
+                    # The weight already set this quantity at the signal. Applied again, any small gap up drops a share.
+                    order.update(quantity=min(room, order["quantity"]), target_weight=None)
+            book.buy(order, news_store.cutoff(opened), reference, spread, slip, at_open,
+                     max_stop_risk=max_stop, friction_gate=gate, option=option)
 
-        # 2. Evaluate exits & staged winner trimming on every open position using THIS completed bar (available at close_dt).
-        for sym in list(positions):
+        eq_open = book.equity(at_open)
+        blocked |= eq_open <= day_floor
+        exposure.append(book.value(at_open) / eq_open if eq_open > 0 else 0.)
+        adverse_close = _adverse(_news or {}, closed)[0] if selector else {}
+        for sym in list(book.lots):
             if sym not in bar_map:
                 continue
-            pos = positions[sym]
             bar = bar_map[sym]
-            if pos["instrument"].startswith("option"):
-                rem_days = max(0, (pos["expiry_day"] - et_day).days)
-                t_yr = max(0.001, rem_days / 365.0)
-                kind = pos["kind"]
-                def _opt_px(spot_v: float) -> float:
-                    p1, _, _ = bs_option_price(spot_v, pos["strike"], t_yr, pos["rv"], kind=kind)
-                    if pos["cap_strike"] is not None:
-                        p2, _, _ = bs_option_price(spot_v, pos["cap_strike"], t_yr, pos["rv"], kind=kind)
-                        return max(0.01, round(p1 - p2, 4))
-                    return p1
-                o_p, h_p, l_p, c_p = _opt_px(bar["open"]), _opt_px(bar["high"]), _opt_px(bar["low"]), _opt_px(bar["close"])
-                eval_bar = {"open": o_p, "high": max(o_p, h_p, l_p, c_p), "low": min(o_p, h_p, l_p, c_p), "close": c_p}
-            else:
+            hist = _history(store, sym, ts, WARMUP_BARS[interval], splits)
+            atr = atr_series(hist, 14, live_rules=True)[-1] if ms else None
+            for lot in list(book.lots[sym]):
                 eval_bar = bar
+                if modeled:
+                    mids = {key: _option_mark(lot, bar[key], opened if key == "open" else closed)
+                            for key in ("open", "high", "low", "close")}
+                    eval_bar = dict(mids, high=max(mids.values()), low=min(mids.values()))
+                context = _exit_context(selector, lot, hist, closed, adverse_close, errors, calendar)
+                if ms:
+                    context["cost_allowance_per_unit"] = 2 * (lot["entry_spread"] + lot["entry_slip"])
+                deferred = book.step(lot, eval_bar, closed, bounds, atr=atr, **context)
+                if deferred:
+                    pending_exits[sym] = dict(reason=deferred)
+            book.sync_core(sym)
+            record_exit(sym, closed)
 
-            pos["low_water"] = min(pos["low_water"], float(eval_bar["low"]))
-            close_at = (bounds[1] - timedelta(minutes=5)) if bounds and pos["profile"].flatten == "session_close" else None
-            expiry_force = pos["instrument"].startswith("option") and (pos["expiry_day"] - et_day).days <= 1
-            ctx = {"now": close_dt, "atr": pos["atr"], "session_close": close_at}
-            if expiry_force:
-                ctx["time_cutoff"] = close_dt
-            actions, next_state = exits.step(pos["profile"], pos["state"], eval_bar, ctx)
-            pos["state"] = next_state
-            mult = pos["multiplier"]
-            r_unit = max(1e-9, pos["state"].initial_risk_per_unit)
-            mfe_r = (pos["state"].high_water - pos["entry_price"]) / r_unit
-            mae_r = (pos["entry_price"] - pos["low_water"]) / r_unit
-            for act in actions:
-                if act.kind in ("reduce", "exit") and act.quantity and act.quantity > 0:
-                    raw_px = float(act.price if act.price is not None else eval_bar["close"])
-                    if pos["instrument"].startswith("option"):
-                        fric = max(0.01, raw_px * 0.015) * cost_mult
-                        fee = 0.0
-                    else:
-                        fric = _friction_per_share(cost_profiles, sym, raw_px, cost_mult)
-                        fee = _sell_fees(float(act.quantity), max(0.01, raw_px - fric))
-                    fill_px = max(0.01, raw_px - fric)
-                    qty_closed = float(act.quantity)
-                    proceeds = qty_closed * fill_px * mult - fee
-                    realized = (fill_px - pos["entry_price"]) * qty_closed * mult - fee
-                    cash += proceeds
-                    total_costs += qty_closed * fric * mult + fee
-                    trades.append({
-                        "entry_id": pos["entry_id"], "symbol": sym, "instrument": pos["instrument"], "playbook": pos["playbook"],
-                        "side": "long", "entry_time": pos["entry_time"], "exit_time": close_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                        "entry_price": round(pos["entry_price"], 4), "exit_price": round(fill_px, 4),
-                        "quantity": qty_closed, "is_trim": 1 if act.kind == "reduce" else 0,
-                        "trim_level": int(pos["state"].scaled_levels_done) if act.kind == "reduce" else 0,
-                        "realized_pnl": round(realized, 2),
-                        "r_multiple": round((fill_px - pos["entry_price"]) / r_unit, 3),
-                        "mfe_r": round(max(0.0, mfe_r), 3), "mae_r": round(max(0.0, mae_r), 3),
-                        "exit_reason": act.reason or ("scale_out" if act.kind == "reduce" else "exit"),
-                        "ai_verdict": pos.get("ai_verdict"), "ai_reason": pos.get("ai_reason"),
-                    })
-            if pos["state"].remaining_quantity <= 0:
-                positions.pop(sym, None)
-
-        # Update completed-bar known marks now that bar_t has finished.
-        for s_sym, s_bar in bar_map.items():
-            known_marks[s_sym] = float(s_bar["close"])
-
-        # 3. Mark portfolio equity at this bar's close (known at close_dt).
-        pos_val = 0.0
-        for sym, pos in positions.items():
-            mark_bar = bar_map.get(sym)
-            if mark_bar is None:
-                hist = store.slice_through(sym, ts_ms, max_bars=1)
-                mark_bar = hist[-1] if hist else None
-            if mark_bar is None:
-                mark_px = pos["entry_price"]
-            elif pos["instrument"].startswith("option"):
-                rem_days = max(0, (pos["expiry_day"] - et_day).days)
-                p1, _, _ = bs_option_price(float(mark_bar["close"]), pos["strike"], max(0.001, rem_days / 365.0), pos["rv"], kind=pos["kind"])
-                if pos["cap_strike"] is not None:
-                    p2, _, _ = bs_option_price(float(mark_bar["close"]), pos["cap_strike"], max(0.001, rem_days / 365.0), pos["rv"], kind=pos["kind"])
-                    mark_px = max(0.01, p1 - p2)
+        book.marks.update({s: b["close"] for s, b in bar_map.items()})
+        if ts == times[-1]:
+            for sym in list(book.lots):
+                if sym in bar_map:
+                    book.reduce(sym, price, news_store.cutoff(closed), "window_end")
                 else:
-                    mark_px = p1
-            else:
-                mark_px = float(mark_bar["close"])
-            pos_val += pos["state"].remaining_quantity * mark_px * pos["multiplier"]
-        equity = cash + pos_val
-        full_equities.append(equity)
-        session_start_equity.setdefault(et_day, equity)
-        session_end_equity[et_day] = equity
-        spy_eq = (starting_equity * (last_spy / spy_base)) if (spy_base and last_spy) else None
-        curve.append({"t": close_dt.strftime("%Y-%m-%dT%H:%M:%SZ"), "equity": round(equity, 2),
-                      "spy_equity": round(spy_eq, 2) if spy_eq is not None else None})
-
-        # Daily loss circuit breaker check (never blocks exits, only new entries).
-        day_start = session_start_equity[et_day]
-        if day_start > 0 and (equity - day_start) / day_start <= -daily_loss_limit:
-            continue
-
-        # Optional per-session AI triage (once per trading day, strictly causal at close_dt).
-        triage = session_triage.get(et_day)
-        if ai_advisor is not None and triage is None:
-            spy_hist = store.slice_through("SPY", ts_ms, max_bars=30)
-            spy_ret = ((spy_hist[-1]["close"] / spy_hist[0]["close"]) - 1.0) * 100.0 if len(spy_hist) >= 2 and spy_hist[0]["close"] > 0 else 0.0
-            triage, _ = ai_advisor.triage_session(as_of=close_dt, snapshot={
-                "benchmark_recent_return_pct": round(spy_ret, 3),
-                "open_positions": len(positions),
-                "equity_vs_start_pct": round((equity / starting_equity - 1.0) * 100.0, 2),
-            })
-            session_triage[et_day] = triage
-
-        # 4. Generate strictly causal signals for NEXT bar open.
-        if ts_ms == end_ms:
-            continue
-
-        if engine == "multi_sleeve" and interval == "1d":
-            bars_slice = {s: store.slice_through(s, ts_ms, max_bars=280) for s in active_symbols}
-            if "SPY" in bars_by_symbol:
-                bars_slice["SPY"] = store.slice_through("SPY", ts_ms, max_bars=280)
-            open_pos_map = {
-                s: {
-                    "quantity": int(p["state"].remaining_quantity),
-                    "shares": int(p["state"].remaining_quantity),
-                    "entry_price": float(p["entry_price"]),
-                    "stop_price": float(p["state"].stop),
-                    "initial_risk": p["state"].initial_risk_per_unit,
-                    "atr": p["atr"],
-                    "opened_at": p["entry_time"],
-                    "sleeve": p["playbook"],
-                }
-                for s, p in positions.items()
-            }
-            try:
-                plan = multi_sleeve.evaluate_portfolio(
-                    close_dt, bars_slice, equity=equity, cash=cash,
-                    open_positions=open_pos_map, working_buy_risk=0.0, config=ms_config,
-                    event_statuses={}, adverse_news={},
-                )
-            except Exception:
-                continue
-            for ex_item in plan.get("exits", ()):
-                ex_sym = ex_item.get("symbol")
-                if ex_sym and ex_sym in positions:
-                    pending_exits[ex_sym] = str(ex_item.get("reason") or "allocator_exit")
-            if len(positions) >= max_positions:
-                continue
-            for item in plan.get("entries", ()):
-                sym = item.get("symbol")
-                if not sym or sym in positions or sym in pending_entries:
+                    errors.add(f"{sym} had no final price. Open position marked at prior close.")
+        equity = book.equity(price)
+        blocked |= equity <= day_floor
+        candidates = []
+        if ts != times[-1] and ms:
+            candidates = _multi_candidates(store, ts, closed, book, cfg, ms, variant, max(peak, equity), entry_state,
+                                           symbols, splits, pending_entries, pending_exits, _news or {}, errors)
+        elif ts != times[-1]:
+            for sym in sorted(set(symbols) & bar_map.keys()):
+                if not selector.fresh and (sym in book.lots or sym in pending_entries or blocked):
                     continue
-                sleeve = item.get("sleeve") or "momentum"
-                prof = _apply_trim_preset(multi_sleeve.sleeve_profile(sleeve, ms_config), trim_preset)
-                hist = bars_slice.get(sym) or []
-                atrs = atr_series(hist, 14) if len(hist) >= 15 else []
-                atr_v = next((a for a in reversed(atrs) if a is not None and a > 0), 0.0)
-                if atr_v <= 0:
+                warmup = WARMUP_BARS[interval]
+                if legacy and interval == "1m":
+                    warmup = 500  # full current session plus the prior close
+                hist = _history(store, sym, ts, warmup, splits)
+                if len(hist) < 25:
                     continue
-                verdict_label, verdict_reason = None, None
-                if ai_advisor is not None:
-                    v, _ = ai_advisor.review_entry(
-                        as_of=close_dt, symbol=sym, playbook=sleeve, side="long",
-                        signal_strength=float(item.get("score") or 0.7),
-                        features={"atr_pct": round(atr_v / max(1e-6, hist[-1]["close"]) * 100, 2),
-                                  "target_weight": item.get("target_weight")},
-                        triage=triage,
-                    )
-                    verdict_label, verdict_reason = v.decision, v.rationale
-                    if v.decision == "veto":
-                        ai_vetoes += 1
-                        qty_est = int((equity * float(item.get("target_weight") or 0.1)) // max(0.01, hist[-1]["close"]))
-                        ai_veto_outcomes.append(_simulate_counterfactual(
-                            store, sym, ts_ms + 1, end_ms, prof, qty_est, atr_v, cost_profiles, cost_mult, interval=interval,
-                        ))
-                        continue
-                    if v.decision == "trim_early":
-                        prof = _apply_trim_preset(prof, "conservative_lock")
-                pending_entries[sym] = {
-                    "direction": 1, "playbook": sleeve, "profile": prof, "atr": atr_v,
-                    "risk_pct": risk_pct, "max_position_pct": max_position_pct,
-                    "target_weight": item.get("target_weight"), "ai_verdict": verdict_label, "ai_reason": verdict_reason,
-                }
-            continue
-
-        if len(positions) >= max_positions:
-            continue
-
-        # Bar-by-bar per-symbol engines: legacy_intraday, single_strategy, auto_select, options_sim.
-        for sym in active_symbols:
-            if sym in positions or sym in pending_entries or sym not in bar_map:
-                continue
-            hist = store.slice_through(sym, ts_ms, max_bars=WARMUP_BARS.get(interval, 220))
-            if len(hist) < 25:
-                continue
-            atrs = atr_series(hist, 14)
-            atr_v = next((a for a in reversed(atrs) if a is not None and a > 0), 0.0)
-            if atr_v <= 0:
-                continue
-            candle_ts = close_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-            direction, strength, playbook, prof = 0, 0.0, strategy_name, exits.paper_default_profile(horizon)
-            eff_risk, eff_max_pos = risk_pct, max_position_pct
-
-            if engine == "legacy_intraday":
-                ev = legacy_intraday.evaluate_ensemble(hist, str(hist[-1]["timestamp"]), cfg.get("intraday_config"), horizon=horizon, interval=interval)
-                direction = int(ev.get("signal") or 0)
-                if direction <= 0:  # Paper stocks are long-only
+                candidate = selector.select(sym, hist, closed, book.skips)
+                if not candidate or sym in book.lots or sym in pending_entries:
                     continue
-                strength = abs(float(ev.get("score") or 0.7))
-                playbook = str(ev.get("primary_strategy") or "legacy_intraday")
-                prof = exits.ExitProfile.from_dict(ev["exit_profile"]) if ev.get("exit_profile") else exits.paper_default_profile(horizon)
-                eff_risk = float(ev.get("risk_pct") or risk_pct)
-                eff_max_pos = float(ev.get("max_position_pct") or max_position_pct)
-            elif engine in ("single_strategy", "options_sim"):
-                try:
-                    resolved = signal_core.resolve_strategy(strategy_name)
-                    spec = signal_core.spec_for(resolved, strategy_params) if signal_core.is_combined(resolved) else signal_core.strategy_spec(resolved)
-                    if resolved in signal_core.MODE_STRATEGIES and resolved != "ai":
-                        spec = signal_core.spec_for(resolved, strategy_params)
-                    ev = signal_core.indicators.evaluate_strategy(spec, hist)
-                    direction = int(ev.get("signal") or 0)
-                    strength = float(ev.get("strength") or 0.6)
-                    playbook = resolved
-                except Exception:
+                if interval != "1d" and closed >= bounds[1] - timedelta(minutes=5):
                     continue
-                if direction == 0 or (not modeled_options and direction < 0):
-                    continue
-            else:  # auto_select: diversified vote across top complementary strategies
-                candidates = cfg.get("auto_strategies") or ["ema", "rsi_reversion", "macd", "adx", "vwap"]
-                votes = []
-                for cand in candidates:
-                    try:
-                        res = signal_core.resolve_strategy(cand)
-                        spec = signal_core.spec_for(res, {}) if (signal_core.is_combined(res) or res in signal_core.MODE_STRATEGIES) else res
-                        ev = signal_core.indicators.evaluate_strategy(spec, hist)
-                        if int(ev.get("signal") or 0) > 0:
-                            votes.append((float(ev.get("strength") or 0.6), res))
-                    except Exception:
-                        continue
-                if not votes:
-                    continue
-                votes.sort(key=lambda item: -item[0])
-                direction, strength, playbook = 1, votes[0][0], votes[0][1]
+                atr = atr_series(hist, 14)[-1]
+                if atr and atr > 0:
+                    candidates.append(dict(candidate, symbol=sym, atr=atr, hist=hist))
+            candidates.sort(key=lambda c: (-c["strength"], c["symbol"], c["playbook"]))
 
-            prof = _apply_trim_preset(prof, trim_preset)
-            verdict_label, verdict_reason = None, None
-            if ai_advisor is not None:
-                recent_ret = ((hist[-1]["close"] / hist[-6]["close"]) - 1.0) * 100.0 if len(hist) >= 6 and hist[-6]["close"] > 0 else 0.0
-                v, _ = ai_advisor.review_entry(
-                    as_of=close_dt, symbol=sym, playbook=playbook, side="long" if direction > 0 else "short",
-                    signal_strength=strength,
-                    features={
-                        "atr_pct": round(atr_v / max(1e-6, hist[-1]["close"]) * 100.0, 2),
-                        "recent_5bar_return_pct": round(recent_ret, 2),
-                        "bar_range_vs_atr": round((hist[-1]["high"] - hist[-1]["low"]) / atr_v, 2),
-                        "open_positions": len(positions),
-                    },
-                    triage=triage,
-                )
-                verdict_label, verdict_reason = v.decision, v.rationale
-                if v.decision == "veto":
-                    ai_vetoes += 1
-                    stop_d = risk.atr_stop_distance(atr_v, prof.stop_atr)
-                    qty_est = int((equity * eff_risk) // max(0.01, stop_d)) if stop_d > 0 else 0
-                    ai_veto_outcomes.append(_simulate_counterfactual(
-                        store, sym, ts_ms + 1, end_ms, prof, qty_est, atr_v, cost_profiles, cost_mult,
-                        interval=interval, modeled_options=modeled_options, direction=direction,
-                        option_dte=int(cfg.get("option_dte", 30 if interval == "1d" else 5)),
-                        option_stop_pct=float(cfg.get("option_stop_pct", 0.35)),
-                        trim_preset=trim_preset, equity_ref=equity, risk_pct=eff_risk,
-                    ))
-                    continue
-                if v.decision == "trim_early":
-                    prof = _apply_trim_preset(prof, "conservative_lock")
-
-            pending_entries[sym] = {
-                "direction": direction, "playbook": playbook, "profile": prof, "atr": atr_v,
-                "risk_pct": eff_risk, "max_position_pct": eff_max_pos,
-                "ai_verdict": verdict_label, "ai_reason": verdict_reason,
-            }
-
-    # Close any open positions cleanly at final window close for fair single-window P&L accounting.
-    final_bars = timeline_bars[end_ms]
-    for sym in list(positions):
-        pos = positions.pop(sym)
-        bar = final_bars.get(sym) or store.slice_through(sym, end_ms, max_bars=1)[-1]
-        if pos["instrument"].startswith("option"):
-            rem_days = max(0, (pos["expiry_day"] - _bar_et_date(bar)).days)
-            p1, _, _ = bs_option_price(float(bar["close"]), pos["strike"], max(0.001, rem_days / 365.0), pos["rv"], kind=pos["kind"])
-            raw_px = max(0.01, p1 - bs_option_price(float(bar["close"]), pos["cap_strike"], max(0.001, rem_days / 365.0), pos["rv"], kind=pos["kind"])[0]) if pos["cap_strike"] else p1
-            fric = max(0.01, raw_px * 0.015) * cost_mult
-            fee = 0.0
+        if blocked:
+            book.skips["daily_loss"] += len(candidates) + len(pending_entries)
+            pending_entries.clear()
         else:
-            raw_px = float(bar["close"])
-            fric = _friction_per_share(cost_profiles, sym, raw_px, cost_mult)
-            fee = _sell_fees(pos["state"].remaining_quantity, max(0.01, raw_px - fric))
-        fill_px = max(0.01, raw_px - fric)
-        qty_closed = pos["state"].remaining_quantity
-        mult = pos["multiplier"]
-        realized = (fill_px - pos["entry_price"]) * qty_closed * mult - fee
-        cash += qty_closed * fill_px * mult - fee
-        total_costs += qty_closed * fric * mult + fee
-        r_unit = max(1e-9, pos["state"].initial_risk_per_unit)
-        trades.append({
-            "entry_id": pos["entry_id"], "symbol": sym, "instrument": pos["instrument"], "playbook": pos["playbook"],
-            "side": "long", "entry_time": pos["entry_time"], "exit_time": bar["timestamp"],
-            "entry_price": round(pos["entry_price"], 4), "exit_price": round(fill_px, 4),
-            "quantity": qty_closed, "is_trim": 0, "trim_level": 0,
-            "realized_pnl": round(realized, 2),
-            "r_multiple": round((fill_px - pos["entry_price"]) / r_unit, 3),
-            "mfe_r": round(max(0.0, (pos["state"].high_water - pos["entry_price"]) / r_unit), 3),
-            "mae_r": round(max(0.0, (pos["entry_price"] - pos["low_water"]) / r_unit), 3),
-            "exit_reason": "window_end", "ai_verdict": pos.get("ai_verdict"), "ai_reason": pos.get("ai_reason"),
-        })
+            for order in candidates:
+                sym = order["symbol"]
+                if sym in pending_entries or sym in pending_exits:
+                    continue
+                hist = order.pop("hist")
+                if not ms:
+                    order["max_position_pct"] = min(order["max_position_pct"], cfg.get("max_position_pct", 1.))
+                    order["risk_pct"] = min(order["risk_pct"], cfg.get("risk_pct", 1.))
+                order["profile"] = exits.apply_trim_preset(order["profile"], cfg.get("trim_preset"))
+                if ai_advisor and order["playbook"] != "defensive":
+                    if triage is None:
+                        recent = _history(store, "SPY", ts, 30, splits)
+                        change = 100 * (recent[-1]["close"] / recent[0]["close"] - 1) if recent else 0.
+                        triage, _ = ai_advisor.triage_session(as_of=closed, snapshot={
+                            "benchmark_recent_return_pct": change, "open_positions": len(book.lots),
+                            "equity_vs_start_pct": 100 * (equity / starting_equity - 1)})
+                        charge_ai()
+                    last = hist[-1]
+                    unavailable = ai_advisor.stats.unavailable_reviews
+                    verdict, _ = ai_advisor.review_entry(
+                        as_of=closed, symbol=sym, playbook=order["playbook"], triage=triage,
+                        side="long" if order["direction"] > 0 else "short", signal_strength=order["strength"],
+                        features={"atr_pct": order["atr"] / last["close"] * 100,
+                                  "target_weight": order.get("target_weight"),
+                                  "recent_5bar_return_pct": 100 * (last["close"] / hist[-6]["close"] - 1)
+                                  if len(hist) >= 6 else None,
+                                  "bar_range_vs_atr": (last["high"] - last["low"]) / order["atr"],
+                                  "open_positions": len(book.lots)})
+                    charge_ai()
+                    if ai_advisor.stats.unavailable_reviews > unavailable:
+                        book.skips["ai_unavailable"] += 1
+                        continue
+                    if verdict.decision == "veto":
+                        vetoes += 1
+                        continue
+                    if verdict.decision == "trim_early":
+                        order["profile"] = exits.apply_trim_preset(order["profile"], "conservative_lock")
+                    order.update(ai_verdict=verdict.decision, ai_reason=verdict.rationale)
+                pending_entries[sym] = dict(order, delay=cfg.get("delay_bars", 0), day=day,
+                                            due=_next_bar(closed, interval))
 
-    if curve:
-        curve[-1]["equity"] = round(cash, 2)
-    if full_equities:
-        full_equities[-1] = cash
-    if session_end_equity:
-        last_day = max(session_end_equity)
-        session_end_equity[last_day] = cash
-    session_equities = [session_end_equity[d] for d in sorted(session_end_equity)]
-
-    # Compute drawdown on full-resolution marks BEFORE downsampling the stored chart curve.
-    metrics = _compute_run_metrics(
-        starting_equity=starting_equity, ending_equity=cash, trades=trades,
-        full_equities=full_equities, session_equities=session_equities,
-        spy_return_pct=store.spy_return_pct(start_date, end_date), total_costs=total_costs,
-        ai_vetoes=ai_vetoes, ai_veto_outcomes=ai_veto_outcomes, modeled_options=modeled_options,
-    )
+        last_equity = book.equity(price)
+        peak = max(peak, last_equity)
+        if last_equity <= day_floor:
+            blocked = True
+            book.skips["daily_loss"] += len(pending_entries)
+            pending_entries.clear()
+        spy_eq = price_eq = None
+        if "SPY" in bar_map:
+            spy_bar = bar_map["SPY"]
+            if spy is None:
+                spy = SpyLedger(starting_equity, spy_bar["open"])
+            action = events.get(str(day), {}).get("SPY", {})
+            spy_eq, price_eq = spy.mark(str(day), spy_bar["close"], dividend=action.get("cash", 0.),
+                                       split=action.get("split", 1.), final=ts == spy_last[day])
+        curve.append(dict(t=news_store.cutoff(closed), equity=last_equity, spy_equity=spy_eq,
+                          spy_price_equity=price_eq, cash=book.cash, receivable=sum(book.receivables.values())))
+        row = dict(date=str(day), equity=last_equity, spy_equity=spy_eq, spy_price_equity=price_eq)
+        if daily and daily[-1]["date"] == row["date"]:
+            daily[-1] = row
+        else:
+            daily.append(row)
+    if not curve:
+        raise SimLabError("Simulation cancelled before the first close.")
+    ai_complete = not ai_advisor or ai_advisor.stats.budget_skips + ai_advisor.stats.errors == ai_skips
+    if not ai_complete:
+        errors.add("AI coverage incomplete. Some reviews were unavailable or over budget.")
+    metrics = run_metrics(book, starting_equity, curve, daily, exposure, errors, modeled=modeled,
+                          variant=variant, ai_vetoes=vetoes, peak=peak)
+    expected = sessions(start_date, end_date)
+    missing = {d for days in gaps.values() for d in days}
+    if missing or _actions is None or _actions.get("errors"):
+        # Preserve diagnostics in the blocked benchmark report. Headline
+        # comparisons require the full interval and known distributions.
+        metrics.update(spy_return_pct=None, alpha_pct=None)
+    metrics.update(missing_sessions=len(missing),
+                   warmup_missing_sessions=len({d for days in warmup_gaps.values() for d in days}),
+                   warmup_missing_by_symbol={s: len(v) for s, v in sorted(warmup_gaps.items())},
+                   missing_by_symbol={s: len(v) for s, v in sorted(gaps.items())},
+                   ai_coverage_complete=ai_complete,
+                   ai_spent_usd=round(ai_advisor.stats.spent_usd - spent_start, 8) if ai_advisor else 0.,
+                   truncated=bool(expected and (expected[0] in missing or expected[-1] in missing)),
+                   net_pnl_usd=round(last_equity - starting_equity, 8), delay_bars=cfg.get("delay_bars", 0),
+                   fresh_entries=gate, policy_version=policy_version(engine))
     if len(curve) > 400:
         step = (len(curve) - 1) / 399.0
         curve = [curve[round(i * step)] for i in range(400)]
-    return {
-        "start_date": start_date.isoformat(),
-        "end_date": end_date.isoformat(),
-        "symbols": active_symbols,
-        "metrics": metrics,
-        "curve": curve,
-        "trades": trades,
-    }
+    return dict(start_date=start_date.isoformat(), end_date=end_date.isoformat(), symbols=list(symbols),
+                metrics=metrics, curve=curve, trades=book.trades)
 
 
 def _worker_run(job: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1240,7 +1129,7 @@ def _worker_run(job: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         end_date=date.fromisoformat(job["end_date"]),
         starting_equity=job["starting_equity"],
         config=job["config"],
-        ai_advisor=None,
+        _actions=job["actions"], _news=job["news"],
     )
     return job["meta"], result
 
@@ -1250,6 +1139,11 @@ def _worker_run(job: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
 def _save_run(db_path: Path, experiment_id: str, meta: dict[str, Any], result: dict[str, Any]) -> str:
     run_id = uuid4().hex
     m = result["metrics"]
+    # v22 stores the fill columns separately. Preserve additional evidence in
+    # the same transaction without rewriting existing rows or changing DDL.
+    extras = [{k: tr[k] for k in ("entry_id", "gross_pnl", "trading_costs", "dividend", "risk_dollars",
+                                  "holding_minutes", "regime", "cluster", "signal_strength") if k in tr}
+              for tr in result["trades"]]
     with transaction(db_path) as conn:
         conn.execute(
             """INSERT INTO sim_runs (
@@ -1267,7 +1161,7 @@ def _save_run(db_path: Path, experiment_id: str, meta: dict[str, Any], result: d
                 m["expectancy_r"], m["max_drawdown_pct"], m["sharpe"], m["sortino"],
                 m["cost_drag_pct"], m["avg_mfe_r"], m["avg_mae_r"], m["total_trades"],
                 m["trimmed_trades"], m["ai_vetoes"], m["ai_veto_accuracy"],
-                json.dumps(m, separators=(",", ":")), json.dumps(result["curve"], separators=(",", ":")),
+                json.dumps(dict(m, _fills=extras), separators=(",", ":")), json.dumps(result["curve"], separators=(",", ":")),
             ),
         )
         for tr in result["trades"]:
@@ -1292,41 +1186,16 @@ def _save_run(db_path: Path, experiment_id: str, meta: dict[str, Any], result: d
     return run_id
 
 
-def _summarize_experiment(runs: list[dict[str, Any]]) -> dict[str, Any]:
-    by_variant: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for r in runs:
-        by_variant[r["variant"]].append(r)
-    summary_variants = {}
-    for var, items in by_variant.items():
-        rets = [float(x["return_pct"]) for x in items]
-        pnls = [float(x["net_pnl"]) for x in items]
-        alphas = [float(x["alpha_pct"]) for x in items if x["alpha_pct"] is not None]
-        pfs = [float(x["profit_factor"]) for x in items if x["profit_factor"] is not None and x["profit_factor"] < 90]
-        dds = [float(x["max_drawdown_pct"]) for x in items if x["max_drawdown_pct"] is not None]
-        pos_days = sum(1 for p in pnls if p > 0)
-        summary_variants[var] = {
-            "runs": len(items),
-            "positive_runs": pos_days,
-            "positive_run_pct": round(pos_days / len(items) * 100.0, 2) if items else 0.0,
-            "total_net_pnl": round(sum(pnls), 2),
-            "avg_return_pct": round(sum(rets) / len(rets), 4) if rets else 0.0,
-            "avg_alpha_pct": round(sum(alphas) / len(alphas), 4) if alphas else None,
-            "avg_profit_factor": round(sum(pfs) / len(pfs), 3) if pfs else None,
-            "worst_drawdown_pct": round(max(dds), 3) if dds else 0.0,
-            "total_trades": sum(int(x["total_trades"]) for x in items),
-            "trimmed_trades": sum(int(x["trimmed_trades"]) for x in items),
-            "ai_vetoes": sum(int(x["ai_vetoes"]) for x in items),
-        }
-    return {"variants": summary_variants, "total_runs": len(runs)}
-
-
 def _execute_experiment(
     db_path: Path,
     experiment_id: str,
     spec: dict[str, Any],
     cancel_ev: threading.Event,
     mock_ai_fn=None,
+    *,
+    profile_id: str,
 ) -> None:
+    advisor = None
     try:
         with transaction(db_path) as conn:
             conn.execute("UPDATE sim_experiments SET status = 'running' WHERE id = ?", (experiment_id,))
@@ -1334,12 +1203,19 @@ def _execute_experiment(
         interval = spec["interval"]
         start_d = date.fromisoformat(spec["start_date"])
         end_d = date.fromisoformat(spec["end_date"])
-        bars = load_bars_bundle(db_path, symbols, interval, start_d, end_d)
+        wanted = references(spec)
+        bars = load_bars_bundle(db_path, wanted, interval, start_d, end_d)
         store = CausalBarStore(bars)
         days = store.trading_days(symbols, start_d, end_d)
-        windows = plan_windows(days, granularity=spec["granularity"], window_days=spec["window_days"], max_runs=spec["max_runs"])
+        windows = plan_windows(days, granularity=spec["granularity"], window_days=spec["window_days"],
+                               max_runs=spec["max_runs"])
+        if spec["granularity"] == "continuous" and windows:
+            windows = [(start_d, end_d)]
         if not windows:
             raise SimLabError("No cached trading sessions found in that date range and interval.")
+        actions = _load_actions(db_path, wanted, _warmup_start(start_d, interval), end_d,
+                                profile_id=profile_id, interval=interval)
+        news = _load_news(db_path, wanted, start_d, end_d)
 
         variants: list[tuple[str, bool, dict[str, Any]]] = []
         base_cfg = dict(spec.get("config") or {})
@@ -1361,10 +1237,12 @@ def _execute_experiment(
         non_ai_jobs = []
         ai_jobs = []
         for w_start, w_end in windows:
+            window_bars = store.window(w_start, w_end, interval) if len(windows) > 1 else bars
             for var_name, use_ai, v_cfg in variants:
                 entry = {
+                    "actions": actions, "news": news,
                     "meta": {"variant": var_name, "ai_enabled": use_ai},
-                    "bars": bars, "symbols": symbols, "engine": spec["engine"], "interval": interval,
+                    "bars": window_bars, "symbols": symbols, "engine": spec["engine"], "interval": interval,
                     "start_date": w_start.isoformat(), "end_date": w_end.isoformat(),
                     "starting_equity": float(spec["starting_equity"]), "config": v_cfg,
                 }
@@ -1376,7 +1254,7 @@ def _execute_experiment(
         workers = max(1, min(MAX_WORKERS, int(spec.get("workers") or DEFAULT_WORKERS)))
         # Run Non-AI jobs in parallel across CPU cores using safe spawn context.
         if non_ai_jobs:
-            if workers > 1 and len(non_ai_jobs) > 1:
+            if (workers > 1 and len(non_ai_jobs) > 1) or threading.current_thread().name.startswith("sim-lab-"):
                 ctx = multiprocessing.get_context("spawn")
                 with ProcessPoolExecutor(max_workers=min(workers, len(non_ai_jobs)), mp_context=ctx) as pool:
                     futures = [pool.submit(_worker_run, job) for job in non_ai_jobs]
@@ -1408,14 +1286,15 @@ def _execute_experiment(
                     job["bars"], symbols=job["symbols"], engine=job["engine"], interval=job["interval"],
                     start_date=date.fromisoformat(job["start_date"]), end_date=date.fromisoformat(job["end_date"]),
                     starting_equity=job["starting_equity"], config=job["config"], ai_advisor=advisor, cancel_ev=cancel_ev,
+                    _actions=job["actions"], _news=job["news"],
                 )
                 if not cancel_ev.is_set():
                     _save_run(db_path, experiment_id, job["meta"], result)
             ai_spent = advisor.stats.spent_usd
 
         with _reader(db_path) as conn:
-            saved_runs = [dict(r) for r in conn.execute("SELECT * FROM sim_runs WHERE experiment_id = ?", (experiment_id,))]
-        summary = _summarize_experiment(saved_runs)
+            saved_runs = [dict(r) for r in conn.execute(_RUN_PROJECTION, (experiment_id,))]
+        summary = _summarize_experiment(saved_runs, spec)
         final_status = "cancelled" if cancel_ev.is_set() else "completed"
         with transaction(db_path) as conn:
             conn.execute(
@@ -1428,13 +1307,26 @@ def _execute_experiment(
         log.exception("Causal lab experiment %s failed", experiment_id)
         with transaction(db_path) as conn:
             conn.execute(
-                "UPDATE sim_experiments SET status = 'failed', error = ?, finished_at = ? WHERE id = ?",
-                (str(exc)[:500], stamp(datetime.now(UTC)), experiment_id),
+                "UPDATE sim_experiments SET status = 'failed', ai_spent_usd = ?, error = ?, finished_at = ? WHERE id = ?",
+                (advisor.stats.spent_usd if advisor else 0., str(exc)[:500], stamp(datetime.now(UTC)), experiment_id),
             )
     finally:
         with _active_lock:
             _cancel_events.pop(experiment_id, None)
             _active_threads.pop(experiment_id, None)
+
+
+def recover_orphans(db_path: Path):
+    """The Lab's worker threads cannot survive a workstation restart."""
+    with _active_lock, transaction(db_path) as conn:
+        active = tuple(_active_threads)
+        exclude = " AND id NOT IN (" + ",".join("?" for _ in active) + ")" if active else ""
+        return conn.execute(
+            """UPDATE sim_experiments SET status='failed', finished_at=?,
+                      error='Lab worker interrupted by a restart. Saved runs retained.'
+               WHERE status IN ('queued','running')""" + exclude,
+            (stamp(datetime.now(UTC)), *active),
+        ).rowcount
 
 
 def start_experiment(
@@ -1468,15 +1360,23 @@ def start_experiment(
         raise SimLabError(f"Unsupported interval '{interval}'.")
     if ai_mode not in SUPPORTED_AI_MODES:
         raise SimLabError(f"Unsupported ai_mode '{ai_mode}'.")
-    clean_symbols = list(dict.fromkeys(str(s).strip().upper() for s in symbols if str(s).strip()))[:MAX_SYMBOLS_PER_EXPERIMENT]
+    _validate_config(config or {}, engine, interval)
+    if compare_config:
+        if ai_mode == "paired_ab":
+            raise SimLabError("Paired AI requires identical strategy settings.")
+        _validate_config({**(config or {}), **compare_config}, engine, interval)
+    clean_symbols = list(dict.fromkeys(universe.normalize_ticker(s) for s in symbols if str(s).strip()))[:MAX_SYMBOLS_PER_EXPERIMENT]
     if not clean_symbols:
         raise SimLabError("Select at least one symbol.")
     s_date, e_date = date.fromisoformat(start_date), date.fromisoformat(end_date)
+    if s_date.year < 1900 or e_date.year > 2200 or e_date.year - s_date.year > 100:
+        raise SimLabError("Unsupported research date range.")
     if s_date > e_date:
         raise SimLabError("start_date must be on or before end_date.")
     eff_workers = max(1, min(MAX_WORKERS, int(workers)))
     exp_id = "sim_" + uuid4().hex
     spec = {
+        "continuous": granularity == "continuous", "policy_version": policy_version(engine),
         "engine": engine, "granularity": granularity, "interval": interval, "symbols": clean_symbols,
         "start_date": s_date.isoformat(), "end_date": e_date.isoformat(), "window_days": max(1, int(window_days)),
         "max_runs": max(1, min(MAX_RUNS_PER_EXPERIMENT, int(max_runs))),
@@ -1485,40 +1385,52 @@ def start_experiment(
         "config": dict(config or {}), "compare_config": dict(compare_config) if compare_config else None,
     }
     created = stamp(datetime.now(UTC))
-    with transaction(db_path) as conn:
-        conn.execute(
-            """INSERT INTO sim_experiments (
-                id, profile_id, name, mode, granularity, interval, ai_mode, blind_dates,
-                ai_budget_usd, ai_spent_usd, workers, config_json, status, progress_done, progress_total, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, 'queued', 0, 0, ?)""",
-            (
-                exp_id, str(profile_id), name.strip()[:120] or f"{engine} {interval}",
-                engine, granularity, interval, ai_mode, int(bool(blind_dates)),
-                spec["ai_budget_usd"], eff_workers, json.dumps(spec, separators=(",", ":")), created,
-            ),
-        )
-
-    if not synchronous:
-        with _active_lock:
-            running = sum(1 for th in _active_threads.values() if th.is_alive())
-            if running >= MAX_ACTIVE_EXPERIMENTS:
-                raise SimLabError(f"At most {MAX_ACTIVE_EXPERIMENTS} background Lab experiments can run concurrently. Wait or cancel one first.")
-
     cancel_ev = threading.Event()
-    if synchronous:
-        _execute_experiment(Path(db_path), exp_id, spec, cancel_ev, mock_ai_fn=mock_ai_fn)
-        return get_experiment(db_path, exp_id)
+    if not synchronous:
+        thread = threading.Thread(
+            target=_execute_experiment,
+            args=(Path(db_path), exp_id, spec, cancel_ev, mock_ai_fn),
+            kwargs={"profile_id": str(profile_id)},
+            name=f"sim-lab-{exp_id[:10]}",
+            daemon=True,
+        )
+        # A registered thread reserves its slot even before start() runs.
+        with _active_lock:
+            if len(_active_threads) >= MAX_ACTIVE_EXPERIMENTS:
+                raise SimLabError(f"At most {MAX_ACTIVE_EXPERIMENTS} background Lab experiments can run concurrently. Wait or cancel one first.")
+            _cancel_events[exp_id] = cancel_ev
+            _active_threads[exp_id] = thread
 
-    thread = threading.Thread(
-        target=_execute_experiment,
-        args=(Path(db_path), exp_id, spec, cancel_ev, mock_ai_fn),
-        name=f"sim-lab-{exp_id[:10]}",
-        daemon=True,
-    )
-    with _active_lock:
-        _cancel_events[exp_id] = cancel_ev
-        _active_threads[exp_id] = thread
-    thread.start()
+    inserted = False
+    try:
+        with transaction(db_path) as conn:
+            conn.execute(
+                """INSERT INTO sim_experiments (
+                    id, profile_id, name, mode, granularity, interval, ai_mode, blind_dates,
+                    ai_budget_usd, ai_spent_usd, workers, config_json, status, progress_done, progress_total, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, 'queued', 0, 0, ?)""",
+                (
+                    exp_id, str(profile_id), name.strip()[:120] or f"{engine} {interval}",
+                    engine, "multi_day" if granularity == "continuous" else granularity, interval, ai_mode, int(bool(blind_dates)),
+                    spec["ai_budget_usd"], eff_workers, json.dumps(spec, separators=(",", ":")), created,
+                ),
+            )
+        inserted = True
+        if not synchronous:
+            thread.start()
+    except Exception:
+        if not synchronous:
+            with _active_lock:
+                _cancel_events.pop(exp_id, None)
+                _active_threads.pop(exp_id, None)
+            if inserted:
+                with transaction(db_path) as conn:
+                    conn.execute("""UPDATE sim_experiments SET status='failed', finished_at=?, error='Worker could not start.'
+                                    WHERE id=? AND status='queued'""", (stamp(datetime.now(UTC)), exp_id))
+        raise
+    if synchronous:
+        _execute_experiment(Path(db_path), exp_id, spec, cancel_ev, mock_ai_fn=mock_ai_fn,
+                            profile_id=str(profile_id))
     return get_experiment(db_path, exp_id)
 
 
@@ -1542,50 +1454,70 @@ def delete_experiment(db_path: Path, experiment_id: str) -> bool:
     return cur.rowcount > 0
 
 
+_RUN_PROJECTION = """
+    SELECT id, experiment_id, variant, ai_enabled, start_date, end_date, symbols_json,
+           starting_equity, ending_equity, net_pnl, return_pct, spy_return_pct, alpha_pct,
+           win_rate, profit_factor, expectancy_r, max_drawdown_pct, sharpe, sortino,
+           cost_drag_pct, avg_mfe_r, avg_mae_r, total_trades, trimmed_trades,
+           ai_vetoes, ai_veto_accuracy, json_remove(metrics_json, '$._fills') AS metrics_json
+    FROM sim_runs WHERE experiment_id = ? ORDER BY start_date, variant
+"""
+
+
+def _experiment_item(conn, row, *, detail):
+    item = dict(row)
+    cfg = item["config"] = json.loads(item.pop("config_json"))
+    summary = json.loads(item.pop("summary_json") or "{}")
+    item["blind_dates"] = bool(item["blind_dates"])
+    if cfg.get("continuous"):
+        item["granularity"] = "continuous"
+    runs = []
+    if detail or (summary and summary.get("summary_version") != POLICY_VERSION):
+        runs = [dict(r) for r in conn.execute(_RUN_PROJECTION, (item["id"],))]
+        for r in runs:
+            m = r["metrics"] = json.loads(r.pop("metrics_json"))
+            if "entry_wins_usd" not in m and detail:
+                # v22 omitted entry_id. Its simulator held at most one lot
+                # per symbol/open, so the indexed fills recover each entry.
+                totals = conn.execute("""
+                    SELECT SUM(MAX(pnl,0)), SUM(MAX(-pnl,0)) FROM (
+                        SELECT SUM(realized_pnl) pnl FROM sim_trades
+                         WHERE run_id=? GROUP BY symbol, entry_time)""", (r["id"],)).fetchone()
+                m.update(entry_wins_usd=totals[0] or 0., entry_losses_usd=totals[1] or 0.)
+        if runs and summary.get("summary_version") != POLICY_VERSION:
+            summary = _summarize_experiment(runs, cfg)
+    item["summary"] = summary or None
+    if detail:
+        pairs = {p["ai_run_id"]: p["ai_lift_pnl"] for p in summary.get("paired_ai", {}).get("pairs", [])}
+        for r in runs:
+            r["symbols"] = json.loads(r.pop("symbols_json"))
+            r["ai_enabled"] = bool(r["ai_enabled"])
+            m = r.pop("metrics")
+            for key in ("trim_realized_pnl", "full_exit_realized_pnl", "ai_cost_usd", "ai_spent_usd",
+                        "ai_coverage_complete", "gross_pnl",
+                        "benchmark", "coverage_errors", "exposure_pct", "turnover_pct", "total_costs"):
+                r[key] = m.get(key)
+            r["trial"] = m.get("variant")
+            r["ai_lift_pnl"] = pairs.get(r["id"])
+            r["modeled_options"] = bool(m.get("modeled_options"))
+            r["research_only"] = True
+        item["runs"] = runs
+    return item
+
+
 def list_experiments(db_path: Path, profile_id: str, *, limit: int = 40) -> list[dict[str, Any]]:
     with _reader(db_path) as conn:
         rows = conn.execute(
             "SELECT * FROM sim_experiments WHERE profile_id = ? ORDER BY created_at DESC LIMIT ?",
             (str(profile_id), max(1, min(100, int(limit)))),
         ).fetchall()
-    out = []
-    for row in rows:
-        item = dict(row)
-        item["config"] = json.loads(item.pop("config_json"))
-        item["summary"] = json.loads(item.pop("summary_json")) if item.get("summary_json") else None
-        item["blind_dates"] = bool(item["blind_dates"])
-        out.append(item)
-    return out
+        return [_experiment_item(conn, row, detail=False) for row in rows]
 
 
 def get_experiment(db_path: Path, experiment_id: str) -> dict[str, Any] | None:
     with _reader(db_path) as conn:
         row = conn.execute("SELECT * FROM sim_experiments WHERE id = ?", (experiment_id,)).fetchone()
-        if not row:
-            return None
-        runs = [dict(r) for r in conn.execute(
-            """SELECT id, experiment_id, variant, ai_enabled, start_date, end_date, symbols_json,
-                      starting_equity, ending_equity, net_pnl, return_pct, spy_return_pct, alpha_pct,
-                      win_rate, profit_factor, expectancy_r, max_drawdown_pct, sharpe, sortino,
-                      cost_drag_pct, avg_mfe_r, avg_mae_r, total_trades, trimmed_trades,
-                      ai_vetoes, ai_veto_accuracy, metrics_json
-               FROM sim_runs WHERE experiment_id = ? ORDER BY start_date, variant""",
-            (experiment_id,),
-        )]
-    item = dict(row)
-    item["config"] = json.loads(item.pop("config_json"))
-    item["summary"] = json.loads(item.pop("summary_json")) if item.get("summary_json") else None
-    item["blind_dates"] = bool(item["blind_dates"])
-    for r in runs:
-        r["symbols"] = json.loads(r.pop("symbols_json"))
-        r["ai_enabled"] = bool(r["ai_enabled"])
-        m = json.loads(r.pop("metrics_json"))
-        r["trim_realized_pnl"] = m.get("trim_realized_pnl", 0.0)
-        r["full_exit_realized_pnl"] = m.get("full_exit_realized_pnl", 0.0)
-        r["ai_lift_pnl"] = m.get("ai_lift_pnl")
-        r["modeled_options"] = bool(m.get("modeled_options"))
-    item["runs"] = runs
-    return item
+        return _experiment_item(conn, row, detail=True) if row else None
 
 
 def get_run_experiment_id(db_path: Path, run_id: str) -> str | None:
@@ -1599,6 +1531,9 @@ def get_run_detail(db_path: Path, run_id: str, *, limit: int = 500, offset: int 
         row = conn.execute("SELECT * FROM sim_runs WHERE id = ?", (run_id,)).fetchone()
         if not row:
             return None
+        summary_row = conn.execute("SELECT summary_json FROM sim_experiments WHERE id=?",
+                                   (row["experiment_id"],)).fetchone()
+        summary = json.loads(summary_row[0] or "{}")
         total_rows = conn.execute("SELECT COUNT(*) FROM sim_trades WHERE run_id = ?", (run_id,)).fetchone()[0]
         trades = [dict(t) for t in conn.execute(
             "SELECT * FROM sim_trades WHERE run_id = ? ORDER BY id LIMIT ? OFFSET ?",
@@ -1609,7 +1544,16 @@ def get_run_detail(db_path: Path, run_id: str, *, limit: int = 500, offset: int 
     item["metrics"] = json.loads(item.pop("metrics_json"))
     item["curve"] = json.loads(item.pop("curve_json"))
     item["ai_enabled"] = bool(item["ai_enabled"])
-    for t in trades:
+    metrics = item["metrics"]
+    metrics["research_only"] = True
+    matches = summary.get("paired_ai", {}).get("pairs", [])
+    metrics["ai_lift_pnl"] = next((p["ai_lift_pnl"] for p in matches if p["ai_run_id"] == run_id), None)
+    if "coverage_errors" not in metrics:
+        metrics["coverage_errors"] = ["Legacy experiment. Corporate actions and matched sessions unverified."]
+    extras = metrics.pop("_fills", [])
+    for i, t in enumerate(trades, max(0, int(offset))):
+        if i < len(extras):
+            t.update(extras[i])
         t["is_trim"] = bool(t["is_trim"])
     item["trades"] = trades
     item["trades_total"] = int(total_rows)

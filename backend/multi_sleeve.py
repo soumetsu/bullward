@@ -5,13 +5,18 @@ from datetime import UTC, datetime, timedelta
 from math import floor, sqrt
 from statistics import mean, stdev
 
-from . import exits, risk, universe
+from . import costs, exits, risk, ticker_ranking, universe
+from .timeframes import EASTERN, session_bounds
 
 SESSIONS_PER_YEAR = 252
 MOMENTUM_WINDOWS = ((63, .25), (126, .35), (252, .40))
 MOMENTUM_SKIP = 5
 MIN_DEFENSIVE_BARS = 5
 STOCK_SLEEVES = ("momentum", "mean_reversion", "breakout_continuation")
+VARIANT_VERSION = "multi-sleeve-101.1"
+VARIANTS = ("control", "A", "B", "C", "D")
+CORE = "spy_core"
+COOLDOWN_SESSIONS = 3
 UNAVAILABLE_EVENT = {
     "blocked": False, "status": "calendar_unavailable", "reason": "Event calendar unavailable.",
     "event_kind": None, "event_date": None, "trading_days_away": None,
@@ -108,7 +113,30 @@ def _moment(value):
     return result.astimezone(UTC) if result.tzinfo is not None else result.replace(tzinfo=UTC)
 
 
+class ReplayWindow(list):
+    """A single window of immutable Lab bars. Keep normalization local to one replay."""
+    def __init__(self, bars, cache):
+        super().__init__(bars)
+        self.cache = cache
+
+
 def _history(bars, cutoff):
+    if isinstance(bars, ReplayWindow):
+        # Cache individual observations only. Recheck cutoff on every window,
+        # and preserve the standard last-observation and ordering rules.
+        daily = {}
+        for raw in bars:
+            key = id(raw)
+            pair = bars.cache.get(key)
+            if pair is None or pair[0] is not raw:
+                parsed = _history([raw], cutoff)
+                if not parsed:
+                    continue
+                pair = bars.cache[key] = (raw, parsed[0])
+            bar = pair[1]
+            if bar["timestamp"] <= cutoff:
+                daily[bar["timestamp"]] = bar
+        return list(map(daily.get, sorted(daily)))[-(SESSIONS_PER_YEAR + MOMENTUM_SKIP + 1):]
     daily = {}
     for bar in bars:
         at = _moment(bar.get("timestamp", bar.get("ts_ms", bar.get("time"))))
@@ -202,6 +230,10 @@ def _atr(bars):
 
 def sleeve_profile(sleeve, config):
     profile = exits.default_profile("multi_sleeve")
+    if sleeve == CORE:
+        # A regime allocation uses its own rebalance, never a stock profit ladder.
+        return replace(profile, stop_atr=config.momentum_stop_atr, scale_out=(), target_atr=None,
+                       signal_reversal=False, regime_exit=False)
     if sleeve == "mean_reversion":
         base = replace(profile, stop_atr=config.reversion_stop_atr, target_atr=min(2.5, 2 * config.reversion_stop_atr),
                        trail_atr=1.5, breakeven_after_r=1.0, scale_out=((1.25, 0.45),))
@@ -243,7 +275,7 @@ def _position_exit(symbol, held, history, closes, residuals, momentum_set, event
         # The live and replay bar engines test the pre-bar stop before applying stop moves.
         if bar["low"] <= initial_stop or close <= stop:
             raised = stop > initial_stop + 1e-9 or entry is not None and stop > entry
-            reason = "trailing_stop" if sleeve == "momentum" and raised else "hard_stop"
+            reason = "trailing_stop" if sleeve in ("momentum", CORE) and raised else "hard_stop"
             price = min(initial_stop, bar["open"]) if bar["low"] <= initial_stop else close
             return _exit(symbol, sleeve, reason, price, override=True)
     if entry and initial and sleeve == "momentum" and not held.get("scaled_out"):
@@ -264,6 +296,147 @@ def _position_exit(symbol, held, history, closes, residuals, momentum_set, event
     return None
 
 
+def entry_risk_pct(variant, config, peak_equity):
+    """The caller advances the peak after a completed close. Never size on that peak."""
+    cap = risk.RISK_PCT[config.risk_level]
+    if variant not in ("C", "D"):
+        return cap
+    peak = max(25_000., risk._num(peak_equity) or 0.)
+    return min(cap, .005 + .01 * (25_000. / peak))
+
+
+def round_trip_cost(symbol, price, *, one_way=0.):
+    """Frozen default spread plus slip both ways and sell fees per share (uncapped TAF)."""
+    profile = costs.default_profile(symbol)
+    side = max(profile.min_half_spread, price * profile.half_spread_bps / 10_000)
+    side += price * profile.slippage_bps / 10_000
+    return 2 * max(side, one_way) + price * 27.8 / 1_000_000 + .000166
+
+
+def _returns(bars):
+    window = bars[-ticker_ranking.CLUSTER_LOOKBACK_DAYS - 1:]
+    return {_moment(b.get("timestamp", b.get("ts_ms"))).date(): b["close"] / a["close"] - 1
+            for a, b in zip(window, window[1:])}
+
+
+def _core_weight(variant, config, regime):
+    weight = {"risk_on": .20, "cautious": .10, "risk_off": 0.}[regime]
+    # D alone tests a different *core* cap. All single names retain the profile cap.
+    return round(3 * weight, 2) if variant == "D" else min(config.max_position_pct, weight)
+
+
+def entry_capacity(symbol, sleeve, price, distance, *, variant, config, equity, cash,
+                   peak_equity, history, positions, macro, working_buy_risk=0., one_way=0.,
+                   history_only=False):
+    """Maximum incremental shares and refusal reason, at proposal or actual fill.
+
+    Positions include prior accepted proposals and their marks. A core add shares
+    the existing stop (or tightens it), and reserves single-name risk cumulatively.
+    """
+    if variant not in VARIANTS or (variant == "D" and history_only is not True):
+        raise ValueError("Unknown variant or historical-only variant D outside the Lab.")
+    existing = positions.get(symbol, {})
+    if existing and (sleeve not in (CORE, "defensive") or existing.get("sleeve") != sleeve):
+        return 0, "already_held"
+    if not existing and len(positions) >= config.max_positions:
+        return 0, "slot_limit"
+    if equity <= 0 or price <= 0 or cash < price:
+        return 0, "insufficient_cash"
+    current = existing.get("quantity", 0)
+    cap = config.max_position_pct
+    if sleeve == CORE:
+        if symbol != "SPY" or variant not in ("B", "C", "D"):
+            return 0, "invalid_core"
+        cap = _core_weight(variant, config, macro["label"])
+    elif sleeve == "defensive":
+        if symbol not in risk.STOP_RISK_EXEMPT:
+            return 0, "invalid_defensive"
+        cap = min(cap, max(0., 1 - macro["scalar"]))
+    room = min(floor(cash / price), floor(equity * cap / price) - current)
+    if room <= 0:
+        return 0, "position_limit"
+    if sleeve == "defensive":
+        return room, None
+    if not distance or distance <= 0 or distance >= price or (existing and not existing.get("stop_price")):
+        return 0, "invalid_stop"
+    if existing:
+        distance = min(distance, price - existing["stop_price"])
+    friction = round_trip_cost(symbol, price, one_way=one_way)
+    if distance <= 0 or (variant != "control" and friction > .10 * distance):
+        return 0, "friction"
+    # Budget both existing and requested exposure against current marks. No
+    # credit for a planned sale or for a tighter stop until either takes effect.
+    others = set(positions) - {symbol} - risk.STOP_RISK_EXEMPT
+    if len(others) >= 2:
+        returns = {s: _returns(history.get(s, [])) for s in others | {symbol}}
+        if ticker_ranking.cluster_refusal(symbol, others, returns, max_per_cluster=2):
+            return 0, "cluster_limit"
+    total_risk = working_buy_risk
+    own_risk = vol_used = 0.
+    for name, held in positions.items():
+        if name in risk.STOP_RISK_EXEMPT:
+            continue
+        mark = held.get("mark") or (history[name][-1]["close"] if history.get(name) else held["entry_price"])
+        amount = risk.open_stop_risk(name, held["quantity"], mark, held.get("stop_price"),
+                                     multiplier=held.get("multiplier", 1))
+        if name == symbol:
+            own_risk = amount
+        total_risk += amount
+        vol = _vol([b["close"] for b in history.get(name, [])], 60)
+        if vol is None:
+            return 0, "insufficient_history"
+        vol_used += held["quantity"] * mark * max(.05, vol)
+    vol = _vol([b["close"] for b in history.get(symbol, [])], 60)
+    if vol is None:
+        return 0, "insufficient_history"
+    vol_room = equity * config.target_vol * macro["scalar"] - vol_used
+    room = min(room, floor(vol_room / (price * max(.05, vol))))
+    if room <= 0:
+        return 0, "volatility_limit"
+    remaining = min(equity * config.max_open_stop_risk - total_risk,
+                    equity * entry_risk_pct(variant, config, peak_equity) - own_risk)
+    room = min(room, max(0, floor(remaining / (distance + friction))))
+    return (room, None) if room else (0, "stop_risk_limit")
+
+
+def _fresh_trigger(sleeve, bars, prices, atr, prior_residual=None):
+    """Require a new price event on the last closed candle, including on cold start."""
+    if not atr or len(bars) < 22:
+        return False
+    if sleeve == "mean_reversion":
+        # The first recovery after relative weakness, never a falling knife.
+        return bool(prior_residual and prior_residual[0] <= -1 and
+                    prices[-3] >= prices[-2] < prices[-1] <= prices[-2] + 2 * atr)
+    above = prices[-1] > max(b["high"] for b in bars[-21:-1])
+    was_above = prices[-2] > max(b["high"] for b in bars[-22:-2])
+    reclaim = prices[-2] <= mean(prices[-21:-1]) and prices[-1] > mean(prices[-20:])
+    return ((above and not was_above or sleeve == "momentum" and reclaim)
+            and 0 < prices[-1] - prices[-2] <= 2 * atr
+            and prices[-1] <= mean(prices[-20:]) + 2 * atr)
+
+
+def _entry_clock(state, held, day):
+    """One tick per session, even if the caller retries. Exits restart the cooldown."""
+    if state.get("day") != day:
+        state["day"] = day
+        state["tick"] = state.get("tick", 0) + 1
+    last = state.setdefault("last", {})
+    for symbol in set(state.get("held", [])) - held.keys():
+        last[symbol] = state["tick"]
+    state["held"] = sorted(held)
+    return last
+
+
+def _rebalance(state, as_of, regime):
+    day = as_of.astimezone(EASTERN).date()
+    first = not any(session_bounds(day - timedelta(days=n)) for n in range(1, day.weekday() + 1))
+    due = state.get("regime") != regime or first and state.get("rebalance") != str(day)
+    state["regime"] = regime
+    if due:
+        state["rebalance"] = str(day)
+    return due
+
+
 def evaluate_portfolio(
     as_of: datetime,
     bars_by_symbol: dict[str, list[dict]],
@@ -275,15 +448,29 @@ def evaluate_portfolio(
     config: MultiSleeveConfig | None = None,
     event_statuses: dict[str, dict] | None = None,
     adverse_news: dict[str, dict] | None = None,
+    variant: str = "control",
+    peak_equity: float | None = None,
+    history_only: bool = False,
+    entry_state: dict | None = None,
+    entry_symbols=None,
 ) -> dict:
-    """Allocate using only the supplied bars, holdings and verdicts at the requested time."""
+    """Supply completed bars and persist entry_state between sessions for research.
+
+    peak_equity is the highest prior completed net close, seeded with initial
+    equity. Entries are deltas, defensive_allocation is a total share target.
+    """
     return _allocate(as_of, bars_by_symbol, equity=equity, cash=cash, open_positions=open_positions,
                      working_buy_risk=working_buy_risk, config=config, event_statuses=event_statuses,
-                     adverse_news=adverse_news)
+                     adverse_news=adverse_news, variant=variant, peak_equity=peak_equity, history_only=history_only,
+                     entry_state=entry_state, entry_symbols=entry_symbols)
 
 
 def _allocate(as_of, bars_by_symbol, *, equity, cash, open_positions, working_buy_risk, config, event_statuses,
-              adverse_news, entry_symbols=None):
+              adverse_news, entry_symbols=None, variant="control", peak_equity=None, history_only=False, entry_state=None):
+    if variant not in VARIANTS or (variant == "D" and history_only is not True):
+        raise ValueError("Unknown variant or historical-only variant D outside the Lab.")
+    research = variant != "control"
+    core = variant in ("B", "C", "D")
     if as_of.tzinfo is None:
         raise ValueError("as_of must include a timezone.")
     as_of = as_of.astimezone(UTC)
@@ -307,10 +494,11 @@ def _allocate(as_of, bars_by_symbol, *, equity, cash, open_positions, working_bu
                exits=[], entries=[], defensive_allocation=None, skipped=[])
     candidates = {s: {} for s in STOCK_SLEEVES}
     residuals = {}
+    previous_residuals = {}
     configured = sorted(set(history) if entry_symbols is None else set(history) & set(entry_symbols))
     instruments = sorted(set(configured) | set(held))
     for symbol in instruments:
-        if symbol not in history or symbol in risk.STOP_RISK_EXEMPT:
+        if symbol not in history or symbol in risk.STOP_RISK_EXEMPT or (core and symbol == "SPY"):
             continue
         bars, prices = history[symbol], closes[symbol]
         if not universe.is_etf(symbol):
@@ -318,11 +506,15 @@ def _allocate(as_of, bars_by_symbol, *, equity, cash, open_positions, working_bu
             residual = _residual(bars, history.get(sector, []), history.get("SPY", []))
             if residual is not None:
                 residuals[symbol] = residual
+                if research and residual[0] < 0:
+                    previous_residuals[symbol] = _residual(bars[:-1], history.get(sector, [])[:-1],
+                                                          history.get("SPY", [])[:-1])
         score = _momentum(prices)
         if score is not None and score > 0 and _trend(prices) is not False:
             candidates["momentum"][symbol] = score
         residual = residuals.get(symbol)
-        if residual and residual[0] <= -1.0 and residual[1] < 0 and residual[2] < 0 and _trend(prices) and (
+        if residual and (residual[0] <= -1.0 or research and residual[0] < 0) and (
+            residual[1] < 0 and residual[2] < 0 and _trend(prices) and
             prices[-1] < _ema(prices)
         ):
             candidates["mean_reversion"][symbol] = -residual[0]
@@ -346,6 +538,65 @@ def _allocate(as_of, bars_by_symbol, *, equity, cash, open_positions, working_bu
             out["exits"].append(decision)
 
     available_slots = max(0, config.max_positions - len(held))
+    if research:
+        state = entry_state if entry_state is not None else {}
+        day = as_of.astimezone(EASTERN).date().isoformat()
+        last = _entry_clock(state, held, day)
+        observed = state.setdefault("observed", {})
+        reserved = dict(held)
+        peak = risk._num(peak_equity) or equity
+        out.update(variant=variant, version=VARIANT_VERSION, entry_risk_pct=entry_risk_pct(variant, config, peak))
+        leaving = {item["symbol"] for item in out["exits"]}
+        for symbol in leaving:
+            last[symbol] = state["tick"]
+
+        def propose(symbol, sleeve, atr, status, score, weight):
+            nonlocal available_slots, cash
+            price = closes[symbol][-1]
+            profile = sleeve_profile(sleeve, config)
+            distance = min(price - .01, profile.stop_atr * atr)
+            old = reserved.get(symbol, {})
+            if old.get("stop_price"):
+                distance = min(distance, price - old["stop_price"])
+            room, refusal = entry_capacity(
+                symbol, sleeve, price, distance, variant=variant, config=config, equity=equity, cash=cash,
+                peak_equity=peak, history=history, positions=reserved, macro=macro,
+                working_buy_risk=max(0., risk._num(working_buy_risk) or 0.), history_only=history_only)
+            quantity = min(room, floor(max(0., weight) * equity / price))
+            if not quantity:
+                out["skipped"].append(dict(symbol=symbol, sleeve=sleeve, reason=refusal or "allocation_limit",
+                                           event_status=status))
+                return 0.
+            fraction = price * quantity / equity
+            stop = price - distance
+            thesis = dict(sleeve=sleeve, signal_score=score, atr=atr, realized_vol_60d=_vol(closes[symbol], 60),
+                          regime=macro["label"], event_status=status, sector=universe.SECTOR_BY_SYMBOL.get(symbol, "SPY"),
+                          round_trip_per_share=round_trip_cost(symbol, price), variant=variant, version=VARIANT_VERSION)
+            out["entries"].append(dict(
+                symbol=symbol, sleeve=sleeve, target_weight=fraction, quantity=quantity, entry_price=price,
+                stop_price=stop, stop_distance=distance, stop_risk_pct=quantity * distance / equity,
+                exit_profile=profile.to_dict(), min_hold_until=(as_of + timedelta(hours=config.min_hold_hours)).isoformat(),
+                thesis=thesis, event_status=status, score=score))
+            reserved[symbol] = dict(sleeve=sleeve, quantity=old.get("quantity", 0) + quantity,
+                                    entry_price=price, mark=price, stop_price=stop)
+            available_slots -= int(not old)
+            cash = max(0., cash - quantity * price)
+            last[symbol] = state["tick"]
+            return fraction
+
+        if core and _rebalance(state, as_of, macro["label"]) and "SPY" in history and "SPY" not in leaving:
+            target = _core_weight(variant, config, macro["label"])
+            price = closes["SPY"][-1]
+            old = held.get("SPY", {})
+            delta = floor(equity * target / price) - old.get("quantity", 0)
+            if delta < 0 and old.get("sleeve") == CORE:
+                out["exits"].append(_exit("SPY", CORE, "core_rebalance", price, override=True, quantity=-delta))
+            elif delta > 0 and "SPY" in configured and "SPY" not in adverse and (
+                old or state["tick"] - last.get("SPY", -100) > COOLDOWN_SESSIONS
+            ):
+                if atr := _atr(history["SPY"]):
+                    propose("SPY", CORE, atr, "etf_exempt", target, target)
+
     sleeve_schedule = [("mean_reversion", config.reversion_budget, reversion_slots)]
     if config.breakout_sleeve_enabled and config.breakout_budget > 0:
         sleeve_schedule.append(("breakout_continuation", config.breakout_budget, breakout_slots))
@@ -362,11 +613,25 @@ def _allocate(as_of, bars_by_symbol, *, equity, cash, open_positions, working_bu
             atr, vol = _atr(history[symbol]), _vol(closes[symbol], 60)
             if not reject and (not atr or vol is None):
                 reject = "insufficient_history"
+            if research and atr:
+                key = f"{sleeve}/{symbol}"
+                candle = history[symbol][-1]["timestamp"].isoformat()
+                fresh = _fresh_trigger(sleeve, history[symbol], closes[symbol], atr, previous_residuals.get(symbol))
+                if state["tick"] - last.get(symbol, -100) <= COOLDOWN_SESSIONS:
+                    reject = reject or "cooldown"
+                elif not fresh or candle <= observed.get(key, ""):
+                    reject = reject or "stale_signal"
+                if fresh:
+                    # A refused, skipped or partially filled setup also expires.
+                    observed[key] = max(observed.get(key, ""), candle)
             if reject:
                 out["skipped"].append(dict(symbol=symbol, sleeve=sleeve, reason=reject, event_status=status))
             else:
                 available.append((symbol, status, atr, max(vol, .05)))
-        available = available[:slots]
+        if research:
+            slots = max(0, slots - sum(p.get("sleeve") == sleeve for p in held.values()))
+        else:
+            available = available[:slots]
         # The sum of weight × asset volatility is a conservative portfolio-vol bound
         # (perfect positive correlation). Inverse volatility shares this bound across slots.
         volatility_budget = budget * macro["scalar"] * config.target_vol
@@ -376,8 +641,16 @@ def _allocate(as_of, bars_by_symbol, *, equity, cash, open_positions, working_bu
             if equity and p.get("sleeve") == sleeve
         )
         profile = sleeve_profile(sleeve, config)
-        diversification = max(1, len(available))
+        diversification = max(1, min(slots, len(available)))
         for symbol, status, atr, vol in available:
+            if research:
+                if not slots:
+                    break
+                weight = min(sleeve_weight, volatility_budget / (diversification * vol))
+                used = propose(symbol, sleeve, atr, status, candidates[sleeve][symbol], weight)
+                sleeve_weight -= used
+                slots -= int(used > 0)
+                continue
             price = closes[symbol][-1]
             distance = min(price - .01, atr * profile.stop_atr)
             stop = price - distance

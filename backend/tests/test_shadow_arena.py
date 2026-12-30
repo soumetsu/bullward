@@ -561,6 +561,7 @@ def test_the_ready_made_hook_vetoes_on_judged_adverse_news_only(temp_db):
     assert {task for task, _ in calls} == {"held_news"} and len(calls) == 3
     assert {at for _, at in looked} == {"2026-11-30T15:00:00.000000+00:00"}
     assert run["hook"]["api_spend"] == pytest.approx(0.005)
+    assert arena.build_arena_report(temp_db, made["id"])["challengers"][0]["metrics"]["reviews"]["failed"] == 1
 
 
 # --------------------------------------------------------------------------- report

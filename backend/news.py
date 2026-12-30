@@ -19,6 +19,7 @@ what it covered in SQLite (backend/news_store.py). A storage problem is logged a
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import inspect
 import logging
 import re
@@ -75,6 +76,15 @@ _openai_sync_client: httpx.Client | None = None
 _openai_async_clients: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _openai_transport_override: list = [None]  # test hook only (see install_openai_transport)
 _db_path: list = [None]  # where fetched news is stored (see configure)
+
+# Shared use of the one Massive key (Prompt 101). News always goes first and is never held back here; the nightly
+# corporate-action supplement may only use a key that has been quiet for a full minute, so at most one of the plan's
+# five requests per minute is ever the supplement's. The clock starts "just used": a restart waits out a minute too.
+SUPPLEMENT_PATHS = frozenset({"/stocks/v1/dividends", "/stocks/v1/splits"})
+SUPPLEMENT_TIMEOUT = httpx.Timeout(20.0, connect=4.0)
+QUIET_SECONDS = 60.0
+THROTTLE_SECONDS = (60.0, 3600.0)  # default and longest wait after a 429
+_massive = {"inflight": 0, "last": time.monotonic(), "until": 0.0}
 
 
 # --------------------------------------------------------------------------- configuration
@@ -237,6 +247,63 @@ def install_openai_transport(transport) -> None:
         _openai_transport_override[0] = transport
     if client is not None and not client.is_closed:
         client.close()
+
+
+# --------------------------------------------------------------------------- shared Massive key
+
+def _quiet() -> bool:
+    now = time.monotonic()
+    return not _massive["inflight"] and now >= _massive["until"] and now - _massive["last"] >= QUIET_SECONDS
+
+
+@contextmanager
+def _massive_call(when_quiet=False):
+    """Count one request on the shared key; yields False (and counts nothing) when it must be quiet but is not."""
+    with _lock:
+        granted = not when_quiet or _quiet()
+        if granted:
+            _massive["inflight"] += 1
+            _massive["last"] = time.monotonic()
+    try:
+        yield granted
+    finally:
+        if granted:
+            with _lock:
+                _massive["inflight"] -= 1
+                _massive["last"] = time.monotonic()
+
+
+def _note_throttle(response) -> None:
+    if response.status_code == 429:
+        after = response.headers.get("retry-after", "")
+        wait = min(max(float(after) if after.isascii() and after.isdigit() else 0.0, THROTTLE_SECONDS[0]),
+                   THROTTLE_SECONDS[1])
+        with _lock:
+            _massive["until"] = max(_massive["until"], time.monotonic() + wait)
+
+
+def provider_idle() -> bool:
+    """True when no Massive request is running, none was made for a minute and no 429 wait is active."""
+    with _lock:
+        return _quiet()
+
+
+async def idle_get(path: str, params: dict):
+    """One corporate-action GET on the shared key and pool, or None when nothing was sent (no key, or not idle).
+
+    Any exception means that the request may have been sent. Redirects and next_url are never followed."""
+    if path not in SUPPLEMENT_PATHS:
+        raise ValueError("Only the Massive dividends and splits endpoints may use this.")
+    api_key = _api_key()
+    if not api_key:
+        return None
+    client = _get_async_client(_transport_override[0])
+    with _massive_call(when_quiet=True) as granted:
+        if not granted:
+            return None
+        response = await client.get(path, params=params, headers=_headers(api_key), timeout=SUPPLEMENT_TIMEOUT)
+    _note_throttle(response)
+    return response
 
 
 # --------------------------------------------------------------------------- normalization
@@ -413,7 +480,9 @@ def fetch_news_sync(ticker: str | None = None, *, limit: int = DEFAULT_LIMIT, tt
     try:
         try:
             client = _get_sync_client(_transport_override[0])
-            response = client.get(NEWS_PATH, params=_params(ticker, limit, asked), headers=_headers(api_key))
+            with _massive_call():
+                response = client.get(NEWS_PATH, params=_params(ticker, limit, asked), headers=_headers(api_key))
+            _note_throttle(response)
             result, rows = _parse(response, scope, ticker)
         except httpx.TimeoutException:
             result = _result("error", scope, ticker, error="timeout")
@@ -459,8 +528,10 @@ async def fetch_news(ticker: str | None = None, *, limit: int = DEFAULT_LIMIT, t
     try:
         try:
             client = _get_async_client(_transport_override[0])
-            response = await client.get(NEWS_PATH, params=_params(ticker, limit, asked, lookback),
-                                        headers=_headers(api_key))
+            with _massive_call():
+                response = await client.get(NEWS_PATH, params=_params(ticker, limit, asked, lookback),
+                                            headers=_headers(api_key))
+            _note_throttle(response)
             result, rows = _parse(response, scope, ticker)
         except httpx.TimeoutException:
             result = _result("error", scope, ticker, error="timeout")

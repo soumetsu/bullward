@@ -1,4 +1,5 @@
 <script setup>
+import SpyComparison from './SpyComparison.vue'
 import { contractLabel } from '../contractLabel'
 import { dayChange } from '../portfolioFormatting'
 import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue'
@@ -1110,6 +1111,7 @@ onBeforeUnmount(()=>{attachController?.abort();closedRead?.abort();recReadTracke
     <strong role="status" class="auto-label" :class="{running: deskStatus.startsWith('Running')}">
       (AUTO TRADING) · {{ deskStatus }}
     </strong></div>
+  <SpyComparison v-if="!section" :profile="profile" />
   <SchwabStatus v-if="!section" mode="compact"/>
   <div v-if="section" class="popout-titlebar automation-heading"><strong>{{ { setup: 'Automation setup', decisions: 'Latest decisions', positions: 'Account & positions', blotter: 'Portfolio blotter' }[section] }}</strong>
     <PortfolioSwitcher v-if="section !== 'positions'" class="popout-switch" compact hide-label label="Pop-out portfolio" :portfolios="portfolios"

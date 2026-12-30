@@ -362,6 +362,9 @@ def _guard_network(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPat
 WEBULL_PRODUCTION_ALLOWED = frozenset({
     ("GET", "/market-data/stocks/snapshots/list"), ("POST", "/market-data/stocks/bars/list"),
     ("GET", "/market-data/options/snapshots/list"), ("GET", "/market-data/crypto/snapshots/list"),
+    ("GET", "/market-data/fundamentals/fund-dividends/get"),
+    ("GET", "/market-data/fundamentals/fund-splits/get"),
+    ("GET", "/market-data/fundamentals/dividend-calendars/list"),
     ("GET", "/trading/accounts/list"), ("GET", "/trading/assets/balances/get"),
     ("GET", "/trading/assets/positions/list"), ("GET", "/trading/orders/open-orders/list"),
     ("GET", "/trading/orders/historical-orders/list"), ("GET", "/trading/orders/get"),

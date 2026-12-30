@@ -383,6 +383,9 @@ def normalize_snapshot(rows, ticker, recv_ts_ms=None):
 PRODUCTION_ROUTES = frozenset({
     ("GET", SNAPSHOTS), ("POST", BARS),
     ("GET", "/market-data/options/snapshots/list"), ("GET", "/market-data/crypto/snapshots/list"),
+    ("GET", "/market-data/fundamentals/fund-dividends/get"),
+    ("GET", "/market-data/fundamentals/fund-splits/get"),
+    ("GET", "/market-data/fundamentals/dividend-calendars/list"),
 })
 
 

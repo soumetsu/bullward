@@ -3084,8 +3084,11 @@ async function checkSchwabAndNews() {
 // As the page writes them: the sign belongs to the rounded number, and a zero has none.
 function signed(value, unit) {
   if (!Number.isFinite(value)) return '—'
-  const shown = Math.abs(value).toFixed(2)
-  return (shown === '0.00' ? '' : value > 0 ? '+' : '-') + shown + unit
+  // The table rounds decimal ties half away from zero. Binary toFixed can
+  // display 0.295 as 0.29, and omits grouping for larger changes.
+  return new Intl.NumberFormat('en-US', {
+    minimumFractionDigits: 2, maximumFractionDigits: 2, signDisplay: 'exceptZero',
+  }).format(value) + unit
 }
 
 // Prompt 89. The prices and the "Compared desk" portfolio are constructed (scripts/workstation_compare.py). Every number

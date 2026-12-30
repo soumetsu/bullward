@@ -8,7 +8,7 @@ import time
 
 PRIMARY = "primary"
 BARS = "bars"
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 BUSY_TIMEOUT_MS = 30_000
 
 
@@ -1557,6 +1557,200 @@ def _migrate_bars_v22(connection):
     """Causal lab runs and multi-asset tables live in the primary database only."""
 
 
+# Version 23 (Prompt 101): distributions and splits per source. Additive only. Rows are never edited or deleted: a
+# correction or withdrawal closes the old row (superseded_at), so every earlier value stays readable. Coverage says for
+# which dates a source answered, which is what separates "no distribution" from "not known".
+PRIMARY_V23_ACTIONS_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS corp_action_fetches (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL CHECK (source IN ('issuer', 'csv', 'webull', 'massive')),
+        dataset TEXT NOT NULL,
+        profile_id TEXT,
+        origin TEXT NOT NULL,
+        sha256 TEXT,
+        published_at TEXT,
+        started_at TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('ok', 'partial', 'error', 'throttled', 'not_entitled', 'withdrawn')),
+        detail TEXT NOT NULL DEFAULT '',
+        added INTEGER NOT NULL DEFAULT 0,
+        corrected INTEGER NOT NULL DEFAULT 0,
+        withdrawn INTEGER NOT NULL DEFAULT 0,
+        CHECK ((source = 'csv') = (profile_id IS NOT NULL))
+    )""",
+    """CREATE INDEX IF NOT EXISTS corp_action_fetches_latest
+       ON corp_action_fetches(source, dataset, started_at DESC)""",
+    """CREATE TABLE IF NOT EXISTS corp_action_events (
+        id INTEGER PRIMARY KEY,
+        symbol TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('distribution', 'split')),
+        ex_date TEXT NOT NULL CHECK (length(ex_date) = 10),
+        source TEXT NOT NULL CHECK (source IN ('issuer', 'csv', 'webull', 'massive')),
+        profile_id TEXT,        -- the owner of an imported row; NULL for the shared public sources
+        cash REAL CHECK (cash IS NULL OR cash > 0),
+        currency TEXT,
+        split_from REAL CHECK (split_from IS NULL OR split_from > 0),
+        split_to REAL CHECK (split_to IS NULL OR split_to > 0),
+        pay_date TEXT, record_date TEXT, declared_at TEXT,
+        basis TEXT NOT NULL DEFAULT 'as_paid' CHECK (basis IN ('as_paid', 'unverified')),
+        note TEXT,
+        fetch_id TEXT NOT NULL REFERENCES corp_action_fetches(id),
+        first_seen_at TEXT NOT NULL,
+        superseded_at TEXT,
+        superseded_by TEXT REFERENCES corp_action_fetches(id),
+        CHECK ((source = 'csv') = (profile_id IS NOT NULL)),
+        CHECK ((kind = 'distribution') = (cash IS NOT NULL AND currency IS NOT NULL)),
+        CHECK ((kind = 'split') = (split_from IS NOT NULL AND split_to IS NOT NULL))
+    )""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS corp_action_events_active
+       ON corp_action_events(symbol, kind, ex_date, source, ifnull(profile_id, '')) WHERE superseded_at IS NULL""",
+    """CREATE INDEX IF NOT EXISTS corp_action_events_symbol ON corp_action_events(symbol, ex_date, id)""",
+    """CREATE INDEX IF NOT EXISTS corp_action_events_fetch ON corp_action_events(fetch_id)""",
+    """CREATE TABLE IF NOT EXISTS corp_action_coverage (
+        symbol TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('distribution', 'split')),
+        source TEXT NOT NULL CHECK (source IN ('issuer', 'csv', 'webull', 'massive')),
+        fetch_id TEXT NOT NULL REFERENCES corp_action_fetches(id),
+        start_date TEXT NOT NULL,
+        end_date TEXT NOT NULL CHECK (end_date >= start_date),
+        entitlement TEXT NOT NULL,
+        verified_at TEXT NOT NULL,
+        profile_id TEXT,
+        CHECK ((source = 'csv') = (profile_id IS NOT NULL)),
+        PRIMARY KEY (symbol, kind, source, fetch_id, start_date)
+    ) WITHOUT ROWID""",
+    # The nightly request allowance is spent here before a request is sent, so restarts and retries count.
+    """CREATE TABLE IF NOT EXISTS corp_action_budget (
+        provider TEXT NOT NULL,
+        night TEXT NOT NULL,
+        used INTEGER NOT NULL DEFAULT 0 CHECK (used BETWEEN 0 AND 2),
+        closed TEXT,
+        PRIMARY KEY (provider, night)
+    ) WITHOUT ROWID""",
+)
+
+
+PRIMARY_V23_OPTIONS_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS option_history_datasets (
+        id TEXT PRIMARY KEY,
+        profile_id TEXT REFERENCES workstation_profiles(id) ON DELETE CASCADE,
+        source TEXT NOT NULL CHECK (source IN ('schwab', 'import')),
+        name TEXT NOT NULL, vendor TEXT NOT NULL, license_ref TEXT NOT NULL DEFAULT '',
+        quote_rows INTEGER NOT NULL DEFAULT 0 CHECK (quote_rows >= 0),
+        created_at TEXT NOT NULL,
+        CHECK ((source = 'schwab') = (profile_id IS NULL))
+    )""",
+    """INSERT OR IGNORE INTO option_history_datasets (id, profile_id, source, name, vendor, created_at)
+       VALUES ('schwab', NULL, 'schwab', 'Schwab snapshots', 'Charles Schwab', '')""",
+    """CREATE INDEX IF NOT EXISTS option_history_datasets_profile ON option_history_datasets(profile_id)""",
+    """CREATE TABLE IF NOT EXISTS option_history_contracts (
+        id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, underlying TEXT NOT NULL, expiry TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('CALL', 'PUT')), strike REAL NOT NULL CHECK (strike > 0),
+        track_until_ms INTEGER
+    )""",
+    """CREATE INDEX IF NOT EXISTS option_history_tracked
+       ON option_history_contracts(underlying, track_until_ms) WHERE track_until_ms IS NOT NULL""",
+    """CREATE TABLE IF NOT EXISTS option_history_snapshots (
+        id INTEGER PRIMARY KEY,
+        dataset_id TEXT NOT NULL REFERENCES option_history_datasets(id) ON DELETE CASCADE,
+        underlying TEXT NOT NULL, session TEXT NOT NULL,
+        slot_ms INTEGER NOT NULL CHECK (slot_ms > 0), captured_ms INTEGER NOT NULL CHECK (captured_ms >= slot_ms),
+        spot REAL NOT NULL CHECK (spot > 0), spot_bid REAL, spot_ask REAL, spot_time_ms INTEGER NOT NULL,
+        quotes INTEGER NOT NULL DEFAULT 0, tracked INTEGER NOT NULL DEFAULT 0, tracked_missing INTEGER NOT NULL DEFAULT 0,
+        dropped INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (dataset_id, underlying, slot_ms)
+    )""",
+    """CREATE TABLE IF NOT EXISTS option_history_quotes (
+        snapshot_id INTEGER NOT NULL REFERENCES option_history_snapshots(id) ON DELETE CASCADE,
+        contract_id INTEGER NOT NULL REFERENCES option_history_contracts(id),
+        bid REAL NOT NULL CHECK (bid >= 0), ask REAL NOT NULL CHECK (ask >= 0), bid_size REAL, ask_size REAL, last REAL,
+        volume INTEGER, open_interest INTEGER, iv REAL, delta REAL, gamma REAL, theta REAL, vega REAL,
+        quote_time_ms INTEGER NOT NULL, recv_ts_ms INTEGER NOT NULL,
+        PRIMARY KEY (snapshot_id, contract_id)
+    ) WITHOUT ROWID""",
+    """CREATE TABLE IF NOT EXISTS option_history_gaps (
+        session TEXT NOT NULL, underlying TEXT NOT NULL, reason TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 1, last_ms INTEGER NOT NULL,
+        PRIMARY KEY (session, underlying, reason)
+    ) WITHOUT ROWID""",
+    """CREATE TABLE IF NOT EXISTS option_history_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1), status TEXT NOT NULL, last_attempt_ms INTEGER, last_success_ms INTEGER
+    )""",
+    """CREATE TABLE IF NOT EXISTS option_history_replays (
+        id TEXT PRIMARY KEY, profile_id TEXT NOT NULL REFERENCES workstation_profiles(id) ON DELETE CASCADE,
+        name TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed')),
+        request_json TEXT NOT NULL CHECK (json_valid(request_json)),
+        result_json TEXT CHECK (result_json IS NULL OR json_valid(result_json)),
+        error TEXT, created_at TEXT NOT NULL, finished_at TEXT
+    )""",
+    """CREATE INDEX IF NOT EXISTS option_history_replays_profile ON option_history_replays(profile_id, created_at DESC)""",
+)
+
+
+# The app cannot promote an ad-hoc Lab run. Only the fixed research batch
+# records a frozen manifest. Keep its search count even if a Lab run is deleted.
+PRIMARY_V23_RESEARCH_SCHEMA = (
+    """CREATE TABLE spy_forward (
+        experiment_id TEXT PRIMARY KEY REFERENCES arena_experiments(id),
+        profile_id TEXT NOT NULL REFERENCES workstation_profiles(id),
+        fingerprint TEXT NOT NULL
+    )""",
+    "CREATE INDEX spy_forward_profile ON spy_forward(profile_id)",
+    """CREATE TABLE spy_daily (
+        experiment_id TEXT NOT NULL REFERENCES spy_forward(experiment_id),
+        session TEXT NOT NULL,
+        payload TEXT NOT NULL CHECK(json_valid(payload)),
+        PRIMARY KEY(experiment_id,session)
+    )""",
+    "CREATE INDEX spy_daily_session ON spy_daily(session)",
+    """CREATE TABLE spy_trials (
+        id TEXT PRIMARY KEY,
+        profile_id TEXT NOT NULL REFERENCES workstation_profiles(id),
+        batch TEXT NOT NULL,
+        variant TEXT NOT NULL,
+        scenario TEXT NOT NULL,
+        frozen_at TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        spec TEXT NOT NULL CHECK (json_valid(spec)),
+        run_id TEXT REFERENCES sim_runs(id) ON DELETE SET NULL,
+        results TEXT CHECK (results IS NULL OR json_valid(results)),
+        UNIQUE(batch, scenario, variant)
+    )""",
+    "CREATE INDEX spy_trials_profile ON spy_trials(profile_id, frozen_at DESC)",
+    "CREATE INDEX spy_trials_run ON spy_trials(run_id)",
+)
+
+
+PRIMARY_V23_ARENA_SCHEMA = (
+    # v19 experiments have no proven owner. Keep the rows, never guess an account.
+    "ALTER TABLE arena_experiments ADD COLUMN profile_id TEXT REFERENCES workstation_profiles(id)",
+    "CREATE INDEX arena_owner ON arena_experiments(profile_id, created_at DESC)",
+    """CREATE TABLE arena_comparisons (
+        experiment_id TEXT PRIMARY KEY NOT NULL REFERENCES arena_experiments(id) ON DELETE CASCADE,
+        signature TEXT NOT NULL, version TEXT NOT NULL, symbols_json TEXT NOT NULL CHECK(json_valid(symbols_json)),
+        health TEXT NOT NULL, checked_at TEXT, detail TEXT,
+        progress_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(progress_json))
+    )""",
+    """CREATE TABLE arena_session_closes (
+        experiment_id TEXT NOT NULL REFERENCES arena_comparisons(experiment_id) ON DELETE CASCADE,
+        session TEXT NOT NULL, spy_open REAL NOT NULL CHECK(spy_open>0), spy_close REAL NOT NULL CHECK(spy_close>0),
+        dividend REAL NOT NULL CHECK(dividend>=0), split REAL NOT NULL CHECK(split>0),
+        actions_hash TEXT NOT NULL, action_errors_json TEXT NOT NULL CHECK(json_valid(action_errors_json)),
+        books_json TEXT NOT NULL CHECK(json_valid(books_json)), errors_json TEXT NOT NULL CHECK(json_valid(errors_json)),
+        PRIMARY KEY(experiment_id, session)
+    )""",
+    "CREATE INDEX arena_pending_actions ON arena_session_closes(experiment_id, session) WHERE action_errors_json <> '[]'",
+)
+
+
+def _migrate_primary_v23(connection):
+    for statement in PRIMARY_V23_ACTIONS_SCHEMA + PRIMARY_V23_ARENA_SCHEMA + PRIMARY_V23_OPTIONS_SCHEMA + PRIMARY_V23_RESEARCH_SCHEMA:
+        connection.execute(statement)
+
+
+def _migrate_bars_v23(connection):
+    """Corporate actions live in the primary database only."""
+
+
 PRIMARY_MIGRATIONS = {
     1: _migrate_primary_v1,
     2: _migrate_primary_v2,
@@ -1580,6 +1774,7 @@ PRIMARY_MIGRATIONS = {
     20: _migrate_primary_v20,
     21: _migrate_primary_v21,
     22: _migrate_primary_v22,
+    23: _migrate_primary_v23,
 }
 BARS_MIGRATIONS = {
     1: _migrate_bars_v1,
@@ -1604,6 +1799,7 @@ BARS_MIGRATIONS = {
     20: _migrate_bars_v20,
     21: _migrate_bars_v21,
     22: _migrate_bars_v22,
+    23: _migrate_bars_v23,
 }
 
 
