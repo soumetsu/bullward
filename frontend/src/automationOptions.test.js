@@ -33,7 +33,7 @@ import {
   riskFields,
   riskLabel,
   signalLabel,
-  signalTone,
+  signalTone, selectionSummary, confirmationRequest, proposalDescription,
 } from './automationOptions.js'
 
 // Mock of GET /api/automation/options per the shared Wave 2 contract.
@@ -620,4 +620,48 @@ test('buildStartPayload builds clean Multi-Sleeve active payloads without legacy
   assert.equal('selection' in payload, false)
   assert.equal('legacy_mode' in payload, false)
   assert.equal(buildStartPayload({ symbols: ['SPY'] }, { horizon: 'multi_sleeve', requireEmpty: true }).require_empty, true)
+})
+
+test('selectionSummary counts trading, awaiting and watch-only tickers with sources, horizons and strategies', () => {
+  const pick = (symbol, active, extra = {}) => ({ symbol, active, proposal: [], status: 'active', source: 'owner',
+    horizon: 'swing', interval: '1d', since: '2026-12-29T18:01:00Z', ...extra })
+  const summary = selectionSummary([
+    pick('SPY', [{ strategy: 'ema_cross', label: 'EMA crossover' }]),
+    pick('QQQ', [{ strategy: 'rsi', label: 'RSI' }], { source: 'ai', since: '2026-12-29T18:05:00Z' }),
+    pick('IWM', [{ strategy: 'rsi_reversion', label: 'RSI reversion' }]),
+    pick('XLE', [], { status: 'awaiting_confirmation', proposal: [{ strategy: 'sma_cross', label: 'SMA crossover' }] }),
+    pick('XLV', [], { status: 'watch_only', horizon: 'intraday', interval: '15m' }),
+  ])
+  assert.deepEqual({ ...summary, sources: summary.sources, strategies: summary.strategies }, {
+    tickers: 5, trading: 3, awaiting: 1, watching: 1,
+    sources: [['Owner confirmed', 2], ['AI pick', 1]],
+    horizons: [['Swing 1d', 4], ['Intraday 15m', 1]],
+    strategies: [['EMA', 1], ['RSI', 1], ['RSI reversion', 1]],
+    latest: '2026-12-29T18:05:00.000Z',
+  })
+  assert.equal(selectionSummary([]), null)
+  // Last checked is the latest strategy check of any ticker, which also covers a replaced watch-only proposal.
+  const later = selectionSummary([pick('XLE', [], { status: 'awaiting_confirmation', chosenAt: '2026-12-29T19:00:00Z',
+    proposal: [{ strategy: 'rsi', label: 'RSI' }] })])
+  assert.equal(later.latest, '2026-12-29T19:00:00.000Z')
+})
+
+test('a confirmation sends the server key of the reviewed proposal and describes how it trades', () => {
+  const key = 'ab'.repeat(16)
+  const [item] = pendingConfirmations([{ symbol: 'MSFT', status: 'awaiting_confirmation', horizon: 'scalp', interval: '1m',
+    proposalKey: key, candidates: [],
+    proposal: [{ strategy: 'rsi', label: 'RSI', untested: false, passed: false, params: { period: 7 }, failingChecks: [],
+      entryRule: 'edge', scorecardExits: false, testedOn: '5m' }] }])
+  assert.deepEqual(confirmationRequest(item), { symbol: 'MSFT', strategy: 'rsi', proposal_key: key })
+  assert.match(proposalDescription(item), /^RSI .*7.* · Scalp · 1m bars · tested on 5m bars · crossover entries, the run's exits$/)
+  assert.match(proposalDescription({ ...item, entryRule: 'state', scorecardExits: true, testedOn: '1m' }),
+    / · 1m bars · state entries, scorecard exits unless the run sets its own$/)
+  const raw = normalizeSelection({ symbol: 'MSFT', status: 'awaiting_confirmation', proposal_key: key,
+    proposal: [{ strategy: 'rsi', entry_rule: 'state', exit_profile: { horizon: 'scalp' }, policy: { interval: '1m' } }] })
+  assert.equal(raw.proposalKey, key)
+  assert.deepEqual([raw.proposal[0].entryRule, raw.proposal[0].scorecardExits, raw.proposal[0].testedOn], ['state', true, '1m'])
+  assert.equal(normalizeSelection({ symbol: 'MSFT', proposal_key: 'not a key' }).proposalKey, '')
+  const done = normalizeSelection({ symbol: 'MSFT', status: 'active', source: 'owner',
+    active: [{ strategy: 'rsi', confirmed: true, proposal_key: key }] })
+  assert.equal(done.active[0].receiptKey, key)
 })

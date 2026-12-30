@@ -5361,6 +5361,7 @@ def _wave2_state(connection, run, latest_news=None):
     ordered_tickers = universe.prioritize_symbols(
         [ticker for ticker, _ in members], held_symbols=held_symbols, focus_map=focus_map
     ) if (held_symbols or focus_map) else [ticker for ticker, _ in members]
+    selection_context = strategy_selection.run_context(connection, run_id) if auto else None
     for ticker in ordered_tickers:
         mode = mode_by_ticker[ticker]
         record = signals.get(ticker) or {}
@@ -5374,7 +5375,8 @@ def _wave2_state(connection, run, latest_news=None):
                 "held_news": _held_news_note(run, policy, ticker, positions)}
         if auto:
             item["selection"] = strategy_selection.public(strategy_selection.current(None, run_id, ticker,
-                                                                                     connection=connection))
+                                                                                     connection=connection),
+                                                          selection_context)
         symbols.append(item)
     gates = next((p["gates"] for p in positions), None)
     sizing = next((p["sizing"] for p in positions), None)

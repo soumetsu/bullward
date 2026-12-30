@@ -1,6 +1,7 @@
 <script setup>
 import AutomationBadge from './AutomationBadge.vue'
 import ComparePanel from './ComparePanel.vue'
+import DashboardAutomation from './DashboardAutomation.vue'
 import { accountKind, automationCounts, recommendedInvestingMode } from '../accounts.js'
 import NewsPanel from './NewsPanel.vue'
 import SchwabStatus from './SchwabStatus.vue'
@@ -284,6 +285,7 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
           <a :href="guidedDefault ? automationHref : guidedHref" data-testid="dashboard-secondary-cta">{{ guidedDefault ? 'Paper Trade automation' : 'Guided Investing' }}</a>
         </div>
       </section>
+      <DashboardAutomation :profile="profile" />
       <section aria-labelledby="markets-heading" class="panel markets">
         <div class="line"><h2 id="markets-heading">Markets</h2><div class="market-actions"><button type="button" @click="beginMarketEdit">Edit</button><a :href="technicalHref">Service details</a></div></div>
         <div v-if="editingMarkets" class="market-editor">

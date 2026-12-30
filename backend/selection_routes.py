@@ -46,6 +46,8 @@ class RecheckRequest(BaseModel):
 class ConfirmRequest(BaseModel):
     symbol: Ticker
     strategy: Annotated[str, Field(min_length=1, max_length=40)]
+    # The proposal_key the owner reviewed; a proposal that changed since is refused (Prompt 97).
+    proposal_key: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 
 
 def _db(request: Request):
@@ -117,7 +119,10 @@ def read_selection(run_id: UUID, request: Request):
     _run_write(request, run_id)
     db_path = _db(request)
     run, symbols = _auto_run(db_path, str(run_id))
-    items = [strategy_selection.public(strategy_selection.current(db_path, str(run_id), symbol))
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
+        reader.row_factory = sqlite3.Row
+        context = strategy_selection.run_context(reader, str(run_id))
+    items = [strategy_selection.public(strategy_selection.current(db_path, str(run_id), symbol), context)
              for symbol in symbols]
     return {"run": str(run_id), "enabled": bool(run["enabled"]), "items": items,
             "history": [strategy_selection.public(row) for row in strategy_selection.history(db_path, str(run_id))],
@@ -147,7 +152,8 @@ def confirm_selection(run_id: UUID, body: ConfirmRequest, request: Request):
     if body.symbol not in symbols:
         raise HTTPException(status_code=422, detail=f"{body.symbol} is not part of this run.")
     try:
-        state = strategy_selection.confirm(db_path, str(run_id), body.symbol, body.strategy)
+        state = strategy_selection.confirm(db_path, str(run_id), body.symbol, body.strategy,
+                                           reviewed_key=body.proposal_key)
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return strategy_selection.public(state)

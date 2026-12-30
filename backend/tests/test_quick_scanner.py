@@ -156,6 +156,20 @@ def test_membership_scan_scope_and_hysteresis(temp_db, monkeypatch):
         db.execute("UPDATE paper_automation_runs SET paused_at=NULL WHERE id=?", (runs[0],))
     scan(5, manual=True)
     assert state()["managed_symbols"] == ["NVDA"]
+
+    def generations():
+        with transaction(temp_db) as db:
+            return scanner_membership.admissions(db, runs[0])
+
+    # Prompt 97: each admission gets a generation, kept apart from the capped change log and through an opt-out
+    # and opt-in; owner confirmations are bound to it.
+    first = generations()["NVDA"]
+    assert first and first.startswith((now + timedelta(minutes=5)).isoformat()[:16]) and "|" in first
+    scanner_membership.update(temp_db, DEFAULT_PROFILE_ID, "live", runs[0], False)
+    scanner_membership.update(temp_db, DEFAULT_PROFILE_ID, "live", runs[0], True)
+    with transaction(temp_db) as db:
+        db.execute("UPDATE scanner_membership SET enabled_since=? WHERE run=?", (now.isoformat(), runs[0]))
+    assert generations() == {"NVDA": first}
     active = paper_automation.automation_state(temp_db, runs[0])
     assert {row["symbol"] for row in active["symbols"] if row["scanner_managed"]} == {"NVDA"}
     with transaction(temp_db) as db:
@@ -180,6 +194,9 @@ def test_membership_scan_scope_and_hysteresis(temp_db, monkeypatch):
     scan(30)
     assert state()["managed_symbols"] == []
     assert [row["action"] for row in state()["changes"]] == ["removed", "added"]
+    with transaction(temp_db) as db:
+        streaks = json.loads(db.execute("SELECT streaks_json FROM scanner_membership WHERE run=?", (runs[0],)).fetchone()[0])
+    assert generations() == {} and "NVDA" not in streaks.get("_admitted", {})
     with transaction(temp_db) as db:
         assert not strategy_selection._same_session(db, {"id": runs[0]}, "NVDA")
     scores["NVDA"] = 5

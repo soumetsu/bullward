@@ -2257,14 +2257,50 @@ async function checkRecommendationsAndGate() {
     return state.mode === 'LIVE RUN' && state.rows.MSFT?.source === 'Awaiting confirmation' && state.rows.MSFT.confirm &&
       state.rows.MSFT.text.includes('Watch-only')
   }, selSrc)
+  // Prompt 97: the summary counts the awaiting ticker, the portfolio switcher groups the automated portfolio first
+  // and names its state, and "Confirm all" confirms every awaiting proposal through the same per-ticker check.
+  const summaryBefore = await wait('selection summary with one awaiting ticker', () => {
+    const box = document.querySelector('[data-testid="selection-summary"]')
+    return box && /Tickers\s*2: 1 trading, 1 awaiting confirmation/.test(box.textContent) &&
+      document.querySelector('[data-testid="selection-confirm-all"]') && box.textContent
+  })
+  assert.ok(/Strategies\s*EMA/.test(summaryBefore), summaryBefore)
+  const switcher = await wait('switcher groups the automated portfolio and names its state', () => {
+    const select = [...document.querySelectorAll('[data-testid="portfolio-switcher"]')]
+      .find(item => item.querySelector('optgroup[label="Automation on"]'))
+    const badge = select?.closest('.pf-switch')?.querySelector('[data-testid="automation-badge"].strong')
+    return select && badge && { auto: [...select.querySelectorAll('optgroup[label="Automation on"] option')].map(o => o.textContent),
+      badge: badge.textContent.trim() }
+  })
+  assert.ok(switcher.auto.length >= 1 && switcher.auto.every(text => /^(▶ AUTO RUNNING|◷ AUTO · WAITING FOR OPEN|❚❚ AUTO PAUSED) · /.test(text)), JSON.stringify(switcher))
+  assert.match(switcher.badge, /^AUTO · (Running|Waits for open|Paused)$/)
   await evaluate(() => {
     window.confirm = () => true
-    document.querySelector('[data-testid="selection-confirm-MSFT"]').click()
+    document.querySelector('[data-testid="selection-confirm-all"]').click()
   })
-  await wait('MSFT owner-confirmed after Confirm…', src => new Function('return (' + src + ')')()().rows.MSFT?.source === 'Owner confirmed', selSrc)
+  await wait('MSFT owner-confirmed after Confirm all', src => new Function('return (' + src + ')')()().rows.MSFT?.source === 'Owner confirmed', selSrc)
+  await wait('summary shows both tickers trading and no confirm-all', () => {
+    const box = document.querySelector('[data-testid="selection-summary"]')
+    return box && /Tickers\s*2: 2 trading/.test(box.textContent) && !document.querySelector('[data-testid="selection-confirm-all"]')
+  })
+  await wait('Confirm all result reported', () => [...document.querySelectorAll('main [role=status]')]
+    .some(item => item.innerText.includes('Confirmed 1 of 1 proposed strategy.')))
+  // The Dashboard lists the active run with its state and a link to its Performance page.
+  await link('Dashboard')
+  const dashRun = await wait('Dashboard paper automation panel lists the active run', () => {
+    const panel = document.querySelector('[data-testid="dashboard-automation"]')
+    const row = panel?.querySelector('[data-testid="dashboard-automation-run"]')
+    const badge = row?.querySelector('[data-testid="automation-badge"].strong')
+    return row && badge && { text: row.innerText, badge: badge.textContent.trim(),
+      href: row.querySelector('a')?.getAttribute('href') ?? '', heading: panel.querySelector('h2').innerText }
+  })
+  assert.match(dashRun.badge, /^AUTO · (Running|Waits for open)$/)
+  assert.match(dashRun.href, /source=performance&run=/)
+  assert.match(dashRun.heading, /Paper automation\s+1 active/)
+  await link('Paper Trade automation')
   await button('Stop automation')
   await text('main [role=status]', 'Stopped')
-  console.log('Browser PASS: auto selection previews per ticker without model calls, Check with AI picks SPY, untested MSFT needs keyboard confirm or live Confirm…, and Start sends selection=auto.')
+  console.log('Browser PASS: auto selection previews per ticker without model calls, Check with AI picks SPY, untested MSFT needs keyboard confirm or live Confirm all, the selection summary and grouped portfolio switcher show the run, and Start sends selection=auto.')
 }
 
 async function checkBacktestComparison() {
@@ -2601,7 +2637,7 @@ async function checkAccountAutomations(profile) {
   await wait('running badge on the paper portfolio switcher', () =>
     document.querySelector('.portfolio-picker .portfolio-auto-badge')?.dataset.state === 'running')
   const paper = await labeledField('Paper portfolio')
-  assert.ok(paper.options.some(option => option.value === second && /Auto paused/.test(option.label)))
+  assert.ok(paper.options.some(option => option.value === second && /^❚❚ AUTO PAUSED /.test(option.label)))
   await link('Paper Trade automation')
   const list = '[data-testid="account-automations"]'
   await text(list, '2 auto')

@@ -634,16 +634,22 @@ def _cursor(value):
     return moment, key
 
 
-def run_list(db_path, profile, before=None, limit=RUN_PAGE, ids=None):
+def run_list(db_path, profile, before=None, limit=RUN_PAGE, ids=None, now=None, active=False):
     """Non-replay paper automation runs of a profile's portfolios, newest first, a page at a time, each with a report
     card over all of its closed trades (``card`` is None while the background pass computes a large run's).
     ``before`` is the previous page's ``next`` cursor. ``ids`` (at most ``RUN_PAGE``) asks for those runs only, wherever
-    they now sit in the list, so the page can fill in cards that were still being computed."""
+    they now sit in the list, so the page can fill in cards that were still being computed. Each run also carries
+    ``today`` (its finished trades of the current New York day, from the same card) and ``headline``, the newest
+    finalized day's AI headline (quoted model text, shown as data), for the Dashboard. ``active`` lists only the runs
+    that are not stopped (at most one per portfolio, ``one_active_paper_run``), however old, for the Dashboard."""
     from . import paper_automation as pa
+    today = (now or datetime.now(UTC)).astimezone(EASTERN).date().isoformat()
     cursor = _cursor(before)
     limit = max(1, min(int(limit), RUN_PAGE))
     if ids is not None and (len(ids) > RUN_PAGE or cursor):
         raise ValueError("Ask for at most 50 runs by id, without a page cursor.")
+    if active and (ids is not None or cursor):
+        raise ValueError("Active runs come in one list, without ids or a page cursor.")
     with pa._reader(db_path) as c, c:
         c.execute("BEGIN")
         portfolios = _portfolios(c, profile)
@@ -653,15 +659,19 @@ def run_list(db_path, profile, before=None, limit=RUN_PAGE, ids=None):
             runs = [run for run in c.execute(f"""SELECT * FROM paper_automation_runs WHERE id IN ({marks})
                                                 AND replay_start IS NULL""", tuple(ids)).fetchall()
                     if run["book"] in portfolios] if ids else []
-        for book in portfolios if ids is None else ():
+        for book in portfolios if ids is None and active else ():
+            # one_active_paper_run: at most one enabled run per portfolio.
+            runs += c.execute("SELECT * FROM paper_automation_runs WHERE book=? AND enabled=1 AND replay_start IS NULL",
+                              (book,)).fetchall()
+        for book in portfolios if ids is None and not active else ():
             # paper_automation_runs_book_started: a bounded range read per portfolio, merged below.
             runs += c.execute(f"""SELECT * FROM paper_automation_runs WHERE book=? AND replay_start IS NULL
                                   {"AND started_at<=? AND (started_at<? OR id<?)" if cursor else ""}
                                   ORDER BY started_at DESC, id DESC LIMIT {limit + 1}""",
                               (book, *((cursor[0], cursor[0], cursor[1]) if cursor else ()))).fetchall()
         runs.sort(key=lambda run: (run["started_at"], run["id"]), reverse=True)
-        more = len(runs) > limit
-        page = runs[:limit]
+        more = len(runs) > limit and not active
+        page = runs if active else runs[:limit]   # active: the whole set, one run per portfolio at most
         large = {run["id"] for run in page if _large(c, run["id"])}
     # Cards first, each on its own snapshot; the rows below are then read no earlier than any card.
     summaries = {run["id"]: _cached_summary(db_path, run["id"], large=run["id"] in large) for run in page}
@@ -672,10 +682,19 @@ def run_list(db_path, profile, before=None, limit=RUN_PAGE, ids=None):
             settings = _settings(c, run["id"])
             summary = summaries[run["id"]]
             card = summary["card"] if summary else None
-            out.append({**_run_info(c, run, settings, portfolios[run["book"]]), "days": _day_track(_final_days(c, run["id"])),
+            final = _final_days(c, run["id"])
+            day = (summary["days"].get(today) if summary else None) or {}
+            # The newest finalized day whose review is ok and has a headline (a newer skipped day keeps the older one).
+            headline = next(((session, text) for session, metrics in final
+                             for review in [metrics.get("review") or {}] if review.get("status") == "ok"
+                             for text in [(review.get("headline") or {}).get("text")] if text), None)
+            out.append({**_run_info(c, run, settings, portfolios[run["book"]]), "days": _day_track(final),
                         "card": {key: card[key] for key in ("trades", "open", "pending", "wins", "win_rate", "net_pnl",
                                                              "profit_factor", "expectancy_r", "cost_drag_pct")}
-                        if card else None, "sample": summary["sample"] if summary else None})
+                        if card else None, "sample": summary["sample"] if summary else None,
+                        "today": {"session": today, "trades": day.get("trades", 0), "net_pnl": day.get("net_pnl", 0.0)}
+                        if summary else None,
+                        "headline": {"session": headline[0], "text": headline[1]} if headline else None})
     last = runs[limit - 1] if more else None
     return {"runs": out, "next": f"{last['started_at']}|{last['id']}" if last else None}
 

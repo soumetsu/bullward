@@ -23,7 +23,7 @@ import {
 import {
   AUTOMATION_INTERVALS, HIGH_RISK_INTRADAY_STRATEGY, buildRiskOverrides, buildStartPayload, clampRiskOverride,
   collectRunInsights, confirmedMap, normalizeAutomationInterval, normalizeAutomationOptions, normalizeNewsMode,
-  normalizeSelection, normalizeSelectionPayload, pendingConfirmations, riskDisplayLabel, riskLevelHelp,
+  confirmationRequest, normalizeSelection, normalizeSelectionPayload, pendingConfirmations, riskDisplayLabel, riskLevelHelp,
   STOP_RISK_CAPS, formatPercentValue, openStopRisk,
 } from '../automationOptions'
 import {
@@ -271,13 +271,53 @@ async function recheck(){
   catch(e){ error.value=e.message }
   finally { setTimeout(()=>{checking.value=false},4000) }
 }
-async function confirmSelection({symbol,strategy}){
-  if(!state.value?.run?.id)return
+const confirming = ref(false)
+// Per-ticker confirmation feedback, kept apart from poll status so a later poll error cannot erase it.
+const confirmFeedback = ref({ run: '', result: '', problems: '' })
+// Owner confirmations (one ticker, or "Confirm all"). Each request carries the server's key for the exact proposal the
+// owner reviewed and goes through the per-ticker check (run running and unpaused, evidence unchanged, the same
+// proposal), one at a time, so a proposal that changed meanwhile is refused and reported, never guessed. Feedback stays
+// on the run it was for.
+const refusedByServer = cause => Number.isInteger(cause?.status) && cause.status >= 400 && cause.status < 500
+// A lost response settles only when the refreshed run shows that ticker owner-confirmed with a receipt naming the very
+// proposal key sent; a confirmation of another proposal (even with the same settings) leaves the outcome unknown.
+const confirmedAs = item => Boolean(item.proposalKey) && liveSelections.value.some(s => s.symbol === item.symbol
+  && s.source === 'owner' && s.status === 'active' && s.active.some(member => member.receiptKey === item.proposalKey))
+async function confirmSelections(items){
+  const runId=state.value?.run?.id
+  if(!runId||confirming.value||!items?.length)return
+  confirming.value=true
+  confirmFeedback.value={ run: runId, result: '', problems: '' }
+  const refused=[], unknown=[]
+  let confirmed=0, refreshed=false
   try {
-    await postJson(base+state.value.run.id+'/selection/confirm',{symbol,strategy})
-    await refresh(state.value.run.id)
-  } catch(e){ error.value=e.message }
+    for(const item of items){
+      if(!current(runId)) break // the owner moved to another run or portfolio: confirm nothing more
+      try { await postJson(base+runId+'/selection/confirm',confirmationRequest(item)); confirmed+=1 }
+      catch(e){ (refusedByServer(e)?refused:unknown).push({ item, message: e.message }) }
+    }
+    if(current(runId)){
+      observation++ // a poll that started before these confirmations must not paint the old proposals back
+      refreshed=await refresh(runId)===true
+    }
+  } finally {
+    confirming.value=false
+  }
+  if(!current(runId)) return
+  const settled=refreshed?unknown.filter(entry=>confirmedAs(entry.item)):[]
+  const open=unknown.filter(entry=>!settled.includes(entry))
+  confirmed+=settled.length
+  const listed=entries=>entries.map(entry=>`${entry.item.symbol}: ${entry.message}`).join(' · ')
+  const problems=[]
+  if(refused.length) problems.push(`Not confirmed: ${listed(refused)} Re-check, then confirm again.`)
+  if(open.length) problems.push(`Outcome unknown: ${listed(open)} Check the list before confirming again.`)
+  confirmFeedback.value={ run: runId,
+    result: `Confirmed ${confirmed} of ${items.length} proposed strateg${items.length===1?'y':'ies'}.`,
+    problems: problems.join(' ') }
 }
+const shownConfirmFeedback = computed(() => confirmFeedback.value.run && confirmFeedback.value.run === state.value?.run?.id
+  ? confirmFeedback.value : null)
+const confirmSelection = item => confirmSelections([item])
 const recReadTracker = createLatestRequestController(flag => { recommendationsLoading.value = flag })
 const recRefreshTracker = createLatestRequestController(flag => { recommendationsRefreshing.value = flag })
 async function loadRecommendations() {
@@ -551,15 +591,19 @@ let timer, disposed=false, observation=0, checkSequence=0, attachSequence=0, att
 function current(id) { return !disposed && state.value?.run.id===id }
 function stopPolling() { clearInterval(timer); timer=undefined }
 async function refresh(id) {
-  if (busy.value) return
+  if (busy.value) return false
   const before=observation
   try {
     const next=await requestJson(base+id)
-    if (!current(id) || busy.value || before!==observation) return
+    if (!current(id) || busy.value || before!==observation) return false
     const wasRunning=active.value
     state.value=next
     if (!next.run.enabled) { stopPolling(); if(wasRunning) emit('changed') }
-  } catch(e) { if(current(id)) error.value=e.message }
+    return true
+  } catch(e) {
+    if(current(id) && before===observation) error.value=e.message // an older poll's failure is as stale as its result
+    return false
+  }
 }
 function observe(next) {
   observation++
@@ -1338,12 +1382,14 @@ onBeforeUnmount(()=>{attachController?.abort();closedRead?.abort();recReadTracke
       :ai-preview="previewAi"
       :ai-review="active ? !!state?.run?.ai_review : aiReview"
       :checking="checking"
+      :confirming="confirming"
       @refresh="refreshRecommendations()"
       @refresh-symbols="refreshRecommendations"
       @fetch-symbols="list => refreshRecommendations(list, { fetchHistory: true })"
       @preview-ai="loadPreview(true)"
       @recheck="recheck"
       @confirm="confirmSelection"
+      @confirm-all="confirmSelections"
     />
     <div v-if="riskInvalid" class="decision-notices" role="alert">
       <strong>Correct the risk settings before starting.</strong>
@@ -1459,6 +1505,8 @@ onBeforeUnmount(()=>{attachController?.abort();closedRead?.abort();recReadTracke
     <small v-else>Close Webull positions individually. Broker history may omit manual trades.</small>
     </div>
     <p role="status" v-if="result">{{result}}</p>
+    <p role="status" v-if="shownConfirmFeedback?.result" data-testid="confirm-result">{{ shownConfirmFeedback.result }}</p>
+    <p role="alert" v-if="shownConfirmFeedback?.problems" data-testid="confirm-problems">{{ shownConfirmFeedback.problems }}</p>
     <p v-if="error" role="alert">{{ error }}</p>
     <div v-if="symbols.length" class="chart-links" aria-label="Open charts">
       <small>Open chart:</small>

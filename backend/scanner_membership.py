@@ -10,6 +10,10 @@ from .paper import position, transaction
 
 SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,11}")
 MANAGED_LIMIT = 3
+# streaks_json key holding each managed ticker's admission generation ("<time>|<scan id>"), kept apart from the
+# 24-entry change log, which can drop it. A removal ends it and a readmission starts a new one; owner confirmations
+# are bound to it (strategy_selection.run_context), so consent never carries across a removal and readmission.
+ADMITTED = "_admitted"
 RUN_LIMIT = 30
 ADMIT_SCORE = 3
 RETAIN_SCORE = 2
@@ -53,10 +57,18 @@ def update(db, profile, book: str, expected_run: str, enabled: bool):
         if state["run_id"] != expected_run:
             raise ValueError("The active paper automation changed. Refresh before changing scanner membership.")
         if state["enabled"] != enabled:
+            # Streaks restart, but admission generations stay with the tickers that are still managed.
+            row = connection.execute("SELECT streaks_json FROM scanner_membership WHERE run=?", (expected_run,)).fetchone()
+            try:
+                prior = json.loads(row[0]) if row and row[0] else {}
+            except ValueError:
+                prior = {}
+            saved = prior.get(ADMITTED) if isinstance(prior, dict) else None
+            kept = json.dumps({ADMITTED: saved} if isinstance(saved, dict) and saved else {})
             connection.execute(
                 """INSERT INTO scanner_membership(run, enabled_since) VALUES (?,?)
-                   ON CONFLICT(run) DO UPDATE SET enabled_since=excluded.enabled_since, streaks_json='{}'""",
-                (expected_run, datetime.now(UTC).isoformat() if enabled else None),
+                   ON CONFLICT(run) DO UPDATE SET enabled_since=excluded.enabled_since, streaks_json=?""",
+                (expected_run, datetime.now(UTC).isoformat() if enabled else None, kept),
             )
         return run_state(connection, expected_run)
 
@@ -89,6 +101,26 @@ def _option_underlyings(connection, book):
             # An unidentified contract prevents safe removals in this portfolio.
             return None
     return symbols
+
+
+def _admissions(streaks, managed):
+    saved = streaks.get(ADMITTED) if isinstance(streaks, dict) else None
+    return {symbol: value for symbol, value in (saved.items() if isinstance(saved, dict) else ())
+            if symbol in managed and isinstance(value, str)}
+
+
+def admissions(connection, run):
+    """{ticker: admission generation} of a run's scanner-managed tickers (None for one admitted before generations
+    were kept); owner-added tickers are absent."""
+    row = connection.execute("SELECT managed_json, streaks_json FROM scanner_membership WHERE run=?", (run,)).fetchone()
+    if not row:
+        return {}
+    try:
+        managed = set(json.loads(row[0] or "[]"))
+        kept = _admissions(json.loads(row[1] or "{}"), managed)
+    except (TypeError, ValueError):
+        return {}
+    return {symbol: kept.get(symbol) for symbol in managed}
 
 
 def _next_streak(previous, row, direction, limit):
@@ -185,6 +217,7 @@ def reconcile(connection, profile, scan_id, rows, started, now, eligible, *,
         members = {row[0] for row in connection.execute("SELECT ticker FROM run_symbols WHERE run=?", (run["id"],))}
         managed &= members
         streaks = {}
+        admitted = _admissions(previous, managed)
         option_underlyings = _option_underlyings(connection, book["id"])
         if option_underlyings is None:
             continue
@@ -200,6 +233,7 @@ def reconcile(connection, profile, scan_id, rows, started, now, eligible, *,
             connection.execute("DELETE FROM automation_signals WHERE run=? AND symbol=?", (run["id"], symbol))
             managed.remove(symbol)
             members.remove(symbol)
+            admitted.pop(symbol, None)
             _change(changes, symbol, "removed", scan_id, now,
                     reason="Removed after 3 consecutive low-score scans (no open exposure).")
 
@@ -263,9 +297,12 @@ def reconcile(connection, profile, scan_id, rows, started, now, eligible, *,
             connection.execute("INSERT INTO run_symbols VALUES (?,?,?)", (run["id"], symbol, run["mode"]))
             managed.add(symbol)
             members.add(symbol)
+            admitted[symbol] = f"{now.isoformat()}|{scan_id}"
             _change(changes, symbol, "added", scan_id, now, reason=row.get("selection_reason"))
         if exclusions:
             streaks["_exclusions"] = exclusions[:12]
+        if admitted:
+            streaks[ADMITTED] = dict(sorted(admitted.items()))
         connection.execute(
             "UPDATE scanner_membership SET managed_json=?, streaks_json=?, changes_json=? WHERE run=?",
             (json.dumps(sorted(managed)), json.dumps(streaks), json.dumps(changes[:24]), run["id"]),

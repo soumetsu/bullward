@@ -1112,8 +1112,9 @@ def history(db_path, run_id, symbol=None, limit=20):
         return [_row_state(row) for row in rows]
 
 
-def public(state):
-    """The UI/API view of one selection state (no features blob)."""
+def public(state, context=None):
+    """The UI/API view of one selection state (no features blob). ``context`` is ``run_context`` of its run, which the
+    confirmation key binds to."""
     if not state:
         return None
     keys = ("symbol", "horizon", "interval", "status", "source", "active", "proposal", "check", "pick", "fallback",
@@ -1121,7 +1122,67 @@ def public(state):
             "shortlist", "last_pick_at")
     out = {key: state.get(key) for key in keys}
     out["pick_comparison"] = (state.get("features") or {}).get("pick_comparison")
+    out["proposal_key"] = proposal_key(state, context)
     return out
+
+
+def run_context(connection, run_id):
+    """What else an owner confirmation is bound to: the run itself, its settings version (every settings edit records
+    one), its last settings change or resume, its portfolio's risk level (set apart from the settings), the server's
+    overnight-hold policy, and each ticker's membership with its scanner admission generation (a removal and
+    readmission is a new generation). Any change gives a new confirmation key, so a dialog opened before it is refused."""
+    from . import paper_automation, scanner_membership, standing
+    run = connection.execute("SELECT book, resumed_at FROM paper_automation_runs WHERE id=?", (run_id,)).fetchone()
+    if not run:
+        return None
+    try:
+        version = standing.settings(connection, run_id)[0]
+    except sqlite3.OperationalError:
+        version = None
+    try:
+        level = connection.execute("SELECT level FROM paper_risk WHERE book=?", (run["book"],)).fetchone()
+    except sqlite3.OperationalError:
+        level = None
+    # Each current ticker with its scanner admission generation (None for an owner-added ticker): a removal and
+    # readmission is a new generation (scanner_membership.ADMITTED, apart from the capped change log).
+    try:
+        generations = scanner_membership.admissions(connection, run_id)
+    except sqlite3.OperationalError:
+        generations = {}
+    admitted = {row[0]: generations.get(row[0]) for row in connection.execute(
+        "SELECT ticker FROM run_symbols WHERE run=?", (run_id,))}
+    return {"run": run_id, "version": version, "resumed_at": run["resumed_at"],
+            "risk": level[0] if level else "balanced", "overnight": [paper_automation.overnight_allowed(), paper_automation.overnight_disabled_by_env()],
+            "admitted": admitted}
+
+
+def _before(earlier, later):
+    """True unless ISO time ``earlier`` is in a later second than ``later`` (unreadable counts as before)."""
+    try:
+        first, second = (datetime.fromisoformat(str(value)) for value in (earlier, later))
+    except (TypeError, ValueError):
+        return True
+    first, second = (value if value.tzinfo else value.replace(tzinfo=UTC) for value in (first, second))
+    # chosen_at is stored to the second: a check in the same second as the change counts as before it (a fresh
+    # check is needed), never the other way round.
+    return first <= second.replace(microsecond=0)
+
+
+def proposal_key(state, context=None):
+    """Fingerprint of exactly what an owner confirmation approves: the ticker, horizon and timeframe, and the whole
+    proposed member (variant, entry rule, exit profile, evidence policy and verdict, warnings and failing checks)
+    except the AI fit and display label. It stays the same across routine checks that change nothing, and any material
+    change gives a new key, so a confirmation of the old key is refused (Prompt 97). None unless awaiting."""
+    proposal = (state or {}).get("proposal") or []
+    if state.get("status") != "awaiting_confirmation" or not proposal:
+        return None
+    member = {key: value for key, value in proposal[0].items() if key not in ("fit", "label", "confirmed")}
+    symbol = str(state.get("symbol") or "").upper()
+    run = {key: value for key, value in context.items() if key != "admitted"} if context else None
+    blob = json.dumps({"symbol": symbol, "horizon": state.get("horizon"), "interval": state.get("interval"),
+                       "member": member, "run": run, "admitted": (context or {}).get("admitted", {}).get(symbol)},
+                      sort_keys=True, separators=(",", ":"), default=str)
+    return sha256(blob.encode()).hexdigest()[:32]
 
 
 def _warning(member):
@@ -1129,13 +1190,17 @@ def _warning(member):
             "base-bar-only" if member.get("passed") else "failing") + " scorecard warning."
 
 
-def confirm(db_path, run_id, symbol, strategy, now=None):
-    """Owner confirmation of the current failing or untested proposal. Raises ValueError otherwise."""
+def confirm(db_path, run_id, symbol, strategy, now=None, *, reviewed_key=None):
+    """Owner confirmation of the current failing or untested proposal. Raises ValueError otherwise.
+    ``reviewed_key`` is the ``proposal_key`` the owner reviewed (the route requires it): a recheck that changed the proposal in
+    any material way (variant, horizon, timeframe, entry rule, exit profile or evidence) is refused instead of
+    activating something the owner never saw."""
     from .paper import transaction
     symbol = str(symbol).upper()
     name = resolve_strategy(strategy)
     with transaction(db_path) as connection:
-        run = connection.execute("SELECT enabled, paused_at FROM paper_automation_runs WHERE id = ?", (run_id,)).fetchone()
+        run = connection.execute("SELECT enabled, paused_at, resumed_at FROM paper_automation_runs WHERE id = ?",
+                                 (run_id,)).fetchone()
         if not run:
             raise ValueError("Paper automation run not found.")
         if not run["enabled"] or run["paused_at"]:
@@ -1146,14 +1211,31 @@ def confirm(db_path, run_id, symbol, strategy, now=None):
             raise ValueError(f"{symbol} has no strategy selection in this run.")
         if state.get("revision") != evidence_revision(connection, symbol, state["horizon"]):
             raise ValueError("The strategy evidence changed. Re-check before confirming.")
+        if state.get("status") != "awaiting_confirmation":
+            raise ValueError(f"{symbol} no longer waits for a confirmation. Re-check before confirming.")
         proposal = state.get("proposal") or []
         member = next((m for m in proposal if m["strategy"] == name), None)
         if member is None:
             raise ValueError(f"{name} is not the proposed strategy for {symbol}. Re-check and confirm the "
                              "current proposal.")
+        context = run_context(connection, run_id)
+        if symbol not in context["admitted"]:
+            raise ValueError(f"{symbol} is no longer part of this run.")
+        expected = proposal_key(state, context)
+        if reviewed_key is not None and reviewed_key != expected:
+            raise ValueError(f"The proposal for {symbol} changed since you reviewed it. Re-check and confirm the "
+                             "current proposal.")
+        # A settings edit (timeframe, horizon, exits) or a resume sets resumed_at; a proposal checked before it was
+        # made for other run settings, so the owner confirms only one checked under the settings in force now.
+        if run["resumed_at"] and _before(state.get("chosen_at"), run["resumed_at"]):
+            raise ValueError(f"The run settings changed after {symbol}'s proposal was checked. Re-check before "
+                             "confirming.")
         result = {key: state.get(key) for key in ("symbol", "horizon", "interval", "regime", "catalyst",
                                                   "candidates", "features")}
-        result.update(chosen_at=_iso(_now(now)), status="active", source="owner", active=[dict(member, confirmed=True)],
+        # The receipt: the key of the exact proposal this confirmation approved (lets the page settle a lost response).
+        receipt = {"proposal_key": expected} if reviewed_key is not None else {}
+        result.update(chosen_at=_iso(_now(now)), status="active", source="owner",
+                      active=[dict(member, confirmed=True, **receipt)],
                       proposal=None, check=None, pick=None, fallback=False, est_cost_usd=0.0, error=None,
                       rationale=f"Owner confirmed {member['label']} after the {_warning(member)}")
         stored = insert(connection, run_id, result, trigger="confirm", previous=state)

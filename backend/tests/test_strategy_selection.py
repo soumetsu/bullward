@@ -243,6 +243,121 @@ class StartAndConfirmTests(SelectionCase):
         self.assertEqual((confirmed["status"], confirmed["source"]), ("active", "owner"))
         self.assertEqual(sel.current(self.db, run_id, "MSFT")["active"][0]["strategy"], "rsi")
 
+    def test_confirmation_key_pins_the_reviewed_proposal(self):
+        # Prompt 97 review: the same family and settings can trade differently once a card of the run's own interval
+        # appears (state entry and its exit profile instead of crossover entry and the default exits).
+        seed_cards(self.db, [card("rsi", passed=False, symbol="MSFT", interval="5m")])
+        run_id = self.start_auto()["run"]["id"]
+
+        def key(state):
+            with closing(sqlite3.connect(self.db)) as connection:
+                connection.row_factory = sqlite3.Row
+                return sel.proposal_key(state, sel.run_context(connection, run_id))
+
+        def set_run(sql, *values):
+            with transaction(self.db) as connection:
+                connection.execute(sql, values)
+
+        reviewed = sel.current(self.db, run_id, "MSFT")
+        reviewed_key = key(reviewed)
+        self.assertEqual(reviewed["proposal"][0]["entry_rule"], "edge")
+        with closing(sqlite3.connect(self.db)) as connection:
+            connection.row_factory = sqlite3.Row
+            self.assertEqual(sel.public(reviewed, sel.run_context(connection, run_id))["proposal_key"], reviewed_key)
+        routine = self.select(FakeRouter(raise_import=True), symbol="MSFT", current=reviewed)
+        self.assertEqual(key(routine), reviewed_key)                           # an unchanged check keeps the key
+        self.assertEqual(key({**reviewed, "proposal": [{**reviewed["proposal"][0], "fit": 0.1}]}), reviewed_key)
+        seed_cards(self.db, [card("rsi", passed=False, symbol="MSFT", interval="5m"),
+                             card("rsi", passed=False, symbol="MSFT", interval="1m")])
+        changed = self.select(FakeRouter(raise_import=True), symbol="MSFT", current=reviewed)
+        self.assertEqual(changed["proposal"][0]["strategy"], "rsi")
+        self.assertEqual(changed["proposal"][0]["entry_rule"], "state")
+        self.assertNotEqual(key(changed), reviewed_key)
+        with transaction(self.db) as connection:
+            stored = sel.insert(connection, run_id, changed, trigger="owner", previous=reviewed)
+        sel.remember(run_id, "MSFT", stored)
+        with self.assertRaisesRegex(ValueError, "changed since you reviewed it"):
+            sel.confirm(self.db, run_id, "MSFT", "rsi", reviewed_key=reviewed_key)
+        fresh_key = key(stored)
+        # The portfolio's risk level is set apart from the run settings; changing it also needs fresh consent.
+        set_run("INSERT INTO paper_risk VALUES (?, 'aggressive') ON CONFLICT(book) DO UPDATE SET level=excluded.level",
+                "live")
+        with self.assertRaisesRegex(ValueError, "changed since you reviewed it"):
+            sel.confirm(self.db, run_id, "MSFT", "rsi", reviewed_key=fresh_key)
+        fresh_key = key(stored)
+        # A settings edit (or resume) gives a new key, and a proposal checked before it, or in the same second, is
+        # refused even with the new key: it was made for other settings.
+        checked = datetime.fromisoformat(stored["chosen_at"])
+        set_run("UPDATE paper_automation_runs SET resumed_at=? WHERE id=?",
+                (checked + timedelta(seconds=5)).isoformat(timespec="microseconds"), run_id)
+        with self.assertRaisesRegex(ValueError, "changed since you reviewed it"):
+            sel.confirm(self.db, run_id, "MSFT", "rsi", reviewed_key=fresh_key)
+        with self.assertRaisesRegex(ValueError, "run settings changed"):
+            sel.confirm(self.db, run_id, "MSFT", "rsi", reviewed_key=key(stored))
+        set_run("UPDATE paper_automation_runs SET resumed_at=? WHERE id=?",
+                checked.replace(microsecond=400000).isoformat(timespec="microseconds"), run_id)
+        with self.assertRaisesRegex(ValueError, "run settings changed"):
+            sel.confirm(self.db, run_id, "MSFT", "rsi", reviewed_key=key(stored))
+        set_run("UPDATE paper_automation_runs SET resumed_at=? WHERE id=?",
+                (checked - timedelta(seconds=1)).isoformat(timespec="microseconds"), run_id)
+        approved = key(stored)
+        confirmed = sel.confirm(self.db, run_id, "MSFT", "rsi", reviewed_key=approved)
+        self.assertEqual((confirmed["status"], confirmed["source"]), ("active", "owner"))
+        self.assertIsNone(key(confirmed))
+        # The receipt names the exact proposal approved, so a lost response can be settled against it.
+        self.assertEqual(sel.public(confirmed)["active"][0]["proposal_key"], approved)
+        with self.assertRaisesRegex(ValueError, "no longer waits"):
+            sel.confirm(self.db, run_id, "MSFT", "rsi", reviewed_key=approved)
+
+    def test_confirmation_key_binds_the_run_its_tickers_and_the_overnight_policy(self):
+        seed_cards(self.db, [card("rsi", passed=False, symbol="MSFT")])
+        run_id = self.start_auto()["run"]["id"]
+        state = sel.current(self.db, run_id, "MSFT")
+
+        def key(env=None):
+            with patch.dict(os.environ, env or {}), closing(sqlite3.connect(self.db)) as connection:
+                connection.row_factory = sqlite3.Row
+                return sel.proposal_key(state, sel.run_context(connection, run_id))
+
+        reviewed = key()
+        self.assertEqual(key(), reviewed)
+        self.assertNotEqual(key(env={"INVEST_ALLOW_OVERNIGHT": "1"}), reviewed)
+        self.assertNotEqual(key(env={"INVEST_DISABLE_OVERNIGHT": "1"}), reviewed)
+        # Another run with the same settings version never shares the key.
+        with closing(sqlite3.connect(self.db)) as connection:
+            connection.row_factory = sqlite3.Row
+            context = sel.run_context(connection, run_id)
+        self.assertNotEqual(sel.proposal_key(state, {**context, "run": "another-run"}), reviewed)
+        # MSFT as a scanner-managed ticker with an admission generation. Unrelated scanner history (the change log
+        # keeps 24 entries) never moves its key.
+        def membership(generation, changes=()):
+            with transaction(self.db) as connection:
+                connection.execute("""INSERT INTO scanner_membership (run, managed_json, streaks_json, changes_json)
+                                      VALUES (?, '["MSFT"]', ?, ?) ON CONFLICT(run) DO UPDATE SET
+                                      managed_json=excluded.managed_json, streaks_json=excluded.streaks_json,
+                                      changes_json=excluded.changes_json""",
+                                   (run_id, json.dumps({"_admitted": {"MSFT": generation}} if generation else {}),
+                                    json.dumps(list(changes))))
+
+        membership("2026-12-29T15:00:00+00:00|7", [{"symbol": "MSFT", "action": "added", "at": "2026-12-29T15:00:00+00:00"}])
+        reviewed = key()
+        membership("2026-12-29T15:00:00+00:00|7", [{"symbol": f"T{index}", "action": "added", "at": "2026-12-29T16:00:00+00:00"}
+                                                     for index in range(30)])
+        self.assertEqual(key(), reviewed)
+        # A scanner removal between the review and the confirmation is refused; a readmission is a new generation
+        # and needs fresh consent, whatever the change log still shows.
+        with transaction(self.db) as connection:
+            row = connection.execute("SELECT * FROM run_symbols WHERE run=? AND ticker='MSFT'", (run_id,)).fetchone()
+            connection.execute("DELETE FROM run_symbols WHERE run=? AND ticker='MSFT'", (run_id,))
+        with self.assertRaisesRegex(ValueError, "no longer part of this run"):
+            sel.confirm(self.db, run_id, "MSFT", "rsi", reviewed_key=reviewed)
+        with transaction(self.db) as connection:
+            connection.execute("INSERT INTO run_symbols VALUES (?,?,?)", tuple(row))
+        membership("2026-12-29T17:00:00+00:00|9")
+        with self.assertRaisesRegex(ValueError, "changed since you reviewed it"):
+            sel.confirm(self.db, run_id, "MSFT", "rsi", reviewed_key=reviewed)
+        self.assertEqual(sel.confirm(self.db, run_id, "MSFT", "rsi", reviewed_key=key())["source"], "owner")
+
     def test_confirmation_sent_with_start_activates_the_proposal(self):
         seed_cards(self.db, [card("rsi", passed=False, symbol="MSFT")])
         state = self.start_auto(confirmed={"MSFT": "rsi", "AAPL": "macd"})
@@ -696,13 +811,24 @@ class RouteTests(SelectionCase):
         self.assertEqual(status, 202, body)
         self.assertIn((run_id, "MSFT"), sel.SUPERVISOR.requested)
         sel.SUPERVISOR.requested.clear()
-        status, body = asgi("POST", f"/api/paper/automation/{run_id}/selection/confirm",
-                            {"symbol": "MSFT", "strategy": "macd"})
+        _, listing = asgi("GET", f"/api/paper/automation/{run_id}/selection")
+        msft = next(item for item in listing["items"] if item["symbol"] == "MSFT")
+        self.assertRegex(msft["proposal_key"], r"^[0-9a-f]{32}$")
+        seen = {"symbol": "MSFT", "strategy": "rsi", "proposal_key": msft["proposal_key"]}
+        url = f"/api/paper/automation/{run_id}/selection/confirm"
+        status, body = asgi("POST", url, {**seen, "strategy": "macd"})
         self.assertEqual(status, 409, body)
-        status, body = asgi("POST", f"/api/paper/automation/{run_id}/selection/confirm",
-                            {"symbol": "MSFT", "strategy": "rsi"})
+        # Prompt 97: the confirmation names the proposal the owner reviewed; any other one is refused.
+        status, body = asgi("POST", url, {"symbol": "MSFT", "strategy": "rsi"})
+        self.assertEqual(status, 422, body)
+        status, body = asgi("POST", url, {**seen, "proposal_key": "0" * 32})
+        self.assertEqual(status, 409, body)
+        self.assertIn("changed since you reviewed it", body["detail"])
+        status, body = asgi("POST", url, seen)
         self.assertEqual(status, 200, body)
         self.assertEqual(body["source"], "owner")
+        status, body = asgi("POST", url, seen)
+        self.assertEqual(status, 409, body)
         legacy = pa.start_automation(self.db, pa.AutomationStart(legacy_mode=True, symbol="AAPL", book="live", mode="sma"))
         status, _ = asgi("GET", f"/api/paper/automation/{legacy['run']['id']}/selection")
         self.assertEqual(status, 409)

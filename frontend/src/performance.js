@@ -157,6 +157,15 @@ export const closedTrades = (known, active = []) => {
   return [...known.values()].filter(entry => entry.item && !open.has(entry.item.id)).map(entry => entry.item)
 }
 
+const ACTIVE_ORDER = { running: 0, waiting_open: 1, paused: 2 }
+
+/** The runs the Dashboard shows: every run that is not stopped, running first, then waiting for the open, then paused,
+ * newest first within each. */
+export function dashboardRuns(runs) {
+  return (Array.isArray(runs) ? runs : []).filter(run => run && Object.hasOwn(ACTIVE_ORDER, run.state))
+    .sort((a, b) => ACTIVE_ORDER[a.state] - ACTIVE_ORDER[b.state] || String(b.started_at).localeCompare(String(a.started_at)))
+}
+
 export function sortTrades(trades, key = 'closed', descending = true) {
   const pick = SORTS[key] ?? SORTS.closed
   const sorted = (trades ?? []).slice().sort((a, b) => {

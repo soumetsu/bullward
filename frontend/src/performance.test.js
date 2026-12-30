@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  candleAt, closedTrades, compareCards, exitLabel, mergeTrades, minutes, money, percent, realizedCurve, replayInterval, returnCurves, reviewNote,
+  candleAt, closedTrades, compareCards, dashboardRuns, exitLabel, mergeTrades, minutes, money, percent, realizedCurve, replayInterval, returnCurves, reviewNote,
   rMultiple, sortTrades, tradeOverlays,
 } from './performance.js'
 
@@ -123,4 +123,16 @@ test('the open positions on screen win over an older-page copy that read before 
   assert.deepEqual(closedTrades(olderPage, ['a']).map(item => item.id).sort(), ['b', 'c'])
   // A later detail that no longer lists it open brings the close back.
   assert.deepEqual(closedTrades(olderPage, []).map(item => item.id).sort(), ['a', 'b', 'c'])
+})
+
+test('the Dashboard lists active runs only, running first', () => {
+  const runs = [
+    { id: 'old', state: 'running', started_at: '2026-12-01T10:00:00Z' },
+    { id: 'gone', state: 'stopped', started_at: '2026-12-28T10:00:00Z' },
+    { id: 'wait', state: 'waiting_open', started_at: '2026-12-29T10:00:00Z' },
+    { id: 'new', state: 'running', started_at: '2026-12-20T10:00:00Z' },
+    { id: 'hold', state: 'paused', started_at: '2026-12-29T11:00:00Z' },
+  ]
+  assert.deepEqual(dashboardRuns(runs).map(run => run.id), ['new', 'old', 'wait', 'hold'])
+  assert.deepEqual(dashboardRuns(null), [])
 })

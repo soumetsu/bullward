@@ -372,7 +372,9 @@ export function portfolioTotals(portfolios = []) {
 const AUTOMATION_LABEL = {
   running: 'Automation running', waiting_open: 'Waiting for the open', paused: 'Automation paused',
 }
-const AUTOMATION_SUFFIX = { running: 'Auto', waiting_open: 'Auto waiting', paused: 'Auto paused' }
+// The native dropdown list can only show text, so an automated portfolio's row starts with its state.
+const AUTOMATION_PREFIX = { running: '▶ AUTO RUNNING', waiting_open: '◷ AUTO · WAITING FOR OPEN', paused: '❚❚ AUTO PAUSED' }
+export const AUTOMATION_SHORT = Object.freeze({ running: 'Running', waiting_open: 'Waits for open', paused: 'Paused' })
 const openTime = new Intl.DateTimeFormat('en-US', {
   timeZone: 'America/New_York', weekday: 'short', hour: 'numeric', minute: '2-digit',
 })
@@ -434,8 +436,19 @@ export function accountAutomationRows(portfolios, profileId) {
 export function switcherOptionText(portfolio) {
   const imported = portfolio.since_import ? ' since import' : ''
   const automation = portfolioAutomation(portfolio)
-  const suffix = automation ? ' · ' + AUTOMATION_SUFFIX[automation.state] : ''
-  return `${portfolio.symbol} ${portfolio.name} · ${money(portfolio.value)} · ${dayChange(portfolio.day_change_percent)}${imported} · ${accountKind(portfolio).label}${suffix}`
+  const prefix = automation ? AUTOMATION_PREFIX[automation.state] + ' · ' : ''
+  return `${prefix}${portfolio.symbol} ${portfolio.name} · ${money(portfolio.value)} · ${dayChange(portfolio.day_change_percent)}${imported} · ${accountKind(portfolio).label}`
+}
+
+/** Switcher options in labelled groups: "All portfolios" on its own, then "Automation on" and "No automation" when at
+ * least one portfolio runs automation (one unlabelled group otherwise, so nothing changes for a manual-only profile). */
+export function switcherGroups(options = []) {
+  const top = options.filter(item => !item.group)
+  const auto = options.filter(item => item.group === 'auto')
+  const manual = options.filter(item => item.group === 'manual')
+  if (!auto.length) return [{ label: '', options }]
+  return [{ label: '', options: top }, { label: 'Automation on', options: auto }, { label: 'No automation', options: manual }]
+    .filter(group => group.options.length)
 }
 
 /** Options for the shared switcher; "All portfolios" first when requested. */
@@ -452,6 +465,7 @@ export function switcherOptions(portfolios = [], { includeAll = false } = {}) {
     webull: Boolean(item.webull),
     automation: portfolioAutomation(item),
     automated: portfolioAutomation(item)?.state === 'running',
+    group: portfolioAutomation(item) ? 'auto' : 'manual',
   }))
   if (!includeAll) return options
   const totals = portfolioTotals(portfolios)

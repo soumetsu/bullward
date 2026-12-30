@@ -6,7 +6,7 @@ import {
   dashboardSymbols, defaultPreferences, normalizePreferences, parseTickers, passwordStrength, portfolioTotals,
   preferenceSummary, preferencesPayload, readPositionsScope, recommendedGuidedTier, recommendedInvestingMode,
   resolveActiveProfile, sortPositionRows,
-  switcherOptions, toggleChoice, validateSignIn, validateSignUp, writePositionsScope,
+  switcherGroups, switcherOptions, toggleChoice, validateSignIn, validateSignUp, writePositionsScope,
 } from './accounts.js'
 
 test('standing badges keep the backend lifecycle, counts and announcement', () => {
@@ -24,8 +24,12 @@ test('standing badges keep the backend lifecycle, counts and announcement', () =
   assert.equal(automationCountLabel(totals), '3 automations · 1 running · 1 waiting · 1 paused')
   const [all, first, second] = switcherOptions([waiting, paused], { includeAll: true })
   assert.match(all.text, / · 2 auto$/)
-  assert.match(first.text, / · Auto waiting$/)
-  assert.match(second.text, / · Auto paused$/)
+  assert.match(first.text, /^◷ AUTO · WAITING FOR OPEN · /)
+  assert.match(second.text, /^❚❚ AUTO PAUSED · /)
+  assert.deepEqual([all.group, first.group, second.group], [undefined, 'auto', 'auto'])
+  assert.equal(switcherGroups([all, first, second, { ...first, value: 'm', group: 'manual' }]).map(group => [group.label, group.options.length])
+    .join(' | '), ',1 | Automation on,2 | No automation,1')
+  assert.equal(switcherGroups([{ ...first, group: 'manual' }]).length, 1)
   assert.match(automationLabel(first.automation), /Waiting for the open · 1 ticker · Mon.*9:30 AM ET/)
   assert.equal(automationLabel(second.automation), 'Automation paused · 2 tickers')
 })

@@ -9,8 +9,8 @@ import {
   normalizeHorizon,
 } from '../horizons'
 import {
-  aiCallsText, candidateBadge, formatActiveSet, formatSignalParams, proposalVerdict, selectionProviderText, selectionSourceLabel,
-  untestedSymbols,
+  aiCallsText, candidateBadge, formatActiveSet, formatSignalParams, pendingConfirmations, proposalDescription,
+  proposalVerdict, selectionProviderText, selectionSourceLabel, selectionSummary, untestedSymbols,
 } from '../automationOptions'
 
 // Prompt 78 E: strategies are chosen per ticker by the backend (scorecards, then an AI check and pick). This panel
@@ -34,9 +34,10 @@ const props = defineProps({
   aiPreview: Boolean,
   aiReview: { type: Boolean, default: true },
   checking: Boolean,
+  confirming: Boolean,
 })
 
-const emit = defineEmits(['refresh', 'refresh-symbols', 'fetch-symbols', 'preview-ai', 'recheck', 'confirm'])
+const emit = defineEmits(['refresh', 'refresh-symbols', 'fetch-symbols', 'preview-ai', 'recheck', 'confirm', 'confirm-all'])
 
 const isAutoHorizon = computed(() => String(props.horizon || '').toLowerCase() === 'auto')
 const horizonInfo = computed(() => isAutoHorizon.value
@@ -96,6 +97,31 @@ const refreshProgressLabel = computed(() => {
   }
   return 'Refreshing…'
 })
+const summary = computed(() => selectionSummary(props.selections))
+const summaryParts = computed(() => {
+  const value = summary.value
+  if (!value) return []
+  const list = pairs => pairs.map(([name, count]) => count > 1 ? `${name} ×${count}` : name).join(', ')
+  return [
+    // Only a live, unpaused run trades; a preview or paused run says what is ready or selected instead.
+    { key: 'tickers', label: 'Tickers', text: `${value.tickers}: ${value.trading} ${props.paused ? 'selected' : props.live ? 'trading' : 'ready'}` +
+      (value.awaiting ? `, ${value.awaiting} awaiting confirmation` : '') + (value.watching ? `, ${value.watching} watch-only` : '') },
+    value.sources.length && { key: 'sources', label: 'Picked by', text: list(value.sources) },
+    value.horizons.length && { key: 'horizons', label: 'Horizon', text: list(value.horizons) },
+    value.strategies.length && { key: 'strategies', label: 'Strategies', text: list(value.strategies) },
+    value.latest && { key: 'latest', label: 'Last checked', text: formatTimestamp(value.latest) },
+  ].filter(Boolean)
+})
+const awaiting = computed(() => pendingConfirmations(props.selections))
+function confirmAll() {
+  const items = awaiting.value
+  if (!items.length) return
+  const lines = items.map(item => `• ${item.symbol}: ${proposalDescription(item)} (${item.verdict === 'Fail' ? 'failed the validation bar'
+    : item.verdict === 'Untested' ? 'untested, no scorecard' : 'passes the base bar only'})`)
+  if (!window.confirm(`Activate these ${items.length} proposed strategies for this paper run anyway?\n\n${lines.join('\n')}\n\n`
+    + 'A proposal that changes before it is confirmed is refused.')) return
+  emit('confirm-all', items)
+}
 const callsText = computed(() => aiCallsText(props.callsPerHour, { tickers: props.selections.length, aiReview: props.aiReview }))
 
 function itemBadge(item) {
@@ -119,12 +145,13 @@ function proposalText(selection) {
   return reasons.length ? `${what}: ${reasons.join(verdict === 'Fail' ? ', ' : ' ')}` : what
 }
 function confirm(selection) {
+  const [item] = pendingConfirmations([selection])
+  if (!item) return
   const member = selection.proposal[0]
-  if (!member) return
   const what = member.untested ? 'has no walk-forward scorecard (untested)'
     : member.passed ? 'passes the base bar only' : 'did not pass the validation bar'
-  if (!window.confirm(`${member.label} on ${selection.symbol} ${what}. Activate it for this paper run anyway?`)) return
-  emit('confirm', { symbol: selection.symbol, strategy: member.strategy })
+  if (!window.confirm(`${proposalDescription(item)} on ${selection.symbol} ${what}. Activate it for this paper run anyway?`)) return
+  emit('confirm', item)
 }
 </script>
 
@@ -157,6 +184,15 @@ function confirm(selection) {
         </div>
       <p v-if="!paused" class="sel-calls" data-testid="selection-calls">{{ callsText }}</p>
     </ShowMore>
+    <dl v-if="summaryParts.length" class="sel-summary" data-testid="selection-summary">
+      <div v-for="part in summaryParts" :key="part.key"><dt>{{ part.label }}</dt><dd>{{ part.text }}</dd></div>
+    </dl>
+    <div v-if="live && !paused && awaiting.length" class="sel-confirm-all" data-testid="selection-confirm-all-bar">
+      <span><span aria-hidden="true">⚠</span> {{ awaiting.length }} ticker{{ awaiting.length === 1 ? '' : 's' }} wait{{ awaiting.length === 1 ? 's' : '' }} for your confirmation
+        ({{ awaiting.map(item => item.symbol).join(', ') }}); until then {{ awaiting.length === 1 ? 'it is' : 'they are' }} watch-only.</span>
+      <button type="button" class="sel-confirm" :disabled="confirming" data-testid="selection-confirm-all" @click="confirmAll">
+        {{ confirming ? 'Confirming…' : `Confirm all (${awaiting.length})…` }}</button>
+    </div>
     <p v-if="selectionError" class="rec-error" role="alert">{{ selectionError }}</p>
     <p v-if="refreshError" class="rec-error" role="alert">{{ refreshError }}</p>
     <p v-if="selectionLoading && !selections.length" class="rec-calm" data-testid="selection-loading">Selecting strategies…</p>
@@ -194,7 +230,7 @@ function confirm(selection) {
               <span aria-hidden="true">⚠</span> Proposed {{ s.proposal[0].label }} ·
               {{ proposalText(s) }}
               <ExplainButton v-if="proposalVerdict(s).verdict === 'Passes base bar only'" term="base bar" section="Strategy recommendations" />
-              <button v-if="live && !paused" type="button" class="sel-confirm" :data-testid="`selection-confirm-${s.symbol}`" @click="confirm(s)">Confirm…</button>
+              <button v-if="live && !paused" type="button" class="sel-confirm" :disabled="confirming" :data-testid="`selection-confirm-${s.symbol}`" @click="confirm(s)">Confirm…</button>
             </div>
           </td>
           <td><span class="sel-badge" :class="statusClass(s)" data-testid="selection-source">{{ selectionSourceLabel(s) }}</span></td>
@@ -350,6 +386,15 @@ function confirm(selection) {
 .sel-why { margin: 0 0 4px; color: var(--term-text-muted); font-size: 12px; }
 .sel-proposal { margin-top: 4px; padding: 4px 6px; font-size: 12px; font-weight: 600; color: var(--term-neg); background: var(--term-sell-soft);
   border-left: 3px solid var(--term-sell); border-radius: var(--term-radius); }
+.sel-summary { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 4px 0 10px; padding: 7px 10px; border: 1px solid var(--term-border);
+  border-radius: var(--term-radius); background: var(--term-surface-alt); font-size: 12px; font-variant-numeric: tabular-nums; }
+.sel-summary div { display: flex; gap: 6px; min-width: 0; }
+.sel-summary dt { font-size: 10.5px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--term-text-muted, #52606d); align-self: center; }
+.sel-summary dd { margin: 0; font-weight: 600; }
+.sel-confirm-all { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; margin: 0 0 10px; padding: 7px 9px;
+  font-size: 12px; border: 1px solid var(--term-sell); border-radius: var(--term-radius); }
+.sel-confirm-all .sel-confirm { margin-left: 0; font-weight: 700; }
+.sel-confirm:disabled { opacity: .55; cursor: wait; }
 .sel-confirm { margin-left: 6px; padding: 2px 8px; font-size: 11.5px; border: 1px solid var(--term-sell); color: var(--term-sell); background: var(--term-surface); border-radius: var(--term-radius); }
 .sel-badge { display: inline-block; padding: 1px 6px; font: 600 10.5px/1.5 var(--term-mono); border: 1px solid var(--term-border-strong);
   border-radius: var(--term-radius); color: var(--term-text-muted); white-space: nowrap; }

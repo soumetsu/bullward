@@ -1,6 +1,6 @@
 """Read routes of the paper automation performance journal (Prompt 96). Nothing here writes or reaches an order.
 
-    GET /api/performance/runs?profile=<id>[&before=][&ids=]    non-replay paper automation runs of the profile,
+    GET /api/performance/runs?profile=<id>[&before=][&ids=][&active=true]    non-replay paper automation runs of the profile,
                                                                newest first, a page at a time (or the runs named
                                                                in ``ids``, comma separated, at most 50)
     GET /api/performance/runs/{run_id}[?session=][&before=]    report card, daily record, a page of trades,
@@ -49,13 +49,13 @@ Cursor = Annotated[str | None, Query(max_length=120)]
 
 @router.get("/runs")
 def list_runs(profile: UUID, request: Request, before: Cursor = None,
-              ids: Annotated[str | None, Query(max_length=50 * 37)] = None):
+              ids: Annotated[str | None, Query(max_length=50 * 37)] = None, active: bool = False):
     key = str(profile)
     _guard(request, auth.require_profile_write, key)
     _known_profile(request, key)
     try:
         wanted = None if ids is None else [str(UUID(item)) for item in ids.split(",") if item]
-        return performance.run_list(_db(request), key, before, ids=wanted)
+        return performance.run_list(_db(request), key, before, ids=wanted, active=active)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 

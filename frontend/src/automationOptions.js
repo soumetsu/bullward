@@ -629,6 +629,13 @@ function normalizeMember(raw) {
     fit: num(raw.fit),
     failingChecks: Array.isArray(raw.failing_checks) ? raw.failing_checks.map(c => text(c, 60)).filter(Boolean) : [],
     confirmed: raw.confirmed === true,
+    // How it trades: state entries and the scorecard's exits with a card of the run's interval, else crossover entries
+    // and the horizon's default exits; and the bar interval its evidence was tested on.
+    entryRule: raw.entry_rule === 'state' ? 'state' : raw.entry_rule === 'edge' ? 'edge' : '',
+    scorecardExits: Boolean(raw.exit_profile && typeof raw.exit_profile === 'object'),
+    testedOn: text(raw.policy?.interval, 8).toLowerCase(),
+    // On an owner-confirmed member: the server's key of the exact proposal that confirmation approved.
+    receiptKey: /^[0-9a-f]{32}$/.test(raw.proposal_key ?? '') ? raw.proposal_key : '',
   }
 }
 
@@ -654,6 +661,7 @@ export function normalizeSelection(raw, symbol = '') {
     source: SELECTION_SOURCES.has(raw.source) ? raw.source : 'deterministic',
     active: status === 'active' ? members(raw.active) : [],
     proposal: members(raw.proposal),
+    proposalKey: /^[0-9a-f]{32}$/.test(raw.proposal_key ?? '') ? raw.proposal_key : '',
     shortlist: members(raw.shortlist),
     check: normalizeRoute(raw.check),
     pick: normalizeRoute(raw.pick),
@@ -712,7 +720,26 @@ export function candidateBadge(candidate, selection) {
 export function pendingConfirmations(selections) {
   return (Array.isArray(selections) ? selections : []).filter(s => s && s.status === 'awaiting_confirmation' && s.proposal.length)
     .map(s => ({ symbol: s.symbol, strategy: s.proposal[0].strategy, label: s.proposal[0].label,
-      untested: s.proposal[0].untested, failingChecks: s.proposal[0].failingChecks, ...proposalVerdict(s) }))
+      untested: s.proposal[0].untested, failingChecks: s.proposal[0].failingChecks, horizon: s.horizon,
+      interval: s.interval, params: s.proposal[0].params ?? null, entryRule: s.proposal[0].entryRule,
+      scorecardExits: s.proposal[0].scorecardExits, testedOn: s.proposal[0].testedOn, proposalKey: s.proposalKey,
+      ...proposalVerdict(s) }))
+}
+
+/** The body of one owner confirmation: the ticker, the strategy and the server's key for the exact proposal the owner
+ * reviewed, so the server refuses a proposal that changed in any material way in the meantime (Prompt 97). */
+export function confirmationRequest(item) {
+  return { symbol: item.symbol, strategy: item.strategy, proposal_key: item.proposalKey }
+}
+
+/** "RSI period 7 · Swing · 1d bars · tested on 5m bars · crossover entries, default exits" for a confirmation dialog. */
+export function proposalDescription(item) {
+  const variant = formatSignalParams(item.strategy, item.params) || item.label || item.strategy
+  // A run's own exit profile takes precedence over the scorecard's, as in the engine, so exits name both sources.
+  const trades = item.entryRule === 'state' ? `state entries, ${item.scorecardExits ? 'scorecard exits unless the run sets its own'
+    : "the run's exits"}` : item.entryRule === 'edge' ? "crossover entries, the run's exits" : ''
+  return [variant, HORIZON_NAMES[item.horizon] ?? item.horizon, item.interval && `${item.interval} bars`,
+    item.testedOn && item.testedOn !== item.interval && `tested on ${item.testedOn} bars`, trades].filter(Boolean).join(' · ')
 }
 
 /** {verdict, reasons} of a ticker's proposal. A strategy that passes the base bar is never called a failure: its
@@ -740,6 +767,35 @@ export function scorecardCoverageBadge(cov) {
 export function untestedSymbols(selections) {
   return (Array.isArray(selections) ? selections : [])
     .filter(s => s && s.candidates.length && s.candidates.every(c => c.passed == null)).map(s => s.symbol)
+}
+
+const HORIZON_NAMES = Object.freeze({ scalp: 'Scalp', intraday: 'Intraday', swing: 'Swing' })
+const tally = values => [...values.reduce((map, value) => map.set(value, (map.get(value) ?? 0) + 1), new Map())]
+  .sort((a, b) => b[1] - a[1] || String(a[0]).localeCompare(String(b[0])))
+
+/** A short summary of a run's selected strategies: how many tickers trade, wait for the owner's confirmation or only
+ * watch, where the picks came from, the horizons, the strategy mix and when the latest pick was made. */
+export function selectionSummary(selections) {
+  const items = (Array.isArray(selections) ? selections : []).filter(Boolean)
+  if (!items.length) return null
+  const awaitingItems = items.filter(s => s.status === 'awaiting_confirmation' && s.proposal?.length)
+  const tradingItems = items.filter(s => s.active?.length)
+  const family = member => {
+    const key = String(member?.strategy ?? '').toLowerCase().replaceAll('-', '_').replace(/_v\d+$/, '')
+    return PARAM_NAMES[key] ?? member?.label ?? key
+  }
+  // The latest strategy check of any ticker (a proposal can be replaced without its status changing).
+  const times = items.map(s => Date.parse(s.chosenAt || s.since)).filter(Number.isFinite)
+  return {
+    tickers: items.length,
+    trading: tradingItems.length,
+    awaiting: awaitingItems.length,
+    watching: items.length - tradingItems.length - awaitingItems.filter(s => !s.active?.length).length,
+    sources: tally(tradingItems.map(selectionSourceLabel)),
+    horizons: tally(items.filter(s => s.horizon).map(s => [HORIZON_NAMES[s.horizon] ?? s.horizon, s.interval].filter(Boolean).join(' '))),
+    strategies: tally(tradingItems.flatMap(s => s.active.map(family))),
+    latest: times.length ? new Date(Math.max(...times)).toISOString() : null,
+  }
 }
 
 /** Normalize POST /api/automation/selection/preview or GET /api/paper/automation/{id}/selection. */

@@ -3,7 +3,7 @@
 // a native <select> layered over it does the choosing, so keyboard, screen readers and touch pickers behave natively.
 import { computed, useId } from 'vue'
 import AutomationBadge from './AutomationBadge.vue'
-import { ALL_PORTFOLIOS, automationCountLabel, automationLabel, switcherOptions } from '../accounts.js'
+import { ALL_PORTFOLIOS, automationCountLabel, automationLabel, switcherGroups, switcherOptions } from '../accounts.js'
 
 const props = defineProps({
   portfolios: { type: Array, default: () => [] },
@@ -19,6 +19,7 @@ const props = defineProps({
 const emit = defineEmits(['update:modelValue', 'change'])
 const uid = useId()
 const options = computed(() => switcherOptions(props.portfolios, { includeAll: props.includeAll }))
+const groups = computed(() => switcherGroups(options.value))
 const current = computed(() => options.value.find(item => item.value === props.modelValue) ?? options.value[0] ?? null)
 const trend = item => item?.day_change_percent > 0 ? 'up' : item?.day_change_percent < 0 ? 'down' : 'flat'
 
@@ -39,7 +40,7 @@ function choose(event) {
       </span>
       <span class="pf-glyph" aria-hidden="true">{{ current?.symbol }}</span>
       <span class="pf-name" aria-hidden="true">{{ current?.name ?? 'No portfolio' }}</span>
-      <AutomationBadge :automation="current?.automation" :counts="current?.counts" />
+      <AutomationBadge :automation="current?.automation" :counts="current?.counts" strong />
       <span class="pf-figures" aria-hidden="true">
         <span class="pf-value">{{ current?.value_text }}</span>
         <span class="pf-day" :data-trend="trend(current)">{{ current?.day_text }}</span>
@@ -47,7 +48,14 @@ function choose(event) {
       <svg class="pf-caret" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
       <select class="pf-native" :value="current?.value" :disabled="disabled || !options.length"
               :aria-label="ariaLabel || label" :title="[current?.text, automationLabel(current?.automation) || automationCountLabel(current?.counts)].filter(Boolean).join(' · ')" data-testid="portfolio-switcher" @change="choose">
-        <option v-for="item in options" :key="item.value" :value="item.value">{{ item.text }}</option>
+        <template v-for="group in groups" :key="group.label || 'top'">
+          <optgroup v-if="group.label" :label="group.label">
+            <option v-for="item in group.options" :key="item.value" :value="item.value">{{ item.text }}</option>
+          </optgroup>
+          <template v-else>
+            <option v-for="item in group.options" :key="item.value" :value="item.value">{{ item.text }}</option>
+          </template>
+        </template>
       </select>
     </div>
   </div>

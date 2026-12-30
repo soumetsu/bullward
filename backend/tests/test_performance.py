@@ -299,6 +299,23 @@ def test_run_detail_and_list_report_cards_days_refusals_and_problems(temp_db):
     listed = performance.run_list(temp_db, PROFILE)
     assert [item["id"] for item in listed["runs"]] == [run] and listed["next"] is None
     assert listed["runs"][0]["card"]["trades"] == 2 and listed["runs"][0]["days"]["return_pct"] == 0.12
+    # The Dashboard reads each run's finished trades of the current New York day and the newest AI headline.
+    dashboard = performance.run_list(temp_db, PROFILE, now=OPEN + timedelta(hours=8))["runs"][0]
+    assert dashboard["today"] == {"session": SESSION, "trades": 2, "net_pnl": 20.0} and dashboard["headline"] is None
+    assert performance.run_list(temp_db, PROFILE, now=OPEN + timedelta(days=3))["runs"][0]["today"]["trades"] == 0
+    performance._cards.clear()
+    performance_review.store(temp_db, run, SESSION, {"status": "ok", "headline": {"text": "Two exits, one loss."}})
+    assert performance.run_list(temp_db, PROFILE)["runs"][0]["headline"] == {"session": SESSION, "text": "Two exits, one loss."}
+    # A newer finalized day whose review was skipped keeps the older headline.
+    with paper.transaction(temp_db) as c:
+        c.execute("""INSERT INTO standing_run_days (run, session, opened, closed, prepared_at, version, metrics)
+                     SELECT run, '2026-12-21', opened, closed, prepared_at, version, ? FROM standing_run_days
+                     WHERE run=? AND session=?""", (json.dumps({"review": {"status": "skipped"}}), run, SESSION))
+    performance._cards.clear()
+    assert performance.run_list(temp_db, PROFILE)["runs"][0]["headline"] == {"session": SESSION, "text": "Two exits, one loss."}
+    with paper.transaction(temp_db) as c:
+        c.execute("DELETE FROM standing_run_days WHERE run=? AND session='2026-12-21'", (run,))
+    performance._cards.clear()
     with pytest.raises(ValueError):
         performance.run_detail(temp_db, str(uuid4()), now=NOW)
 
@@ -326,6 +343,22 @@ def test_trades_and_runs_page_without_losing_rows(temp_db, monkeypatch):
     page = performance.run_list(temp_db, PROFILE, limit=2)
     rest = performance.run_list(temp_db, PROFILE, before=page["next"], limit=2)
     assert [item["id"] for item in page["runs"] + rest["runs"]] == [later[1], later[0], run] and rest["next"] is None
+    # Prompt 97: the Dashboard's active list finds an old enabled run behind newer stopped ones, without a cursor.
+    assert performance.run_list(temp_db, PROFILE, limit=2, active=True)["runs"] == []
+    with paper.transaction(temp_db) as c:
+        c.execute("UPDATE paper_automation_runs SET enabled=1 WHERE id=?", (run,))
+    assert performance.run_list(temp_db, PROFILE, limit=2)["runs"][0]["id"] != run
+    active = performance.run_list(temp_db, PROFILE, limit=2, active=True)
+    assert [item["id"] for item in active["runs"]] == [run] and active["next"] is None
+    # The whole active set comes back, one run per portfolio, never cut to a page.
+    other = start(temp_db, workspace.create_portfolio(temp_db, PROFILE, workspace.PortfolioSettings(name="Second"))["id"])
+    assert {item["id"] for item in performance.run_list(temp_db, PROFILE, limit=1, active=True)["runs"]} == {run, other}
+    with paper.transaction(temp_db) as c:
+        c.execute("UPDATE paper_automation_runs SET enabled=0 WHERE id=?", (other,))
+    with pytest.raises(ValueError):
+        performance.run_list(temp_db, PROFILE, before=page["next"], active=True)
+    with paper.transaction(temp_db) as c:
+        c.execute("UPDATE paper_automation_runs SET enabled=0 WHERE id=?", (run,))
     with pytest.raises(ValueError):
         performance.run_list(temp_db, PROFILE, before="nonsense")
     # By id: only the runs asked for, wherever they sit, and never another profile's or a replay.
