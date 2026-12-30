@@ -77,6 +77,30 @@ PARAM_FAMILIES = {
         },
         "ordered": (("oversold", "overbought"),),
     },
+    "supertrend": {
+        "component": "supertrend",
+        "aliases": (),
+        "fields": {"period": ("int", 5, 30, 10), "multiplier": ("float", 1.5, 5.0, 3.0)},
+        "ordered": (),
+    },
+    "ema_pullback": {
+        "component": "ema_pullback",
+        "aliases": ("emapullback", "pullback"),
+        "fields": {"fast": ("int", 5, 50, 12), "slow": ("int", 20, 200, 30), "rsi_period": ("int", 2, 14, 5)},
+        "ordered": (("fast", "slow"),),
+    },
+    "nr7_breakout": {
+        "component": "nr7_breakout",
+        "aliases": ("nr7", "nr7breakout"),
+        "fields": {"window": ("int", 4, 14, 7), "trend_ema": ("int", 10, 200, 30)},
+        "ordered": (),
+    },
+    "rs_leader": {
+        "component": "rs_leader",
+        "aliases": ("rsleader", "rs"),
+        "fields": {"lookback": ("int", 10, 60, 15), "trend_ema": ("int", 20, 200, 30)},
+        "ordered": (),
+    },
     "RSI+EMA+VWAP": {
         "component": None,
         "aliases": ("rsi+ema+vwap",),
@@ -86,6 +110,30 @@ PARAM_FAMILIES = {
     "EMA+MACD+ADX": {
         "component": None,
         "aliases": ("ema+macd+adx",),
+        "fields": {},
+        "ordered": (),
+    },
+    "SUPERTREND+ADX": {
+        "component": None,
+        "aliases": ("supertrend+adx",),
+        "fields": {},
+        "ordered": (),
+    },
+    "PULLBACK+VWAP": {
+        "component": None,
+        "aliases": ("pullback+vwap",),
+        "fields": {},
+        "ordered": (),
+    },
+    "NR7+ADX": {
+        "component": None,
+        "aliases": ("nr7+adx",),
+        "fields": {},
+        "ordered": (),
+    },
+    "RS+EMA": {
+        "component": None,
+        "aliases": ("rs+ema",),
         "fields": {},
         "ordered": (),
     },

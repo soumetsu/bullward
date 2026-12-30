@@ -8,7 +8,7 @@ import time
 
 PRIMARY = "primary"
 BARS = "bars"
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 BUSY_TIMEOUT_MS = 30_000
 
 
@@ -1267,6 +1267,296 @@ def _migrate_bars_v21(connection):
     """Day rows and portfolios live in the primary database only."""
 
 
+# Version 22 (Prompts 98 & 100): Causal Automation Testing Lab (sim_*) and Multi-Asset PAPER platform (ma_*).
+# Strictly additive: existing equities/options ledgers and LIVE tables are untouched.
+PRIMARY_V22_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS sim_experiments (
+        id TEXT PRIMARY KEY,
+        profile_id TEXT NOT NULL REFERENCES workstation_profiles(id),
+        name TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        granularity TEXT NOT NULL CHECK (granularity IN ('single_day', 'multi_day', 'walk_forward')),
+        interval TEXT NOT NULL CHECK (interval IN ('1m', '5m', '15m', '30m', '1h', '1d')),
+        ai_mode TEXT NOT NULL DEFAULT 'none' CHECK (ai_mode IN ('none', 'ai', 'paired_ab')),
+        blind_dates INTEGER NOT NULL DEFAULT 1 CHECK (blind_dates IN (0, 1)),
+        ai_budget_usd REAL NOT NULL DEFAULT 1.0 CHECK (ai_budget_usd >= 0),
+        ai_spent_usd REAL NOT NULL DEFAULT 0.0 CHECK (ai_spent_usd >= 0),
+        workers INTEGER NOT NULL DEFAULT 4 CHECK (workers >= 1),
+        config_json TEXT NOT NULL CHECK (json_valid(config_json)),
+        status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'cancelled', 'failed')),
+        progress_done INTEGER NOT NULL DEFAULT 0 CHECK (progress_done >= 0),
+        progress_total INTEGER NOT NULL DEFAULT 0 CHECK (progress_total >= 0),
+        summary_json TEXT CHECK (summary_json IS NULL OR json_valid(summary_json)),
+        error TEXT,
+        created_at TEXT NOT NULL,
+        finished_at TEXT
+    )""",
+    """CREATE INDEX IF NOT EXISTS sim_experiments_profile
+       ON sim_experiments(profile_id, created_at DESC)""",
+    """CREATE TABLE IF NOT EXISTS sim_runs (
+        id TEXT PRIMARY KEY,
+        experiment_id TEXT NOT NULL REFERENCES sim_experiments(id) ON DELETE CASCADE,
+        variant TEXT NOT NULL,
+        ai_enabled INTEGER NOT NULL DEFAULT 0 CHECK (ai_enabled IN (0, 1)),
+        start_date TEXT NOT NULL,
+        end_date TEXT NOT NULL,
+        symbols_json TEXT NOT NULL CHECK (json_valid(symbols_json)),
+        starting_equity REAL NOT NULL,
+        ending_equity REAL NOT NULL,
+        net_pnl REAL NOT NULL,
+        return_pct REAL NOT NULL,
+        spy_return_pct REAL,
+        alpha_pct REAL,
+        win_rate REAL,
+        profit_factor REAL,
+        expectancy_r REAL,
+        max_drawdown_pct REAL,
+        sharpe REAL,
+        sortino REAL,
+        cost_drag_pct REAL,
+        avg_mfe_r REAL,
+        avg_mae_r REAL,
+        total_trades INTEGER NOT NULL DEFAULT 0,
+        trimmed_trades INTEGER NOT NULL DEFAULT 0,
+        ai_vetoes INTEGER NOT NULL DEFAULT 0,
+        ai_veto_accuracy REAL,
+        metrics_json TEXT NOT NULL CHECK (json_valid(metrics_json)),
+        curve_json TEXT NOT NULL CHECK (json_valid(curve_json))
+    )""",
+    """CREATE INDEX IF NOT EXISTS sim_runs_experiment ON sim_runs(experiment_id, start_date, variant)""",
+    """CREATE TABLE IF NOT EXISTS sim_trades (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL REFERENCES sim_runs(id) ON DELETE CASCADE,
+        symbol TEXT NOT NULL,
+        instrument TEXT NOT NULL DEFAULT 'stock',
+        playbook TEXT,
+        side TEXT NOT NULL CHECK (side IN ('long', 'short')),
+        entry_time TEXT NOT NULL,
+        exit_time TEXT NOT NULL,
+        entry_price REAL NOT NULL,
+        exit_price REAL NOT NULL,
+        quantity REAL NOT NULL,
+        is_trim INTEGER NOT NULL DEFAULT 0 CHECK (is_trim IN (0, 1)),
+        trim_level INTEGER NOT NULL DEFAULT 0,
+        realized_pnl REAL NOT NULL,
+        r_multiple REAL,
+        mfe_r REAL,
+        mae_r REAL,
+        exit_reason TEXT NOT NULL,
+        ai_verdict TEXT,
+        ai_reason TEXT
+    )""",
+    """CREATE INDEX IF NOT EXISTS sim_trades_run ON sim_trades(run_id, id)""",
+    """CREATE TABLE IF NOT EXISTS sim_ai_cache (
+        cache_key TEXT PRIMARY KEY,
+        task TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT,
+        response_json TEXT NOT NULL CHECK (json_valid(response_json)),
+        est_cost_usd REAL NOT NULL DEFAULT 0.0,
+        created_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS ma_accounts (
+        id TEXT PRIMARY KEY CHECK (id LIKE 'ma_%'),
+        profile_id TEXT NOT NULL REFERENCES workstation_profiles(id),
+        asset_class TEXT NOT NULL CHECK (asset_class IN ('crypto', 'events', 'futures', 'forex', 'fixed_income')),
+        account_kind TEXT NOT NULL DEFAULT 'local_paper' CHECK (account_kind IN ('local_paper', 'sandbox_linked')),
+        venue TEXT NOT NULL DEFAULT 'local',
+        name TEXT NOT NULL,
+        symbol TEXT NOT NULL DEFAULT '◈',
+        base_currency TEXT NOT NULL DEFAULT 'USD',
+        starting_cash TEXT NOT NULL,
+        cash TEXT NOT NULL,
+        reserved_margin TEXT NOT NULL DEFAULT '0',
+        realized_pnl TEXT NOT NULL DEFAULT '0',
+        leverage_limit TEXT NOT NULL DEFAULT '1',
+        archived_at TEXT,
+        created_at TEXT NOT NULL
+    )""",
+    """CREATE INDEX IF NOT EXISTS ma_accounts_profile ON ma_accounts(profile_id, asset_class, archived_at)""",
+    """CREATE TABLE IF NOT EXISTS ma_contributions (
+        account_id TEXT NOT NULL REFERENCES ma_accounts(id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL,
+        amount TEXT NOT NULL,
+        added_at TEXT NOT NULL,
+        PRIMARY KEY (account_id, request_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS ma_instruments (
+        asset_class TEXT NOT NULL CHECK (asset_class IN ('crypto', 'events', 'futures', 'forex', 'fixed_income')),
+        symbol TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        venue TEXT NOT NULL,
+        quote_currency TEXT NOT NULL DEFAULT 'USD',
+        base_currency TEXT NOT NULL DEFAULT '',
+        tick_size TEXT NOT NULL DEFAULT '0.01',
+        qty_step TEXT NOT NULL DEFAULT '1',
+        multiplier TEXT NOT NULL DEFAULT '1',
+        initial_margin TEXT NOT NULL DEFAULT '0',
+        maintenance_margin TEXT NOT NULL DEFAULT '0',
+        fee_bps TEXT NOT NULL DEFAULT '0',
+        calendar_id TEXT NOT NULL DEFAULT '24/7',
+        expiry_at TEXT,
+        roll_symbol TEXT,
+        event_meta_json TEXT CHECK (event_meta_json IS NULL OR json_valid(event_meta_json)),
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (asset_class, symbol)
+    )""",
+    """CREATE TABLE IF NOT EXISTS ma_quotes (
+        asset_class TEXT NOT NULL CHECK (asset_class IN ('crypto', 'events', 'futures', 'forex', 'fixed_income')),
+        symbol TEXT NOT NULL,
+        bid REAL,
+        ask REAL,
+        bid_size REAL,
+        ask_size REAL,
+        last REAL,
+        mark REAL,
+        quote_time_ms INTEGER NOT NULL,
+        recv_ts_ms INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        delayed INTEGER NOT NULL DEFAULT 0 CHECK (delayed IN (0, 1)),
+        indicative INTEGER NOT NULL DEFAULT 0 CHECK (indicative IN (0, 1)),
+        extra_json TEXT CHECK (extra_json IS NULL OR json_valid(extra_json)),
+        PRIMARY KEY (asset_class, symbol)
+    )""",
+    """CREATE TABLE IF NOT EXISTS ma_bars (
+        asset_class TEXT NOT NULL CHECK (asset_class IN ('crypto', 'events', 'futures', 'forex', 'fixed_income')),
+        symbol TEXT NOT NULL,
+        interval TEXT NOT NULL CHECK (interval IN ('1m', '5m', '15m', '1h', '1d')),
+        bar_start TEXT NOT NULL,
+        open REAL NOT NULL,
+        high REAL NOT NULL,
+        low REAL NOT NULL,
+        close REAL NOT NULL,
+        volume REAL,
+        source TEXT NOT NULL,
+        ended INTEGER NOT NULL DEFAULT 1 CHECK (ended IN (0, 1)),
+        PRIMARY KEY (asset_class, symbol, interval, bar_start)
+    )""",
+    """CREATE TABLE IF NOT EXISTS ma_positions (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL REFERENCES ma_accounts(id) ON DELETE CASCADE,
+        asset_class TEXT NOT NULL CHECK (asset_class IN ('crypto', 'events', 'futures', 'forex', 'fixed_income')),
+        symbol TEXT NOT NULL,
+        side TEXT NOT NULL CHECK (side IN ('long', 'short', 'yes', 'no')),
+        quantity TEXT NOT NULL,
+        initial_quantity TEXT NOT NULL,
+        avg_entry TEXT NOT NULL,
+        cost_basis TEXT NOT NULL,
+        margin_used TEXT NOT NULL DEFAULT '0',
+        multiplier TEXT NOT NULL DEFAULT '1',
+        realized_pnl TEXT NOT NULL DEFAULT '0',
+        status TEXT NOT NULL CHECK (status IN ('open', 'closed', 'settled', 'liquidated')),
+        source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'automation')),
+        run_id TEXT,
+        playbook TEXT,
+        stop_price TEXT,
+        target_price TEXT,
+        trail_dist TEXT,
+        high_water TEXT,
+        scaled_levels_done INTEGER NOT NULL DEFAULT 0,
+        opened_at TEXT NOT NULL,
+        closed_at TEXT,
+        close_reason TEXT,
+        meta_json TEXT CHECK (meta_json IS NULL OR json_valid(meta_json))
+    )""",
+    """CREATE INDEX IF NOT EXISTS ma_positions_account_status ON ma_positions(account_id, status, opened_at DESC)""",
+    """CREATE INDEX IF NOT EXISTS ma_positions_status_idx ON ma_positions(status)""",
+    """CREATE TABLE IF NOT EXISTS ma_orders (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL REFERENCES ma_accounts(id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL,
+        asset_class TEXT NOT NULL CHECK (asset_class IN ('crypto', 'events', 'futures', 'forex', 'fixed_income')),
+        symbol TEXT NOT NULL,
+        side TEXT NOT NULL CHECK (side IN ('buy', 'sell', 'buy_yes', 'buy_no', 'sell_yes', 'sell_no')),
+        position_effect TEXT NOT NULL DEFAULT 'auto' CHECK (position_effect IN ('open', 'close', 'reduce', 'auto')),
+        order_type TEXT NOT NULL DEFAULT 'market' CHECK (order_type IN ('market', 'limit', 'stop', 'stop_limit')),
+        quantity TEXT NOT NULL,
+        filled_qty TEXT NOT NULL DEFAULT '0',
+        limit_price TEXT,
+        stop_price TEXT,
+        fill_price TEXT,
+        fee_paid TEXT NOT NULL DEFAULT '0',
+        slippage_bps TEXT NOT NULL DEFAULT '0',
+        status TEXT NOT NULL CHECK (status IN ('pending', 'working', 'filled', 'cancelled', 'rejected', 'expired')),
+        reason TEXT,
+        source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'automation')),
+        run_id TEXT,
+        position_id TEXT,
+        submitted_at TEXT NOT NULL,
+        filled_at TEXT,
+        cancelled_at TEXT,
+        UNIQUE (account_id, request_id)
+    )""",
+    """CREATE INDEX IF NOT EXISTS ma_orders_account_status ON ma_orders(account_id, status, submitted_at DESC)""",
+    """CREATE INDEX IF NOT EXISTS ma_orders_status_idx ON ma_orders(status)""",
+    """CREATE INDEX IF NOT EXISTS ma_orders_account_submitted ON ma_orders(account_id, submitted_at DESC)""",
+    """CREATE TABLE IF NOT EXISTS ma_automation_runs (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL REFERENCES ma_accounts(id) ON DELETE CASCADE,
+        asset_class TEXT NOT NULL CHECK (asset_class IN ('crypto', 'events', 'futures', 'forex', 'fixed_income')),
+        strategy TEXT NOT NULL,
+        interval TEXT NOT NULL CHECK (interval IN ('1m', '5m', '15m', '1h', '1d')),
+        risk_level TEXT NOT NULL DEFAULT 'balanced' CHECK (risk_level IN ('conservative', 'balanced', 'aggressive')),
+        symbols_json TEXT NOT NULL CHECK (json_valid(symbols_json)),
+        config_json TEXT NOT NULL CHECK (json_valid(config_json)),
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+        paused_at TEXT,
+        started_at TEXT NOT NULL,
+        stopped_at TEXT,
+        last_tick_at TEXT,
+        daily_loss_latched_date TEXT
+    )""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS one_active_ma_run
+       ON ma_automation_runs(account_id) WHERE enabled = 1""",
+    """CREATE TABLE IF NOT EXISTS ma_automation_decisions (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES ma_automation_runs(id) ON DELETE CASCADE,
+        account_id TEXT NOT NULL REFERENCES ma_accounts(id) ON DELETE CASCADE,
+        asset_class TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        bar_start TEXT NOT NULL,
+        action TEXT NOT NULL,
+        reason_code TEXT NOT NULL,
+        reason_text TEXT NOT NULL,
+        tier2_provider TEXT,
+        tier2_verdict_json TEXT CHECK (tier2_verdict_json IS NULL OR json_valid(tier2_verdict_json)),
+        order_id TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE (run_id, symbol, bar_start)
+    )""",
+    """CREATE INDEX IF NOT EXISTS ma_decisions_run ON ma_automation_decisions(run_id, created_at DESC)""",
+    """CREATE TABLE IF NOT EXISTS ma_equity_snapshots (
+        account_id TEXT NOT NULL REFERENCES ma_accounts(id) ON DELETE CASCADE,
+        session_date TEXT NOT NULL,
+        equity TEXT NOT NULL,
+        cash TEXT NOT NULL,
+        unrealized_pnl TEXT NOT NULL,
+        realized_pnl TEXT NOT NULL,
+        margin_used TEXT NOT NULL DEFAULT '0',
+        open_positions INTEGER NOT NULL DEFAULT 0,
+        captured_at TEXT NOT NULL,
+        PRIMARY KEY (account_id, session_date)
+    )""",
+    """CREATE TABLE IF NOT EXISTS ma_macro_series (
+        series_id TEXT NOT NULL,
+        obs_date TEXT NOT NULL,
+        value TEXT NOT NULL,
+        source TEXT NOT NULL,
+        fetched_at TEXT NOT NULL,
+        PRIMARY KEY (series_id, obs_date)
+    )""",
+)
+
+
+def _migrate_primary_v22(connection):
+    for statement in PRIMARY_V22_SCHEMA:
+        connection.execute(statement)
+
+
+def _migrate_bars_v22(connection):
+    """Causal lab runs and multi-asset tables live in the primary database only."""
+
+
 PRIMARY_MIGRATIONS = {
     1: _migrate_primary_v1,
     2: _migrate_primary_v2,
@@ -1289,6 +1579,7 @@ PRIMARY_MIGRATIONS = {
     19: _migrate_primary_v19,
     20: _migrate_primary_v20,
     21: _migrate_primary_v21,
+    22: _migrate_primary_v22,
 }
 BARS_MIGRATIONS = {
     1: _migrate_bars_v1,
@@ -1312,6 +1603,7 @@ BARS_MIGRATIONS = {
     19: _migrate_bars_v19,
     20: _migrate_bars_v20,
     21: _migrate_bars_v21,
+    22: _migrate_bars_v22,
 }
 
 
@@ -1365,14 +1657,22 @@ def _enable_wal(connection, path):
 # Idempotent repairs for databases already stamped at SCHEMA_VERSION before a statement joined that version's
 # migration (Prompt 87, R1 G14: early v13 databases lack the realized-P&L predecessor index). (index, DDL) pairs.
 STAMPED_REPAIRS = {
-    PRIMARY: (("paper_pnl_account_id", "CREATE INDEX IF NOT EXISTS paper_pnl_account_id ON paper_pnl(account_id, id)"),),
+    PRIMARY: (
+        ("paper_pnl_account_id", "paper_pnl", "CREATE INDEX IF NOT EXISTS paper_pnl_account_id ON paper_pnl(account_id, id)"),
+        ("ma_positions_status_idx", "ma_positions", "CREATE INDEX IF NOT EXISTS ma_positions_status_idx ON ma_positions(status)"),
+        ("ma_orders_status_idx", "ma_orders", "CREATE INDEX IF NOT EXISTS ma_orders_status_idx ON ma_orders(status)"),
+        ("ma_orders_account_submitted", "ma_orders", "CREATE INDEX IF NOT EXISTS ma_orders_account_submitted ON ma_orders(account_id, submitted_at DESC)"),
+    ),
     BARS: (),
 }
 
 
 def _repairs_needed(connection, kind):
-    return [ddl for name, ddl in STAMPED_REPAIRS[kind]
-            if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (name,)).fetchone()]
+    return [
+        ddl for name, table, ddl in STAMPED_REPAIRS[kind]
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+        and not connection.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (name,)).fetchone()
+    ]
 
 
 def migrate_database(db_path: Path, kind: str = PRIMARY) -> None:

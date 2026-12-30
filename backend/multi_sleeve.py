@@ -11,7 +11,7 @@ SESSIONS_PER_YEAR = 252
 MOMENTUM_WINDOWS = ((63, .25), (126, .35), (252, .40))
 MOMENTUM_SKIP = 5
 MIN_DEFENSIVE_BARS = 5
-STOCK_SLEEVES = ("momentum", "mean_reversion")
+STOCK_SLEEVES = ("momentum", "mean_reversion", "breakout_continuation")
 UNAVAILABLE_EVENT = {
     "blocked": False, "status": "calendar_unavailable", "reason": "Event calendar unavailable.",
     "event_kind": None, "event_date": None, "trading_days_away": None,
@@ -25,6 +25,9 @@ class MultiSleeveConfig:
     max_open_stop_risk: float | None = None
     momentum_budget: float = .65
     reversion_budget: float = .35
+    breakout_sleeve_enabled: bool = False
+    breakout_budget: float = .0
+    trim_preset: str | None = None
     max_positions: int | None = None
     max_position_pct: float = .20
     min_hold_hours: int = 24
@@ -53,13 +56,18 @@ def resolve_config(risk_level: str = "balanced", overrides: dict | None = None) 
         thresholds[name] = int(round(value)) if kind == "int" else value
     momentum = _bounded(raw.get("momentum_budget"), .65, 0, 1)
     reversion = _bounded(raw.get("reversion_budget"), .35, 0, 1)
-    gross = max(1, momentum + reversion)
+    breakout_on = raw.get("breakout_sleeve_enabled") is True
+    breakout = _bounded(raw.get("breakout_budget"), .20 if breakout_on else .0, 0, 1) if breakout_on else .0
+    gross = max(1, momentum + reversion + breakout)
+    raw_trim = raw.get("trim_preset")
+    trim_preset = str(raw_trim).strip().lower() if isinstance(raw_trim, str) and raw_trim.strip().lower() in exits.TRIM_PRESETS else None
     funds = raw.get("defensive_etfs")
     defensive = tuple(dict.fromkeys(s for s in funds if isinstance(s, str) and s in risk.STOP_RISK_EXEMPT)) if (
         isinstance(funds, (list, tuple))
     ) else ("SGOV", "SHY")
     return MultiSleeveConfig(
         risk_level=level, momentum_budget=momentum / gross, reversion_budget=reversion / gross,
+        breakout_sleeve_enabled=breakout_on, breakout_budget=breakout / gross, trim_preset=trim_preset,
         max_positions=int(_bounded(raw.get("max_positions"), profile.max_positions_cap, 1, profile.max_positions_cap)),
         max_position_pct=_bounded(raw.get("max_position_pct"), profile.max_position_pct_cap,
                                   .01, profile.max_position_pct_cap),
@@ -195,9 +203,14 @@ def _atr(bars):
 def sleeve_profile(sleeve, config):
     profile = exits.default_profile("multi_sleeve")
     if sleeve == "mean_reversion":
-        return replace(profile, stop_atr=config.reversion_stop_atr, target_atr=min(2.5, 2 * config.reversion_stop_atr),
-                       trail_atr=None, breakeven_after_r=None, scale_out=())
-    return replace(profile, stop_atr=config.momentum_stop_atr)
+        base = replace(profile, stop_atr=config.reversion_stop_atr, target_atr=min(2.5, 2 * config.reversion_stop_atr),
+                       trail_atr=1.5, breakeven_after_r=1.0, scale_out=((1.25, 0.45),))
+    elif sleeve == "breakout_continuation":
+        base = replace(profile, stop_atr=min(2.5, config.momentum_stop_atr), target_atr=None,
+                       trail_atr=2.5, breakeven_after_r=1.25, scale_out=((1.5, 0.30), (3.0, 0.35)))
+    else:
+        base = replace(profile, stop_atr=config.momentum_stop_atr)
+    return exits.apply_trim_preset(base, config.trim_preset) if config.trim_preset else base
 
 
 def _exit(symbol, sleeve, reason, price, *, override=False, quantity=None):
@@ -313,12 +326,18 @@ def _allocate(as_of, bars_by_symbol, *, equity, cash, open_positions, working_bu
             prices[-1] < _ema(prices)
         ):
             candidates["mean_reversion"][symbol] = -residual[0]
+        if config.breakout_sleeve_enabled and len(bars) >= 55 and _trend(prices):
+            prior_20_high = max(b["high"] for b in bars[-21:-1])
+            if prices[-1] > prior_20_high:
+                vol_60 = max(_vol(prices, 60) or 0.15, 0.05)
+                candidates["breakout_continuation"][symbol] = (prices[-1] / prior_20_high - 1.0) / vol_60
 
     def ranked(sleeve):
         return sorted(candidates[sleeve], key=lambda sym: (-candidates[sleeve][sym], sym))
 
     momentum_slots = max(1, round(config.max_positions * config.momentum_budget))
-    reversion_slots = max(1, config.max_positions - momentum_slots)
+    breakout_slots = max(1, round(config.max_positions * config.breakout_budget)) if config.breakout_sleeve_enabled else 0
+    reversion_slots = max(1, config.max_positions - momentum_slots - breakout_slots)
     momentum_set = set(ranked("momentum")[:momentum_slots + 1])
     for symbol, position in sorted(held.items()):
         decision = _position_exit(symbol, position, history, closes, residuals, momentum_set, events, adverse,
@@ -327,8 +346,11 @@ def _allocate(as_of, bars_by_symbol, *, equity, cash, open_positions, working_bu
             out["exits"].append(decision)
 
     available_slots = max(0, config.max_positions - len(held))
-    for sleeve, budget, slots in (("mean_reversion", config.reversion_budget, reversion_slots),
-                                 ("momentum", config.momentum_budget, momentum_slots)):
+    sleeve_schedule = [("mean_reversion", config.reversion_budget, reversion_slots)]
+    if config.breakout_sleeve_enabled and config.breakout_budget > 0:
+        sleeve_schedule.append(("breakout_continuation", config.breakout_budget, breakout_slots))
+    sleeve_schedule.append(("momentum", config.momentum_budget, momentum_slots))
+    for sleeve, budget, slots in sleeve_schedule:
         available = []
         for symbol in ranked(sleeve):
             if symbol in held or symbol not in configured or any(e["symbol"] == symbol for e in out["entries"]):

@@ -45,6 +45,8 @@ log = logging.getLogger("bullward.schwab_stream")
 
 EQUITIES = "LEVELONE_EQUITIES"
 OPTIONS = "LEVELONE_OPTIONS"
+FUTURES = "LEVELONE_FUTURES"
+FOREX = "LEVELONE_FOREX"
 
 # Field numbers from the Schwab Streamer guide (also in schwab-py's LevelOneEquityFields / LevelOneOptionFields).
 EQUITY_FIELDS = {
@@ -59,7 +61,17 @@ OPTION_FIELDS = {
     "delta": 28, "gamma": 29, "theta": 30, "vega": 31, "rho": 32, "security_status": 33,
     "underlying_price": 35, "mark": 37, "quote_time_ms": 38, "trade_time_ms": 39,
 }
-FIELD_MAPS = {EQUITIES: EQUITY_FIELDS, OPTIONS: OPTION_FIELDS}
+FUTURES_FIELDS = {
+    "symbol": 0, "bid": 1, "ask": 2, "last": 3, "bid_size": 4, "ask_size": 5, "volume": 8, "last_size": 9,
+    "quote_time_ms": 10, "trade_time_ms": 11, "high": 12, "low": 13, "close": 14, "open": 18, "net_change": 19,
+    "open_interest": 23, "mark": 24, "tick_size": 25, "tick_amount": 26, "multiplier": 31,
+}
+FOREX_FIELDS = {
+    "symbol": 0, "bid": 1, "ask": 2, "last": 3, "bid_size": 4, "ask_size": 5, "volume": 6, "last_size": 7,
+    "quote_time_ms": 8, "trade_time_ms": 9, "high": 10, "low": 11, "close": 12, "open": 15, "net_change": 16,
+    "mark": 29,
+}
+FIELD_MAPS = {EQUITIES: EQUITY_FIELDS, OPTIONS: OPTION_FIELDS, FUTURES: FUTURES_FIELDS, FOREX: FOREX_FIELDS}
 # Size units, verified live on 2026-12-16 (AAPL and SPY, stream and REST side by side with Webull): equity
 # bid_size/ask_size are SHARES, not round lots of 100 (values 40-600 in multiples of the 40-share round lot that
 # applies to $250-$1,000 stocks, equal to Webull's size at the same price). Option sizes are contracts. No scaling.

@@ -226,10 +226,14 @@ PARAM_BOUNDS = {
     "adx": {"period": ("int", 2, 50, 14), "threshold": ("float", 10, 50, 22)},
     "rsi_reversion": {"period": ("int", 2, 10, 2), "oversold": ("float", 1, 40, 10),
                       "overbought": ("float", 60, 99, 90), "trend_sma": ("int", 0, 300, 200)},
+    "supertrend": {"period": ("int", 5, 30, 10), "multiplier": ("float", 1.5, 5.0, 3.0)},
+    "ema_pullback": {"fast": ("int", 5, 50, 12), "slow": ("int", 20, 200, 30), "rsi_period": ("int", 2, 14, 5)},
+    "nr7_breakout": {"window": ("int", 4, 14, 7), "trend_ema": ("int", 10, 200, 30)},
+    "rs_leader": {"lookback": ("int", 10, 60, 15), "trend_ema": ("int", 20, 200, 30)},
 }
 ORDERED_PAIRS = {"rsi": ("bearish", "bullish"), "ema_cross": ("short", "long"),
                  "sma_cross": ("short", "long"), "macd": ("fast", "slow"),
-                 "rsi_reversion": ("oversold", "overbought")}
+                 "rsi_reversion": ("oversold", "overbought"), "ema_pullback": ("fast", "slow")}
 RISK_BOUNDS = {"risk_pct": (0.001, 0.02), "stop_atr": (0.5, 5.0), "target_atr": (0.0, 10.0)}
 REGIMES = ("trend", "range")
 _ALIASES = {"ema": "ema_cross", "sma": "sma_cross", "emacross": "ema_cross", "smacross": "sma_cross"}

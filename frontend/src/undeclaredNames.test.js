@@ -48,7 +48,11 @@ test('the check reports a name left behind in a watcher', () => {
 
 test('no component script refers to an undeclared name', () => {
   const root = new URL('./', import.meta.url)
-  const files = ['App.vue', ...readdirSync(new URL('components/', root)).map(name => 'components/' + name)]
+  const files = [
+    'App.vue',
+    ...readdirSync(new URL('components/', root)).map(name => 'components/' + name),
+    ...readdirSync(new URL('components/markets/', root)).map(name => 'components/markets/' + name),
+  ]
   for (const file of files.filter(name => name.endsWith('.vue'))) {
     const source = readFileSync(new URL(file, root), 'utf8')
     if (source.includes('<script setup')) assert.deepEqual(undeclared(scriptOf(source)), [], file)

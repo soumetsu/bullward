@@ -8,7 +8,7 @@ button { cursor: pointer; border: 1px solid #ccd7d0; border-radius: 7px; backgro
 button:hover { background: #edf4ef; border-color: #94b5a4; }
 :focus-visible { outline: 3px solid #4f9d83; outline-offset: 3px; }
 a { color: #286b55; }
-.app-header { position: relative; min-height: 72px; height: auto; border-bottom: 1px solid #dfe6df; display: flex; align-items: center; justify-content: space-between; padding: 10px max(20px, calc((100vw - 1520px) / 2)); background: #fff; gap: 10px 18px; }
+.app-header { position: relative; min-height: 72px; height: auto; border-bottom: 1px solid #dfe6df; display: flex; align-items: center; justify-content: space-between; padding: 10px max(20px, calc((100vw - 1680px) / 2)); background: #fff; gap: 10px 14px; }
 .brand { display: flex; align-items: center; gap: 7px; color: #263f34; text-decoration: none; font-size: 18px; letter-spacing: -.4px; }
 .brand-mark { width: 34px; height: 36px; display: flex; justify-content: center; align-items: center; margin-right: 5px; border-radius: 8px; color: #d5e7c4; background: #245640; font-weight: 700; }
 .workspace-label, .eyebrow { font-size: 10px; letter-spacing: 1.8px; font-weight: 700; color: #748279; }
@@ -62,7 +62,7 @@ tr.selected { background: #edf6f0; }
 .error { color: #9b3d32; }
 @media (max-width: 950px) { .analysis-grid { grid-template-columns: 1fr; } .price-grid { grid-template-columns: repeat(4, 1fr); } .summary-card { padding: 16px; } }
 @media (max-width: 650px) { .app-header { padding: 10px 16px; min-height: 64px; height: auto; } .workspace-label { display: none; } main { padding: 25px 14px; } .page-heading { align-items: flex-start; flex-direction: column; } h1 { font-size: 28px; } .summary-grid { grid-template-columns: 1fr; gap: 10px; } .summary-card { gap: 5px; } .summary-card strong { font-size: 21px; } .panel-heading { padding: 16px; align-items: flex-start; } .chart-actions { flex-direction: column; gap: 6px; } .chart-footer { padding: 12px; font-size: 10px; } th, td { padding: 12px 14px; } dd { font-size: 21px; } .inspector { padding: 20px; } }
-.app-header nav { display: flex; flex: 1; min-width: 0; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 14.5px; }
+.app-header nav { display: flex; flex: 1; min-width: 0; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 13.5px; }
 .header-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-inline-start: auto; max-width: 100%; }
 .app-header nav a { color: inherit; }
 .app-header nav a[aria-current="page"] { font-weight: 700; }

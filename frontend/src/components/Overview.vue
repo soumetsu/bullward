@@ -44,7 +44,27 @@ const liveHref = routeHref('live')
 const paperChartHref = chartHref({ paperFeed: true })
 const replayHref = routeHref('replay')
 const backtestHref = routeHref('backtest')
+const labHref = routeHref('lab')
 const technicalHref = routeHref('technical')
+const multiAssetRoute = ac => routeHref(ac === 'fixed_income' ? 'fixed-income' : ac)
+const maOverview = ref(null)
+const maFeeds = ref([])
+let maTicket = 0
+async function refreshMultiAsset() {
+  const ticket = ++maTicket
+  try {
+    if (props.technical) {
+      const res = await requestJson('/api/markets/feeds/health')
+      if (ticket !== maTicket) return
+      maFeeds.value = Array.isArray(res.feeds) ? res.feeds : Object.entries(res.feeds || {}).map(([venue, info]) => ({ venue, ...info }))
+    } else if (props.profile?.id) {
+      const pid = props.profile.id
+      const data = await requestJson('/api/markets/overview?profile_id=' + encodeURIComponent(pid))
+      if (ticket !== maTicket || pid !== props.profile?.id) return
+      maOverview.value = data
+    }
+  } catch { /* Non-blocking rollup; keep equities dashboard responsive. */ }
+}
 const paperHref = routeHref('paper')
 const automationHref = routeHref('automation')
 const guidedHref = routeHref('guided')
@@ -204,11 +224,13 @@ async function check() {
 }
 onMounted(() => {
   clock = setInterval(() => { now.value = Date.now() }, 1000)
+  refreshMultiAsset()
   if (!usingSharedStatus.value) {
     check()
     polling = setInterval(() => { if (!document.hidden) check() }, 15000)
   }
 })
+watch(() => props.profile?.id, refreshMultiAsset)
 watch(() => stockSymbols.value.join(','), refreshMarkets)
 onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.abort(); marketPending?.abort() })
 </script>
@@ -254,6 +276,16 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
           </dl>
         </section>
         <SchwabStatus mode="panel" />
+        <section class="panel" data-testid="technical-multi-asset-feeds">
+          <div class="line"><h2>Multi-Asset Feeds</h2><button type="button" @click="refreshMultiAsset">Refresh feeds</button></div>
+          <p v-if="!maFeeds.length">No multi-asset feed checks recorded since backend startup yet. Open any market workspace to initialize its feed.</p>
+          <dl v-else>
+            <div v-for="f in maFeeds" :key="f.venue || f.provider">
+              <dt>{{ f.venue || f.provider }} <small>({{ f.mode }})</small></dt>
+              <dd>{{ f.status }}<template v-if="f.detail"> · {{ f.detail }}</template><template v-if="f.last_error"> · {{ f.last_error }}</template></dd>
+            </div>
+          </dl>
+        </section>
         <section class="panel">
           <h2>Workstation</h2>
           <dl>
@@ -283,6 +315,31 @@ onBeforeUnmount(() => { clearInterval(clock); clearInterval(polling); pending?.a
           <a v-if="guidedDefault" class="primary" :href="guidedHref" data-testid="dashboard-primary-cta">Open Guided Investing ({{ investingRecommendation.tierLabel }}) →</a>
           <a v-else class="primary" :href="automationHref" data-testid="dashboard-primary-cta">Open Paper Trade automation →</a>
           <a :href="guidedDefault ? automationHref : guidedHref" data-testid="dashboard-secondary-cta">{{ guidedDefault ? 'Paper Trade automation' : 'Guided Investing' }}</a>
+          <a :href="labHref" data-testid="dashboard-lab-cta">Automation Lab</a>
+        </div>
+      </section>
+      <section v-if="maOverview" class="panel all-markets" data-testid="dashboard-all-markets" aria-labelledby="all-markets-heading">
+        <div class="line">
+          <div>
+            <h2 id="all-markets-heading">All Markets (Multi-Asset Paper)</h2>
+            <small>Dedicated paper accounts across Crypto, Events, Futures, Forex, and Fixed Income &amp; Commodities.</small>
+          </div>
+          <strong v-if="maOverview.total_accounts > 0">{{ money(Number(maOverview.total_equity)) }} · <span :class="tone(Number(maOverview.total_pnl))">{{ signed(Number(maOverview.total_pnl)) }}</span></strong>
+        </div>
+        <div class="ma-cards">
+          <a v-for="cls in maOverview.asset_classes" :key="cls.asset_class" class="ma-card" :href="multiAssetRoute(cls.asset_class)">
+            <div class="ma-card-top">
+              <strong>{{ cls.icon }} {{ cls.short_label }}</strong>
+              <span v-if="cls.active_automations > 0" class="ma-auto-pill">▶ {{ cls.active_automations }} Auto</span>
+              <span v-else-if="cls.paused_automations > 0" class="ma-paused-pill">❚❚ Paused</span>
+            </div>
+            <div class="ma-card-val">{{ cls.accounts > 0 ? money(Number(cls.equity)) : 'Set up paper account →' }}</div>
+            <small v-if="cls.accounts > 0">
+              <span :class="tone(Number(cls.total_pnl))">{{ signed(Number(cls.total_pnl)) }} ({{ cls.total_pnl_pct >= 0 ? '+' : '' }}{{ cls.total_pnl_pct }}%)</span>
+              · {{ cls.open_positions }} open
+            </small>
+            <small v-else>Paper-only · built-in 60s guide &amp; automation</small>
+          </a>
         </div>
       </section>
       <DashboardAutomation :profile="profile" />
@@ -415,6 +472,15 @@ p.eyebrow { font-size:11px; text-transform:uppercase; }
 .book .line, dl div { border-top:1px solid #e4ebe5; padding-top:14px; margin-top:18px; }
 .gain { color:#087247; }
 .loss { color:#ab3434; }
+.all-markets { border-top:4px solid #1d4ed8; }
+.ma-cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(175px,1fr)); gap:10px; margin-top:14px; }
+.ma-card { display:grid; gap:4px; padding:12px; border:1px solid #dbe5dd; border-radius:8px; color:inherit; text-decoration:none; }
+.ma-card:hover { border-color:#285940; }
+.ma-card-top { display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:13.5px; }
+.ma-card-val { font-size:18px; font-weight:600; }
+.ma-auto-pill { padding:1px 6px; border-radius:99px; background:#dcfce7; color:#166534; font-size:10.5px; font-weight:700; }
+.ma-paused-pill { padding:1px 6px; border-radius:99px; background:#fef3c7; color:#92400e; font-size:10.5px; font-weight:700; }
+[data-theme=dark] .ma-card { border-color:#29362e; }
 dd { margin:0; text-align:right; }
 dt { text-transform:none; }
 @media(max-width:680px) { .clock, dd { text-align:left; } .panel { padding:18px; } .actions { width:100%; } dl div { align-items:flex-start; flex-direction:column; } }

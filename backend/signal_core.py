@@ -20,7 +20,9 @@ MODE_STRATEGIES = {
                                         "account before each order."),
 }
 COMPONENT_LABELS = {"rsi": "RSI", "ema_cross": "EMA cross", "vwap": "VWAP", "macd": "MACD", "orb": "Opening range",
-                     "adx": "ADX", "sma_cross": "SMA cross", "rsi_reversion": "RSI reversion"}
+                     "adx": "ADX", "sma_cross": "SMA cross", "rsi_reversion": "RSI reversion",
+                     "supertrend": "Supertrend", "ema_pullback": "EMA pullback",
+                     "nr7_breakout": "NR7 breakout", "rs_leader": "RS leader"}
 SIGNAL_STRATEGY_DESCRIPTIONS = {
     "rsi_reversion": (
         "RSI mean reversion (2-period + 200-SMA)",
@@ -37,6 +39,22 @@ SIGNAL_STRATEGY_DESCRIPTIONS = {
     "vwap": (
         "Session VWAP crossover",
         "Buys reclaims above and sells losses below the intraday volume-weighted average price.",
+    ),
+    "supertrend": (
+        "Supertrend ATR band",
+        "Follows volatility-adaptive ATR trailing bands to ride trends while filtering whipsaw noise.",
+    ),
+    "ema_pullback": (
+        "EMA trend pullback",
+        "Enters controlled pullbacks to EMA(20) inside confirmed EMA(20)>EMA(50) uptrends on bullish reclaims.",
+    ),
+    "nr7_breakout": (
+        "NR7 volatility breakout",
+        "Enters directional expansions out of 7-bar narrow-range volatility compression coils aligned with trend.",
+    ),
+    "rs_leader": (
+        "Relative-strength breakout",
+        "Buys momentum leaders breaking above rolling N-bar highs with EMA trend confirmation.",
     ),
 }
 # Strategy names used by automation runs -> sweep family names used in scorecards, and back.

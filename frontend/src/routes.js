@@ -45,6 +45,12 @@ export const WORKSTATION_VIEWS = Object.freeze([
   'watchlists',
   'replay',
   'backtest',
+  'lab',
+  'crypto',
+  'events',
+  'futures',
+  'forex',
+  'fixed-income',
   'analyzer',
   'voice',
   'technical',
@@ -56,9 +62,13 @@ export const WORKSTATION_VIEWS = Object.freeze([
   'onboarding',
 ])
 export const ACCOUNT_VIEWS = Object.freeze(['signin', 'signup', 'onboarding'])
+export const MULTI_ASSET_VIEWS = Object.freeze(['crypto', 'events', 'futures', 'forex', 'fixed-income'])
 
 // Pages that exist in one environment only. The others (chart, watchlists, Analyzer, user accounts) work in both.
-const PAPER_VIEWS = new Set(['dashboard', 'automation', 'guided', 'performance', 'replay', 'backtest', 'technical', 'paper', 'voice'])
+const PAPER_VIEWS = new Set([
+  'dashboard', 'automation', 'guided', 'performance', 'replay', 'backtest', 'lab',
+  'crypto', 'events', 'futures', 'forex', 'fixed-income', 'technical', 'paper', 'voice',
+])
 const LIVE_VIEWS = new Set(['accounts', 'live-automation'])
 export const viewEnvironment = view => PAPER_VIEWS.has(view) ? PAPER : LIVE_VIEWS.has(view) ? LIVE : null
 
@@ -89,8 +99,19 @@ export const LIVE_NAV_ITEMS = Object.freeze([
   { view: 'analyzer', label: 'Analyzer', href: routeHref('analyzer', { env: LIVE }) },
 ])
 
+// Markets dropdown items (top-nav compact dropdown + NavDrawer Markets section, Prompt 100).
+export const MARKET_NAV_ITEMS = Object.freeze([
+  { view: 'live', assetClass: 'equities', icon: '📈', label: 'Equities & Options', subtitle: 'US stocks, ETFs & option chains', href: routeHref('live', { env: PAPER }) },
+  { view: 'crypto', assetClass: 'crypto', icon: '₿', label: 'Crypto (Spot)', subtitle: '24/7 BTC, ETH, SOL & majors', href: routeHref('crypto', { env: PAPER }) },
+  { view: 'events', assetClass: 'events', icon: '◎', label: 'Events (Prediction Markets)', subtitle: 'Binary YES/NO · Kalshi & Polymarket', href: routeHref('events', { env: PAPER }) },
+  { view: 'futures', assetClass: 'futures', icon: '⟠', label: 'Futures (CME Micro & E-Mini)', subtitle: '~23/5 /MES, /MNQ, Gold, Oil, Rates', href: routeHref('futures', { env: PAPER }) },
+  { view: 'forex', assetClass: 'forex', icon: '¤', label: 'Forex (Spot FX)', subtitle: '24/5 major currency pairs & carry', href: routeHref('forex', { env: PAPER }) },
+  { view: 'fixed-income', assetClass: 'fixed_income', icon: '⚖', label: 'Fixed Income & Commodities', subtitle: 'US Treasury yield curve & spot metals', href: routeHref('fixed-income', { env: PAPER }) },
+])
+
 // Secondary tools reached from the header Settings menu instead of the main nav.
 export const SETTINGS_NAV_ITEMS = Object.freeze([
+  { view: 'lab', label: 'Automation Lab', href: routeHref('lab', { env: PAPER }) },
   { view: 'replay', label: 'Replay', href: routeHref('replay', { env: PAPER }) },
   { view: 'backtest', label: 'Backtest', href: routeHref('backtest', { env: PAPER }) },
   { view: 'voice', label: 'Chat & voice', href: routeHref('voice', { env: PAPER }) },

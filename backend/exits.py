@@ -175,6 +175,54 @@ _DEFAULTS = {
                          flatten="none", event_exit="flatten"),
 }
 
+# Paper-mode default profiles with staged winning-position trimming (Prompt 99), keeping _DEFAULTS LIVE-compatible.
+_PAPER_TRIM_DEFAULTS = {
+    "scalp": dict(stop_atr=1.0, target_atr=3.0, trail_atr=1.0, breakeven_after_r=1.0,
+                  scale_out=((1.0, 0.40), (1.75, 0.35)),
+                  signal_reversal=False, regime_exit=False, max_hold_bars=12, flatten="session_close",
+                  event_exit="flatten", event_tighten_atr=0.5),
+    "intraday": dict(stop_atr=1.5, target_atr=None, trail_atr=2.0, breakeven_after_r=1.0,
+                     scale_out=((1.0, 0.35), (2.0, 0.35)),
+                     signal_reversal=True, regime_exit=True, max_hold_bars=None, flatten="session_close",
+                     event_exit="flatten", event_tighten_atr=1.0),
+    "swing": dict(stop_atr=2.5, target_atr=None, trail_atr=2.5, breakeven_after_r=1.25,
+                  scale_out=((1.5, 0.30), (2.5, 0.35)),
+                  signal_reversal=True, regime_exit=False, max_hold_bars=20, flatten="none",
+                  event_exit="tighten", event_tighten_atr=1.0),
+    "multi_sleeve": dict(stop_atr=2.75, trail_atr=3.0, breakeven_after_r=1.5,
+                         scale_out=((2.5, .33), (4.0, .33)),
+                         flatten="none", event_exit="flatten"),
+}
+
+
+def paper_default_profile(horizon):
+    """Paper-automation default profile with staged winning-position trimming (never alters LIVE qualification)."""
+    if horizon not in _PAPER_TRIM_DEFAULTS:
+        raise ValueError(f"horizon must be one of {tuple(_PAPER_TRIM_DEFAULTS)}.")
+    return ExitProfile(horizon=horizon, **_PAPER_TRIM_DEFAULTS[horizon])
+
+# Named winning-position trimming presets (Prompt 99) selectable per run or experiment.
+TRIM_PRESETS = {
+    "balanced_runner": dict(scale_out=((1.0, 0.35), (2.0, 0.35)), breakeven_after_r=1.0, target_atr=None),
+    "conservative_lock": dict(scale_out=((0.75, 0.45), (1.35, 0.35)), breakeven_after_r=0.75, target_atr=None),
+    "aggressive_runner": dict(scale_out=((1.5, 0.25), (3.0, 0.30)), breakeven_after_r=1.25, target_atr=None),
+    "fixed_tp": dict(scale_out=(), target_atr=2.0, trail_atr=None, breakeven_after_r=None),
+}
+
+
+def apply_trim_preset(profile, preset):
+    """Return a validated ExitProfile adjusted with a named winner-trimming preset (or unchanged if None)."""
+    profile = ExitProfile.from_dict(profile)
+    if not preset:
+        return profile
+    key = str(preset).strip().lower()
+    if key not in TRIM_PRESETS:
+        raise ValueError(f"Unknown trim preset '{preset}'. Allowed: {', '.join(TRIM_PRESETS)}.")
+    patch = dict(TRIM_PRESETS[key])
+    if key != "fixed_tp" and profile.trail_atr is None:
+        patch["trail_atr"] = round(max(1.0, profile.stop_atr * 0.9), 3)
+    return replace(profile, **patch).validated()
+
 _GRIDS = {
     "scalp": [dict(stop_atr=s, target_atr=t, max_hold_bars=m)
               for s in (0.75, 1.0, 1.5) for t in (1.0, 1.5, 2.0) for m in (6, 12)],

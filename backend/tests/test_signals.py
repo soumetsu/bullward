@@ -29,7 +29,10 @@ def make_bars(prices, *, volumes=None, width=0.4):
 
 class SingleSignalTests(unittest.TestCase):
     def test_registry_exposes_every_required_signal(self):
-        expected = {"rsi", "ema_cross", "vwap", "macd", "orb", "adx", "sma_cross", "rsi_reversion"}
+        expected = {
+            "rsi", "ema_cross", "vwap", "macd", "orb", "adx", "sma_cross", "rsi_reversion",
+            "supertrend", "ema_pullback", "nr7_breakout", "rs_leader",
+        }
         self.assertEqual(set(list_signals()), expected)
         self.assertEqual(set(SIGNAL_REGISTRY), expected)
 
@@ -89,6 +92,10 @@ class SingleSignalTests(unittest.TestCase):
             "orb": {"opening_bars": 5},
             "adx": {"period": 5},
             "rsi_reversion": {"period": 2, "oversold": 30, "overbought": 70, "trend_sma": 10},
+            "supertrend": {"period": 5, "multiplier": 2.5},
+            "ema_pullback": {"fast": 4, "slow": 10, "rsi_period": 3},
+            "nr7_breakout": {"window": 4, "trend_ema": 10},
+            "rs_leader": {"lookback": 6, "trend_ema": 10},
         }
         split = 25
         for name in list_signals():
@@ -105,7 +112,10 @@ class CombinedStrategyTests(unittest.TestCase):
 
     def test_named_strategy_registry_and_all_combinations(self):
         names = {item["name"] for item in list_strategies()}
-        self.assertEqual(names, {"RSI+EMA+VWAP", "MACD+RSI", "ORB+VWAP", "RSI+ADX", "EMA+MACD+ADX"})
+        self.assertEqual(names, {
+            "RSI+EMA+VWAP", "MACD+RSI", "ORB+VWAP", "RSI+ADX", "EMA+MACD+ADX",
+            "SUPERTREND+ADX", "PULLBACK+VWAP", "NR7+ADX", "RS+EMA",
+        })
         for name in names:
             with self.subTest(name=name):
                 result = evaluate_strategy(name, self.trend_bars)
@@ -118,6 +128,10 @@ class CombinedStrategyTests(unittest.TestCase):
                     "ORB+VWAP": {"orb", "vwap"},
                     "RSI+ADX": {"rsi", "adx"},
                     "EMA+MACD+ADX": {"ema_cross", "macd", "adx"},
+                    "SUPERTREND+ADX": {"supertrend", "adx"},
+                    "PULLBACK+VWAP": {"ema_pullback", "vwap"},
+                    "NR7+ADX": {"nr7_breakout", "adx"},
+                    "RS+EMA": {"rs_leader", "ema_cross"},
                 }[name])
                 self.assertTrue(result["reasons"])
 

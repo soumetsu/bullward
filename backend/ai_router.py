@@ -151,11 +151,33 @@ TASKS: dict[str, TaskSpec] = {
                                    _decision_model),
     "performance_summary": TaskSpec("performance_summary", "Daily automation summary", DEEPSEEK, NONE, 20.0, 160,
                                     "fast", "gpt-4.1-mini"),
+    # Prompt 98: Causal Automation Testing Lab (PAPER historical simulation only, never live).
+    "sim_strategy_check": TaskSpec("sim_strategy_check", "Causal lab strategy triage", DEEPSEEK, NONE, 20.0, 400,
+                                   "fast", "gpt-4.1-mini"),
+    "sim_trade_review": TaskSpec("sim_trade_review", "Causal lab trade review", OPENAI, NONE, 25.0, 500, "fast",
+                                 "gpt-4.1-mini"),
+    # Prompt 100: Multi-Asset PAPER automation Tier-2 tasks (DeepSeek cheap triage, OpenAI order-path review).
+    "ma_event_triage": TaskSpec("ma_event_triage", "Multi-asset event rule/news triage", DEEPSEEK, NONE, 20.0, 350,
+                                "fast", "gpt-4.1-mini"),
+    "ma_macro_regime": TaskSpec("ma_macro_regime", "Multi-asset macro/FX regime check", DEEPSEEK, NONE, 20.0, 350,
+                                "fast", "gpt-4.1-mini"),
+    "ma_trade_review": TaskSpec("ma_trade_review", "Multi-asset trade & odds review", OPENAI, NONE, 25.0, 600, "fast",
+                                _decision_model),
+    "ma_daily_review": TaskSpec("ma_daily_review", "Multi-asset daily review", OPENAI, NONE, 45.0, 1200, "fast",
+                                _decision_model),
+    "ma_daily_summary": TaskSpec("ma_daily_summary", "Multi-asset daily summary", DEEPSEEK, NONE, 20.0, 180, "fast",
+                                 "gpt-4.1-mini"),
 }
 # Tasks whose provider and fallback are fixed by owner rule (AGENTS.md): the settings panel cannot move them.
-LOCKED_TASKS = {"rapid_scan": (DEEPSEEK, NONE), "profit_target": (OPENAI, NONE),
-                "trade_review": (OPENAI, NONE), "analyzer": (OPENAI, NONE),
-                "performance_review": (OPENAI, NONE), "performance_summary": (DEEPSEEK, NONE)}
+LOCKED_TASKS = {
+    "rapid_scan": (DEEPSEEK, NONE), "profit_target": (OPENAI, NONE),
+    "trade_review": (OPENAI, NONE), "analyzer": (OPENAI, NONE),
+    "performance_review": (OPENAI, NONE), "performance_summary": (DEEPSEEK, NONE),
+    "sim_strategy_check": (DEEPSEEK, NONE), "sim_trade_review": (OPENAI, NONE),
+    "ma_event_triage": (DEEPSEEK, NONE), "ma_macro_regime": (DEEPSEEK, NONE),
+    "ma_trade_review": (OPENAI, NONE), "ma_daily_review": (OPENAI, NONE),
+    "ma_daily_summary": (DEEPSEEK, NONE),
+}
 
 
 @dataclass(frozen=True)
@@ -274,7 +296,16 @@ _DEEPSEEK_FIELDS = {
                       "spread_pct", "minutes_to_cutoff", "adjustments_used", "max_adjustments"},
     "chat_agent": {"question", "symbol"},
     "performance_summary": {"strategy", "day", "results"},
+    "sim_strategy_check": {"moment", "market"},
+    "sim_trade_review": {"moment", "asset", "sector", "playbook", "side", "signal_strength", "features", "session_regime", "session_risk_tone"},
+    "ma_event_triage": {"symbol", "venue", "category", "mark", "bid", "ask", "volume_24h", "close_time", "resolution_source", "resolution_rules"},
+    "ma_macro_regime": {"spread_2s10s", "inverted", "macro"},
+    "ma_trade_review": {"asset_class", "symbol", "strategy", "side", "reason", "mark", "stop_loss", "take_profit", "meta"},
+    "ma_daily_review": {"asset_class", "account", "card"},
+    "ma_daily_summary": {"asset_class", "day", "results"},
 }
+_SIM_MARKET_FIELDS = {"benchmark_recent_return_pct", "open_positions", "equity_vs_start_pct"}
+_SIM_FEATURE_FIELDS = {"atr_pct", "recent_5bar_return_pct", "bar_range_vs_atr", "open_positions", "target_weight"}
 # Prompt 96: the daily headline's nested facts, by name (rates, counts and percentages only).
 _PERFORMANCE_FIELDS = {
     "day": {"session", "return_pct", "spy_return_pct", "closed_trades", "wins", "losses", "loss_limit_hit"},
@@ -326,6 +357,20 @@ def deepseek_payload(task, payload):
         elif task == "performance_summary" and key in _PERFORMANCE_FIELDS and isinstance(value, dict):
             clean[key] = {name: item for name, item in value.items() if name in _PERFORMANCE_FIELDS[key]
                           and (item is None or isinstance(item, (str, int, float, bool)))}
+        elif task == "sim_strategy_check" and key == "market" and isinstance(value, dict):
+            clean[key] = {name: item for name, item in value.items() if name in _SIM_MARKET_FIELDS
+                          and (item is None or isinstance(item, (int, float, bool)))}
+        elif task == "sim_trade_review" and key == "features" and isinstance(value, dict):
+            clean[key] = {name: item for name, item in value.items() if name in _SIM_FEATURE_FIELDS
+                          and (item is None or isinstance(item, (int, float, bool)))}
+        elif task in ("ma_trade_review", "ma_daily_review", "ma_daily_summary") and key in ("meta", "account", "card", "day", "results") and isinstance(value, dict):
+            clean[key] = {name: item for name, item in value.items()
+                          if isinstance(name, str) and not _sensitive_key(name, item, key)
+                          and (item is None or isinstance(item, (str, int, float, bool)))}
+        elif task == "ma_macro_regime" and key == "macro" and isinstance(value, list):
+            clean[key] = [{f: row[f] for f in ("series", "label", "value", "change", "unit") if f in row
+                           and (row[f] is None or isinstance(row[f], (str, int, float, bool)))}
+                          for row in value[:12] if isinstance(row, dict)]
         elif task in ("strategy_check", "strategy_pick"):
             if key == "horizon_summary" and isinstance(value, dict):
                 clean[key] = {name: _selection_fields(value[name], _SELECTION_FIELDS[key])
@@ -376,6 +421,17 @@ def estimate_cost(model: str | None, usage: Usage, *, at: datetime | None = None
         return 0.0
     inp, out = prices(at=at).get(model, UNKNOWN_MODEL_PRICE)
     return round((usage.input_tokens * inp + usage.output_tokens * out) / 1_000_000, 8)
+
+
+def conservative_attempt_cost(task: str, *, payload_chars: int = 1600, at: datetime | None = None) -> float:
+    """Upper-bound USD cost estimate for one routed attempt on ``task`` (used for pre-call budget gating)."""
+    spec = TASKS.get(task)
+    if spec is None:
+        return 0.01
+    in_tokens = max(256, int(payload_chars // 3) + 256)
+    bound = Usage(in_tokens, spec.max_tokens)
+    candidates = [estimate_cost(spec.model(p), bound, at=at) for p in (spec.provider, spec.fallback) if p and p != NONE]
+    return max(candidates) if candidates else 0.005
 
 
 def default_cap() -> float:

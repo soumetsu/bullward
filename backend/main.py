@@ -220,6 +220,7 @@ async def lifespan(app):
             asyncio.create_task(performance_review.run(database)),   # Prompt 96: Tier-2 daily review, out of band
             asyncio.create_task(daily_history_sync.run(database)),
             asyncio.create_task(live_automation.Engine(database).run()),
+            asyncio.create_task(markets_engine.run_engine_loop(database)),  # Prompt 100: multi-asset PAPER engine
         ])
         if stream_venue == "schwab" or os.environ.get("INVEST_SCHWAB_STREAM") == "1":
             # Keep the 30-minute Schwab access token ahead of expiry while streaming (no-op until authorized).
@@ -341,16 +342,19 @@ app.include_router(live_order_routes.router)
 app.include_router(live_automation_routes.router)
 app.include_router(broker_routes.router)
 from . import arena_routes, guided_investing, guided_routes  # noqa: E402  Prompt 93C/93D: shadow arena, guided investing
-from . import performance_routes  # noqa: E402  Prompt 96: paper automation performance journal
+from . import performance_routes, sim_lab_routes  # noqa: E402  Prompt 96/98: performance journal, causal lab
+from .markets import engine as markets_engine, routes as markets_routes  # noqa: E402  Prompt 100: multi-asset PAPER
 app.include_router(performance_routes.router)
 app.include_router(arena_routes.router)
 app.include_router(guided_routes.router)
+app.include_router(sim_lab_routes.router)
+app.include_router(markets_routes.router)
 app.dependency_overrides[broker_routes.get_live_scope] = live_routes.live_scope
 app.add_middleware(live_routes.EnvironmentGuard)
 
 # Prompt 87 (G20): bump when the browser/backend contract changes, together with frontend/src/apiRevision.js, so a
 # page served by a newer or older Vite build than the running backend says so instead of failing confusingly.
-API_REVISION = 101
+API_REVISION = 102
 
 
 @app.get("/api/health")

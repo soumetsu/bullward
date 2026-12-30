@@ -40,6 +40,13 @@ import Overview from './components/Overview.vue'
 import Backtest from './components/Backtest.vue'
 import Analyzer from './components/Analyzer.vue'
 import EngineStatus from './components/EngineStatus.vue'
+import AutomationLab from './components/AutomationLab.vue'
+import MarketsMenu from './components/markets/MarketsMenu.vue'
+import CryptoWorkspace from './components/markets/CryptoWorkspace.vue'
+import EventsWorkspace from './components/markets/EventsWorkspace.vue'
+import FuturesWorkspace from './components/markets/FuturesWorkspace.vue'
+import ForexWorkspace from './components/markets/ForexWorkspace.vue'
+import FixedIncomeWorkspace from './components/markets/FixedIncomeWorkspace.vue'
 import WelcomeBack from './components/WelcomeBack.vue'
 import NavDrawer from './components/NavDrawer.vue'
 import TickerTape from './components/TickerTape.vue'
@@ -65,6 +72,8 @@ import {
   ACCOUNT_VIEWS,
   CHART_POPOUTS,
   LIVE_NAV_ITEMS,
+  MARKET_NAV_ITEMS,
+  MULTI_ASSET_VIEWS,
   PRIMARY_NAV_ITEMS,
   SETTINGS_NAV_ITEMS,
   STOCK_SYMBOL_PATTERN,
@@ -101,6 +110,7 @@ if (IS_LIVE && parseRoute(location.href).env !== LIVE) {
 }
 const route = ref(parseRoute(location.href))
 const navItems = IS_LIVE ? LIVE_NAV_ITEMS : PRIMARY_NAV_ITEMS
+const marketItems = IS_LIVE ? [] : MARKET_NAV_ITEMS
 const settingsItems = IS_LIVE ? [] : SETTINGS_NAV_ITEMS
 const drawerOpen = ref(false)
 const menuButton = ref(null)
@@ -121,7 +131,7 @@ const view = computed(() => route.value.view)
 // PAPER and LIVE (Prompt 87). A page keeps its environment while it is open; the switch loads the other one.
 const otherEnvironment = computed(() => [null, PAGE_ENVIRONMENT].includes(viewEnvironment(view.value)) ? '' : viewEnvironment(view.value))
 const pageLabel = computed(() => ({ dashboard: 'Dashboard', paper: 'Paper portfolios', accounts: 'Accounts', 'live-automation': 'Live Automation' })[view.value] ??
-  [...PRIMARY_NAV_ITEMS, ...SETTINGS_NAV_ITEMS].find(item => item.view === view.value)?.label ?? 'This page')
+  [...PRIMARY_NAV_ITEMS, ...MARKET_NAV_ITEMS, ...SETTINGS_NAV_ITEMS].find(item => item.view === view.value)?.label ?? 'This page')
 let environmentEnded = false
 function switchEnvironment(target) {
   if (switchBlocked.value) return
@@ -212,6 +222,13 @@ const performancePage = computed(() => view.value === 'performance')
 const listsPage = computed(() => view.value === 'watchlists')
 const replay = computed(() => view.value === 'replay')
 const backtest = computed(() => view.value === 'backtest')
+const labView = computed(() => view.value === 'lab')
+const cryptoView = computed(() => view.value === 'crypto')
+const eventsView = computed(() => view.value === 'events')
+const futuresView = computed(() => view.value === 'futures')
+const forexView = computed(() => view.value === 'forex')
+const fixedIncomeView = computed(() => view.value === 'fixed-income')
+const multiAssetView = computed(() => MULTI_ASSET_VIEWS.includes(view.value))
 const analyzerView = computed(() => view.value === 'analyzer')
 const technical = computed(() => view.value === 'technical')
 const dashboard = computed(() => view.value === 'dashboard')
@@ -219,7 +236,7 @@ const paper = computed(() => view.value === 'paper')
 const profilePage = computed(() => view.value === 'profile')
 const voice = computed(() => view.value === 'voice')
 const liveView = computed(() => view.value === 'live')
-const tapeShown = computed(() => tapeOn.value && !popout.value && !profilePage.value && !replay.value && !backtest.value && !voice.value && !accountScreen.value)
+const tapeShown = computed(() => tapeOn.value && !popout.value && !profilePage.value && !replay.value && !backtest.value && !labView.value && !multiAssetView.value && !voice.value && !accountScreen.value)
 const stockSymbolPattern = STOCK_SYMBOL_PATTERN
 const symbol = ref(route.value.symbol)
 const cadence=ref(Number(localStorage.getItem('chart-refresh'))||5)
@@ -266,7 +283,17 @@ const refreshing = ref(false)
 const workspace = ref(null)
 const workspaceError = ref('')
 const workspaceCheckedAtMs = ref(null)
-const workspacePolled = computed(() => !IS_LIVE && !replay.value && !profilePage.value && !voice.value && !backtest.value && !analyzerView.value && !ACCOUNT_VIEWS.includes(view.value) && (!popout.value || panelPopout.value))
+const workspacePolled = computed(() => !IS_LIVE && !replay.value && !profilePage.value && !voice.value && !backtest.value && !labView.value && !multiAssetView.value && !analyzerView.value && !ACCOUNT_VIEWS.includes(view.value) && (!popout.value || panelPopout.value))
+const marketsOverview = ref(null)
+let marketsOverviewTicket = 0
+async function refreshMarketsOverview(id = profileId.value) {
+  if (IS_LIVE || !id) { marketsOverview.value = null; return }
+  const ticket = ++marketsOverviewTicket
+  try {
+    const data = await requestJson('/api/markets/overview?profile_id=' + encodeURIComponent(id))
+    if (ticket === marketsOverviewTicket && id === profileId.value) marketsOverview.value = data
+  } catch { /* Keep last known summary; multi-asset workspaces load directly. */ }
+}
 const engineTelemetry = ref(initialEngineTelemetryState())
 let telemetryPoller
 function refreshEngineTelemetry() {
@@ -340,7 +367,7 @@ async function refreshPreferences(id = profileId.value) {
     if (!accountReads.signal.aborted && ticket === preferencesRead) preferences.value = { ...next, profile_id: id }
   } catch { if (ticket === preferencesRead) preferences.value = null }
 }
-watch(profileId, id => { preferences.value = null; refreshPreferences(id) })
+watch(profileId, id => { preferences.value = null; refreshPreferences(id); refreshMarketsOverview(id) })
 function goTo(href) { location.assign(href) }
 async function authenticated(result) {
   account.value = result.account
@@ -906,6 +933,7 @@ onMounted(() => {
   refreshWorkspace().finally(() => {
     if (accountReads.signal.aborted) return
     refreshPreferences()
+    refreshMarketsOverview()
     refreshAccount().then(() => {
       if (accountReads.signal.aborted) return
       // A tab with no stored profile choice opens the signed-in account instead of the default profile.
@@ -978,6 +1006,7 @@ onBeforeUnmount(() => {
     </div>
     <nav aria-label="Workspace">
       <a v-for="item in navItems" :key="item.view" :href="item.href" :aria-current="view === item.view && !invalidRoute ? 'page' : undefined">{{ item.label }}</a>
+      <MarketsMenu v-if="!IS_LIVE" :current-view="view" :overview="marketsOverview" />
       <div class="header-actions">
         <a v-if="!IS_LIVE" class="paper-nav" :href="paperHref" :aria-current="paper ? 'page' : undefined">Paper portfolios</a>
         <EngineStatus
@@ -1009,7 +1038,7 @@ onBeforeUnmount(() => {
     </nav>
   </header>
   <MarketNotice v-if="!popout" />
-  <NavDrawer v-if="!popout && !accountScreen" :open="drawerOpen" :view="view" :invalid-route="invalidRoute" :nav-items="navItems" :settings-items="settingsItems"
+  <NavDrawer v-if="!popout && !accountScreen" :open="drawerOpen" :view="view" :invalid-route="invalidRoute" :nav-items="navItems" :market-items="marketItems" :settings-items="settingsItems"
              :profile="profile" :profiles="workspace?.profiles ?? []" :account="account" :portfolio="portfolio" :portfolios="portfolios" :portfolio-locked="portfolioLocked"
              :profile-href="profileHref" :paper-href="paperHref" :dark="dark" :tape="tapeOn"
              @close="closeDrawer" @select-portfolio="selectPortfolio" @select-profile="selectProfile" @sign-out="signOutAccount"
@@ -1074,6 +1103,20 @@ onBeforeUnmount(() => {
   </main>
   <main v-else-if="voice"><DecisionVoice /></main>
   <main v-else-if="backtest"><Backtest /></main>
+  <main v-else-if="labView">
+    <p v-if="workspaceError" role="alert">{{ workspaceError }}</p>
+    <AutomationLab v-if="profile" :key="profile.id" :profile="profile" />
+    <p v-else-if="!workspaceError" role="status">Loading workspace…</p>
+  </main>
+  <main v-else-if="multiAssetView">
+    <p v-if="workspaceError" role="alert">{{ workspaceError }}</p>
+    <CryptoWorkspace v-if="cryptoView && profile" :key="profile.id" :profile="profile" @changed="refreshMarketsOverview()" />
+    <EventsWorkspace v-else-if="eventsView && profile" :key="profile.id" :profile="profile" @changed="refreshMarketsOverview()" />
+    <FuturesWorkspace v-else-if="futuresView && profile" :key="profile.id" :profile="profile" @changed="refreshMarketsOverview()" />
+    <ForexWorkspace v-else-if="forexView && profile" :key="profile.id" :profile="profile" @changed="refreshMarketsOverview()" />
+    <FixedIncomeWorkspace v-else-if="fixedIncomeView && profile" :key="profile.id" :profile="profile" @changed="refreshMarketsOverview()" />
+    <p v-else-if="!workspaceError" role="status">Loading workspace…</p>
+  </main>
   <main v-else-if="analyzerView"><Analyzer :portfolio="portfolio" :portfolios="portfolios" :preferred-horizon="analyzerHorizon(activePreferences)" :initial-symbol="route.symbol" @select="selectPortfolio" /></main>
   <main v-else-if="profilePage || paper">
     <ProfileSettings v-if="profilePage && profile" :profile="profile" :profiles="workspace.profiles" :account="account" :portfolios="portfolios"

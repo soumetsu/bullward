@@ -2,7 +2,7 @@
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, time as dtime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
-from math import isfinite
+from math import floor, isfinite
 from zoneinfo import ZoneInfo
 
 from .timeframes import session_bounds
@@ -621,6 +621,8 @@ class ExitPlan:
     max_hold_seconds: int | None = None
     breakeven_after_r: float | None = None
     flatten_on_event: bool = False
+    scale_out: tuple = ()          # ((gain_pct_or_r, fraction_of_original_qty), ...) for staged option trimming
+    scaled_levels_done: int = 0
 
     def active_stop(self, high_water):
         stop, reason = self.stop_loss, "stop_loss"
@@ -632,6 +634,8 @@ class ExitPlan:
             trigger = self.entry_price + (self.entry_price - self.stop_loss) * self.breakeven_after_r
             if high_water >= trigger and stop < self.entry_price:
                 stop, reason = self.entry_price, "breakeven_stop"
+        elif self.scaled_levels_done > 0 and self.side == "long" and stop < self.entry_price:
+            stop, reason = self.entry_price, "breakeven_stop"
         return stop, reason
 
     def to_dict(self):
@@ -640,6 +644,11 @@ class ExitPlan:
         if self.premium_atr is None:
             for key in ("premium_atr", "max_hold_seconds", "breakeven_after_r", "flatten_on_event"):
                 del out[key]
+        if not self.scale_out and not self.scaled_levels_done:
+            out.pop("scale_out", None)
+            out.pop("scaled_levels_done", None)
+        else:
+            out["scale_out"] = [list(level) for level in self.scale_out]
         return out
 
     @classmethod
@@ -647,6 +656,8 @@ class ExitPlan:
         data = dict(data)
         if data.get("time_cutoff"):
             data["time_cutoff"] = datetime.fromisoformat(data["time_cutoff"])
+        if data.get("scale_out"):
+            data["scale_out"] = tuple((float(lv[0]), float(lv[1])) for lv in data["scale_out"])
         return cls(**data)
 
 
@@ -657,6 +668,21 @@ class ExitDecision:
     price: float | None = None
     high_water: float | None = None
     active_stop: float | None = None
+
+    def to_dict(self):
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class OptionTrimDecision:
+    """Exit or staged winner-trim decision for paper options (Prompt 99), keeping ExitDecision shape untouched."""
+    action: str                    # "hold", "reduce" or "exit"
+    reason: str | None = None
+    price: float | None = None
+    high_water: float | None = None
+    active_stop: float | None = None
+    reduce_quantity: int | None = None
+    levels_done: int = 0
 
     def to_dict(self):
         return asdict(self)
@@ -765,3 +791,46 @@ def evaluate_exit(plan, bar, *, now=None, high_water=None):
     if plan.time_cutoff is not None and moment is not None and to_ms(moment) >= to_ms(plan.time_cutoff):
         return ExitDecision("exit", "zero_dte_flatten" if plan.zero_dte else "time_cutoff", c, new_water, stop)
     return ExitDecision("hold", None, None, new_water, stop)
+
+
+def evaluate_exit_with_trim(plan, bar, *, quantity: int, original_quantity: int | None = None,
+                            now=None, high_water=None):
+    """Evaluate stop/target/time exit plus staged winning-position trimming on multi-contract options (Prompt 99).
+    Stop always takes priority over trim/target. Single-contract holdings never emit 0-qty trims and instead
+    ratchet the stop to breakeven once the first gain milestone is reached."""
+    if isinstance(plan, dict):
+        plan = ExitPlan.from_dict(plan)
+    base = evaluate_exit(plan, bar, now=now, high_water=high_water)
+    if base.action == "exit" or not plan.scale_out or quantity <= 0:
+        return OptionTrimDecision(base.action, base.reason, base.price, base.high_water, base.active_stop)
+    long = plan.side == "long"
+    _, h, l, _ = _bar_prices(bar, plan.side)
+    if h is None or l is None or plan.entry_price <= 0:
+        return OptionTrimDecision(base.action, base.reason, base.price, base.high_water, base.active_stop)
+    orig = max(int(original_quantity or quantity), int(quantity))
+    done = int(plan.scaled_levels_done or 0)
+    trim_qty = 0
+    new_done = done
+    last_trigger = None
+    for idx, (gain_pct, frac) in enumerate(plan.scale_out):
+        if idx < done:
+            continue
+        trigger = round(plan.entry_price * (1.0 + float(gain_pct)) if long else plan.entry_price * (1.0 - float(gain_pct)), 4)
+        hit = (h >= trigger) if long else (l <= trigger)
+        if not hit:
+            break
+        new_done = idx + 1
+        last_trigger = trigger
+        if quantity >= 2:
+            step_qty = int(floor(orig * float(frac)))
+            if step_qty > 0:
+                trim_qty += min(step_qty, max(0, quantity - trim_qty - 1))
+    if trim_qty > 0 and trim_qty < quantity:
+        return OptionTrimDecision("reduce", "scale_out", last_trigger, base.high_water, base.active_stop,
+                                  reduce_quantity=trim_qty, levels_done=new_done)
+    if new_done > done:
+        # Single-contract or below-step size: advance level and ratchet stop symmetrically to breakeven.
+        be_stop = max(base.active_stop or plan.stop_loss, plan.entry_price) if long else min(base.active_stop or plan.stop_loss, plan.entry_price)
+        return OptionTrimDecision("hold", "breakeven_ratchet", None, base.high_water,
+                                  be_stop, reduce_quantity=None, levels_done=new_done)
+    return OptionTrimDecision(base.action, base.reason, base.price, base.high_water, base.active_stop)

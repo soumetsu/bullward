@@ -404,7 +404,10 @@ test('an order is confirmed by one button on the ticket, one on a change, and by
   assert.match(change, /<input v-model="typedWords"[^>]*@keydown\.enter\.prevent>/)
   assert.doesNotMatch(change, /<form|@submit|\.focus\(|addEventListener/)
   // Nothing else in the app confirms, liquidates or activates.
-  const everywhere = readdirSync(components).map(name => [name, read(name)]).concat([['App.vue', readFileSync(new URL('./App.vue', import.meta.url), 'utf8')]])
+  const everywhere = readdirSync(components, { recursive: true })
+    .filter(name => String(name).endsWith('.vue'))
+    .map(name => [String(name), read(String(name))])
+    .concat([['App.vue', readFileSync(new URL('./App.vue', import.meta.url), 'utf8')]])
   const users = pattern => everywhere.filter(([, text]) => pattern.test(text)).map(([name]) => name)
   assert.deepEqual(users(/orderPath\([^)]*'confirm'/), ['LiveOrders.vue', 'LiveTicket.vue'])
   assert.deepEqual(users(/'liquidate', 'confirm'/), ['LiveEmergency.vue'])

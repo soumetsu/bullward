@@ -525,8 +525,8 @@ class LegacyIntradayIntegrationTests(unittest.TestCase):
         self.assertIn("high_risk_intraday", opts)
         self.assertEqual(opts["high_risk_intraday"]["strategy"], pa.HIGH_RISK_INTRADAY_STRATEGY)
         self.assertEqual(len(opts["high_risk_intraday"]["tiers"]), 3)
-        self.assertEqual(len(opts["high_risk_intraday"]["strategies"]), 5)
-        self.assertEqual(main.API_REVISION, 101)
+        self.assertEqual(len(opts["high_risk_intraday"]["strategies"]), len(legacy_intraday.ALL_STRATEGY_IDS))
+        self.assertEqual(main.API_REVISION, 102)
 
         # Rejected in Active, Guided, auto selection, AI review, overnight, daily, mismatched horizon
         reject_cases = [

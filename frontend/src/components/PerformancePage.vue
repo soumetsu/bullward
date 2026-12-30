@@ -23,6 +23,37 @@ const runs = ref([])
 const runsNext = ref(null)
 const runsError = ref('')
 const loadingRuns = ref(false)
+const assetFilter = ref('all')
+const ASSET_FILTERS = [
+  ['all', 'All Assets'],
+  ['equities', 'Equities & Options'],
+  ['crypto', 'Crypto'],
+  ['events', 'Events'],
+  ['futures', 'Futures'],
+  ['forex', 'Forex'],
+  ['fixed_income', 'Fixed Income & Commodities'],
+]
+const maPerfItems = ref([])
+const maPerfError = ref('')
+let maPerfTicket = 0
+const showEquities = computed(() => assetFilter.value === 'all' || assetFilter.value === 'equities')
+const showMultiAsset = computed(() => assetFilter.value !== 'equities')
+const maRouteFor = ac => routeHref(ac === 'fixed_income' ? 'fixed-income' : ac)
+
+async function loadMultiAssetPerformance() {
+  if (!props.profile?.id) return
+  const pid = props.profile.id, filter = assetFilter.value, ticket = ++maPerfTicket
+  try {
+    const q = new URLSearchParams({ profile_id: pid })
+    if (filter !== 'all' && filter !== 'equities') q.set('asset_class', filter)
+    const data = await requestJson('/api/markets/performance?' + q)
+    if (ticket !== maPerfTicket || pid !== props.profile?.id || filter !== assetFilter.value) return
+    maPerfItems.value = data.items ?? []
+    maPerfError.value = ''
+  } catch (cause) {
+    if (ticket === maPerfTicket) maPerfError.value = cause.message
+  }
+}
 const selectedId = ref(new URLSearchParams(globalThis.location?.search ?? '').get('run') || '')
 const detail = ref(null)
 const known = shallowRef(new Map())   // every loaded trade of the selected run, by id (see mergeTrades)
@@ -178,6 +209,7 @@ function sortBy(key) {
 function refresh() {
   loadRuns()
   loadDetail()
+  loadMultiAssetPerformance()
 }
 
 watch(selectedId, id => {
@@ -195,7 +227,8 @@ watch(selectedId, id => {
   loadDetail()
 })
 watch(session, (value, previous) => { if (value !== previous) loadDetail() })
-watch(() => props.profile.id, () => { selectedId.value = ''; runs.value = []; runsNext.value = null; detail.value = null; loadRuns() })
+watch(assetFilter, () => { if (showMultiAsset.value) loadMultiAssetPerformance() })
+watch(() => props.profile.id, () => { selectedId.value = ''; runs.value = []; runsNext.value = null; detail.value = null; loadRuns(); loadMultiAssetPerformance() })
 
 // Only the open run's detail polls: while it runs, or while a day still waits to be finalized or reviewed.
 function tick() {
@@ -206,6 +239,7 @@ function tick() {
 }
 onMounted(() => {
   loadRuns().then(() => { if (selectedId.value && !detail.value) loadDetail() })
+  loadMultiAssetPerformance()
   timer = setInterval(tick, 60000)
 })
 onBeforeUnmount(() => clearInterval(timer))
@@ -223,6 +257,54 @@ onBeforeUnmount(() => clearInterval(timer))
       <button type="button" :disabled="loadingRuns || loadingDetail" @click="refresh">Refresh</button>
     </div>
 
+    <div class="perf-asset-filter" role="group" aria-label="Asset class filter" data-testid="performance-asset-filter">
+      <button v-for="[key, label] in ASSET_FILTERS" :key="key" type="button"
+              :aria-pressed="assetFilter === key" @click="assetFilter = key">{{ label }}</button>
+    </div>
+
+    <section v-if="showMultiAsset" class="panel perf-panel" aria-labelledby="perf-ma" data-testid="performance-multi-asset">
+      <div class="perf-run-heading">
+        <h2 id="perf-ma">Multi-Asset Paper Accounts</h2>
+        <span class="perf-muted">Crypto, Events, Futures, Forex &amp; Fixed Income / Commodities</span>
+      </div>
+      <p v-if="maPerfError" role="alert">{{ maPerfError }}</p>
+      <p v-else-if="!maPerfItems.length" class="perf-muted">No paper accounts created in this asset class yet. Use the Markets menu to open a workspace.</p>
+      <div v-else class="table-scroll">
+        <table class="perf-table">
+          <thead><tr>
+            <th scope="col" class="text">Asset Class</th><th scope="col" class="text">Account</th>
+            <th scope="col">Equity</th><th scope="col">Total P&amp;L</th><th scope="col">Closed</th>
+            <th scope="col">Win Rate</th><th scope="col">PF</th><th scope="col">Fees</th>
+            <th scope="col" class="text">Asset-Specific Metrics</th>
+          </tr></thead>
+          <tbody>
+            <tr v-for="item in maPerfItems" :key="item.account.id">
+              <th scope="row"><a class="perf-link" :href="maRouteFor(item.account.asset_class)">{{ item.account.symbol }} {{ item.account.asset_class.replace('_', ' ') }}</a></th>
+              <td class="text">{{ item.account.name }}</td>
+              <td>{{ money(Number(item.account.equity)) }}</td>
+              <td :class="tone(Number(item.account.total_pnl))">{{ money(Number(item.account.total_pnl), true) }} <small>({{ item.account.total_pnl_pct }}%)</small></td>
+              <td>{{ item.card.closed_trades }}<small v-if="item.card.open_positions"> +{{ item.card.open_positions }} open</small></td>
+              <td>{{ item.card.win_rate == null ? '—' : item.card.win_rate.toFixed(1) + '%' }}</td>
+              <td>{{ fixed(item.card.profit_factor) }}</td>
+              <td>{{ money(item.card.total_fees) }}</td>
+              <td class="text">
+                <template v-if="item.account.asset_class === 'events'">
+                  Brier: {{ item.card.brier_score == null ? '—' : item.card.brier_score }} ({{ item.card.settled_contracts ?? 0 }} settled)
+                </template>
+                <template v-else-if="item.account.asset_class === 'futures' || item.account.asset_class === 'forex'">
+                  Long {{ money(item.card.long_pnl, true) }} · Short {{ money(item.card.short_pnl, true) }} · Peak Margin {{ money(item.card.peak_margin_used) }}
+                </template>
+                <template v-else>
+                  Cost drag: {{ item.card.cost_drag_pct == null ? '—' : item.card.cost_drag_pct + '%' }}
+                </template>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <template v-if="showEquities">
     <p v-if="runsError" role="alert">{{ runsError }}</p>
     <p v-else-if="loadingRuns" role="status">Loading runs…</p>
     <section v-else class="panel perf-panel" aria-labelledby="perf-runs">
@@ -503,6 +585,7 @@ onBeforeUnmount(() => clearInterval(timer))
 
       <p v-for="note in detail.notes" :key="note" class="perf-muted perf-note">{{ note }}</p>
     </template>
+    </template>
   </div>
 </template>
 
@@ -553,4 +636,7 @@ onBeforeUnmount(() => clearInterval(timer))
 .perf-problems { font-size: 12px; padding-left: 18px; }
 .perf-compare td.better { font-weight: 700; color: var(--term-accent, #1d4ed8); }
 .perf-note { margin: 2px 0; }
+.perf-asset-filter { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.perf-asset-filter button { padding: 4px 10px; border: 1px solid var(--term-border-strong, #cbd5e1); border-radius: 5px; background: transparent; font-size: 12px; font-weight: 600; cursor: pointer; }
+.perf-asset-filter button[aria-pressed="true"] { border-color: var(--term-accent, #1d4ed8); background: var(--term-accent-soft, #eff6ff); color: var(--term-accent, #1d4ed8); }
 </style>

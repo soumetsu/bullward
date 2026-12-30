@@ -138,7 +138,11 @@ def test_task_registry_defaults():
                 "strategy_pick": ("openai", "deepseek"), "rapid_scan": ("deepseek", "none"),
                 "profit_target": ("openai", "none"), "trade_review": ("openai", "none"),
                 "analyzer": ("openai", "none"), "performance_review": ("openai", "none"),
-                "performance_summary": ("deepseek", "none")}
+                "performance_summary": ("deepseek", "none"),
+                "sim_strategy_check": ("deepseek", "none"), "sim_trade_review": ("openai", "none"),
+                "ma_event_triage": ("deepseek", "none"), "ma_macro_regime": ("deepseek", "none"),
+                "ma_trade_review": ("openai", "none"), "ma_daily_review": ("openai", "none"),
+                "ma_daily_summary": ("deepseek", "none")}
     assert {name: (spec.provider, spec.fallback) for name, spec in ai_router.TASKS.items()} == expected
 
 

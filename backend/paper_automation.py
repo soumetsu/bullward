@@ -4360,6 +4360,26 @@ def _settle_exit(db_path, row, now, *, expected_ref=None):
             remaining = max(0, row["quantity"] - sold)
             if held is not None:
                 remaining = min(held, remaining)
+            sizing_cur = json.loads(c.execute("SELECT sizing FROM automation_positions WHERE id=?", (row["id"],)).fetchone()[0])
+            opt_trim = sizing_cur.pop("option_pending_trim", None) if isinstance(sizing_cur, dict) else None
+            if opt_trim is not None:
+                extra = {"sizing": json.dumps(sizing_cur)}
+                if sold >= int(opt_trim.get("quantity") or 1):
+                    plan_dict = json.loads(row["exit_plan"])
+                    plan_dict["scaled_levels_done"] = max(int(plan_dict.get("scaled_levels_done") or 0), int(opt_trim.get("levels_done") or 1))
+                    extra["exit_plan"] = json.dumps(plan_dict)
+                if remaining:
+                    _update(c, row["id"], "exiting", status="open", quantity=remaining, exit_order=None, exit_ref=None,
+                            exit_at=None, exit_attempts=0,
+                            note=f"Trimmed {sold} option contract(s) at {price or 'unreported price'}; {remaining} remain.", **extra)
+                    _clear_exit_dispatch(c, row["id"])
+                    book()
+                    return "partial"
+                _update(c, row["id"], "exiting", status="closed", quantity=0, exit_price=None if price is None else str(price),
+                        closed_at=stamp(now), **extra)
+                _clear_exit_dispatch(c, row["id"])
+                book()
+                return "closed"
             if remaining:
                 extra = {}
                 if data:
@@ -4401,6 +4421,8 @@ def _exit_failed(c, position_id, attempts, reason):
     # A failed scale-out leaves its level unbooked; a later bar touching the level may retry it.
     c.execute("UPDATE automation_positions SET exit_state=json_set(exit_state, '$.pending', json('null')) "
               "WHERE id=? AND exit_state IS NOT NULL", (position_id,))
+    c.execute("UPDATE automation_positions SET sizing=json_remove(sizing, '$.option_pending_trim') "
+              "WHERE id=? AND json_extract(sizing, '$.option_pending_trim') IS NOT NULL", (position_id,))
 
 
 def _settle_reduce(c, row, data, held, price, now, sold):
@@ -4506,8 +4528,11 @@ def _evaluate(db_path, row, now, quotes):
         if _live_option_quote(q, now):
             bar = {"bid": q.get("bid"), "ask": q.get("ask"), "last": q.get("last") or q.get("price"),
                    "quote_time_ms": q.get("quote_time_ms") or q.get("time")}
-            decision = option_strategy.exit_check(plan, bar, now=now, high_water=water)
-            return risk_rules.ExitDecision(**decision), decision["high_water"], last_bar
+            orig_qty = int(json.loads(row["sizing"]).get("quantity") or row["quantity"]) if row.get("sizing") else int(row["quantity"])
+            decision = option_strategy.exit_check(
+                plan, bar, now=now, high_water=water, quantity=int(row["quantity"]), original_quantity=orig_qty,
+            )
+            return risk_rules.OptionTrimDecision(**decision), decision["high_water"], last_bar
         return None, water, last_bar
     opened = datetime.fromisoformat(row["opened_at"])
     trade, bars = _new_bars(db_path, row, now, opened, last_bar)
@@ -4835,6 +4860,16 @@ def _route_exit(db_path, row, decision, quotes, submit, now, quantity=None, leve
             data["pending"] = {"quantity": qty, "levels": levels} if reduce else None
             c.execute("UPDATE automation_positions SET exit_state=? WHERE id=?", (json.dumps(data), row["id"]))
             row = dict(row, exit_state=json.dumps(data))
+        elif row["instrument"] == "option" and decision.reason == "scale_out":
+            if quantity is None or int(quantity) <= 0 or qty < 2:
+                _update(c, row["id"], "exiting", status="open", exit_at=None, exit_attempts=max(0, attempts - 1),
+                        note="Option scale-out skipped: requires at least 2 held contracts.")
+                return "skipped"
+            qty = min(int(quantity), qty - 1)
+            sizing_cur = json.loads(row["sizing"]) if row.get("sizing") else {}
+            sizing_cur["option_pending_trim"] = {"quantity": qty, "levels_done": int(levels or 1)}
+            c.execute("UPDATE automation_positions SET sizing=? WHERE id=?", (json.dumps(sizing_cur), row["id"]))
+            row = dict(row, sizing=json.dumps(sizing_cur))
         if qty == row["quantity"] or held is not None and qty == held:
             _latch(c, row, decision.reason)
         if qty <= 0:
@@ -5123,7 +5158,32 @@ def monitor_exits(db_path, *, now=None, option_quotes=None, submit=None, dispatc
                     if _update(c, row["id"], "open", high_water=water, last_bar=last_bar) and decision is not None \
                             and decision.action == "exit":
                         _latch(c, row, decision.reason)
-            if decision is not None and decision.action == "exit" and _venue_open(row, now):
+            if decision is not None and row["instrument"] == "option" and decision.action == "hold" and decision.reason == "breakeven_ratchet":
+                # Single-contract breakeven ratchet: commit stop + level atomically without routing a sell.
+                plan_dict = json.loads(row["exit_plan"])
+                changed = False
+                if int(plan_dict.get("scaled_levels_done") or 0) < int(getattr(decision, "levels_done", 0)):
+                    plan_dict["scaled_levels_done"] = int(decision.levels_done)
+                    changed = True
+                if decision.active_stop is not None:
+                    old_stop = float(plan_dict.get("stop_loss") or 0.0)
+                    is_long = plan_dict.get("side", "long") == "long"
+                    new_stop = max(old_stop, float(decision.active_stop)) if is_long else min(old_stop or float(decision.active_stop), float(decision.active_stop))
+                    if new_stop != old_stop:
+                        plan_dict["stop_loss"] = round(new_stop, 4)
+                        changed = True
+                if changed:
+                    with transaction(db_path) as c:
+                        c.execute("UPDATE automation_positions SET exit_plan=? WHERE id=? AND status='open'",
+                                  (json.dumps(plan_dict), row["id"]))
+                    row = dict(row, exit_plan=json.dumps(plan_dict))
+                continue
+            if decision is not None and decision.action == "reduce" and getattr(decision, "reduce_quantity", None) and _venue_open(row, now):
+                events.append((row["id"], decision.reason, _route_exit(
+                    db_path, row, decision, quotes, submit, now,
+                    quantity=int(decision.reduce_quantity), levels=int(getattr(decision, "levels_done", 1)),
+                    dispatch=dispatch)))
+            elif decision is not None and decision.action == "exit" and _venue_open(row, now):
                 events.append((row["id"], decision.reason, _route_exit(db_path, row, decision, quotes, submit, now,
                                                                        dispatch=dispatch)))
         except Exception:

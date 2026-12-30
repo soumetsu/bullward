@@ -916,6 +916,200 @@ def bb_reversion_signal(bars, settings=None):
     return _attach_bar(points, bars)
 
 
+def supertrend_signal(bars, settings=None):
+    """Causal ATR Supertrend band flip: volatility-adaptive trend following (Prompt 99)."""
+    bars = _normalize_signal_bars(bars)
+    period = _positive_int(settings, "period", 10)
+    mult = _number(settings, "multiplier", 3.0)
+    if mult <= 0:
+        raise ValueError("Supertrend multiplier must be positive.")
+    trs = deque(maxlen=period)
+    prev_close = None
+    final_upper = final_lower = None
+    direction = 0
+    completed = 0
+    points = []
+    for bar in bars:
+        if not bar.ended:
+            points.append(_incomplete("Supertrend"))
+            continue
+        completed += 1
+        tr = bar.high - bar.low if prev_close is None else max(
+            bar.high - bar.low, abs(bar.high - prev_close), abs(bar.low - prev_close)
+        )
+        trs.append(tr)
+        if len(trs) < period:
+            prev_close = bar.close
+            points.append(_warmup("Supertrend", completed, period))
+            continue
+        atr = sum(trs) / period
+        hl2 = (bar.high + bar.low) / 2.0
+        basic_upper = hl2 + mult * atr
+        basic_lower = hl2 - mult * atr
+        if final_upper is None or final_lower is None or prev_close is None:
+            final_upper, final_lower = basic_upper, basic_lower
+            direction = 1 if bar.close >= hl2 else -1
+        else:
+            final_upper = basic_upper if (basic_upper < final_upper or prev_close > final_upper) else final_upper
+            final_lower = basic_lower if (basic_lower > final_lower or prev_close < final_lower) else final_lower
+            if direction == 1 and bar.close < final_lower:
+                direction = -1
+            elif direction == -1 and bar.close > final_upper:
+                direction = 1
+        band = final_lower if direction == 1 else final_upper
+        dist = abs(bar.close - band) / max(atr, 1e-9)
+        strength = min(1.0, 0.50 + 0.25 * min(dist, 2.0))
+        why = (f"Supertrend bullish above {band:.4g} (ATR {atr:.4g})."
+               if direction == 1 else f"Supertrend bearish below {band:.4g} (ATR {atr:.4g}).")
+        points.append(_point(direction, strength, why, value={"band": round(band, 4), "atr": round(atr, 4)},
+                             regime="trend"))
+        prev_close = bar.close
+    return _attach_bar(points, bars)
+
+
+def ema_pullback_signal(bars, settings=None):
+    """Causal trend-continuation pullback to fast EMA inside fast>slow trend with short-RSI reset (Prompt 99)."""
+    bars = _normalize_signal_bars(bars)
+    fast_n = _positive_int(settings, "fast", 12)
+    slow_n = _positive_int(settings, "slow", 30)
+    rsi_n = _positive_int(settings, "rsi_period", 5)
+    if fast_n >= slow_n:
+        raise ValueError("EMA pullback fast window must be smaller than slow window.")
+    closes = [b.close for b in bars if b.ended]
+    fast_ema = list(ema(closes, fast_n))
+    slow_ema = list(ema(closes, slow_n))
+    rsi_vals = list(rsi(closes, rsi_n))
+    idx = 0
+    state = 0
+    points = []
+    for bar in bars:
+        if not bar.ended:
+            points.append(_incomplete("EMA pullback"))
+            continue
+        f, s, r = fast_ema[idx], slow_ema[idx], rsi_vals[idx]
+        idx += 1
+        if f is None or s is None or r is None:
+            points.append(_warmup("EMA pullback", idx, slow_n))
+            continue
+        if f > s and bar.low <= f * 1.005 and bar.close > f and bar.close >= bar.open and r <= 62.0:
+            state = 1
+            strength = min(1.0, 0.70 + 0.30 * max(0.0, (62.0 - r) / 40.0))
+            why = f"Uptrend pullback reclaimed EMA({fast_n})={f:.4g} above EMA({slow_n})={s:.4g} (RSI {r:.1f})."
+        elif f < s and bar.high >= f * 0.995 and bar.close < f and bar.close <= bar.open and r >= 38.0:
+            state = -1
+            strength = min(1.0, 0.70 + 0.30 * max(0.0, (r - 38.0) / 40.0))
+            why = f"Downtrend bounce rejected EMA({fast_n})={f:.4g} below EMA({slow_n})={s:.4g} (RSI {r:.1f})."
+        elif f > s and bar.close > f:
+            state = 1
+            strength = 0.55
+            why = f"Uptrend continuation above EMA({fast_n})={f:.4g} > EMA({slow_n})={s:.4g}."
+        elif f < s and bar.close < f:
+            state = -1
+            strength = 0.55
+            why = f"Downtrend continuation below EMA({fast_n})={f:.4g} < EMA({slow_n})={s:.4g}."
+        else:
+            strength = 0.35 if state else 0.0
+            why = f"Holding EMA pullback stance ({'bullish' if state > 0 else 'bearish' if state < 0 else 'neutral'})."
+        points.append(_point(state, strength, why, value={"fast": round(f, 4), "slow": round(s, 4), "rsi": round(r, 2)}))
+    return _attach_bar(points, bars)
+
+
+def nr7_breakout_signal(bars, settings=None):
+    """Causal Narrow-Range-N volatility compression breakout above/below prior coil bar (Prompt 99)."""
+    bars = _normalize_signal_bars(bars)
+    window = _positive_int(settings, "window", 7)
+    trend_n = _positive_int(settings, "trend_ema", 30)
+    closes = [b.close for b in bars if b.ended]
+    trend_vals = list(ema(closes, trend_n))
+    ranges = deque(maxlen=window)
+    coil_high = coil_low = None
+    coil_ttl = 0
+    idx = 0
+    state = 0
+    points = []
+    for bar in bars:
+        if not bar.ended:
+            points.append(_incomplete("NR7 breakout"))
+            continue
+        tr_ema = trend_vals[idx]
+        idx += 1
+        bar_rng = max(0.0, bar.high - bar.low)
+        if tr_ema is None or len(ranges) < window:
+            ranges.append(bar_rng)
+            points.append(_warmup("NR7 breakout", idx, max(window, trend_n)))
+            continue
+        fired = False
+        if coil_ttl > 0 and coil_high is not None and coil_low is not None:
+            if bar.close > coil_high and bar.close > tr_ema:
+                state = 1
+                fired = True
+                why = f"NR{window} compression broke upward above {coil_high:.4g} with trend support."
+            elif bar.close < coil_low and bar.close < tr_ema:
+                state = -1
+                fired = True
+                why = f"NR{window} compression broke downward below {coil_low:.4g} below trend."
+            coil_ttl = 0 if fired else coil_ttl - 1
+        if not fired:
+            if bar.close > tr_ema and bar.close >= bar.open:
+                state = 1
+                why = f"NR{window} bullish expansion above EMA({trend_n})={tr_ema:.4g}."
+            elif bar.close < tr_ema and bar.close <= bar.open:
+                state = -1
+                why = f"NR{window} bearish expansion below EMA({trend_n})={tr_ema:.4g}."
+            else:
+                why = f"NR{window} tracking compression (range {bar_rng:.4g})."
+        # Strictly causal: arm a new coil only from completed bar i for strictly LATER bars i+1..i+3.
+        if bar_rng > 0 and bar_rng <= min(ranges):
+            coil_high, coil_low, coil_ttl = bar.high, bar.low, 3
+        ranges.append(bar_rng)
+        points.append(_point(state, 0.82 if fired else (0.50 if state else 0.0), why,
+                             value={"range": round(bar_rng, 4), "coil_armed": coil_ttl > 0}))
+    return _attach_bar(points, bars)
+
+
+def rs_leader_signal(bars, settings=None):
+    """Causal rolling-high relative strength & momentum breakout above trend EMA (Prompt 99)."""
+    bars = _normalize_signal_bars(bars)
+    lookback = _positive_int(settings, "lookback", 15)
+    trend_n = _positive_int(settings, "trend_ema", 30)
+    closes = [b.close for b in bars if b.ended]
+    trend_vals = list(ema(closes, trend_n))
+    prior_highs = deque(maxlen=lookback)
+    prior_lows = deque(maxlen=lookback)
+    idx = 0
+    state = 0
+    points = []
+    for bar in bars:
+        if not bar.ended:
+            points.append(_incomplete("RS leader"))
+            continue
+        tr_ema = trend_vals[idx]
+        idx += 1
+        if tr_ema is None or len(prior_highs) < lookback:
+            prior_highs.append(bar.high)
+            prior_lows.append(bar.low)
+            points.append(_warmup("RS leader", idx, max(lookback, trend_n)))
+            continue
+        hi, lo = max(prior_highs), min(prior_lows)
+        span = max(hi - lo, 1e-9)
+        pos_in_range = (bar.close - lo) / span
+        if bar.close >= hi and bar.close > tr_ema:
+            state = 1
+            strength = min(1.0, 0.70 + 0.30 * min(1.0, (bar.close - tr_ema) / max(tr_ema * 0.03, 1e-6)))
+            why = f"Momentum leader breakout above {lookback}-bar high ({hi:.4g}) over EMA({trend_n})."
+        elif bar.close <= lo or (state == 1 and bar.close < tr_ema):
+            state = -1
+            strength = 0.70
+            why = f"Lost {lookback}-bar support or EMA({trend_n}) trend floor."
+        else:
+            strength = min(0.65, max(0.25, pos_in_range)) if state else 0.0
+            why = f"Position in {lookback}-bar range {pos_in_range:.0%} vs EMA({trend_n})={tr_ema:.4g}."
+        prior_highs.append(bar.high)
+        prior_lows.append(bar.low)
+        points.append(_point(state, strength, why, value={"high": round(hi, 4), "low": round(lo, 4)}))
+    return _attach_bar(points, bars)
+
+
 SIGNAL_REGISTRY = {
     "rsi": rsi_signal,
     "ema_cross": ema_cross_signal,
@@ -925,6 +1119,10 @@ SIGNAL_REGISTRY = {
     "adx": adx_signal,
     "sma_cross": sma_cross_signal,
     "rsi_reversion": rsi_reversion_signal,
+    "supertrend": supertrend_signal,
+    "ema_pullback": ema_pullback_signal,
+    "nr7_breakout": nr7_breakout_signal,
+    "rs_leader": rs_leader_signal,
 }
 
 # Experimental signals stay available for explicit research/backtesting (allow_experimental=True)
@@ -944,9 +1142,12 @@ STRATEGY_GROUPS = {
     "ema": "trend_ma", "ema_cross": "trend_ma",
     "sma": "trend_ma", "sma_cross": "trend_ma",
     "adx": "trend_directional", "EMA+MACD+ADX": "trend_directional",
-    "donchian_breakout": "structure_breakout",
+    "supertrend": "trend_volatility", "SUPERTREND+ADX": "trend_volatility",
+    "ema_pullback": "trend_pullback", "PULLBACK+VWAP": "trend_pullback",
+    "donchian_breakout": "structure_breakout", "rs_leader": "structure_breakout", "RS+EMA": "structure_breakout",
     "macd": "momentum", "rsi": "momentum", "MACD+RSI": "momentum", "RSI+ADX": "momentum",
     "orb": "volatility_breakout", "ORB+VWAP": "volatility_breakout", "keltner_breakout": "volatility_breakout",
+    "nr7_breakout": "volatility_breakout", "NR7+ADX": "volatility_breakout",
     "rsi_reversion": "mean_reversion", "bb_reversion": "mean_reversion", "RSI+EMA+VWAP": "mean_reversion",
     "vwap": "volume_flow", "volume_trend": "volume_flow",
 }
@@ -976,6 +1177,10 @@ _SIGNAL_ALIASES = {
     "sma": "sma_cross", "sma_cross": "sma_cross", "smacross": "sma_cross",
     "rsi": "rsi", "vwap": "vwap", "macd": "macd", "orb": "orb", "adx": "adx",
     "rsi_reversion": "rsi_reversion", "rsireversion": "rsi_reversion",
+    "supertrend": "supertrend",
+    "ema_pullback": "ema_pullback", "emapullback": "ema_pullback", "pullback": "ema_pullback",
+    "nr7": "nr7_breakout", "nr7_breakout": "nr7_breakout", "nr7breakout": "nr7_breakout",
+    "rs_leader": "rs_leader", "rsleader": "rs_leader", "rs": "rs_leader",
     "donchian": "donchian_breakout", "donchian_breakout": "donchian_breakout",
     "keltner": "keltner_breakout", "keltner_breakout": "keltner_breakout",
     "volume_trend": "volume_trend", "vol_trend": "volume_trend",
@@ -1034,6 +1239,24 @@ STRATEGY_REGISTRY = {
         "components": ["ema_cross", "macd", "adx"],
         "agreement": "all_agree", "threshold": 1.0,
         "regime_filter": {"component": "adx", "allow": ["trend"]},
+    },
+    "SUPERTREND+ADX": {
+        "components": ["supertrend", "adx"],
+        "agreement": "all_agree", "threshold": 1.0,
+        "regime_filter": {"component": "adx", "allow": ["trend"]},
+    },
+    "PULLBACK+VWAP": {
+        "components": ["ema_pullback", "vwap"],
+        "agreement": "all_agree", "threshold": 1.0,
+    },
+    "NR7+ADX": {
+        "components": ["nr7_breakout", "adx"],
+        "agreement": "all_agree", "threshold": 1.0,
+        "regime_filter": {"component": "adx", "allow": ["trend"]},
+    },
+    "RS+EMA": {
+        "components": ["rs_leader", "ema_cross"],
+        "agreement": "all_agree", "threshold": 1.0,
     },
 }
 

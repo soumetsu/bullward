@@ -61,7 +61,7 @@ PRICE_HISTORY_MINUTES = (1, 5, 10, 15, 30)
 PRICE_HISTORY_FREQUENCY_TYPES = ("minute", "daily", "weekly", "monthly")
 USER_PREFERENCE_PATH = "/trader/v1/userPreference"
 # Every path SchwabClient.request may read. Nothing else is ever asked with it, and nothing is ever written with it.
-READ_PATHS = re.compile(r"/marketdata/v1/(?:chains|expirationchain|quotes|pricehistory|markets/equity)|/trader/v1/userPreference"
+READ_PATHS = re.compile(r"/marketdata/v1/(?:chains|expirationchain|quotes|pricehistory|markets/(?:equity|future|forex|bond))|/trader/v1/userPreference"
                         r"|/trader/v1/accounts/(?:accountNumbers|(?:[A-Za-z0-9_=-]|%3D)+(?:/orders)?)")
 STREAMER_KEYS = ("streamerSocketUrl", "schwabClientCustomerId", "schwabClientCorrelId",
                  "schwabClientChannel", "schwabClientFunctionId")

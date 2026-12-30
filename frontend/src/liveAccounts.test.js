@@ -214,7 +214,9 @@ test('price sources and times are readable', () => {
 
 test('connecting a brokerage happens only when the owner presses Connect or Reconnect, or approves the Webull sign-in on the phone', () => {
   const components = new URL('./components/', import.meta.url)
-  const sources = readdirSync(components).map(name => [name, readFileSync(new URL(name, components), 'utf8')])
+  const sources = readdirSync(components, { recursive: true })
+    .filter(name => String(name).endsWith('.vue'))
+    .map(name => [String(name), readFileSync(new URL(String(name), components), 'utf8')])
   sources.push(['App.vue', readFileSync(new URL('./App.vue', import.meta.url), 'utf8')])
   const callers = sources.flatMap(([name, source]) => [...source.matchAll(/\/connect[`'"]/g)].map(() => name))
   assert.deepEqual(callers, ['LiveConnect.vue'])

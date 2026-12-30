@@ -135,6 +135,24 @@ PLAYBOOK_STRATEGIES: dict[str, dict[str, str]] = {
         "style": "mean_reversion",
         "description": "Scalps 3+ bar down-streaks with deep RSI(2) and low Internal Bar Strength above the intraday trend filter (09:50-14:45 ET).",
     },
+    "orb_retest": {
+        "id": "orb_retest",
+        "label": "Opening Range Breakout & Retest",
+        "style": "structure_breakout",
+        "description": "Enters after price breaks out of the 15-minute opening range and holds a controlled retest of the breakout level (09:50-12:30 ET).",
+    },
+    "power_hour_continuation": {
+        "id": "power_hour_continuation",
+        "label": "Power-Hour Trend Continuation",
+        "style": "late_momentum",
+        "description": "Rides strong trend leaders above VWAP and stacked EMAs into the final hour on relative volume expansion (14:00-15:00 ET).",
+    },
+    "vwap_band_reversion": {
+        "id": "vwap_band_reversion",
+        "label": "VWAP 2-Sigma Band Snapback",
+        "style": "volatility_reversion",
+        "description": "Fades extreme >=2-sigma extensions away from session VWAP when momentum hooks back toward the mean (10:00-14:45 ET).",
+    },
 }
 ALL_STRATEGY_IDS = tuple(PLAYBOOK_STRATEGIES)
 
@@ -154,6 +172,7 @@ class HighRiskIntradayConfig:
     cluster_cap: int
     stop_scale: float
     trail_scale: float
+    trim_preset: str | None = None
 
     def to_dict(self) -> dict:
         out = asdict(self)
@@ -163,7 +182,7 @@ class HighRiskIntradayConfig:
 
 _ALLOWED_PARAM_KEYS = frozenset({
     "tier", "strategies", "risk_pct", "max_position_pct", "max_positions",
-    "max_open_stop_risk", "daily_loss_limit",
+    "max_open_stop_risk", "daily_loss_limit", "trim_preset",
 })
 
 
@@ -227,6 +246,11 @@ def normalize_config(raw: dict | None = None) -> dict:
         normalized["daily_loss_limit"] = _finite_number(
             raw["daily_loss_limit"], "daily_loss_limit", 0.02, MAX_DAILY_LOSS_LIMIT,
         )
+    if "trim_preset" in raw and raw["trim_preset"] is not None:
+        preset = str(raw["trim_preset"]).strip().lower()
+        if preset not in exits.TRIM_PRESETS:
+            raise ValueError(f"trim_preset must be one of {', '.join(exits.TRIM_PRESETS)}.")
+        normalized["trim_preset"] = preset
     return normalized
 
 
@@ -250,6 +274,7 @@ def resolve_config(raw: dict | None = None) -> HighRiskIntradayConfig:
         cluster_cap=tier.cluster_cap,
         stop_scale=tier.stop_scale,
         trail_scale=tier.trail_scale,
+        trim_preset=clean.get("trim_preset"),
     )
 
 
@@ -266,42 +291,63 @@ def catalog_payload() -> dict:
 
 
 def strategy_exit_profile(primary_strategy: str, horizon: str, config: HighRiskIntradayConfig) -> exits.ExitProfile:
-    """Per-strategy tailored intraday/scalp exit profile. Always enforces hard ATR stop + session_close flatten."""
+    """Per-strategy tailored intraday/scalp exit profile with staged winning-position trimming (Prompt 99).
+    Always enforces hard ATR stop + session_close flatten."""
     hz = "scalp" if horizon == "scalp" else "intraday"
     ss = config.stop_scale
     ts = config.trail_scale
     if primary_strategy == "open_dip_reclaim":
-        return exits.ExitProfile(
-            horizon=hz, stop_atr=round(2.5 * ss, 3), target_atr=2.5, trail_atr=None,
-            breakeven_after_r=None, scale_out=(), signal_reversal=False, regime_exit=False,
+        base = exits.ExitProfile(
+            horizon=hz, stop_atr=round(2.5 * ss, 3), target_atr=None, trail_atr=round(1.5 * ts, 3),
+            breakeven_after_r=0.75, scale_out=((0.75, 0.35), (1.35, 0.35)), signal_reversal=False, regime_exit=False,
             max_hold_bars=24 if hz == "intraday" else 30, flatten="session_close",
             event_exit="flatten", event_tighten_atr=0.75,
         )
-    if primary_strategy == "gap_and_go":
-        return exits.ExitProfile(
-            horizon=hz, stop_atr=round(2.4 * ss, 3), target_atr=3.0, trail_atr=round(2.6 * ts, 3),
-            breakeven_after_r=None, scale_out=(), signal_reversal=False, regime_exit=False,
+    elif primary_strategy == "gap_and_go":
+        base = exits.ExitProfile(
+            horizon=hz, stop_atr=round(2.2 * ss, 3), target_atr=None, trail_atr=round(1.9 * ts, 3),
+            breakeven_after_r=1.0, scale_out=((1.0, 0.35), (2.0, 0.35)), signal_reversal=False, regime_exit=False,
             max_hold_bars=None, flatten="session_close", event_exit="flatten", event_tighten_atr=0.75,
         )
-    if primary_strategy == "squeeze_breakout":
-        return exits.ExitProfile(
-            horizon=hz, stop_atr=round(2.2 * ss, 3), target_atr=None, trail_atr=round(2.6 * ts, 3),
-            breakeven_after_r=1.5, scale_out=((2.0, 0.35),), signal_reversal=False, regime_exit=False,
+    elif primary_strategy == "squeeze_breakout":
+        base = exits.ExitProfile(
+            horizon=hz, stop_atr=round(2.1 * ss, 3), target_atr=None, trail_atr=round(2.0 * ts, 3),
+            breakeven_after_r=1.0, scale_out=((1.0, 0.30), (2.0, 0.35)), signal_reversal=False, regime_exit=False,
             max_hold_bars=None, flatten="session_close", event_exit="flatten", event_tighten_atr=0.75,
         )
-    if primary_strategy == "vwap_trend_pullback":
-        return exits.ExitProfile(
-            horizon=hz, stop_atr=round(2.5 * ss, 3), target_atr=None, trail_atr=round(3.0 * ts, 3),
-            breakeven_after_r=None, scale_out=((2.0, 0.35),), signal_reversal=False, regime_exit=False,
+    elif primary_strategy == "vwap_trend_pullback":
+        base = exits.ExitProfile(
+            horizon=hz, stop_atr=round(2.3 * ss, 3), target_atr=None, trail_atr=round(2.2 * ts, 3),
+            breakeven_after_r=1.0, scale_out=((1.0, 0.30), (2.0, 0.35)), signal_reversal=False, regime_exit=False,
             max_hold_bars=None, flatten="session_close", event_exit="flatten", event_tighten_atr=0.75,
         )
-    # ibs_flush_snapback (and safe default)
-    return exits.ExitProfile(
-        horizon=hz, stop_atr=round(2.5 * ss, 3), target_atr=2.5, trail_atr=None,
-        breakeven_after_r=None, scale_out=(), signal_reversal=False, regime_exit=False,
-        max_hold_bars=20 if hz == "intraday" else 24, flatten="session_close",
-        event_exit="flatten", event_tighten_atr=0.75,
-    )
+    elif primary_strategy == "orb_retest":
+        base = exits.ExitProfile(
+            horizon=hz, stop_atr=round(2.0 * ss, 3), target_atr=None, trail_atr=round(1.8 * ts, 3),
+            breakeven_after_r=0.9, scale_out=((0.9, 0.35), (1.8, 0.35)), signal_reversal=False, regime_exit=False,
+            max_hold_bars=None, flatten="session_close", event_exit="flatten", event_tighten_atr=0.75,
+        )
+    elif primary_strategy == "power_hour_continuation":
+        base = exits.ExitProfile(
+            horizon=hz, stop_atr=round(1.6 * ss, 3), target_atr=None, trail_atr=round(1.3 * ts, 3),
+            breakeven_after_r=0.75, scale_out=((0.75, 0.40), (1.5, 0.35)), signal_reversal=False, regime_exit=False,
+            max_hold_bars=12, flatten="session_close", event_exit="flatten", event_tighten_atr=0.6,
+        )
+    elif primary_strategy == "vwap_band_reversion":
+        base = exits.ExitProfile(
+            horizon=hz, stop_atr=round(2.0 * ss, 3), target_atr=None, trail_atr=round(1.4 * ts, 3),
+            breakeven_after_r=0.75, scale_out=((0.75, 0.45), (1.4, 0.35)), signal_reversal=False, regime_exit=False,
+            max_hold_bars=18, flatten="session_close", event_exit="flatten", event_tighten_atr=0.75,
+        )
+    else:
+        # ibs_flush_snapback (and safe default)
+        base = exits.ExitProfile(
+            horizon=hz, stop_atr=round(2.2 * ss, 3), target_atr=None, trail_atr=round(1.4 * ts, 3),
+            breakeven_after_r=0.75, scale_out=((0.75, 0.40), (1.35, 0.35)), signal_reversal=False, regime_exit=False,
+            max_hold_bars=20 if hz == "intraday" else 24, flatten="session_close",
+            event_exit="flatten", event_tighten_atr=0.75,
+        )
+    return exits.apply_trim_preset(base, config.trim_preset) if config.trim_preset else base
 
 
 # --------------------------------------------------------------------------- causal indicator prep
@@ -324,6 +370,9 @@ _STRATEGY_WINDOWS: dict[str, tuple[dtime, dtime]] = {
     "squeeze_breakout": (dtime(10, 0), dtime(14, 45)),
     "vwap_trend_pullback": (dtime(10, 0), dtime(14, 45)),
     "ibs_flush_snapback": (dtime(9, 50), dtime(14, 45)),
+    "orb_retest": (dtime(9, 50), dtime(12, 30)),
+    "power_hour_continuation": (dtime(14, 0), dtime(15, 0)),
+    "vwap_band_reversion": (dtime(10, 0), dtime(14, 45)),
 }
 
 
@@ -548,19 +597,21 @@ def _eval_open_dip_reclaim(bars: list[dict], ctx: dict) -> tuple[int, float, str
             elif dipped and b["close"] > vw and b["close"] > b["open"] and b["close"] > anchor:
                 rng = max(b["high"] - b["low"], 1e-9)
                 body = max(0.0, (b["close"] - b["open"]) / rng)
-                sig = 1
-                strength = min(1.0, 0.60 + 0.40 * body)
-                reason = f"Reclaimed session VWAP ({vw:.4g}) after morning flush above trend anchor."
-                dipped = False
+                if body >= 0.45:
+                    sig = 1
+                    strength = min(1.0, 0.60 + 0.40 * body)
+                    reason = f"Reclaimed session VWAP ({vw:.4g}) after morning flush above trend anchor."
+                    dipped = False
             if b["high"] > vw + 0.8 * atr and b["close"] > vw:
                 spiked = True
             elif spiked and b["close"] < vw and b["close"] < b["open"] and b["close"] < anchor:
                 rng = max(b["high"] - b["low"], 1e-9)
                 body = max(0.0, (b["open"] - b["close"]) / rng)
-                sig = -1
-                strength = min(1.0, 0.60 + 0.40 * body)
-                reason = f"Lost session VWAP ({vw:.4g}) after morning spike below trend anchor."
-                spiked = False
+                if body >= 0.45:
+                    sig = -1
+                    strength = min(1.0, 0.60 + 0.40 * body)
+                    reason = f"Lost session VWAP ({vw:.4g}) after morning spike below trend anchor."
+                    spiked = False
     return sig, strength, reason
 
 
@@ -722,12 +773,114 @@ def _eval_ibs_flush_snapback(bars: list[dict], ctx: dict) -> tuple[int, float, s
     return sig, strength, reason
 
 
+def _eval_orb_retest(bars: list[dict], ctx: dict) -> tuple[int, float, str]:
+    """Opening range breakout followed by a controlled retest that holds above/below the ORB level."""
+    sig, strength, reason = 0, 0.0, "No ORB retest."
+    cur_day = None
+    or_high = or_low = None
+    broke_up = broke_dn = False
+    fired_day = None
+    for i, b in enumerate(bars):
+        sig, strength, reason = 0, 0.0, "No ORB retest."
+        day = b["et"].date()
+        if day != cur_day:
+            cur_day, or_high, or_low, broke_up, broke_dn = day, None, None, False, False
+        if not b["complete"]:
+            continue
+        clock = b["et"].time()
+        atr, vw = ctx["atrs"][i], ctx["vwaps"][i]
+        if dtime(9, 30) <= clock < dtime(9, 45):
+            or_high = b["high"] if or_high is None else max(or_high, b["high"])
+            or_low = b["low"] if or_low is None else min(or_low, b["low"])
+            continue
+        if None in (or_high, or_low, atr, vw) or atr <= 0 or fired_day == day:
+            continue
+        if dtime(9, 45) <= clock <= dtime(12, 30):
+            if not broke_up and b["close"] > or_high + 0.15 * atr:
+                broke_up = True
+            elif broke_up and dtime(9, 50) <= clock and b["low"] <= or_high + 0.25 * atr and b["close"] > or_high and b["close"] > vw and b["close"] > b["open"]:
+                sig, strength = 1, 0.78
+                reason = f"Opening range breakout ({or_high:.4g}) held retest above VWAP."
+                fired_day = day
+            if not broke_dn and b["close"] < or_low - 0.15 * atr:
+                broke_dn = True
+            elif broke_dn and dtime(9, 50) <= clock and b["high"] >= or_low - 0.25 * atr and b["close"] < or_low and b["close"] < vw and b["close"] < b["open"]:
+                sig, strength = -1, 0.78
+                reason = f"Opening range breakdown ({or_low:.4g}) rejected retest below VWAP."
+                fired_day = day
+    return sig, strength, reason
+
+
+def _eval_power_hour_continuation(bars: list[dict], ctx: dict) -> tuple[int, float, str]:
+    """Late-session trend leader continuation (14:00-15:15 ET) with volume confirmation."""
+    sig, strength, reason = 0, 0.0, "No power-hour continuation."
+    if len(bars) < 6:
+        return sig, strength, reason
+    i = len(bars) - 1
+    b = bars[i]
+    clock = b["et"].time()
+    e9, e20, e50, vw, dopen, rvol, atr = (
+        ctx["e9"][i], ctx["e20"][i], ctx["e50"][i], ctx["vwaps"][i],
+        ctx["day_opens"][i], ctx["rvols"][i], ctx["atrs"][i],
+    )
+    if (not b["complete"] or not (dtime(14, 0) <= clock <= dtime(15, 0))
+            or None in (e9, e20, e50, vw, dopen, atr) or atr <= 0):
+        return sig, strength, reason
+    prior_high = max(x["high"] for x in bars[max(0, i - 5):i])
+    prior_low = min(x["low"] for x in bars[max(0, i - 5):i])
+    vol_ok = rvol is None or rvol >= 1.1
+    if vol_ok and b["close"] > vw and b["close"] > dopen and e9 > e20 > e50 and b["close"] > prior_high and b["close"] > b["open"]:
+        sig = 1
+        strength = min(1.0, 0.70 + 0.15 * min((rvol or 1.2) - 1.0, 2.0))
+        reason = f"Power-hour breakout above 5-bar high ({prior_high:.4g}) with stacked EMAs over VWAP."
+    elif vol_ok and b["close"] < vw and b["close"] < dopen and e9 < e20 < e50 and b["close"] < prior_low and b["close"] < b["open"]:
+        sig = -1
+        strength = min(1.0, 0.70 + 0.15 * min((rvol or 1.2) - 1.0, 2.0))
+        reason = f"Power-hour breakdown below 5-bar low ({prior_low:.4g}) below stacked EMAs & VWAP."
+    return sig, strength, reason
+
+
+def _eval_vwap_band_reversion(bars: list[dict], ctx: dict) -> tuple[int, float, str]:
+    """Fade >=2-sigma session VWAP overextensions when price hooks back inside the band."""
+    sig, strength, reason = 0, 0.0, "No VWAP 2-sigma band reversion."
+    if len(bars) < 12:
+        return sig, strength, reason
+    i = len(bars) - 1
+    b, prev = bars[i], bars[i - 1]
+    clock = b["et"].time()
+    vw, prev_vw, atr, r3 = ctx["vwaps"][i], ctx["vwaps"][i - 1], ctx["atrs"][i], ctx["rsi3"][i]
+    if (not b["complete"] or not prev["complete"] or b["et"].date() != prev["et"].date()
+            or not (dtime(10, 0) <= clock <= dtime(14, 45)) or None in (vw, prev_vw, atr, r3) or atr <= 0):
+        return sig, strength, reason
+    day = b["et"].date()
+    diffs = [x["close"] - ctx["vwaps"][k] for k, x in enumerate(bars[:i + 1]) if x["et"].date() == day and ctx["vwaps"][k] is not None]
+    if len(diffs) < 8:
+        return sig, strength, reason
+    sd = math.sqrt(sum(d * d for d in diffs) / len(diffs))
+    if sd <= 1e-6:
+        return sig, strength, reason
+    prev_z = (prev["close"] - prev_vw) / sd
+    cur_z = (b["close"] - vw) / sd
+    if prev_z <= -2.0 and cur_z > prev_z and b["close"] > b["open"] and r3 <= 35.0:
+        sig = 1
+        strength = min(1.0, 0.62 + 0.12 * min(abs(prev_z) - 2.0, 2.5))
+        reason = f"Rebounded from {prev_z:.2f}σ below session VWAP ({vw:.4g}) on RSI3 {r3:.1f}."
+    elif prev_z >= 2.0 and cur_z < prev_z and b["close"] < b["open"] and r3 >= 65.0:
+        sig = -1
+        strength = min(1.0, 0.62 + 0.12 * min(abs(prev_z) - 2.0, 2.5))
+        reason = f"Rejected {prev_z:.2f}σ above session VWAP ({vw:.4g}) on RSI3 {r3:.1f}."
+    return sig, strength, reason
+
+
 _EVALUATORS = {
     "open_dip_reclaim": _eval_open_dip_reclaim,
     "gap_and_go": _eval_gap_and_go,
     "squeeze_breakout": _eval_squeeze_breakout,
     "vwap_trend_pullback": _eval_vwap_trend_pullback,
     "ibs_flush_snapback": _eval_ibs_flush_snapback,
+    "orb_retest": _eval_orb_retest,
+    "power_hour_continuation": _eval_power_hour_continuation,
+    "vwap_band_reversion": _eval_vwap_band_reversion,
 }
 
 

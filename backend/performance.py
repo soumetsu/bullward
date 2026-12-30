@@ -981,7 +981,15 @@ def session_digest(db_path, session):
         c.execute("BEGIN")
         rows = c.execute("SELECT run, metrics FROM standing_run_days WHERE session=?", (session,)).fetchall()
         runs = _session_runs(c, session, rows)
-    return {"session": session, "generated_at": stamp(datetime.now(UTC)), "revision": _revision_of(runs), "runs": runs}
+    try:
+        from .markets import performance_rollup
+        ma_md = performance_rollup.digest_markdown_section(db_path)
+    except Exception:
+        ma_md = ""
+    out = {"session": session, "generated_at": stamp(datetime.now(UTC)), "revision": _revision_of(runs), "runs": runs}
+    if ma_md:
+        out["multi_asset_markdown"] = ma_md
+    return out
 
 
 def digest_markdown(data):
@@ -1034,6 +1042,8 @@ def digest_markdown(data):
             lines += [_quoted(f"Lesson: {text}") for text in review.get("lessons", [])]
             lines += [_quoted(f"Experiment ({row['playbook']}): {row['idea']}") for row in review.get("experiments", [])]
         lines.append("")
+    if data.get("multi_asset_markdown"):
+        lines.append(data["multi_asset_markdown"].strip())
     lines += ["", f"<!-- bullward-digest session={data['session']} revision={data['revision']} -->"]
     return "\n".join(lines).rstrip() + "\n"
 

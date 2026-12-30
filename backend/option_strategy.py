@@ -17,6 +17,158 @@ RULES = ("Options mode replaces stock orders. Review the proposed contract, prem
 EXIT_DEFAULTS = {"stop_pct": 0.35, "take_profit_pct": 0.50, "trail_pct": 0.20}
 ZERO_DTE_EXIT_DEFAULTS = {"stop_pct": 0.25, "take_profit_pct": 0.30, "trail_pct": 0.15}
 EXPERIMENTAL_EXIT_DEFAULTS = {"stop_pct": .45, "take_profit_pct": .50, "trail_pct": None}
+# Prompt 99: staged winning-position trimming on multi-contract paper option positions.
+OPTION_SCALE_OUT_DEFAULTS = {
+    "standard": ((0.30, 0.40), (0.65, 0.35)),
+    "zero_dte": ((0.18, 0.45),),
+}
+
+# Target delta bands by horizon/style for deterministic Tier-1 contract scoring (Prompt 99).
+DELTA_BANDS = {
+    "scalp": (0.40, 0.55, 0.48),
+    "intraday": (0.42, 0.58, 0.50),
+    "swing": (0.58, 0.75, 0.65),
+    "multi_sleeve": (0.55, 0.70, 0.62),
+    "mean_reversion": (0.45, 0.62, 0.52),
+    "high_iv": (0.62, 0.78, 0.70),  # deeper ITM reduces vega/IV-crush & theta burn when IVR >= 60
+}
+
+
+def local_iv_rank(db, symbol: str, current_iv: float | None = None) -> float | None:
+    """Compute 0-100 IV Rank from locally stored ``option_iv`` history for ``symbol`` (read-only, Tier-1 safe)."""
+    if db is None or not symbol:
+        return None
+    from contextlib import closing
+    import sqlite3
+    try:
+        with closing(sqlite3.connect(str(db))) as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='option_iv'").fetchone():
+                return None
+            rows = [float(r[0]) for r in conn.execute(
+                "SELECT iv FROM option_iv WHERE code LIKE ? AND iv IS NOT NULL AND iv > 0 ORDER BY t DESC LIMIT 120",
+                (f"{symbol.upper()}%",),
+            ) if r[0] is not None]
+    except Exception:
+        return None
+    if len(rows) < 5:
+        return None
+    cur = float(current_iv) if current_iv and current_iv > 0 else rows[0]
+    lo, hi = min(rows), max(rows)
+    if hi - lo < 1e-6:
+        return 50.0
+    return round(max(0.0, min(100.0, (cur - lo) / (hi - lo) * 100.0)), 2)
+
+
+def score_contract(q: dict, spot: float, *, horizon: str | None = None, style: str | None = None,
+                   iv_rank: float | None = None) -> float:
+    """Deterministic Tier-1 quality score (higher is better) combining delta target fit, spread, OI/volume, and theta."""
+    bid = risk._num(q.get("bid")) or 0.0
+    ask = risk._num(q.get("ask")) or 0.0
+    mid = (bid + ask) / 2.0 if bid > 0 and ask >= bid else (risk._num(q.get("last")) or 0.0)
+    spread_pct = ((ask - bid) / mid) if mid > 0 and ask >= bid else 0.15
+    spread_score = max(0.0, 1.0 - min(spread_pct / 0.10, 1.0))
+
+    oi = max(0.0, float(risk._num(q.get("open_interest")) or 0.0))
+    vol = max(0.0, float(risk._num(q.get("volume")) or 0.0))
+    liq_score = min(1.0, (min(oi, 2000.0) / 2000.0) * 0.6 + (min(vol, 1000.0) / 1000.0) * 0.4)
+
+    band_key = "high_iv" if (iv_rank is not None and iv_rank >= 60.0 and horizon != "scalp") else (
+        style if style in DELTA_BANDS else (str(horizon or "intraday").lower() if str(horizon or "").lower() in DELTA_BANDS else "intraday")
+    )
+    lo_d, hi_d, target_d = DELTA_BANDS[band_key]
+    raw_delta = risk._num(q.get("delta"))
+    if raw_delta is not None and 0 < abs(raw_delta) <= 1:
+        ad = abs(raw_delta)
+        in_band = lo_d <= ad <= hi_d
+        delta_score = (1.0 if in_band else 0.5) - min(0.5, abs(ad - target_d))
+    else:
+        # Fallback to moneyness distance when broker quote omits delta.
+        dist_pct = abs(float(q.get("strike", spot)) - spot) / max(spot, 1.0)
+        delta_score = max(0.0, 1.0 - dist_pct * 12.0)
+
+    theta = abs(float(risk._num(q.get("theta")) or 0.0))
+    theta_ratio = (theta / mid) if mid > 0 and theta > 0 else 0.02
+    theta_score = max(0.0, 1.0 - min(theta_ratio / 0.08, 1.0))
+    return round(0.42 * delta_score + 0.28 * spread_score + 0.18 * liq_score + 0.12 * theta_score, 6)
+
+
+def build_vertical_spread(contracts, desired, spot, *, now, equity, risk_pct, buying_power=None,
+                          max_contracts=None, max_position_pct=risk.DEFAULT_MAX_POSITION_PCT,
+                          iv_rank: float | None = None, expiry_cutoff_mode=None, spot_time_ms=None,
+                          allow_0dte=False, session_cutoff=None):
+    """Defined-risk Bull Call / Bear Put vertical debit spread builder (Prompt 99).
+    Enforces full expiry, 0DTE, pre-expiry, session-cutoff, and NBBO/spot-sync gates on BOTH legs."""
+    session_dt = _as_dt(session_cutoff)
+    cands = []
+    for q in contracts:
+        if q.get("kind") != desired:
+            continue
+        reasons = risk.expiry_gate(q["expiry"], now, risk.ZERO_DTE_ENTRY_CUTOFF)
+        zero = risk.is_zero_dte(q["expiry"], now)
+        if zero and not allow_0dte and not reasons:
+            reasons = [risk.Reject("zero_dte_disabled", "0DTE entries are disabled for this run.")]
+        eff_cutoff_mode = expiry_cutoff_mode or "day_before"
+        if not zero and not reasons and eff_cutoff_mode == "day_before":
+            cutoff_dt = risk.option_time_cutoff(q["expiry"], mode="day_before", now=now)
+            if now.astimezone(UTC) + timedelta(minutes=5) >= cutoff_dt.astimezone(UTC):
+                reasons = [risk.Reject("expiry_cutoff_passed", "Contract is past pre-expiry cutoff.")]
+        if not reasons and session_dt is not None:
+            if now.astimezone(UTC) + timedelta(minutes=5) >= session_dt.astimezone(UTC):
+                reasons = [risk.Reject("session_cutoff_passed", "Contract is past session cutoff.")]
+        if reasons:
+            continue
+        gate = risk.entry_gates(
+            q, now=now, spot_time_ms=spot_time_ms if spot_time_ms is not None else q.get("quote_time_ms"),
+            limits=risk.ZERO_DTE_LIMITS if zero else risk.OPTION_LIMITS,
+        )
+        if gate.ok:
+            cands.append(q)
+    if len(cands) < 2:
+        return None
+    long_leg = max(cands, key=lambda q: score_contract(q, spot, horizon="swing", iv_rank=iv_rank))
+    same_exp = [q for q in cands if q["expiry"] == long_leg["expiry"] and q["symbol"] != long_leg["symbol"]]
+    if desired == "CALL":
+        short_cands = [q for q in same_exp if float(q["strike"]) > float(long_leg["strike"])]
+    else:
+        short_cands = [q for q in same_exp if float(q["strike"]) < float(long_leg["strike"])]
+    if not short_cands:
+        return None
+    short_leg = min(short_cands, key=lambda q: abs(abs(risk._num(q.get("delta")) or 0.30) - 0.30))
+    long_ask = risk._num(long_leg.get("ask")) or risk._num(long_leg.get("last")) or 0.0
+    short_bid = risk._num(short_leg.get("bid")) or risk._num(short_leg.get("last")) or 0.0
+    net_debit = round(long_ask - short_bid, 4)
+    width = abs(float(short_leg["strike"]) - float(long_leg["strike"]))
+    if net_debit <= 0.05 or width <= net_debit:
+        return None
+    max_profit = round(width - net_debit, 4)
+    sized = risk.size_entry(equity, risk_pct, net_debit, price=net_debit, cash=buying_power, slippage=0.02,
+                            multiplier=risk.OPTION_MULTIPLIER, max_position_pct=max_position_pct,
+                            max_quantity=max_contracts)
+    if sized["quantity"] <= 0:
+        return None
+    cutoff = earliest_option_cutoff(long_leg["expiry"], now=now, expiry_cutoff_mode=expiry_cutoff_mode or "day_before")
+    plan = risk.build_exit_plan(net_debit, stop_pct=0.45, take_profit=round(net_debit + 0.65 * max_profit, 4),
+                                trail_pct=0.18, time_cutoff=cutoff, expiry=long_leg["expiry"], now=now)
+    plan = replace(plan, scale_out=((0.35, 0.50),))
+    return {
+        "structure": "bull_call_spread" if desired == "CALL" else "bear_put_spread",
+        "long_leg": long_leg["symbol"], "short_leg": short_leg["symbol"],
+        "expiry": long_leg["expiry"], "width": width, "net_debit": net_debit, "max_profit": max_profit,
+        "quantity": sized["quantity"], "exit_plan": plan, "sizing": sized,
+    }
+
+
+def _extract_signal(facts: dict) -> str | None:
+    """Support directional signals from ANY strategy (Active, Auto-Select, Legacy Intraday, or SMA crossover)."""
+    raw = facts.get("signal")
+    if isinstance(raw, (int, float)) and raw != 0:
+        return "up" if raw > 0 else "down"
+    if isinstance(raw, str) and raw.lower() in ("up", "down", "buy", "sell", "long", "short"):
+        return "up" if raw.lower() in ("up", "buy", "long") else "down"
+    hr = facts.get("high_risk_entry") or facts.get("strategy_signal") or {}
+    if isinstance(hr, dict) and hr.get("signal"):
+        return "up" if float(hr["signal"]) > 0 else "down"
+    return (facts.get("sma") or {}).get("crossover")
 
 # Horizon-aware DTE selection windows (calendar days to expiration).
 HORIZON_DTE_TARGETS = {
@@ -92,9 +244,12 @@ def earliest_option_cutoff(expiry, *, now, session_cutoff=None, scalp_cutoff=Non
 def select_contract(contracts, desired, spot, *, now, spot_time_ms=None, allow_0dte=False,
                     limits=risk.OPTION_LIMITS, zero_dte_limits=risk.ZERO_DTE_LIMITS,
                     entry_cutoff=risk.ZERO_DTE_ENTRY_CUTOFF, require_delta=False,
-                    expiry_cutoff_mode=None, session_cutoff=None, multi_day_options_sleeve=False):
-    """Pure Tier 1 leg selection: nearest-to-spot contract of ``desired`` kind passing every gate.
+                    expiry_cutoff_mode=None, session_cutoff=None, multi_day_options_sleeve=False,
+                    horizon=None, style=None, iv_rank=None):
+    """Pure Tier 1 leg selection: highest-scoring contract of ``desired`` kind passing every gate.
 
+    Scores delta-band fit, spread tightness, OI/volume liquidity, and theta efficiency (falling back
+    cleanly to nearest-to-spot when Greeks are absent).
     Returns (quote or None, gate result dict for the chosen quote, {symbol: [reject codes]}).
     """
     rejected, passing = {}, []
@@ -144,7 +299,16 @@ def select_contract(contracts, desired, spot, *, now, spot_time_ms=None, allow_0
             rejected[q["symbol"]] = list(gate.codes)
     if not passing:
         return None, None, rejected
-    q, gate = min(passing, key=lambda item: (abs(item[0]["strike"] - spot), item[0]["expiry"]))
+    if horizon or style or iv_rank is not None:
+        q, gate = max(
+            passing,
+            key=lambda item: (
+                score_contract(item[0], spot, horizon=horizon, style=style, iv_rank=iv_rank),
+                -abs(item[0]["strike"] - spot),
+            ),
+        )
+    else:
+        q, gate = min(passing, key=lambda item: (abs(item[0]["strike"] - spot), item[0]["expiry"]))
     return q, gate.to_dict(), rejected
 
 
@@ -200,6 +364,9 @@ def size_and_plan(q, price, equity, *, risk_pct, now, buying_power=None, max_con
         plan = risk.build_exit_plan(price, stop_pct=rules["stop_pct"], take_profit_pct=rules.get("take_profit_pct"),
                                     trail_pct=rules.get("trail_pct"), time_cutoff=effective_cutoff, expiry=q["expiry"],
                                     now=now)
+        scale_out = rules.get("scale_out", OPTION_SCALE_OUT_DEFAULTS["zero_dte" if zero else "standard"])
+        if scale_out and not multi_day_options_sleeve:
+            plan = replace(plan, scale_out=tuple((float(r), float(f)) for r, f in scale_out))
     # A trail can already be active at the fill. Size against the same effective stop
     # that the monitor will use on the first quote.
     stop = round(float(price) - (plan.active_stop(float(price))[0] if scalp else plan.stop_loss), 10)
@@ -275,7 +442,7 @@ def _spot_time(chain, symbol):
 
 def candidate(db,facts,now=None,*,scalp=None):
     now=now or datetime.now(UTC)
-    signal=facts["sma"]["crossover"]
+    signal=_extract_signal(facts)
     if signal not in ("up","down"):
         return {"reason":"No crossover."}
     symbol=facts["symbol"]
@@ -307,10 +474,13 @@ def candidate(db,facts,now=None,*,scalp=None):
     if allow_0dte and horizon != "swing" and risk.to_eastern(now).date().isoformat() in chain.get("dates",[]):
         today=option_chain.chain(db,symbol,expiry=risk.to_eastern(now).date().isoformat(),count=5)
         contracts+=today["contracts"]
+    iv_rank = local_iv_rank(db, symbol)
+    style = (facts.get("strategy_style") or (facts.get("high_risk_entry") or {}).get("style"))
     q,gate,rejected=select_contract(contracts,desired,chain["spot"],now=now,
                                     spot_time_ms=_spot_time(chain,symbol),allow_0dte=allow_0dte,
                                     require_delta=bool(scalp), expiry_cutoff_mode=expiry_cutoff_mode,
-                                    session_cutoff=session_cutoff, multi_day_options_sleeve=experimental)
+                                    session_cutoff=session_cutoff, multi_day_options_sleeve=experimental,
+                                    horizon=horizon, style=style, iv_rank=iv_rank)
     if not q:
         codes=sorted({c for v in rejected.values() for c in v})
         return {"reason":"No contract passed the liquidity and freshness gates"+(f": {', '.join(codes)}." if codes else "."),
@@ -320,6 +490,8 @@ def candidate(db,facts,now=None,*,scalp=None):
     level=facts.get("risk_level","balanced")
     risk_pct=float(facts.get("risk_pct") or risk.RISK_PCT.get(level,risk.RISK_PCT["balanced"]))
     power=min(Decimal(str(account["cash"])),Decimal(str(account["option_power"])))
+    # Vertical spread execution requires atomic two-leg order storage & net-value monitoring; single-leg
+    # paper option routing stays strictly single-leg (build_vertical_spread remains available for analysis/Lab).
     sized=size_and_plan(q,price,account["value"],risk_pct=risk_pct,now=now,buying_power=power,
                         max_contracts=facts.get("max_contracts"),exits=facts.get("option_exits"),
                         max_position_pct=facts.get("max_position_pct",risk.DEFAULT_MAX_POSITION_PCT),
@@ -334,20 +506,28 @@ def candidate(db,facts,now=None,*,scalp=None):
         return {"reason":reason,"sizing":sized["sizing"]}
     extra=dict(exit_plan=sized["exit_plan"].to_dict(),sizing=sized["sizing"],gates=gate,
                zero_dte=sized["exit_plan"].zero_dte)
+    if iv_rank is not None:
+        extra["iv_rank"] = iv_rank
     if experimental:
         extra.update(experimental=True, risk_basis="full_premium")
     return dict(action="buy", quantity=qty, code=q["symbol"], limit=str(price), premium=str(price * 100 * qty),
                 quote={k: v for k, v in q.items() if k != "history"}, **extra)
 
 
-def exit_check(plan, bar, *, now=None, high_water=None):
-    """Tier 1 wrapper for the engine: evaluate a stored option_plan['exit_plan'] against a bar/quote."""
+def exit_check(plan, bar, *, now=None, high_water=None, quantity: int | None = None, original_quantity: int | None = None):
+    """Tier 1 wrapper for the engine: evaluate a stored option_plan['exit_plan'] (with staged trimming when quantity given)."""
+    if quantity is not None:
+        return risk.evaluate_exit_with_trim(
+            plan, bar, quantity=int(quantity), original_quantity=original_quantity, now=now, high_water=high_water
+        ).to_dict()
     return risk.evaluate_exit(plan, bar, now=now, high_water=high_water).to_dict()
 
 
 def route(db,job,facts,action,qty):
     try:
         plan=facts.get("option_plan")
+        if plan and (plan.get("short_code") or plan.get("structure") in ("bull_call_spread", "bear_put_spread")):
+            raise ValueError("Multi-leg vertical spread routing requires atomic two-leg support; refusing single-leg fallback.")
         code=plan["code"] if plan else facts["symbol"]
         limit=Decimal(plan["limit"] if plan else str(facts["close"])).quantize(Decimal(".01"))
         status,reason=venues.submit(db,facts["account"]["book"],code,bool(plan),

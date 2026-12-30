@@ -11,6 +11,7 @@ const props = defineProps({
   view: String,
   invalidRoute: [String, Boolean],
   navItems: { type: Array, default: () => [] },
+  marketItems: { type: Array, default: () => [] },
   settingsItems: { type: Array, default: () => [] },
   profile: Object,
   profiles: { type: Array, default: () => [] },
@@ -99,6 +100,11 @@ function trapFocus(event) {
       <nav class="drawer-section" aria-label="Pages">
         <h2>Workspace</h2>
         <a v-for="item in navItems" :key="item.view" class="drawer-link" :href="item.href" :aria-current="current(item)">{{ item.label }}</a>
+      </nav>
+
+      <nav v-if="marketItems.length" class="drawer-section" aria-label="Markets">
+        <h2>Markets</h2>
+        <a v-for="item in marketItems" :key="item.view" class="drawer-link" :href="item.href" :aria-current="current(item)">{{ item.icon }} {{ item.label }}</a>
       </nav>
 
       <nav v-if="settingsItems.length" class="drawer-section" aria-label="Settings and tools">

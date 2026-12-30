@@ -4,6 +4,8 @@ import {
   DEFAULT_SESSION,
   DEFAULT_SYMBOL,
   LIVE_NAV_ITEMS,
+  MARKET_NAV_ITEMS,
+  MULTI_ASSET_VIEWS,
   PRIMARY_NAV_ITEMS,
   SETTINGS_NAV_ITEMS,
   chartHref,
@@ -38,7 +40,7 @@ test('parseRoute resolves root and every supported workstation view', () => {
     symbolNotice: '',
   })
 
-  for (const view of ['dashboard', 'live', 'automation', 'guided', 'performance', 'watchlists', 'replay', 'backtest', 'analyzer', 'voice', 'technical', 'paper', 'profile']) {
+  for (const view of ['dashboard', 'live', 'automation', 'guided', 'performance', 'watchlists', 'replay', 'backtest', 'lab', 'crypto', 'events', 'futures', 'forex', 'fixed-income', 'analyzer', 'voice', 'technical', 'paper', 'profile']) {
     const parsed = parseRoute(`http://127.0.0.1:5175/?source=${view}`)
     assert.equal(parsed.view, view)
     assert.equal(parsed.invalid, false)
@@ -165,11 +167,20 @@ test('routeHref and chartHref build canonical query URLs', () => {
   assert.deepEqual(
     SETTINGS_NAV_ITEMS.map((item) => [item.label, item.href]),
     [
+      ['Automation Lab', '/?source=lab'],
       ['Replay', '/?source=replay'],
       ['Backtest', '/?source=backtest'],
       ['Chat & voice', '/?source=voice'],
     ],
   )
+  assert.deepEqual(
+    MARKET_NAV_ITEMS.map((item) => item.view),
+    ['live', 'crypto', 'events', 'futures', 'forex', 'fixed-income'],
+  )
+  for (const view of ['lab', ...MULTI_ASSET_VIEWS]) {
+    assert.equal(viewEnvironment(view), 'paper')
+    assert.equal(switchHref(`http://h/?source=${view}`, 'live'), '/?source=accounts&env=live')
+  }
 })
 
 test('popoutHref, withSymbolHref, and liveSocketUrl preserve expected query parameters', () => {

@@ -318,6 +318,37 @@ def require_run_write(db_path, run_id: str, token: str | None):
     return require_book_write(db_path, row[0], token) if row else None
 
 
+def require_ma_account_write(db_path, account_id: str, token: str | None):
+    """Authorize a write or private read on a multi-asset paper account through its owning profile."""
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ma_accounts'").fetchone():
+            return None
+        row = connection.execute("SELECT profile_id FROM ma_accounts WHERE id=?", (str(account_id),)).fetchone()
+    if row is None:
+        return None
+    return require_profile_write(db_path, row[0], token)
+
+
+def require_ma_run_write(db_path, run_id: str, token: str | None):
+    """Authorize a write or private read on a multi-asset automation run through its owning account."""
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ma_automation_runs'").fetchone():
+            return None
+        row = connection.execute("SELECT account_id FROM ma_automation_runs WHERE id=?", (str(run_id),)).fetchone()
+    return require_ma_account_write(db_path, row[0], token) if row else None
+
+
+def require_sim_experiment_write(db_path, experiment_id: str, token: str | None):
+    """Authorize a write or private read on a Causal Automation Lab experiment through its owning profile."""
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sim_experiments'").fetchone():
+            return None
+        row = connection.execute("SELECT profile_id FROM sim_experiments WHERE id=?", (str(experiment_id),)).fetchone()
+    if row is None:
+        return None
+    return require_profile_write(db_path, row[0], token)
+
+
 def _snapshot_origin(connection, snapshot_id):
     """(book, replay) frozen into a snapshot: its portfolio id and whether it was taken in a Replay session."""
     row = connection.execute("SELECT json_extract(snapshot_json, '$.facts.account.book'), "
