@@ -8,6 +8,7 @@ These come from the owner's own chat messages. They are decisions, not a descrip
 | 2026-12-18 | **No cloud at all.** Bullward runs on the Proxmox homelab only. |
 | 2026-12-18 | **Tailscale for personal access** most of the time (phone, laptop, desktop reach the homelab over the tailnet). |
 | 2026-12-18 | **Domain: not yet.** The owner knows how to buy and use one, but probably will not for now. |
+| 2027-01-01 | Plan simple updates to the running site and preserve state when migrating the container. |
 
 ## What these decisions imply
 

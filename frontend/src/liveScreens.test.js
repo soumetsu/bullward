@@ -90,7 +90,8 @@ describe('the LIVE screens', () => {
     assert.match(page.id('live-execution-old').text, /are old, from/)
   })
 
-  test('orders that the broker did not state again stay on screen, marked as old', async () => {
+  test('orders that the broker did not state again stay on screen, marked as old', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-23T16:01:00Z') })
     let read = true
     backend(routes({ '/orders': () => read ? orders({ open: [PROTECTION], positions: [{ instrument: 'AAPL', quantity: '5', free_to_sell: '5' }] })
       : orders({ read: false, positions_read: false, positions: null, message: 'Rate limited.', as_of: '2026-12-23T16:00:00Z' }) }))

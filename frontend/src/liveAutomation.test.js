@@ -70,7 +70,8 @@ describe('live automation logic', () => {
     assert.match(logic.protection({ ...lot, halted: true }).text, /does not act while the kill switch is on/)
   })
 
-  test('H4: a position that automation lost track of is never protected, and neither is one on an old page', () => {
+  test('H4: a position that automation lost track of is never protected, and neither is one on an old page', t => {
+    t.mock.timers.enable({ apis: ['Date'], now: NOW })
     for (const lot of [lost, { ...lost, protected: true }]) {
       const { tone, text } = logic.protection(lot)
       assert.equal(tone, 'bad')
@@ -563,7 +564,8 @@ describe('the Live Automation page', () => {
   const partly = { ...LOT, bought: 3, remaining: 3, can_still_fill: 5, orders: [{ ...LOT.orders[0], state: 'partial', filled: '3' }, { ...LOT.orders[1], quantity: 3 }], hand_over_note: 'A stop for 3 shares rests at Schwab. 5 more can still be bought without one: cancel that buy at Schwab.' }
   const unread = { ...LOT, protected: false, checked_at: '2026-12-23T15:42:00Z', orders: LOT.orders.map(row => ({ ...row, last_known: true })) }
 
-  test('r3 H1: while Schwab cannot be read, the stop is not green but dated, and its orders are last known', async () => {
+  test('r3 H1: while Schwab cannot be read, the stop is not green but dated, and its orders are last known', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse(unread.checked_at) + 60_000 })
     serve(pageOf([holding({ lot: unread })]))
     await open()
     assert.match(page.id('live-lot-protection').text, /When Schwab was last read, Dec 23, 10:42 AM ET, a stop rested there at \$598\.16\. Check at Schwab/)
