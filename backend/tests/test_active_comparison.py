@@ -199,7 +199,7 @@ def test_adverse_news_cancels_queued_buys_and_incomplete_day_is_excluded(temp_db
     assert not advance(temp_db, comparison, CLOSE, close=True)
     report = arena.build_arena_report(temp_db, comparison)
     assert report["comparison"]["valid_sessions"] == 0
-    assert report["champion"]["benchmark"]["blockers"]
+    assert report["champion"]["benchmark"]["sessions"] == 0 and len(report["comparison"]["incomplete_sessions"]) == 1
     assert report["promotion"]["recommendation"] == "insufficient_data"
 
 
@@ -238,8 +238,9 @@ def test_aligned_closes_spy_total_return_and_receivables(temp_db, comparison):
 
 @pytest.mark.parametrize("change", ["unheld_dividend", "spy_dividend", "split"])
 def test_next_day_owner_scoped_actions_must_match_unmodified_books(temp_db, comparison, monkeypatch, change):
-    def load(db, symbols, day, owner):
-        assert owner == DEFAULT_PROFILE_ID and day == str(DAY) and set(symbols) == {"SPY"}
+    def load(db, symbols, day, owner, dividends):
+        assert owner == DEFAULT_PROFILE_ID and day == str(DAY) and set(symbols) == set(SYMBOLS)
+        assert dividends == {"SPY"}
         new = {"unheld_dividend": {"AAPL": {"cash": 1.}}, "spy_dividend": {"SPY": {"cash": 1.}},
                "split": {"SPY": {"split": 2.}}}[change]
         return {"events": {day: new}, "errors": []}
@@ -365,6 +366,79 @@ def test_forward_gate_can_pass_independently_and_each_failed_check_blocks(temp_d
     assert not arena.build_arena_report(temp_db, comparison)["promotion"]["ready_challengers"]
 
 
+def outage_day(db, experiment, day, *, price=100., actions=NO_ACTIONS, gap=True):
+    """One session. With a gap, nothing is polled between the first minute and the close."""
+    opened, closed = session_bounds(day)
+    assert advance(db, experiment, opened, day=day, actions=actions)
+    assert advance(db, experiment, opened + timedelta(seconds=30), day=day)
+    if not gap:
+        monitor(db, experiment, opened, closed)
+    assert advance(db, experiment, closed, day=day, close=True, price=price)
+
+
+def test_three_outages_are_allowed_and_the_fourth_is_final(temp_db, comparison):
+    day, seen = DAY, []
+    for n in range(1, 5):
+        while not session_bounds(day):
+            day += timedelta(days=1)
+        outage_day(temp_db, comparison, day)
+        state = runner.status(temp_db, DEFAULT_PROFILE_ID)
+        seen.append((len(state["incomplete_sessions"]), state["health"], bool(state["coverage_errors"])))
+        assert state["valid_sessions"] == 0 and state["allowed_incomplete"] == 3
+        blockers = arena.build_arena_report(temp_db, comparison)["champion"]["benchmark"]["blockers"]
+        assert bool(blockers) == (n == 4)
+        day += timedelta(days=1)
+    assert seen == [(1, "closed", False), (2, "closed", False), (3, "closed", False), (4, "incomplete", True)]
+    while not session_bounds(day):
+        day += timedelta(days=1)
+    outage_day(temp_db, comparison, day, gap=False)
+    assert runner.status(temp_db, DEFAULT_PROFILE_ID)["health"] == "incomplete"      # a good day does not undo it
+
+
+def test_outage_day_keeps_its_loss_and_dividend_without_counting(temp_db, comparison):
+    outage_day(temp_db, comparison, DAY, gap=False, price=101.)
+    second = DAY + timedelta(days=1)
+    action = {"events": {str(second): {"SPY": {"cash": 1., "split": 1., "pay_date": "2026-12-04"}}}, "errors": []}
+    outage_day(temp_db, comparison, second, price=90., actions=action)
+    report = arena.build_arena_report(temp_db, comparison)
+    b = next(c["benchmark"] for c in report["challengers"] if c["label"] == "B")
+    assert b["sessions"] == report["comparison"]["valid_sessions"] == 1 and not b["blockers"]
+    assert b["end_date"] == str(second) and b["spy_price_return_pct"] == -10. and b["spy_return_pct"] == -9.
+    assert b["return_pct"] < 0 and b["drawdown_pct"] > 0
+    assert list(report["comparison"]["incomplete_sessions"]) == [str(second)]
+    from backend import spy_research
+    with arena.transaction(temp_db) as db:
+        db.execute("INSERT INTO spy_forward(experiment_id,profile_id,fingerprint) VALUES (?,?,?)",
+                   (comparison, DEFAULT_PROFILE_ID, spy_research.fingerprint()))
+    spy_research._compute_forward(temp_db, DEFAULT_PROFILE_ID)
+    page = spy_research.forward_report(temp_db, DEFAULT_PROFILE_ID)
+    assert page["verified"] and page["valid_sessions"] == 1 and page["allowed_incomplete"] == 3
+    assert runner.NEWS_GAP in page["incomplete_sessions"][str(second)]
+
+
+def test_only_outages_are_forgiven():
+    gaps = [runner.STOP_GAP + "SPY.", runner.NEWS_GAP, runner.OPEN_GAP, runner.POLL_GAP, runner.END_GAP]
+    assert runner.only_outages(gaps)
+    for other in ("B evaluator failed (ValueError).", "Unverified post-split price basis for SPY.", "Incomplete daily history for SPY.",
+                  "Corporate actions changed after the 2026-12-01 simulation."):
+        assert not runner.only_outages([*gaps, other])
+        state = dict(day=str(DAY), last=arena.stamp(CLOSE), errors=[other], action_errors=[], news_at=arena.stamp(CLOSE))
+        runner._close([], arena._Snapshot(CLOSE, {}, {}, {}, {}), state)
+        assert state["incomplete"] and "gaps" not in state and runner.open_errors(state) == [other]
+    assert [runner.allowed_gaps(n) for n in (0, 126, 167, 168, 252)] == [3, 3, 3, 4, 6]
+
+
+def test_later_verification_of_an_outage_day_does_not_end_the_comparison(temp_db, comparison, monkeypatch):
+    unknown = {"events": {}, "errors": ["Dividends for SPY are not verified."]}
+    outage_day(temp_db, comparison, DAY, actions=unknown)
+    assert runner.status(temp_db, DEFAULT_PROFILE_ID)["health"] == "verifying"
+    monkeypatch.setattr(runner, "_actions", lambda *a: NO_ACTIONS)
+    runner._verify_actions(temp_db, comparison, DAY + timedelta(days=1))
+    state = runner.status(temp_db, DEFAULT_PROFILE_ID)
+    assert state["health"] == "closed" and not state["coverage_errors"] and state["valid_sessions"] == 0
+    assert list(state["incomplete_sessions"]) == [str(DAY)]
+
+
 def test_quote_miss_can_recover_but_prolonged_loss_of_protection_invalidates(temp_db, comparison):
     advance(temp_db, comparison, OPEN)
     advance(temp_db, comparison, OPEN + timedelta(seconds=30))
@@ -381,12 +455,14 @@ def test_quote_miss_can_recover_but_prolonged_loss_of_protection_invalidates(tem
     assert not state.get("errors")
 
 
-def test_action_fingerprint_tracks_only_overnight_book_inputs_and_spy():
+def test_action_fingerprint_tracks_all_splits_and_only_overnight_pay_dates():
     facts = {"SPY": {"cash": 1., "pay_date": "2026-12-07"}, "AAPL": {"cash": 2.}}
     held = {"SPY", "AAPL"}
     initial = runner._actions_hash(facts, held)
     assert runner._actions_hash(facts | {"META": {"cash": 1.}}, held) == initial
-    assert runner._actions_hash(facts | {"SPY": {"cash": 1.}}, held) == initial
+    assert runner._actions_hash(facts | {"SPY": {"cash": 1.}}, held) != initial
+    assert runner._actions_hash(facts, set()) == runner._actions_hash({"SPY": {"cash": 1.}}, set())
+    assert runner._actions_hash(facts | {"MSFT": {"split": 2.}}, held) != initial
     assert runner._actions_hash(facts | {"SPY": {"cash": 2.}}, held) != initial
     assert runner._actions_hash(facts | {"AAPL": {"cash": 2., "pay_date": "2026-12-07"}}, held) != initial
 

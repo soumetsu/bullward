@@ -1242,10 +1242,14 @@ def _recommend(challenger, paired, config, forward=None) -> dict:
     if forward is not None:
         # The final research review joins this independent forward result to
         # historical scorecards. Requiring its result here would be circular.
+        from . import arena_runner
         evidence = forward.get("forward_checks", {})
         checks.extend([
+            {"id": "counted_close", "passed": not forward.get("ends_on_outage"),
+             "detail": "A review requires a complete final session."},
             {"id": "forward_coverage", "passed": evidence.get("coverage") is True,
-             "detail": "Complete closing marks, corporate actions and monitoring are required."},
+             "detail": "Closing marks and corporate actions must be complete, with at most "
+                       f"{arena_runner.ALLOWED_GAPS} incomplete sessions per {arena_runner.GAP_SESSIONS} counted ones."},
             {"id": "forward_sessions", "passed": evidence.get("matched_days") is True and days >= 126,
              "detail": "126 full matched sessions are required. The first 20 are preliminary."},
             {"id": "forward_return", "passed": evidence.get("ahead_of_spy") is True,
@@ -1303,7 +1307,9 @@ def _forward_series(connection, row, runs, states):
             issues.append("Closing evidence has a missing or different code signature.")
         if any(mark.get("spy_dividend_corrected") for mark in marks.values()):
             meta.setdefault("spy_dividend_corrections", []).append(close["session"])
-        if issues or set(marks) != set(points):
+        # An allowed outage is not counted, but its result and any SPY dividend of that day stay in both series.
+        gap = close["session"] in meta["incomplete_sessions"] and arena_runner.only_outages(issues)
+        if issues and not gap or set(marks) != set(points):
             errors.extend(issues or ["Unmatched closing books."])
             continue
         if ledger is None:
@@ -1311,8 +1317,9 @@ def _forward_series(connection, row, runs, states):
         spy, price = ledger.mark(close["session"], close["spy_close"],
                                  dividend=close["dividend"], split=close["split"])
         for key, mark in marks.items():
-            points[key].append({**mark, "date": close["session"], "spy_equity": spy, "spy_price_equity": price})
-    count = len(points[runs[0]["id"]])
+            points[key].append({**mark, "date": close["session"], "spy_equity": spy, "spy_price_equity": price,
+                                "counted": not gap})
+    count = sum(point["counted"] for point in points[runs[0]["id"]])
     if count != meta["valid_sessions"]:
         errors.append("Closing evidence does not match the worker's session count.")
     meta["coverage_errors"] = list(dict.fromkeys(errors))
@@ -1383,5 +1390,5 @@ def build_arena_report(db_path, experiment_id) -> dict:
                           "reasons": [f"{item['label']}: {reason}" for item in challengers
                                       for reason in item["promotion"]["reasons"]], "cautions": cautions},
             "limitations": list(LIMITATIONS) if not comparison else [LIMITATIONS[0], LIMITATIONS[2],
-                "Only synchronized, complete trading sessions enter the forward comparison. Intraday protection "
+                "Only complete trading sessions count. The few allowed incomplete ones stay in the returns. Intraday protection "
                 "uses sampled quotes. No automatic promotion is possible."]}

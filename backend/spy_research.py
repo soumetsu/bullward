@@ -208,7 +208,9 @@ def overview(db_path, profile):
                                                 b["checks"].get("drawdown"))
         # Recheck at fixed quarterly milestones after the first half-year.
         sessions = row["benchmark"].get("sessions", 0)
-        checks["scheduled_review"] = sessions >= benchmark.MIN_FORWARD and (sessions - benchmark.MIN_FORWARD) % 63 == 0
+        checks["scheduled_review"] = (sessions >= benchmark.MIN_FORWARD
+                                      and (sessions - benchmark.MIN_FORWARD) % 63 == 0
+                                      and row["benchmark"].get("end_date") not in arena.get("incomplete_sessions", {}))
         checks["arena"] = row.get("passed_arena") is True
         row["review"] = benchmark.review(base["benchmark"] if base else {}, row["benchmark"],
                                          strategy_checks=checks, matched_version=matches)
@@ -218,7 +220,7 @@ def overview(db_path, profile):
 
 def forward_report(db_path, profile):
     # Only a single stored point on the interactive path.
-    from .arena_runner import limitation
+    from .arena_runner import allowed_gaps, confirmed_gaps, limitation, open_errors
     with sim_lab._reader(db_path) as c:
         row = c.execute("""SELECT a.status, a.started_at, f.fingerprint,
                        (SELECT count(*) FROM spy_forward WHERE profile_id=f.profile_id) AS attempts, m.health, m.detail, m.progress_json,
@@ -234,7 +236,7 @@ def forward_report(db_path, profile):
     # Until the background report catches up with verified closes, never
     # present an earlier successful session as the current review decision.
     verified = (row["health"] in ("closed", "monitoring") and not progress.get("incomplete")
-                and not progress.get("pending_actions") and not progress.get("errors")
+                and not progress.get("pending_actions") and not open_errors(progress)
                 and bool(progress.get("last_close")) and bool(books) and
                 all(book["benchmark"].get("end_date") == progress["last_close"]
                     and book["benchmark"].get("sessions") == progress.get("valid") for book in books))
@@ -244,6 +246,7 @@ def forward_report(db_path, profile):
     return dict(books=books, verified=verified,
                 attempts=row["attempts"], started_at=row["started_at"], status=row["status"], health=row["health"], detail=row["detail"],
                 limitation=limitation(progress), valid_sessions=progress.get("valid", 0),
+                incomplete_sessions=confirmed_gaps(progress), allowed_incomplete=allowed_gaps(progress.get("valid", 0)),
                 current_code=row["fingerprint"] == fingerprint() and row["status"] == "running")
 
 

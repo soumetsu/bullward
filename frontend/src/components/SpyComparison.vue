@@ -15,6 +15,7 @@ const opened = ref(props.expanded)
 const rows = computed(() => data.value?.history.filter(r => r.scenario === scene.value) || [])
 const books = computed(() => data.value?.arena.books || [])
 const progress = computed(() => books.value.length ? Math.min(data.value.arena.valid_sessions ?? 0, ...books.value.map(b => b.benchmark.sessions || 0)) : 0)
+const gaps = computed(() => Object.entries(data.value?.arena.incomplete_sessions || {}))
 const ready = computed(() => books.value.filter(b => b.review.ready_for_human_review))
 let controller, timer
 async function load() {
@@ -94,6 +95,10 @@ function failed(row) {
         <div class="line"><h3>Forward comparison · Attempt {{ data.arena.attempts }}</h3><span>Virtual books · Orders disabled</span></div>
         <p v-if="data.arena.health">Feed and coverage · {{ data.arena.health }} {{ data.arena.detail }}</p>
         <p v-if="data.arena.limitation">{{ data.arena.limitation }}</p>
+        <details v-if="gaps.length" data-testid="incomplete-sessions">
+          <summary>Incomplete sessions · {{ gaps.length }} of {{ data.arena.allowed_incomplete }} allowed. Not counted, but part of the returns.</summary>
+          <p v-for="[day, reasons] in gaps" :key="day"><b>{{ day }}</b> · {{ reasons.join(' ') }}</p>
+        </details>
         <progress :value="Math.min(progress,126)" max="126" aria-label="Matched forward sessions"></progress>
         <p v-if="!data.arena.current_code">Comparison stopped or strategy changed. These results cannot qualify the current version.</p>
         <p v-if="progress < 20">First assessment at 20 matched sessions. Review starts at 126 sessions and repeats every 63 sessions. All performance checks must pass.</p>

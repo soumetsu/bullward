@@ -119,10 +119,12 @@ def report(rows, starting_equity, *, coverage_errors=(), forward=False, tax_rate
 
     The last two keys are dollars on the same starting balance. Missing quotes
     invalidate comparisons for the whole sample, never shorten it silently.
+    A row with counted=False stays in every return and drawdown, but is no evidence session.
     """
     errors = list(dict.fromkeys(map(str, coverage_errors)))
+    counted = sum(r.get("counted", True) for r in rows)
     result = dict(status="insufficient_data", evidence="forward" if forward else "research",
-                  sessions=len(rows), blockers=errors, checks={}, rolling=[], rolling_win_pct=None,
+                  sessions=counted, blockers=errors, checks={}, rolling=[], rolling_win_pct=None,
                   automatic_promotion=False, ready_for_human_review=False)
     if not rows:
         errors.append("Waiting for a matched closing session.")
@@ -187,9 +189,10 @@ def report(rows, starting_equity, *, coverage_errors=(), forward=False, tax_rate
     if checks["coverage"] and checks["five_years"]:
         result["status"] = "meets_targets" if all(checks.values()) else "below_targets"
     if forward:
-        result["forward_checks"] = dict(coverage=checks["coverage"], matched_days=len(rows) >= MIN_FORWARD,
+        result["ends_on_outage"] = not rows[-1].get("counted", True)
+        result["forward_checks"] = dict(coverage=checks["coverage"], matched_days=counted >= MIN_FORWARD,
                                         ahead_of_spy=values[-1] > spy[-1], drawdown=checks["drawdown"])
-        result["progress_visible"] = len(rows) >= FIRST_LOOK
+        result["progress_visible"] = counted >= FIRST_LOOK
     return result
 
 
@@ -198,7 +201,7 @@ def review(research, forward, *, strategy_checks, matched_version):
     checks = {
         "same_frozen_policy": matched_version is True,
         "historical_screen": research.get("evidence") == "research" and research.get("status") == "meets_targets",
-        "prospective": forward.get("evidence") == "forward" and all(
+        "prospective": forward.get("evidence") == "forward" and not forward.get("ends_on_outage") and all(
             forward.get("forward_checks", {}).get(key) is True
             for key in ("coverage", "matched_days", "ahead_of_spy", "drawdown")),
         "strategy_scorecards": bool(strategy_checks) and all(x is True for x in strategy_checks.values()),

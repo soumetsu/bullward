@@ -802,7 +802,7 @@ def _midnight_ms(day):
 
 
 def load_actions(db_path, symbols, start_date: str, end_date: str, *, profile_id: str | None = None, interval="1d",
-                 price_basis="split_adjusted", now=None) -> dict:
+                 price_basis="split_adjusted", now=None, dividend_symbols=None) -> dict:
     """Distributions and splits with an ex-date in [start_date, end_date] for the benchmark and the Lab.
 
     Returns {"events": {ex_date: {symbol: {"cash", "pay_date", "split"}}}, "errors": [...], "warnings": [...]}. ``cash``
@@ -810,6 +810,8 @@ def load_actions(db_path, symbols, start_date: str, end_date: str, *, profile_id
     dates with only a split are left out. ``price_basis="as_traded"`` is for marks taken live and never adjusted: the
     amount as paid and the share factor (2 for 2-for-1). ``pay_date`` is None when the source does not say.
 
+    For as-traded marks, dividend_symbols can restrict cash verification to prior holders and the benchmark.
+    Split verification always covers all requested symbols.
     Imported rows and claims count only for the profile that imported them, so without ``profile_id`` there are none.
     The caller must have checked that the request may use that profile. ``interval`` names the candles that are used with
     the result: those saved before a split are on the old share basis, and each interval is saved on its own.
@@ -818,6 +820,8 @@ def load_actions(db_path, symbols, start_date: str, end_date: str, *, profile_id
     source where the issuer's own list decides. A short read-only call; use a worker thread from async code."""
     if price_basis not in ("split_adjusted", "as_traded"):
         raise ValueError("Unknown price basis.")
+    if dividend_symbols is not None and price_basis != "as_traded":
+        raise ValueError("Dividend selection requires as-traded prices.")
     if interval not in INTERVALS:
         raise ValueError("Unknown candle interval.")
     try:
@@ -828,6 +832,7 @@ def load_actions(db_path, symbols, start_date: str, end_date: str, *, profile_id
         raise ValueError("The first date must not be after the last date.")
     today = _today(_utc(now))
     wanted = list(dict.fromkeys(str(symbol).strip().upper() for symbol in symbols))
+    cash_wanted = None if dividend_symbols is None else {str(s).strip().upper() for s in dividend_symbols}
     events, errors, warnings = {}, [], []
     with _reader(db_path) as connection:
         if not _has(connection, "corp_action_events"):
@@ -845,7 +850,10 @@ def load_actions(db_path, symbols, start_date: str, end_date: str, *, profile_id
                 coverage[row["kind"]].append((row["source"], row["start_date"], row["end_date"]))
             # A later split changes Schwab's older candles, so splits must be known up to yesterday, whatever the end is.
             split_end = max(end, shift(today, -1)) if price_basis == "split_adjusted" else end
+            verify_cash = cash_wanted is None or symbol in cash_wanted
             for kind, last in ((DISTRIBUTION, end), (SPLIT, split_end)):
+                if kind == DISTRIBUTION and not verify_cash:
+                    continue
                 for lo, hi in _gaps([entry[1:] for entry in coverage[kind]], start, last):
                     errors.append(f"{symbol}: no verified {kind} record for {lo} to {hi}.")
             splits = _choose(rows, coverage, SPLIT, start, max(split_end, today) if price_basis == "split_adjusted" else end,
@@ -855,7 +863,7 @@ def load_actions(db_path, symbols, start_date: str, end_date: str, *, profile_id
                        if not session_bounds(date.fromisoformat(day))]
             splits = {day: row for day, row in splits.items()
                       if day <= max(today, end) and session_bounds(date.fromisoformat(day))}
-            paid = _choose(rows, coverage, DISTRIBUTION, start, end, errors, warnings, symbol)
+            paid = _choose(rows, coverage, DISTRIBUTION, start, end, errors, warnings, symbol) if verify_cash else {}
             for day, row in [*splits.items(), *paid.items()]:
                 if row["note"]:
                     errors.append(f"{symbol} {day}: {row['note']}")

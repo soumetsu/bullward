@@ -301,6 +301,20 @@ def test_answered_dates_without_distributions_are_fine_but_today_is_not(db):
     assert [text.split("for ")[1] for text in load(db, end="2026-12-30")["errors"]] == ["2026-12-30 to 2026-12-30."] * 2
 
 
+def test_forward_split_scope_includes_symbols_without_dividends(db):
+    answer(db, "issuer", "ABC", SPLIT, [split("ABC", "2025-12-05")])
+    scope = dict(price_basis="as_traded", dividend_symbols={"SPY"})
+    result = load(db, **scope)
+    assert not result["errors"] and result["events"]["2025-12-05"]["ABC"]["split"] == 2.
+    assert "no verified split" in load(db, "XYZ", **scope)["errors"][0]
+    assert "no verified distribution" in load(db, price_basis="as_traded", dividend_symbols={"ABC"})["errors"][0]
+    result = actions.load_actions(db, ["XYZ", "ABC"], "2026-12-01", THROUGH, now=NOW,
+                                  price_basis="as_traded", dividend_symbols=iter([" abc "]))
+    assert any(e.startswith("ABC: no verified distribution") for e in result["errors"])
+    with pytest.raises(ValueError):
+        load(db, dividend_symbols=set())
+
+
 def test_amounts_move_to_schwabs_split_adjusted_basis(db):
     answer(db, "issuer", "ABC", DISTRIBUTION, [paid("ABC", "2025-09-22", .36, pay_date="2025-09-24"), paid("ABC", "2025-12-22", .22),
                                                paid("ABC", "2026-12-21", .25)])

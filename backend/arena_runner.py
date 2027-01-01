@@ -99,6 +99,45 @@ def _row(db, experiment_id):
     return row
 
 
+# Outages of this workstation: no prices, no news or no opening step for longer than MAX_GAP. A few of them are allowed.
+# Everything else (wrong corporate actions, unusable candles, changed code) means the books may be wrong, and stays final.
+STOP_GAP, NEWS_GAP, OPEN_GAP = ("Stop monitoring gap for ", "No recent successful market news fetch.",
+                                "Missed valid opening signal.")
+POLL_GAP, END_GAP = "Incomplete intraday monitoring.", "Incomplete end-of-session monitoring."
+ALLOWED_GAPS, GAP_SESSIONS = 3, 126
+
+
+def only_outages(errors):
+    return all(error.startswith((STOP_GAP, NEWS_GAP, OPEN_GAP, POLL_GAP, END_GAP)) for error in errors)
+
+
+def _invalidate(state, errors):
+    state["incomplete"] = True
+    state.setdefault("failure", next(e for e in errors if not only_outages([e])))
+
+
+def allowed_gaps(valid):
+    """Three incomplete sessions from the start, later three for every 126 counted ones."""
+    return max(ALLOWED_GAPS, valid * ALLOWED_GAPS // GAP_SESSIONS)
+
+
+def open_errors(state):
+    """Errors of the current session, unless it closed as one of the allowed incomplete sessions."""
+    return [] if state.get("day") in state.get("gaps", {}) and only_outages(state.get("errors", [])) else state.get("errors", [])
+
+
+def _health(state):
+    if state.get("incomplete") or open_errors(state):
+        return "incomplete"
+    if state.get("last_close") != state["day"]:
+        return "monitoring"
+    return "verifying" if state.get("pending_actions") else "closed"
+
+
+def confirmed_gaps(state):
+    return {d: errors for d, errors in state.get("gaps", {}).items() if d not in state.get("pending_gaps", [])}
+
+
 def _validate(row, books):
     symbols = tuple(json.loads(row["symbols_json"]))
     cash = books[0].initial_cash
@@ -133,7 +172,7 @@ def limitation(state):
 
 def metadata(row):
     state = json.loads(row["progress_json"])
-    errors = list(state.get("errors", []))
+    errors = list(open_errors(state))
     errors.extend(state.get("action_errors", []))
     if state.get("pending_actions"):
         errors.append("Corporate actions await next-day verification.")
@@ -145,6 +184,7 @@ def metadata(row):
         "symbols": json.loads(row["symbols_json"]), "variants": list(VARIANTS), "code_signature": state.get("code_signature"),
         "session": state.get("day"), "last_close": state.get("last_close"),
         "valid_sessions": state.get("valid", 0), "coverage_errors": errors,
+        "incomplete_sessions": confirmed_gaps(state), "allowed_incomplete": allowed_gaps(state.get("valid", 0)),
         "automatic_promotion": False, "preliminary_sessions": 20, "required_sessions": 126}
 
 
@@ -165,20 +205,27 @@ def _previous(day):
     raise arena.ArenaError("Exchange calendar unavailable.")
 
 
-def _actions(db_path, symbols, day, owner):
+def _actions(db_path, symbols, day, owner, dividend_symbols=None):
     from .corporate_actions import load_actions
-    return load_actions(db_path, symbols, day, day, profile_id=owner, price_basis="as_traded")
+    return load_actions(db_path, symbols, day, day, profile_id=owner, price_basis="as_traded",
+                        dividend_symbols=dividend_symbols)
+
+
+def _opening_actions(db_path, row, day):
+    books, _ = arena._load(db_path, row["experiment_id"])
+    dividends = {"SPY"}.union(*(book.positions for book in books))
+    return _actions(db_path, universe.CURATED_SYMBOLS, day, row["profile_id"], dividends)
 
 
 def _actions_hash(events, overnight):
-    # SPY's benchmark reinvests on the ex-date. A later pay-date
-    # announcement alone cannot change that total-return series.
+    # Every ranked price series depends on its split basis. Only prior
+    # holders receive cash. The passive benchmark reinvests on the ex-date.
     facts = []
-    for name in sorted(set(overnight) | {"SPY"}):
+    for name in sorted(set(overnight) | set(universe.CURATED_SYMBOLS)):
         event = events.get(name, {})
-        cash = float(event.get("cash", 0.))
+        cash = float(event.get("cash", 0.)) if name in overnight or name == "SPY" else 0.
         facts.append((name, cash, float(event.get("split", 1.)),
-                      event.get("pay_date") if name != "SPY" and cash else None))
+                      event.get("pay_date") if name in overnight and cash else None))
     return sha256(arena._json(facts).encode()).hexdigest()
 
 
@@ -193,10 +240,11 @@ def _verify_actions(db_path, experiment, today):
         day = close["session"]
         marks = json.loads(close["books_json"])
         overnight = {name for mark in marks.values() for name in mark["overnight"]}
-        found = _actions(db_path, sorted(overnight | {"SPY"}), day, row["profile_id"])
+        found = _actions(db_path, universe.CURATED_SYMBOLS, day, row["profile_id"], overnight | {"SPY"})
         if found["errors"]:
             continue
         errors = json.loads(close["errors_json"])
+        was_clean = not errors
         events = found["events"].get(day, {})
         dividend = close["dividend"]
         spy = events.get("SPY", {})
@@ -217,14 +265,17 @@ def _verify_actions(db_path, experiment, today):
             state = json.loads(latest["progress_json"])
             state["pending_actions"] -= 1
             state["valid"] += int(not errors)
-            if errors:
-                state["incomplete"] = True
-            health = latest["health"]
+            if was_clean:
+                state["pending_clean"] -= 1
+            if day in state.get("pending_gaps", []):
+                state["pending_gaps"].remove(day)
+            if not only_outages(errors):
+                _invalidate(state, errors)
+                state.get("gaps", {}).pop(day, None)
             if state["day"] == day:
                 state.update(action_errors=[], errors=errors)
-                health = "incomplete" if state.get("incomplete") else "closed"
-            db.execute("UPDATE arena_comparisons SET progress_json=?, health=? WHERE experiment_id=?",
-                       (arena._json(state), health, experiment))
+            db.execute("UPDATE arena_comparisons SET progress_json=?, health=?, detail=? WHERE experiment_id=?",
+                       (arena._json(state), _health(state), state.get("failure"), experiment))
 
 
 def _apply_actions(book, day, events):
@@ -324,6 +375,10 @@ def _signal(book, snapshot, symbols):
     positions = book.describe()
     for symbol, position in positions.items():
         position["mark"] = book.positions[symbol]["mark"]
+        # A tightened core stop first applies at the addition. Leave the
+        # actual opening time and minimum holding period in the book intact.
+        if added := book.positions[symbol].get("added_at"):
+            position["opened_at"] = added
     sold = {fill["symbol"] for fill in book.fills if fill["side"] == "sell"}
     symbols = sorted(set(symbols) - sold - book.waiting_exits.keys())
     plan = ms.evaluate_portfolio(**inputs, equity=book.equity, cash=book.cash, open_positions=positions,
@@ -356,7 +411,7 @@ def _check_protection(books, snapshot, state):
     for name in protected:
         previous = arena._moment(last[name]) if name in last else opened
         if at - previous > MAX_GAP:
-            _coverage(state, f"Stop monitoring gap for {name}.")
+            _coverage(state, f"{STOP_GAP}{name}.")
         if snapshot.sell_price(name) is not None:
             last[name] = arena.stamp(at)
 
@@ -365,7 +420,7 @@ def _check_news(state, at, opened, fresh):
     """The news worker polls near its own freshness limit. Allow the same short gap as for the stops."""
     previous = arena._moment(state["news_at"]) if state.get("news_at") else opened
     if at - previous > MAX_GAP:
-        _coverage(state, "No recent successful market news fetch.")
+        _coverage(state, NEWS_GAP)
     if fresh:
         state["news_at"] = arena.stamp(at)
 
@@ -385,7 +440,7 @@ def _trading_step(books, snapshot, state, first, symbols, news_fresh):
     _note_undated(books, snapshot, state, symbols if first else ())
     previous = arena._moment(state["last"]) if state.get("last") else session_bounds(at.astimezone(EASTERN).date())[0]
     if at - previous > MAX_GAP:
-        _coverage(state, "Incomplete intraday monitoring.")
+        _coverage(state, POLL_GAP)
     state["last"] = arena.stamp(at)
     _check_protection(books, snapshot, state)
     if first:
@@ -393,9 +448,16 @@ def _trading_step(books, snapshot, state, first, symbols, news_fresh):
     for book in books:
         start = perf_counter()
         pending = _protect(book, snapshot)
-        if first:
+        if state.get("awaiting_basis"):
+            # Stops continue while the opening decision waits. Do not rebuy
+            # a stopped position when its first usable signal arrives.
+            sold = {f["symbol"] for f in book.fills if f["side"] == "sell"}
+            before = state.setdefault("opening_sales", {})
+            before[book.label] = sorted(sold.union(before.get(book.label, [])))
+        elif first:
             try:
-                _signal(book, snapshot, symbols)
+                sold = state.get("opening_sales", {}).get(book.label, [])
+                _signal(book, snapshot, [s for s in symbols if s not in sold])
             except Exception as error:
                 book.evaluator_failures += 1
                 book.waiting_entries = []
@@ -435,7 +497,7 @@ def _first_stop_move(book, snapshot):
 def _close(books, snapshot, state):
     day = state["day"]
     if snapshot.as_of - arena._moment(state["last"]) > MAX_GAP:
-        _coverage(state, "Incomplete end-of-session monitoring.")
+        _coverage(state, END_GAP)
     _check_news(state, snapshot.as_of, session_bounds(date.fromisoformat(day))[0], False)
     _check_protection(books, snapshot, state)
     for book in books:
@@ -452,9 +514,21 @@ def _close(books, snapshot, state):
     state["last_close"] = day
     pending = bool(state["action_errors"])
     state["pending_actions"] = state.get("pending_actions", 0) + int(pending)
-    state["valid"] = state.get("valid", 0) + int(not pending and not state.get("errors"))
-    if state.get("errors"):
-        state["incomplete"] = True
+    errors = state.get("errors", [])
+    state["valid"] = state.get("valid", 0) + int(not pending and not errors)
+    # A pending clean close can only become valid or invalidate the entire
+    # run. Reserve its chronological place without counting it as evidence.
+    state["pending_clean"] = state.get("pending_clean", 0) + int(pending and not errors)
+    if errors and only_outages(errors):
+        gaps = state.setdefault("gaps", {})
+        gaps[day] = errors
+        if pending:
+            state.setdefault("pending_gaps", []).append(day)
+        if len(gaps) > allowed_gaps(state["valid"] + state["pending_clean"]):
+            state["incomplete"] = True
+            state.setdefault("failure", f"Incomplete session allowance exceeded on {day}.")
+    elif errors:
+        _invalidate(state, errors)
 
 
 def _ends_on(bars, day):
@@ -466,14 +540,20 @@ def _splits(events, day):
             for name, event in events.items() if event.get("split", 1.) != 1.}
 
 
-def _basis_matches(series, split_day, factor, quote, at):
-    """Check both sides of a known split, even when the newest saved bar is already adjusted."""
-    if not series or not quote or risk.check_quote_age(quote, at, arena.LIMITS)[0]:
-        return False
+def _basis_mid(quote, at):
+    if not quote or risk.check_quote_age(quote, at, arena.LIMITS)[0]:
+        return None
     bid, ask = (risk._num(quote.get(key)) for key in ("bid", "ask"))
     if not bid or not ask or not 0 < bid <= ask:
+        return None
+    return (bid + ask) / 2
+
+
+def _basis_matches(series, split_day, factor, quote, at):
+    """Check both sides of a known split, even when the newest saved bar is already adjusted."""
+    mid = _basis_mid(quote, at)
+    if not series or mid is None:
         return False
-    mid = (bid + ask) / 2
     # A move closer to the mechanical split than to unchanged value cannot
     # establish the basis. Bound the tolerance even for very large splits.
     tolerance = min(math.log(1.25), abs(math.log(factor)) / 2)
@@ -489,9 +569,7 @@ def _save(db_path, row, books, previous, state, snapshot, *, closing):
     at = arena.stamp(snapshot.as_of)
     for book in books[1:]:
         book.compare(books[0], snapshot.as_of)
-    health = "incomplete" if state.get("errors") or state.get("incomplete") else "closed" if closing else "monitoring"
-    if health == "closed" and state.get("pending_actions"):
-        health = "verifying"
+    health = _health(state)
     with arena.transaction(db_path) as db:
         current = _row(db, row["experiment_id"])
         if (current["status"] != arena.RUNNING or current["signature"] != row["signature"] or
@@ -514,8 +592,8 @@ def _save(db_path, row, books, previous, state, snapshot, *, closing):
                        (row["experiment_id"], state["day"], spy["open"], spy["close"], state["dividend"],
                         state["split"], arena._json(marks), arena._json(state.get("errors", [])),
                         state["actions_hash"], arena._json(state["action_errors"])))
-        db.execute("""UPDATE arena_comparisons SET progress_json=?, health=?, checked_at=?, detail=NULL
-                      WHERE experiment_id=?""", (arena._json(state), health, at, row["experiment_id"]))
+        db.execute("""UPDATE arena_comparisons SET progress_json=?, health=?, checked_at=?, detail=?
+                      WHERE experiment_id=?""", (arena._json(state), health, at, state.get("failure"), row["experiment_id"]))
     return True
 
 
@@ -551,21 +629,19 @@ def advance(db_path, experiment_id, *, as_of, bars, quotes, events, news, action
             _halt(db_path, row, at, "Missed a complete session or its close. Books frozen before corporate actions.")
             return False
         overnight = {book.run_id: sorted(book.positions) for book in books}
+        held = {s for names in overnight.values() for s in names}
         state.update(day=str(day), errors=[], last=None, last_bid={}, news_at=None, overnight=overnight)
         if actions is None:
-            actions = _actions(db_path, symbols, str(day), row["profile_id"])
+            actions = _actions(db_path, symbols, str(day), row["profile_id"], held | {"SPY"})
         state["action_errors"] = [arena._text(error) for error in actions["errors"][:25]]
         action = actions["events"].get(str(day), {})
         splits = state.setdefault("splits", {})
         splits.update(_splits(action, str(day)))
-        state["exclude_bars"] = []
-        for name, (ex_date, factor) in list(splits.items()):
-            if (day - date.fromisoformat(ex_date)).days > 420:
-                del splits[name]
-            elif not _basis_matches(bars.get(name), ex_date, factor, quotes.get(name), at):
-                state["exclude_bars"].append(name)
-                _coverage(state, f"Unverified post-split price basis for {name}.")
-        state["actions_hash"] = _actions_hash(action, {name for names in overnight.values() for name in names})
+        state.update(exclude_bars=[], opening_sales={}, awaiting_basis=sorted(splits), basis_since=arena.stamp(at))
+        state["actions_hash"] = _actions_hash(action, held)
+        for name in sorted(held):
+            if action.get(name, {}).get("cash") and not action[name].get("pay_date"):
+                _coverage(state, f"Missing dividend payment date for held {name}.")
         state["dividend"] = arena._finite(action.get("SPY", {}).get("cash", 0.), "dividend", minimum=0.)
         state["split"] = arena._finite(action.get("SPY", {}).get("split", 1.), "split", minimum=arena._EPS)
         try:
@@ -575,11 +651,28 @@ def advance(db_path, experiment_id, *, as_of, bars, quotes, events, news, action
         except arena.ArenaError as error:
             _halt(db_path, row, at, str(error))
             return False
+    if state.get("awaiting_basis"):
+        # Retry missing evidence for five minutes from the first poll.
+        # A late retry never extends the opening signal window.
+        retry = not closing and at - arena._moment(state["basis_since"]) < MAX_GAP
+        waiting = []
+        for name in state["awaiting_basis"]:
+            ex_date, factor = state["splits"][name]
+            if (day - date.fromisoformat(ex_date)).days > 420:
+                del state["splits"][name]
+            elif retry and (not bars.get(name) or _basis_mid(quotes.get(name), at) is None):
+                waiting.append(name)
+            elif not _basis_matches(bars.get(name), ex_date, factor, quotes.get(name), at):
+                state["exclude_bars"].append(name)
+                _coverage(state, f"Unverified post-split price basis for {name}.")
+        state["awaiting_basis"] = waiting
+        first = not waiting
     if not closing:
-        if state.get("exclude_bars"):
+        excluded = set(state.get("exclude_bars", ())).union(state.get("awaiting_basis", ()))
+        if excluded:
             # Remove the candles from protection and rank exits too. A symbol
             # excluded only from new entries could still trigger a false sale.
-            bars = {s: history for s, history in bars.items() if s not in state["exclude_bars"]}
+            bars = {s: history for s, history in bars.items() if s not in excluded}
         if news_fresh is None:
             news_fresh = _news_fresh(db_path, at)
         _check_news(state, at, bounds[0], news_fresh)
@@ -592,12 +685,13 @@ def advance(db_path, experiment_id, *, as_of, bars, quotes, events, news, action
         _close(books, snapshot, state)
     else:
         if first:
+            prior = _previous(day)
             stale = [s for s in symbols if not _ends_on(bars.get(s), str(prior)) or
                      len(bars[s]) < (ms.MIN_DEFENSIVE_BARS if s in risk.STOP_RISK_EXEMPT else 68)]
-            if stale:
+            if stale and at - bounds[0] <= ENTRY_WINDOW:
                 _coverage(state, "Incomplete daily history for " + ", ".join(stale) + ".")
             if at - bounds[0] > ENTRY_WINDOW or "SPY" in stale:
-                _coverage(state, "Missed valid opening signal.")
+                _coverage(state, OPEN_GAP)
                 state["signal_at"] = arena.stamp(at)
                 first = False
             symbols = [s for s in symbols if s not in stale]
@@ -702,7 +796,7 @@ async def run_once(db_path, cache, *, clock=lambda: datetime.now(UTC)):
         cache.clear()
         return
     symbols = universe.CURATED_SYMBOLS
-    current, actions, refresh = [], {}, set()
+    current, actions, refresh, awaiting = [], {}, set(), set()
     for row in active:
         state = json.loads(row["progress_json"])
         if state.get("code_signature") != CODE_SIGNATURE:
@@ -729,9 +823,10 @@ async def run_once(db_path, cache, *, clock=lambda: datetime.now(UTC)):
                 await asyncio.to_thread(_problem, db_path, row, now, error)
         if bounds and bounds[0] <= now < bounds[1] and arena._moment(row["started_at"]) <= bounds[0]:
             refresh.update(state.get("splits", {}))
+            awaiting.update(state.get("awaiting_basis", ()))
             if state.get("day") != str(today):
                 try:
-                    found = await asyncio.to_thread(_actions, db_path, symbols, str(today), row["profile_id"])
+                    found = await asyncio.to_thread(_opening_actions, db_path, row, str(today))
                     actions[row["experiment_id"]] = found
                     refresh.update(_splits(found["events"].get(str(today), {}), str(today)))
                 except Exception as error:
@@ -746,6 +841,15 @@ async def run_once(db_path, cache, *, clock=lambda: datetime.now(UTC)):
         bars = {}
         if now <= bounds[0] + 2 * ENTRY_WINDOW:
             bars = await _history_for(db_path, cache, _previous(today), today, refresh)
+        elif (actions or awaiting) and refresh:
+            # A late first poll cannot trade an opening signal. Only known
+            # split series need fresh candles to check their price basis.
+            try:
+                needed = refresh if actions else awaiting
+                bars = await _daily(db_path, sorted(needed), _previous(today), refresh=needed)
+            except Exception:
+                # Retry on the next poll while still processing fresh bids.
+                bars = {}
         events, news = await asyncio.to_thread(_verdicts, db_path, symbols, clock())
         news_fresh = await asyncio.to_thread(_news_fresh, db_path, clock())
         quotes = await schwab.get_client().level_one_quotes(list(symbols))
